@@ -96,7 +96,7 @@ foreach(_inc IN LISTS _c_includes)
     endif ()
 endforeach()
 
-foreach(_name LICENSE THIRD_PARTY_NOTICES.md README.md CHANGELOG.md CLAUDE.md AGENTS.md)
+foreach(_name LICENSE THIRD_PARTY_NOTICES.md README.md docs/QUICKSTART.md CHANGELOG.md CLAUDE.md AGENTS.md)
     if (NOT EXISTS "${REPO_ROOT}/${_name}")
         message(FATAL_ERROR "${_name}: required OSS governance file is missing")
     endif ()
