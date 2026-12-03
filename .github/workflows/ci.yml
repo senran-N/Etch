@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows (MSVC + Ninja + vcpkg)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache vcpkg packages
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg_installed
+          key: vcpkg-win-x64-sdl3-harfbuzz-v1
+
+      - name: Install SDL3 and HarfBuzz via vcpkg
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sdl3 harfbuzz `
+            --triplet x64-windows `
+            --x-install-root=C:\vcpkg_installed
+
+      - name: Configure (Release, Unity)
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_PREFIX_PATH="C:/vcpkg_installed/x64-windows" `
+            -DETCH_BUILD_EXAMPLES=ON `
+            -DETCH_BUILD_TESTS=ON `
+            -DETCH_INSTALL=ON `
+            -DETCH_COMPILE_SHADERS=OFF
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --parallel
+
+      - name: Run CTest
+        shell: pwsh
+        env:
+          PATH: C:\vcpkg_installed\x64-windows\bin;${{ env.PATH }}
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Headless Smoke (Direct3D12 WARP)
+        shell: pwsh
+        env:
+          PATH: C:\vcpkg_installed\x64-windows\bin;${{ env.PATH }}
+          SDL_GPU_DRIVER: direct3d12
+        run: |
+          New-Item -ItemType Directory -Force -Path .ci | Out-Null
+          .\build\sandbox.exe --headless .ci\sandbox_ci.png
+          .\build\etch_studio.exe --headless .ci\studio_ci.png
+          .\build\etch_showcase.exe --headless .ci\showcase_ci.png
+          .\build\etch_showcase.exe --headless .ci\showcase_light_ci.png --light
+
+  linux:
+    name: Linux (Ubuntu 24.04 + GCC/Clang + Lavapipe Vulkan)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: gcc
+            cc: gcc
+            cxx: g++
+          - name: clang
+            cc: clang
+            cxx: clang++
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config clang \
+            libharfbuzz-dev libfreetype-dev libfontconfig1-dev \
+            fonts-dejavu-core fonts-noto-core \
+            libvulkan-dev mesa-vulkan-drivers vulkan-tools \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxss-dev libwayland-dev \
+            libxkbcommon-dev libdbus-1-dev libudev-dev \
+            libasound2-dev libpulse-dev libdrm-dev libgbm-dev
+
+      - name: Cache SDL3 install
+        id: cache-sdl3
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sdl3-install
+          key: sdl3-ubuntu-24.04-release-3.2.8-v1
+
+      - name: Build SDL3 from release source
+        if: steps.cache-sdl3.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch release-3.2.8 https://github.com/libsdl-org/SDL.git "${{ runner.temp }}/sdl3-src"
+          cmake -S "${{ runner.temp }}/sdl3-src" -B "${{ runner.temp }}/sdl3-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${{ runner.temp }}/sdl3-install" \
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_SHARED=ON -DSDL_STATIC=OFF
+          cmake --build "${{ runner.temp }}/sdl3-build" --parallel
+          cmake --install "${{ runner.temp }}/sdl3-build"
+
+      - name: Configure (Release, ${{ matrix.name }})
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${{ runner.temp }}/sdl3-install" \
+            -DETCH_BUILD_EXAMPLES=ON \
+            -DETCH_BUILD_TESTS=ON \
+            -DETCH_INSTALL=ON \
+            -DETCH_COMPILE_SHADERS=OFF
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Run CTest (Lavapipe Vulkan)
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/sdl3-install/lib
+          SDL_VIDEODRIVER: dummy
+          SDL_GPU_DRIVER: vulkan
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: ctest --test-dir build --output-on-failure
+
+  macos:
+    name: macOS 14 (Apple Silicon + Clang + Metal)
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies via Homebrew
+        run: brew install ninja sdl3 harfbuzz
+
+      - name: Configure (Release)
+        run: |
+          BREW_PREFIX="$(brew --prefix)"
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${BREW_PREFIX}" \
+            -DETCH_BUILD_EXAMPLES=ON \
+            -DETCH_BUILD_TESTS=ON \
+            -DETCH_INSTALL=ON \
+            -DETCH_COMPILE_SHADERS=OFF
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Run CTest (Metal)
+        env:
+          SDL_GPU_DRIVER: metal
+        run: ctest --test-dir build --output-on-failure

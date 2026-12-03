@@ -1,0 +1,729 @@
+#pragma once
+#include "etch/etch.h"
+#include "etch/etch_c.h"
+#include "etch_testing.h"
+#include <SDL3/SDL.h>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+inline bool verify_elastic_restraint_cpu() noexcept {
+    using namespace etch;
+    Context* ctx = create_context({.headless = true});
+    if (!ctx) return false;
+    set_current_context(ctx);
+    bool ok = true;
+    const auto check = [&](bool cond, int line) noexcept {
+        if (!cond) {
+            std::fprintf(stderr, "elastic_restraint_cpu check failed at line %d\n", line);
+            ok = false;
+        }
+    };
+
+    // 1. StateMap persistence across >600 unseen frames + stale hover reset + LRU cap.
+    {
+        const uint32_t sc_id = id("er_tab_scroll");
+        const uint32_t col_id = id("er_tab_collapse");
+        const uint32_t tr_id = id("er_tab_tree");
+        const uint32_t ti_id = id("er_tab_input");
+        const uint32_t hov_id = id("er_tab_hover");
+        char input_buf[64] = "Persistent text";
+
+        const auto render_tab = [&](bool visible, Vec2 ptr = {-100.0f, -100.0f}, Vec2 wheel = {}) noexcept {
+            begin_frame(ctx, {.viewport_w = 500, .viewport_h = 400, .dt_seconds = 1.0f / 60.0f,
+                              .pointer_pos = ptr, .scroll_delta = wheel});
+            if (visible) {
+                begin_box({.axis = Axis::Col, .width = Sizing::fixed(480), .height = Sizing::fixed(380), .gap = 6});
+                begin_box({.id = sc_id, .axis = Axis::Col, .width = Sizing::fixed(240), .height = Sizing::fixed(100), .scroll_y = true});
+                for (int i = 0; i < 12; ++i) box({.width = Sizing::grow(), .height = Sizing::fixed(30)});
+                end_box();
+                if (begin_collapsible({.id = col_id, .title = str_lit("Section"), .default_open = false}).visible) {
+                    text(str_lit("Inside"));
+                    end_collapsible();
+                }
+                if (begin_tree_node({.id = tr_id, .label = str_lit("Node"), .default_open = false}).open) {
+                    text(str_lit("Leaf"));
+                    end_tree_node();
+                }
+                text_input({.id = ti_id, .buffer = input_buf, .capacity = sizeof(input_buf), .width = Sizing::fixed(200)});
+                begin_box({.id = hov_id, .axis = Axis::Col, .width = Sizing::fixed(100), .height = Sizing::fixed(32),
+                           .background = Color::rgb_hex(0x334155), .scroll_y = true,
+                           .hover_background = Color::rgb_hex(0x64748B)});
+                box({.width = Sizing::grow(), .height = Sizing::fixed(100)});
+                end_box();
+                end_box();
+            }
+            end_frame(ctx);
+        };
+
+        render_tab(true);
+        set_scroll_offset(sc_id, {0.0f, 120.0f});
+        set_scroll_offset(hov_id, {0.0f, 24.0f});
+        set_collapsible_open(col_id, true);
+        set_tree_open(tr_id, true);
+        set_text_selection(ti_id, 2u, 10u);
+        for (int f = 0; f < 40; ++f) render_tab(true);
+        const Rect hov_r = element_bounds(hov_id);
+        for (int f = 0; f < 3; ++f) render_tab(true, {hov_r.x + 10.0f, hov_r.y + 10.0f});
+        check(needs_redraw(ctx), __LINE__);
+
+        // Switch away from tab for 650 unseen frames (> 600 frame transient GC window).
+        for (int f = 0; f < 650; ++f) render_tab(false);
+
+        // Return to tab with pointer away: persistent state must survive, stale hover_t must reset to 0.
+        render_tab(true);
+        check(std::fabs(scroll_offset(sc_id).y - 120.0f) < 0.5f, __LINE__);
+        check(std::fabs(scroll_offset(hov_id).y - 24.0f) < 0.5f, __LINE__);
+        check(is_collapsible_open(col_id), __LINE__);
+        check(is_tree_open(tr_id), __LINE__);
+        check(has_text_selection(ti_id), __LINE__);
+        check(!needs_redraw(ctx), __LINE__);
+
+        // LRU high-water bound: create >17,000 unseen persistent entries and verify oldest are evicted cleanly.
+        const uint32_t oldest_id = id("er_lru_oldest");
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 300});
+        box({.id = oldest_id, .width = Sizing::fixed(10), .height = Sizing::fixed(10)});
+        end_frame(ctx);
+        set_collapsible_open(oldest_id, true);
+        for (uint32_t batch = 0u; batch < 18u; ++batch) {
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 300});
+            for (uint32_t k = 0u; k < 1000u; ++k) {
+                const uint32_t eid = id_index(id("er_lru_bulk"), batch * 1000u + k);
+                set_collapsible_open(eid, true);
+            }
+            end_frame(ctx);
+        }
+        // Advance frames so StateMap prune runs its LRU pass.
+        for (int f = 0; f < 130; ++f) {
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 300});
+            end_frame(ctx);
+        }
+        check(!is_collapsible_open(oldest_id), __LINE__);
+    }
+
+    // 2. 32-column Table + 150-col / 200-row Grid + col_span > 1 Fit distribution.
+    {
+        TableColumnDesc cols32[32] = {};
+        uint32_t custom_order[32] = {};
+        for (uint32_t c = 0u; c < 32u; ++c) {
+            cols32[c] = {
+                .id = id_index(id("er_tcol"), c),
+                .title = str_lit("Col"),
+                .sizing = TableColumnSizing::Fixed,
+                .width = 60.0f + float(c),
+                .min_width = 40.0f,
+                .max_width = 300.0f,
+            };
+            custom_order[c] = 31u - c;
+        }
+        const uint32_t t32_id = id("er_table_32");
+        begin_frame(ctx, {.viewport_w = 800, .viewport_h = 300});
+        const TableResult tr = begin_table({
+            .id = t32_id,
+            .columns = {cols32, 32u},
+            .item_count = 4u,
+            .width = Sizing::fixed(760.0f),
+            .height = Sizing::fixed(240.0f),
+            .horizontal_scroll = true,
+        });
+        (void)tr;
+        uint32_t row_idx = 0u;
+        uint32_t cells_visited = 0u;
+        while (table_next_row(&row_idx)) {
+            while (table_next_column()) {
+                ++cells_visited;
+            }
+        }
+        end_table();
+        end_frame(ctx);
+        check(cells_visited == 4u * 32u, __LINE__);
+        check(std::fabs(table_column_width(t32_id, 31u) - 91.0f) < 1.0f, __LINE__);
+        check(table_set_column_order(t32_id, {custom_order, 32u}), __LINE__);
+        uint32_t got_order[32] = {};
+        check(table_get_column_order(t32_id, got_order, 32u) == 32u && got_order[0] == 31u && got_order[31] == 0u, __LINE__);
+
+        // 150-column Grid + 200-row Grid
+        const uint32_t last_col_id = id("er_grid_c149");
+        const uint32_t last_row_id = id("er_grid_r199");
+        begin_frame(ctx, {.viewport_w = 2000, .viewport_h = 2400});
+        begin_box({.axis = Axis::Col, .width = Sizing::fit(), .height = Sizing::fit()});
+        begin_box({.width = Sizing::fit(), .height = Sizing::fit(), .grid_columns = 150u});
+        for (uint32_t i = 0u; i < 150u; ++i) {
+            box({.id = (i == 149u) ? last_col_id : 0u, .width = Sizing::fixed(10.0f), .height = Sizing::fixed(10.0f)});
+        }
+        end_box();
+        begin_box({.width = Sizing::fit(), .height = Sizing::fit(), .grid_columns = 1u});
+        for (uint32_t i = 0u; i < 200u; ++i) {
+            box({.id = (i == 199u) ? last_row_id : 0u, .width = Sizing::fixed(10.0f), .height = Sizing::fixed(10.0f)});
+        }
+        end_box();
+        end_box();
+        end_frame(ctx);
+        check(std::fabs(element_bounds(last_col_id).x - 1490.0f) < 1.0f, __LINE__);
+        check(std::fabs(element_bounds(last_row_id).y - (10.0f + 1990.0f)) < 1.0f, __LINE__);
+
+        // col_span > 1 Fit column width distribution
+        const GridTrack fit2[2] = {GridTrack::auto_fit(), GridTrack::auto_fit()};
+        const uint32_t g_a = id("er_gspan_a");
+        const uint32_t g_b = id("er_gspan_b");
+        const uint32_t g_span = id("er_gspan_2");
+        begin_frame(ctx, {.viewport_w = 500, .viewport_h = 300});
+        begin_box({.width = Sizing::fit(), .height = Sizing::fit(), .gap = 10.0f, .grid_tracks = {fit2, 2u}});
+        box({.id = g_a, .width = Sizing::fixed(40.0f), .height = Sizing::fixed(20.0f)});
+        box({.id = g_b, .width = Sizing::fixed(40.0f), .height = Sizing::fixed(20.0f)});
+        box({.id = g_span, .width = Sizing::fixed(160.0f), .height = Sizing::fixed(20.0f), .grid_col_span = 2u});
+        end_box();
+        end_frame(ctx);
+        // Columns must widen evenly from 40 -> 75 each (75 + 10 gap + 75 = 160), so g_b.x == 85.
+        check(std::fabs(element_bounds(g_b).x - 85.0f) < 0.5f, __LINE__);
+        check(std::fabs(element_bounds(g_span).w - 160.0f) < 0.5f, __LINE__);
+    }
+
+    // 3. Custom titlebar >128 interactive widgets must never swallow titlebar button clicks.
+    {
+        set_window_chrome({.enabled = true, .resizable = true, .border_thickness = 6.0f});
+        const uint32_t close_btn = id("er_tb_close");
+        begin_frame(ctx, {.viewport_w = 800, .viewport_h = 500});
+        begin_box({.axis = Axis::Col, .width = Sizing::fixed(800), .height = Sizing::fixed(500)});
+        // 300 interactive elements mounted inside/intersecting the titlebar drag zone BEFORE close_btn.
+        begin_box({.axis = Axis::Row, .width = Sizing::fixed(800), .height = Sizing::fixed(36), .window_drag_passthrough = true});
+        window_drag_region({0.0f, 0.0f, 800.0f, 36.0f});
+        for (uint32_t i = 0u; i < 300u; ++i) {
+            box({.id = id_index(id("er_tb_item"), i), .width = Sizing::fixed(2.0f), .height = Sizing::fixed(20.0f)});
+        }
+        box({.width = Sizing::grow()});
+        box({.id = close_btn, .width = Sizing::fixed(40.0f), .height = Sizing::fixed(36.0f), .background = Color::rgb_hex(0xEF4444)});
+        end_box();
+        end_box();
+        end_frame(ctx);
+        const Rect cb = element_bounds(close_btn);
+        check(cb.w >= 39.0f, __LINE__);
+        check(evaluate_window_hit(ctx, {cb.x + cb.w * 0.5f, cb.y + cb.h * 0.5f}) == WindowHit::Client, __LINE__);
+        check(evaluate_window_hit(ctx, {680.0f, 18.0f}) == WindowHit::Caption, __LINE__);
+        set_window_chrome({.enabled = false});
+    }
+
+    // 4. Dynamic font slots (>64), 12-hop fallback chain, unregister_icon slot reuse & >1024 icons, 1024B IME.
+    {
+#if defined(_WIN32)
+        const uint16_t slot80 = load_font_file(ctx, "C:/Windows/Fonts/segoeui.ttf", 80u);
+        check(slot80 == 80u && is_font_loaded(ctx, 80u), __LINE__);
+        uint16_t chain_slots[12] = {};
+        bool chain_ok = true;
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            chain_slots[i] = load_font_file(ctx, "C:/Windows/Fonts/segoeui.ttf", static_cast<uint16_t>(90u + i));
+            chain_ok &= (chain_slots[i] == static_cast<uint16_t>(90u + i));
+        }
+        for (uint32_t i = 0u; i + 1u < 12u; ++i) {
+            chain_ok &= set_font_fallback(ctx, chain_slots[i], chain_slots[i + 1u]);
+        }
+        check(chain_ok, __LINE__);
+#endif
+        const Str tri = str_lit("M0 0 L10 0 L5 10 Z");
+        const uint16_t hi_icon = register_svg_icon(ctx, tri, {0, 0, 10, 10}, 1500u);
+        check(hi_icon == 1500u && is_icon_loaded(ctx, 1500u), __LINE__);
+        unregister_icon(ctx, 1500u);
+        check(!is_icon_loaded(ctx, 1500u), __LINE__);
+
+        const uint16_t auto_a = register_svg_icon(ctx, tri, {0, 0, 10, 10});
+        check(auto_a != kInvalidIcon && is_icon_loaded(ctx, auto_a), __LINE__);
+        unregister_icon(ctx, auto_a);
+        check(!is_icon_loaded(ctx, auto_a), __LINE__);
+        const uint16_t auto_b = register_svg_icon(ctx, tri, {0, 0, 10, 10});
+        check(auto_b == auto_a, __LINE__);
+        unregister_icon(ctx, auto_b);
+
+        // 400B (>256B old limit) IME composition survival: verify rendered composition width exceeds 255-'a' cap.
+        const uint32_t ime_id = id("er_ime_long");
+        char ime_buf[64] = "";
+        begin_frame(ctx, {.viewport_w = 4000, .viewport_h = 200});
+        text_input({.id = ime_id, .buffer = ime_buf, .capacity = sizeof(ime_buf), .width = Sizing::fixed(3800)});
+        end_frame(ctx);
+        request_focus(ime_id);
+        begin_frame(ctx, {.viewport_w = 4000, .viewport_h = 200});
+        text_input({.id = ime_id, .buffer = ime_buf, .capacity = sizeof(ime_buf), .width = Sizing::fixed(3800)});
+        end_frame(ctx);
+        char long_comp[401];
+        std::memset(long_comp, 'M', 400);
+        long_comp[400] = '\0';
+        const float w_255 = measure_text(Str{long_comp, 255u, false}, kFontSans, 14.0f).x;
+        SDL_Event ed = {};
+        ed.type = SDL_EVENT_TEXT_EDITING;
+        ed.edit.text = long_comp;
+        ed.edit.start = 0;
+        ed.edit.length = 400;
+        process_event(ctx, ed);
+        begin_frame(ctx, {.viewport_w = 4000, .viewport_h = 200});
+        const TextInputResult ime_res = text_input({.id = ime_id, .buffer = ime_buf, .capacity = sizeof(ime_buf), .width = Sizing::fixed(3800), .font_size_px = 14.0f});
+        end_frame(ctx);
+        check(ime_res.composing && ime_res.ime_cursor_rect.w > w_255 * 1.25f, __LINE__);
+        ed.edit.text = "";
+        ed.edit.length = 0;
+        process_event(ctx, ed);
+    }
+
+    // 5. Fixed, Sticky, absolute_scrolls_with_parent, explicit flex_grow, and SubtreeCache scroll isolation.
+    {
+        const uint32_t sc = id("er_pos_scroll");
+        const uint32_t fixed_id = id("er_pos_fixed");
+        const uint32_t sticky_id = id("er_pos_sticky");
+        const uint32_t sec_sticky_id = id("er_pos_sec_sticky");
+        const uint32_t abs_pin_id = id("er_pos_abs_pin");
+        const uint32_t abs_scr_id = id("er_pos_abs_scr");
+
+        const auto run_pos = [&]() noexcept {
+            begin_frame(ctx, {.viewport_w = 600, .viewport_h = 400});
+            begin_box({.id = sc, .axis = Axis::Col, .width = Sizing::fixed(300), .height = Sizing::fixed(200), .scroll_y = true});
+            box({.id = sticky_id, .width = Sizing::grow(), .height = Sizing::fixed(32),
+                 .background = Color::rgb_hex(0x1E293B),
+                 .position_mode = PositionMode::Sticky, .insets = Insets::trbl(8.0f, 0.0f, 0.0f, 0.0f, InsetFlag_Top)});
+            box({.width = Sizing::grow(), .height = Sizing::fixed(100)});
+            begin_box({.axis = Axis::Col, .width = Sizing::grow(), .height = Sizing::fixed(150)});
+            box({.id = sec_sticky_id, .width = Sizing::grow(), .height = Sizing::fixed(30),
+                 .position_mode = PositionMode::Sticky, .insets = Insets::trbl(0.0f, 0.0f, 0.0f, 0.0f, InsetFlag_Top)});
+            box({.width = Sizing::grow(), .height = Sizing::fixed(120)});
+            end_box();
+            box({.width = Sizing::grow(), .height = Sizing::fixed(400)});
+            box({.id = fixed_id, .width = Sizing::fixed(80), .height = Sizing::fixed(40),
+                 .background = Color::rgb_hex(0x2563EB),
+                 .position_mode = PositionMode::Fixed, .insets = Insets::trbl(0.0f, 16.0f, 20.0f, 0.0f, InsetFlag_Right | InsetFlag_Bottom)});
+            box({.id = abs_pin_id, .width = Sizing::fixed(40), .height = Sizing::fixed(20),
+                 .position_mode = PositionMode::Absolute, .insets = Insets::trbl(10.0f, 0.0f, 0.0f, 10.0f, InsetFlag_Top | InsetFlag_Left)});
+            box({.id = abs_scr_id, .width = Sizing::fixed(40), .height = Sizing::fixed(20),
+                 .position_mode = PositionMode::Absolute, .insets = Insets::trbl(10.0f, 0.0f, 0.0f, 10.0f, InsetFlag_Top | InsetFlag_Left),
+                 .absolute_scrolls_with_parent = true});
+            end_box();
+            end_frame(ctx);
+        };
+        run_pos();
+        set_scroll_offset(sc, {0.0f, 160.0f});
+        run_pos();
+        const Rect fr = element_bounds(fixed_id);
+        check(std::fabs(fr.x - (600.0f - 80.0f - 16.0f)) < 0.5f && std::fabs(fr.y - (400.0f - 40.0f - 20.0f)) < 0.5f, __LINE__);
+        check(std::fabs(element_bounds(sticky_id).y - 8.0f) < 0.5f, __LINE__);
+        check(std::fabs(element_bounds(sec_sticky_id).y - 0.0f) < 0.5f, __LINE__);
+        check(std::fabs(element_bounds(abs_pin_id).y - 10.0f) < 0.5f, __LINE__);
+        check(std::fabs(element_bounds(abs_scr_id).y - (10.0f - 160.0f)) < 0.5f, __LINE__);
+
+        // Scroll further past the section bottom (section y = 132..282; at scroll=270, section bottom is 12 -> sticky pushes up to -18).
+        set_scroll_offset(sc, {0.0f, 270.0f});
+        run_pos();
+        check(std::fabs(element_bounds(sec_sticky_id).y - (282.0f - 270.0f - 30.0f)) < 0.5f, __LINE__);
+
+        // Explicit flex_grow proportional distribution vs legacy Sizing::grow() water-filling.
+        const uint32_t fg_a = id("er_fg_a"), fg_b = id("er_fg_b");
+        const uint32_t wf_a = id("er_wf_a"), wf_b = id("er_wf_b");
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 200});
+        begin_box({.axis = Axis::Col, .width = Sizing::fixed(320), .height = Sizing::fixed(100)});
+        begin_box({.axis = Axis::Row, .width = Sizing::fixed(320), .height = Sizing::fixed(40)});
+        box({.id = fg_a, .width = Sizing::fit(100.0f), .height = Sizing::fixed(20), .flex_grow = 1.0f});
+        box({.id = fg_b, .width = Sizing::fit(20.0f), .height = Sizing::fixed(20), .flex_grow = 1.0f});
+        end_box();
+        begin_box({.axis = Axis::Row, .width = Sizing::fixed(320), .height = Sizing::fixed(40)});
+        box({.id = wf_a, .width = Sizing::grow(100.0f), .height = Sizing::fixed(20)});
+        box({.id = wf_b, .width = Sizing::grow(20.0f), .height = Sizing::fixed(20)});
+        end_box();
+        end_box();
+        end_frame(ctx);
+        check(std::fabs(element_bounds(fg_a).w - 200.0f) < 0.5f && std::fabs(element_bounds(fg_b).w - 120.0f) < 0.5f, __LINE__);
+        check(std::fabs(element_bounds(wf_a).w - 160.0f) < 0.5f && std::fabs(element_bounds(wf_b).w - 160.0f) < 0.5f, __LINE__);
+
+        // SubtreeCache must NOT invalidate when wheel scrolling an unrelated area of the window.
+        const uint32_t sub_id = id("er_cached_pane");
+        const auto run_sub = [&](Vec2 ptr, Vec2 wheel) noexcept {
+            begin_frame(ctx, {.viewport_w = 500, .viewport_h = 300, .pointer_pos = ptr, .scroll_delta = wheel});
+            begin_box({.axis = Axis::Row, .width = Sizing::fixed(500), .height = Sizing::fixed(200)});
+            if (begin_cached_subtree(sub_id, 0x12345678ULL)) {
+                begin_box({.width = Sizing::fixed(160), .height = Sizing::fixed(120), .background = Color::rgb_hex(0x1E293B)});
+                button({.id = id("er_cached_btn"), .label = str_lit("Cached")});
+                end_box();
+                end_cached_subtree();
+            }
+            box({.width = Sizing::grow(), .height = Sizing::fixed(200)});
+            end_box();
+            end_frame(ctx);
+        };
+        run_sub({350.0f, 80.0f}, {});
+        run_sub({350.0f, 80.0f}, {0.0f, -3.0f});
+        check(frame_stats(ctx).cached_subtree_hits >= 1u, __LINE__);
+    }
+
+    // 6. Full 2x3 inverse affine hitbox (non-uniform scale {2.0, 0.5} + 45deg rotation).
+    {
+        const uint32_t aff_id = id("er_affine_box");
+        constexpr float kAngle = 0.78539816339f; // 45 deg
+        const float cs = std::cos(kAngle);
+        const float sn = std::sin(kAngle);
+        const auto run_aff = [&](Vec2 ptr) noexcept {
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 400, .pointer_pos = ptr});
+            begin_box({.width = Sizing::fixed(400), .height = Sizing::fixed(400)});
+            push_layer({.scale = {2.0f, 0.5f}, .pivot_px = {150.0f, 150.0f}, .rotation_rad = kAngle});
+            box({.id = aff_id, .width = Sizing::fixed(100), .height = Sizing::fixed(100),
+                 .background = Color::rgb_hex(0x38BDF8),
+                 .position_mode = PositionMode::Absolute, .insets = Insets::trbl(100.0f, 0.0f, 0.0f, 100.0f, InsetFlag_Top | InsetFlag_Left)});
+            pop_layer();
+            end_box();
+            end_frame(ctx);
+        };
+        // Prime hitboxes
+        run_aff({0.0f, 0.0f});
+        // Point along elongated 2x major axis: local (35, 0) -> screen (150 + 70*cos45, 150 + 70*sin45) = inside!
+        run_aff({150.0f + 70.0f * cs, 150.0f + 70.0f * sn});
+        check(hovered(aff_id), __LINE__);
+        // Point along squished 0.5x minor axis: half-height is 25px, so 35px perpendicular is OUTSIDE!
+        run_aff({150.0f - 35.0f * sn, 150.0f + 35.0f * cs});
+        check(!hovered(aff_id), __LINE__);
+        // screen_to_element_local must apply the full 2x3 inverse affine transform under rotation + non-uniform scale.
+        Vec2 local_pt = {};
+        check(screen_to_element_local(aff_id, {150.0f, 150.0f}, &local_pt) &&
+              std::fabs(local_pt.x - 50.0f) < 0.05f && std::fabs(local_pt.y - 50.0f) < 0.05f, __LINE__);
+        const Vec2 rotated_screen = {150.0f + 70.0f * cs - 5.0f * sn, 150.0f + 70.0f * sn + 5.0f * cs};
+        check(screen_to_element_local(aff_id, rotated_screen, &local_pt) &&
+              std::fabs(local_pt.x - 85.0f) < 0.05f && std::fabs(local_pt.y - 60.0f) < 0.05f, __LINE__);
+    }
+
+    // 7. Cross-block text selection group + BiDi visual left/right caret in text_input & code_editor.
+    {
+        const uint32_t grp = id("er_sel_group");
+        const uint32_t p1 = id("er_sel_p1");
+        const uint32_t p2 = id("er_sel_p2");
+        const uint32_t p3 = id("er_sel_p3");
+        const auto run_grp = [&](Vec2 ptr, bool down, uint32_t key = 0u, uint16_t mods = 0u) noexcept {
+            begin_frame(ctx, {.viewport_w = 500, .viewport_h = 300, .pointer_pos = ptr, .pointer_down = down,
+                              .key_mods = mods, .key_pressed_code = key});
+            begin_box({.axis = Axis::Col, .width = Sizing::fixed(400), .height = Sizing::fixed(240), .gap = 8.0f});
+            begin_selection_group(grp);
+            text(str_lit("Alpha one"), {.font_size_px = 16.0f, .id = p1, .selectable = true});
+            text(str_lit("Beta two"), {.font_size_px = 16.0f, .id = p2, .selectable = true});
+            text(str_lit("Gamma three"), {.font_size_px = 16.0f, .id = p3, .selectable = true});
+            end_selection_group();
+            end_box();
+            end_frame(ctx);
+        };
+        run_grp({0.0f, 0.0f}, false);
+        const Rect r1 = element_bounds(p1);
+        const Rect r3 = element_bounds(p3);
+        // Drag from start of Para 1 to end of Para 3.
+        run_grp({r1.x + 1.0f, r1.y + r1.h * 0.5f}, true);
+        run_grp({r3.x + r3.w - 1.0f, r3.y + r3.h * 0.5f}, true);
+        run_grp({r3.x + r3.w - 1.0f, r3.y + r3.h * 0.5f}, false);
+        (void)set_clipboard_text("");
+        run_grp({r3.x + r3.w - 1.0f, r3.y + r3.h * 0.5f}, false, SDLK_C, Mod_Primary);
+        const Str copied = get_clipboard_text(frame_arena(ctx));
+        check(copied.chars && copied.length > 0u &&
+              std::strstr(copied.chars, "Alpha one\nBeta two\nGamma three") != nullptr, __LINE__);
+
+        // BiDi visual left/right in text_input (Arabic "مرحبا" = 10B, 5 letters)
+        char ar_buf[64] = "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7";
+        const uint32_t ar_ti = id("er_ar_ti");
+        const auto ar_step = [&](uint32_t key = 0u) noexcept -> TextInputResult {
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 200, .key_pressed_code = key});
+            const TextInputResult r = text_input({.id = ar_ti, .buffer = ar_buf, .capacity = sizeof(ar_buf), .width = Sizing::fixed(240)});
+            end_frame(ctx);
+            return r;
+        };
+        ar_step();
+        request_focus(ar_ti);
+        set_text_selection(ar_ti, 0u, 0u);
+        ar_step();
+        check(ar_step(SDLK_LEFT).cursor_byte == 2u, __LINE__);
+        check(ar_step(SDLK_LEFT).cursor_byte == 4u, __LINE__);
+        check(ar_step(SDLK_RIGHT).cursor_byte == 2u, __LINE__);
+        check(ar_step(SDLK_RIGHT).cursor_byte == 0u, __LINE__);
+
+        // BiDi visual left/right in code_editor (Hebrew "שלום" = 8B, 4 letters)
+        TextBuffer tb = {};
+        check(init_text_buffer(&tb, str_lit("\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D")), __LINE__);
+        const uint32_t he_ed = id("er_he_ed");
+        const auto ed_step = [&](uint32_t key = 0u) noexcept -> CodeEditorResult {
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 200, .key_pressed_code = key});
+            const CodeEditorResult r = code_editor({.id = he_ed, .buffer = &tb, .width = Sizing::fixed(300), .height = Sizing::fixed(120)});
+            end_frame(ctx);
+            return r;
+        };
+        ed_step();
+        request_focus(he_ed);
+        code_editor_set_cursor(he_ed, 0u, 0u);
+        ed_step();
+        check(ed_step(SDLK_LEFT).cursor_byte == 2u, __LINE__);
+        check(ed_step(SDLK_LEFT).cursor_byte == 4u, __LINE__);
+        check(ed_step(SDLK_RIGHT).cursor_byte == 2u, __LINE__);
+        check(ed_step(SDLK_BACKSPACE).cursor_byte == 0u && text_buffer_byte_length(&tb) == 6u, __LINE__);
+        free_text_buffer(&tb);
+    }
+
+    // 8. PositionMode::Fixed and Absolute overlays occlude OS drag/drop targets and custom titlebar drag rects.
+    {
+        const uint32_t bar_id = id("v33_chrome_bar");
+        const uint32_t drop_id = id("v33_drop_zone");
+        const uint32_t ov_id = id("v33_overlay");
+        set_window_chrome({.enabled = true, .resizable = true, .border_thickness = 4.0f});
+        const auto render_occ = [&](int overlay_kind) noexcept {
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 260});
+            begin_box({.axis = Axis::Col, .width = Sizing::fixed(400), .height = Sizing::fixed(260)});
+            begin_box({.id = bar_id, .width = Sizing::fixed(400), .height = Sizing::fixed(40),
+                       .background = Color::rgb_hex(0x1E293B), .window_drag_passthrough = true});
+            window_drag_region({0.0f, 0.0f, 400.0f, 40.0f});
+            end_box();
+            box({.id = drop_id, .width = Sizing::fixed(400), .height = Sizing::fixed(220), .background = Color::rgb_hex(0x0F172A)});
+            if (overlay_kind != 0) {
+                box({
+                    .id = ov_id,
+                    .width = Sizing::fixed(120),
+                    .height = Sizing::fixed(140),
+                    .background = Color::rgb_hex(0x334155),
+                    .z_index = 10,
+                    .position_mode = (overlay_kind == 1) ? PositionMode::Fixed : PositionMode::Absolute,
+                    .insets = Insets::trbl(0.0f, 0.0f, 0.0f, 60.0f, InsetFlag_Top | InsetFlag_Left),
+                });
+            }
+            end_box();
+            end_frame(ctx);
+        };
+
+        // Baseline: unoccluded titlebar is Caption and drop zone receives hover & file drop.
+        render_occ(0);
+        check(evaluate_window_hit(ctx, {100.0f, 18.0f}) == WindowHit::Caption, __LINE__);
+        inject_os_drop_begin(ctx, {100.0f, 100.0f});
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 260});
+        check(os_drag_hovering(drop_id), __LINE__);
+        end_frame(ctx);
+        render_occ(0);
+        inject_os_drop_begin(ctx, {100.0f, 100.0f});
+        inject_drop_file(ctx, str_lit("C:/v33_drop.txt"));
+        inject_os_drop_complete(ctx, {100.0f, 100.0f});
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 260});
+        check(dropped_files_on(drop_id).size() == 1u, __LINE__);
+        end_frame(ctx);
+
+        // Both PositionMode::Fixed (1) and PositionMode::Absolute (2) overlays must block titlebar drag & OS drop under them.
+        for (int kind : {1, 2}) {
+            render_occ(kind);
+            check(evaluate_window_hit(ctx, {100.0f, 18.0f}) == WindowHit::Client, __LINE__);
+            check(evaluate_window_hit(ctx, {260.0f, 18.0f}) == WindowHit::Caption, __LINE__);
+            inject_os_drop_begin(ctx, {100.0f, 100.0f});
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 260});
+            check(!os_drag_hovering(drop_id), __LINE__);
+            end_frame(ctx);
+            render_occ(kind);
+            inject_os_drop_begin(ctx, {260.0f, 100.0f});
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 260});
+            check(os_drag_hovering(drop_id), __LINE__);
+            end_frame(ctx);
+            render_occ(kind);
+            inject_os_drop_begin(ctx, {100.0f, 100.0f});
+            inject_drop_file(ctx, str_lit("C:/v33_blocked.txt"));
+            inject_os_drop_complete(ctx, {100.0f, 100.0f});
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 260});
+            check(dropped_files_on(drop_id).empty(), __LINE__);
+            end_frame(ctx);
+        }
+        set_window_chrome({.enabled = false});
+    }
+
+    destroy_context(ctx);
+    set_current_context(nullptr);
+    return ok;
+}
+
+inline bool verify_elastic_restraint_gpu() noexcept {
+    using namespace etch;
+    Context* ctx = create_context({.headless = true});
+    if (!ctx) return false;
+    set_current_context(ctx);
+    bool ok = true;
+    const auto check = [&](bool cond, int line) noexcept {
+        if (!cond) {
+            std::fprintf(stderr, "elastic_restraint_gpu check failed at line %d\n", line);
+            ok = false;
+        }
+    };
+
+    // 1. EvenOdd punched donut + uniform semi-transparent stroke join + dashed stroke gaps.
+    {
+        begin_frame(ctx, {.viewport_w = 320, .viewport_h = 220, .dpi_scale = 1.0f});
+        begin_box({.width = Sizing::fixed(320), .height = Sizing::fixed(220)});
+        // EvenOdd donut: both outer and inner contours wound CW -> EvenOdd must punch center hole!
+        draw_filled_path({
+            .svg_path_d = str_lit("M10 10 H110 V110 H10 Z M35 35 H85 V85 H35 Z"),
+            .fill = Color::rgba8(220, 30, 30, 255),
+            .fill_rule = FillRule::EvenOdd,
+        });
+        // Semi-transparent L-stroke with Miter join: corner must have uniform alpha (no double-blend dark spot!).
+        draw_filled_path({
+            .svg_path_d = str_lit("M150 20 V90 H240"),
+            .stroke_color = Color::rgba8(0, 180, 0, 128),
+            .stroke_width = 16.0f,
+            .stroke_cap = StrokeCap::Butt,
+            .stroke_join = StrokeJoin::Miter,
+        });
+        // Dashed horizontal stroke: 20px on / 20px off.
+        draw_filled_path({
+            .svg_path_d = str_lit("M20 155 H260"),
+            .stroke_color = Color::rgba8(20, 60, 230, 255),
+            .stroke_width = 10.0f,
+            .stroke_cap = StrokeCap::Butt,
+            .stroke_join = StrokeJoin::Bevel,
+            .dash_on_px = 20.0f,
+            .dash_off_px = 20.0f,
+        });
+        end_box();
+        end_frame(ctx);
+        if (const char* dump = std::getenv("ETCH_ELASTIC_DUMP_PNG"); dump && dump[0]) {
+            (void)render_headless_png(ctx, 320, 220, dump, Color::white());
+        }
+        struct PathCheck {
+            bool ring_red = false;
+            bool hole_white = false;
+            bool join_uniform = false;
+            bool dash_on1 = false;
+            bool dash_off = false;
+            bool dash_on2 = false;
+        } pc = {};
+        const bool rb_ok = render_headless_pixels(ctx, {
+            .frame_width = 320,
+            .frame_height = 220,
+            .clear_color = Color::white(),
+            .receive = [](const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void* ud) noexcept -> bool {
+                if (!rgba || w < 320u || h < 220u) return false;
+                auto* out = static_cast<PathCheck*>(ud);
+                const auto at = [&](uint32_t x, uint32_t y) noexcept -> const uint8_t* {
+                    return rgba + size_t(y) * pitch + size_t(x) * 4u;
+                };
+                const uint8_t* ring = at(20u, 60u);
+                const uint8_t* hole = at(60u, 60u);
+                const uint8_t* corner = at(150u, 90u);
+                const uint8_t* leg = at(150u, 50u);
+                const uint8_t* d1 = at(30u, 155u);
+                const uint8_t* dgap = at(50u, 155u);
+                const uint8_t* d2 = at(70u, 155u);
+                out->ring_red = (ring[0] > 200u && ring[1] < 60u && ring[2] < 60u);
+                out->hole_white = (hole[0] > 240u && hole[1] > 240u && hole[2] > 240u);
+                out->join_uniform = (corner[1] > corner[0] + 20u &&
+                                     std::abs(int(corner[0]) - int(leg[0])) <= 4 &&
+                                     std::abs(int(corner[1]) - int(leg[1])) <= 4);
+                out->dash_on1 = (d1[2] > 200u && d1[0] < 60u);
+                out->dash_off = (dgap[0] > 240u && dgap[1] > 240u && dgap[2] > 240u);
+                out->dash_on2 = (d2[2] > 200u && d2[0] < 60u);
+                return true;
+            },
+            .user_data = &pc,
+        });
+        check(rb_ok, __LINE__);
+        check(pc.ring_red, __LINE__);
+        check(pc.hole_white, __LINE__);
+        check(pc.join_uniform, __LINE__);
+        check(pc.dash_on1 && pc.dash_off && pc.dash_on2, __LINE__);
+    }
+
+    // 2. >8 FilterBlurGroup layers (10 blurred cards) with pixel readback verifying zero slice collision.
+    {
+        begin_frame(ctx, {.viewport_w = 360, .viewport_h = 100, .dpi_scale = 1.0f});
+        begin_box({.width = Sizing::fixed(360), .height = Sizing::fixed(100), .background = Color::rgb_hex(0x0F172A)});
+        for (int i = 0; i < 10; ++i) {
+            Color bg = Color::rgba8(110, 110, 120, 255);
+            float x = 56.0f + float((i - 1) * 26);
+            float w = 22.0f;
+            if (i == 0) { bg = Color::rgba8(240, 20, 20, 255); x = 10.0f; w = 40.0f; }
+            else if (i == 8) { bg = Color::rgba8(20, 235, 20, 255); x = 248.0f; w = 40.0f; }
+            else if (i == 9) { bg = Color::rgba8(20, 60, 240, 255); x = 300.0f; w = 40.0f; }
+            push_layer({.blur_px = 4.0f});
+            box({.width = Sizing::fixed(w), .height = Sizing::fixed(44),
+                 .background = bg,
+                 .position_mode = PositionMode::Absolute,
+                 .insets = Insets::trbl(24.0f, 0.0f, 0.0f, x, InsetFlag_Top | InsetFlag_Left)});
+            pop_layer();
+        }
+        end_box();
+        end_frame(ctx);
+        struct BlurCheck { bool c0_red = false, c8_green = false, c9_blue = false; } bc = {};
+        const bool rb_ok = render_headless_pixels(ctx, {
+            .frame_width = 360,
+            .frame_height = 100,
+            .clear_color = Color::rgb_hex(0x0F172A),
+            .receive = [](const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void* ud) noexcept -> bool {
+                if (!rgba || w < 360u || h < 100u) return false;
+                auto* out = static_cast<BlurCheck*>(ud);
+                const auto at = [&](uint32_t x, uint32_t y) noexcept -> const uint8_t* {
+                    return rgba + size_t(y) * pitch + size_t(x) * 4u;
+                };
+                const uint8_t* p0 = at(30u, 46u);
+                const uint8_t* p8 = at(268u, 46u);
+                const uint8_t* p9 = at(320u, 46u);
+                out->c0_red = (p0[0] > 180u && p0[1] < 80u && p0[2] < 80u);
+                out->c8_green = (p8[1] > 180u && p8[0] < 80u && p8[2] < 80u);
+                out->c9_blue = (p9[2] > 180u && p9[0] < 80u);
+                return true;
+            },
+            .user_data = &bc,
+        });
+        check(rb_ok && bc.c0_red && bc.c8_green && bc.c9_blue, __LINE__);
+    }
+
+    // 3. 2,000-char CJK atlas stability (zero mid-frame Slug degradation) + HiDPI 2.0x 14px R8 + scale-locked Slug.
+    {
+        static char cjk2000[2000 * 3 + 1] = {};
+        uint32_t pos = 0u;
+        for (uint32_t i = 0u; i < 2000u; ++i) {
+            const uint32_t cp = 0x4E00u + i;
+            cjk2000[pos++] = static_cast<char>(0xE0u | ((cp >> 12) & 0x0Fu));
+            cjk2000[pos++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            cjk2000[pos++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+        }
+        cjk2000[pos] = '\0';
+        uint32_t cjk_slug_count = 999u;
+        for (int f = 0; f < 3; ++f) {
+            begin_frame(ctx, {.viewport_w = 1200, .viewport_h = 900, .dpi_scale = 1.0f});
+            begin_box({.width = Sizing::fixed(1160), .height = Sizing::fixed(860), .background = Color::white()});
+            text(Str{cjk2000, pos, false}, {.color = Color::black(), .font_size_px = 14.0f, .wrap = true});
+            end_box();
+            end_frame(ctx);
+            cjk_slug_count = frame_stats(ctx).slug_glyph_count;
+        }
+        bool got_cjk_pixels = false;
+        const bool cjk_ok = render_headless_pixels(ctx, {
+            .frame_width = 1200,
+            .frame_height = 900,
+            .clear_color = Color::white(),
+            .receive = [](const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void* ud) noexcept -> bool {
+                if (!rgba || w < 1200u || h < 900u) return false;
+                uint32_t dark = 0u;
+                for (uint32_t y = 0u; y < 300u; y += 2u) {
+                    const uint8_t* row = rgba + size_t(y) * pitch;
+                    for (uint32_t x = 0u; x < 1100u; x += 2u) {
+                        if (row[x * 4u] < 200u) ++dark;
+                    }
+                }
+                *static_cast<bool*>(ud) = (dark > 500u);
+                return true;
+            },
+            .user_data = &got_cjk_pixels,
+        });
+        check(cjk_ok && got_cjk_pixels, __LINE__);
+        check(cjk_slug_count == 0u, __LINE__);
+        check(frame_stats(ctx).draw_call_count > 0u && frame_stats(ctx).draw_call_count <= 8u, __LINE__);
+
+        // HiDPI 2.0x 14px (28 phys px) stays on hinted R8 when unscaled, and switches to Slug when scaled (0.95x).
+        const Str cjk120 = Str{cjk2000, 120u * 3u, false};
+        begin_frame(ctx, {.viewport_w = 800, .viewport_h = 300, .dpi_scale = 2.0f});
+        begin_box({.width = Sizing::fixed(400), .height = Sizing::fixed(150), .background = Color::white()});
+        text(cjk120, {.color = Color::black(), .font_size_px = 14.0f, .wrap = true});
+        end_box();
+        end_frame(ctx);
+        check(frame_stats(ctx).slug_glyph_count == 0u, __LINE__);
+
+        begin_frame(ctx, {.viewport_w = 800, .viewport_h = 300, .dpi_scale = 2.0f});
+        begin_box({.width = Sizing::fixed(400), .height = Sizing::fixed(150), .background = Color::white()});
+        push_layer({.scale = {0.95f, 0.95f}, .animating = true});
+        text(str_lit("Scaled Popup 14px"), {.color = Color::black(), .font_size_px = 14.0f});
+        pop_layer();
+        end_box();
+        end_frame(ctx);
+        check(frame_stats(ctx).slug_glyph_count > 0u, __LINE__);
+    }
+
+    destroy_context(ctx);
+    set_current_context(nullptr);
+    return ok;
+}

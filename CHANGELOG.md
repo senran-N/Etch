@@ -1,0 +1,103 @@
+# Changelog
+
+All notable changes to Etch are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Ongoing feature, bugfix, and refactor work accumulates under `## [Unreleased]`
+without bumping `ETCH_VERSION_*` or `ETCH_ABI_VERSION`; version numbers advance
+only when an explicit release is cut.
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-03
+
+Initial public baseline release (`ETCH_ABI_VERSION = 1`).
+
+### Added
+
+- **Multi-Pipeline SDL3 GPU & Frame-Aux Buffers**:
+  - 64-byte, `alignas(16)` `etch::Prim` (`EtchPrim`) records paired with indexed frame-arena
+    GPU auxiliary buffers (`ClipShapeGpu`, `GradientStopGpu`) and six focused micro-shaders
+    (`etch_quad.hlsl`, `etch_subpixel.hlsl`, `etch_slug.hlsl`, `etch_image.hlsl`,
+    `etch_fx.hlsl`, `etch_kawase.hlsl`) with precompiled DXIL, SPIR-V, and MSL headers.
+  - Early-Z opaque quads, rounded and superellipse continuous corners, disjoint-area hollow
+    borders with inside/center/outside alignment and dashed strokes, multi-layer/inset
+    analytic shadows (`BoxDesc::shadows[4]` + `elevation`), and 2-to-8 stop linear, radial,
+    and conic gradients in Oklab or linear RGB with IGN dithering.
+  - Hardware `BlendMode` (`Normal`, `Additive`, `Multiply`, `Screen`), composable
+    `AlphaMaskDesc` (`Rounded`, `LinearGradient`, `RadialSpotlight`, `Texture` + invert),
+    dual-Kawase optical vibrancy `BlurGlass` (saturation, brightness, micro-grain) and
+    `LayerBlur` with dynamic filter slice pools (up to 64 layers), `PunchHole` alpha cutouts,
+    hardware mipmapped textures (`ImageFit::Fill`/`Contain`/`Cover`), dynamic subregion
+    uploads, `ShaderSurface` (RGBA16F, feedback ping-pong, up to 4 samplers), `CanvasGrid`,
+    `BezierWire`, `RingArc`, `MeshGrad`, and animated `BorderBeam`.
+  - Low-power integrated GPU preference by default, non-blocking secondary window
+    presentation, ring-slice GPU transfers, automatic idle release for transient offscreen
+    render targets, async non-blocking pixel readback, and in-place GPU device recovery.
+
+- **Adaptive Hybrid Text, Internationalization & Vector Geometry**:
+  - HarfBuzz OpenType shaping (`OpenTypeFlags`, `FontFeature`, deduplicated variable-font
+    axis variations via `create_font_variation`) with an elastic 2-bank `ShapeCache`
+    (`1,024 -> 8,192` entries / `65,536` glyphs grown at frame boundaries), UAX #9 BiDi with
+    visual caret navigation, UAX #29 grapheme clusters, CJK + Kinsoku line breaking,
+    `1,024 B` IME composition, and LRU-evicted `COLR`/`CBDT`/`sbix` color emoji.
+  - Adaptive `R8_UNORM` 4x X-phase hinted glyph atlas (`logical_px <= 24.5 && phys_px <= 48.5`)
+    with polarity-calibrated stem darkening for single-draw-call multi-color text, bounded
+    `2048x2048` steady / `4096x2048` burst growth with `>= 120`-frame shrink hysteresis and
+    cold-shelf LRU eviction, plus explicit opt-in 3-channel RGB LCD subpixel rendering.
+  - Slug GPU quadratic Bezier evaluation (`src/etch_slug.cpp`, `32 MiB` static cache GC) for
+    large, scaled, and rotated text (auto-locked during animated/scaled layers), `EvenOdd`
+    contour normalization and geometric stroke/dash expansion in C++, optical variable system
+    font probing (`SegUIVar.ttf` / `SFNS.ttf` / Linux sans/mono, `32 -> 256` font slots with
+    16-hop fallback chains), dynamic vector icon pools (`32 -> 4,096` with `unregister_icon`
+    recycling and up to 8 layers / 4 color slots), and 70 lazy on-demand built-in vector
+    icons (`builtin_icon` / `etch_builtin_icon`).
+
+- **Owned 2-Pass Layout Engine & Unified Occlusion Hitbox Tree**:
+  - Immediate-mode ergonomic API backed by `src/etch_layout_engine.cpp`: Flexbox (`Row`/`Col`,
+    wrapping, explicit `flex_grow` proportional space distribution, `flex_shrink`, `Justify`,
+    `AlignY::Baseline`/`AlignSelf::Baseline` with recursive `first_baseline_px` propagation,
+    `margin`, `aspect_ratio`), frame-arena 2D Grid (`col_tracks`/`row_tracks`, `col_span > 1`
+    `Fit` distribution), CSS-grade `PositionMode::Absolute` (with optional
+    `absolute_scrolls_with_parent`), `PositionMode::Fixed`, `PositionMode::Sticky`, and
+    anchor/flip floating overlays.
+  - Scroll-isolated dirty-subtree replay caching (`CachedSubtree`), full 2x3 inverse affine
+    transforms across `LayerDesc` subtrees, and a single unified `HitboxEntry` occlusion tree
+    powering pointer hit-testing, OS drag-and-drop targets, custom titlebar drag exclusion,
+    `element_geometry()`, and `screen_to_element_local()`.
+
+- **Consumer & Workbench Controls, Motion & Cross-Block Selection**:
+  - Perceptual Oklch/Oklab themes (`Theme::dark`, `Theme::light`, `Theme::from_seed`),
+    auto-hiding overlay scrollbars, foundational controls (buttons, inputs, sliders, switches,
+    combos, virtual lists, 512-column dynamic tables with multi-selection/frozen/reordered
+    columns, split panes, five-zone dockspace with JSON persistence & cross-window tear-off,
+    trees, tabs, menus, modals, snap sheets, terminal grids, and virtualized code editor with
+    diagnostics, folding, multi-cursor edits, and ghost-text completion).
+  - Analytic damped springs, FLIP `animate_layout` and container `animate_children`, `hero_id`,
+    `presence`, windowed pointer velocity estimation (`pointer_velocity`) with C1 gesture
+    handoff/impulse and flick-to-dismiss `Sheet`, plus zero-heap cubic-Bezier easing,
+    `tween`, and `stagger_delay`.
+  - Cross-block text selection groups (`begin_selection_group` / `end_selection_group`) and
+    hot/cold `StateMap` retention (`600`-frame transient recycling, `16,384`-entry LRU
+    persistent retention).
+
+- **OS Window Chrome, Tooling & Cross-Platform Accessibility**:
+  - High-DPI desktop window creation and multi-monitor scale sync, borderless custom chrome
+    with drag passthrough, maximize button snap-layout hit-testing, Mica/Acrylic backdrop
+    support, multi-MIME clipboard and OS file/text drag-and-drop, scoped/chorded command
+    registry, structured frame/memory JSON tracing, and pixel-free semantic automation replay.
+  - Zero-heap accessibility semantic tree (`emit_a11y_node`, `announce_a11y`, scroll actions)
+    paired with native platform bridges for Windows UI Automation (dynamic up to `8,192`
+    nodes), macOS `NSAccessibility`, and Linux AT-SPI2 / optional AccessKit C.
+
+- **Orthodox C++20 33-TU Modular Core & Pure C99 ABI**:
+  - Exception-free, RTTI-free Orthodox C++20 implementation organized into 33 cohesive
+    translation units behind `src/etch_internal.h`, supporting both single-TU unity builds
+    (`-DETCH_UNITY_BUILD=ON`) and independent multi-TU modular builds
+    (`-DETCH_UNITY_BUILD=OFF`), with internal test helpers isolated from production `etch.lib`.
+  - Strict C99 public ABI header (`<etch/etch_c.h>`, including only `<stdbool.h>`,
+    `<stddef.h>`, and `<stdint.h>`) with `ETCH_API`, `ETCH_ABI_VERSION = 1`,
+    `etch_abi_version()`, and versioned `struct_size` descriptors, verified via CMake
+    `find_package(Etch 0.1 CONFIG REQUIRED)` and `add_subdirectory` downstream smoke tests.

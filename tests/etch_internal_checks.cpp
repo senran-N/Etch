@@ -1,0 +1,465 @@
+// Internal engine invariant checks compiled ONLY into etch_tests (zero test code in production etch.lib).
+
+#include "etch_internal.h"
+
+namespace etch {
+
+bool verify_caret_deadline() noexcept {
+    Context* ctx=create_context({.headless=true});
+    if(!ctx)return false;
+    WindowUiState* ui_ptr=ensure_headless_ui(ctx);
+    if(!ui_ptr){destroy_context(ctx);set_current_context(nullptr);return false;}
+    auto& ui=*ui_ptr;
+    ui.ime_focused_id=1;
+    ui.caret_blink_on=true;
+    ui.caret_blink_tick=SDL_GetTicks()-501;
+    SDL_Event event={};
+    wait_events(ctx,&event,0); // A short shader/event deadline must not starve blinking.
+    const bool hidden=!ui.caret_blink_on && ui.caret_blink_cycles==1;
+    ui.caret_blink_tick=SDL_GetTicks()-501;
+    wait_events(ctx,&event,0);
+    const bool shown=ui.caret_blink_on && ui.caret_blink_cycles==2;
+    destroy_context(ctx);
+    set_current_context(nullptr);
+    return hidden && shown;
+}
+
+
+// Internal regression exercises wrap, coalescing, redo truncation, and corruption rejection.
+bool verify_text_undo_ring() noexcept {
+    TextUndoSlot slot={};slot.entries_cap=512;slot.bytes_cap=262144;
+    slot.entries=static_cast<TextUndoRecord*>(std::calloc(slot.entries_cap,sizeof(TextUndoRecord)));
+    slot.bytes=static_cast<char*>(std::malloc(slot.bytes_cap));
+    char* source=static_cast<char*>(std::malloc(60001));char* restored=static_cast<char*>(std::malloc(60001));
+    if(!slot.entries || !slot.bytes || !source || !restored) {std::free(slot.entries);std::free(slot.bytes);std::free(source);std::free(restored);return false;}
+    bool ok=true;uint32_t random=1234567;
+    for(uint32_t step=0;step<400 && ok;++step) {
+        random=random*1664525u+1013904223u;const uint32_t length=1+random%60000;
+        std::memset(source,'A'+int(step%26),length);
+        if(slot.count>2 && step%7==0)slot.cur=slot.count/2;
+        undo_push_snapshot(&slot,source,length,length,0,float(step)*.1f,uint8_t(step%3==0?0:1));
+        const uint32_t current=slot.cur;const uint8_t group=slot.last_op_group;
+        for(uint32_t i=0;i<slot.count;++i) {uint32_t n=0,c=0,a=0;ok &= undo_restore(&slot,i,restored,60001,&n,&c,&a);}
+        slot.cur=current;slot.last_op_group=group;
+    }
+    if(ok && slot.count) {
+        const auto& rec=slot.entries[slot.head];slot.bytes[rec.offset]^=1;
+        uint32_t n=0,c=0,a=0;restored[0]='!';const uint32_t current=slot.cur;
+        ok=!undo_restore(&slot,0,restored,60001,&n,&c,&a) && restored[0]=='!' && slot.cur==current;
+    }
+    std::free(slot.entries);std::free(slot.bytes);std::free(source);std::free(restored);return ok;
+}
+
+
+void rebuild_gpu_batches_for_test(Context* ctx) noexcept {
+    if (!ctx) return;
+    optimize_render_batches(ctx);
+    ctx->stats.draw_call_count = ctx->gpu_batch_count;
+}
+
+bool verify_arena_exhausted_glyph_pipeline_and_caches() noexcept {
+    // 1. Exhausted frame_arena during optimize_render_batches must still classify PrimKind::Glyph
+    //    into GpuPipelineKind::SubpixelText (never Uber with tex_slot == 0).
+    {
+        Context* ctx = create_context({.headless = true});
+        if (!ctx) return false;
+        Context* prev_ctx = current_context();
+        set_current_context(ctx);
+        set_hinted_small_text(ctx, true);
+
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 200, .dpi_scale = 1.0f});
+        begin_box({.axis = Axis::Col, .width = Sizing::fixed(400), .height = Sizing::fixed(200),
+                   .background = Color::rgb_hex(0x16181D)});
+        text(str_lit("Hello World 12345 small text"), {.color = Color::rgb_hex(0xE8ECF4), .font_size_px = 14.0f});
+        end_box();
+        end_frame(ctx);
+
+        // Ensure at least one hinted PrimKind::Glyph (tex_slot == 0) exists on all platforms.
+        bool has_hinted_glyph = false;
+        for (uint32_t i = 0u; i < ctx->prim_count; ++i) {
+            const Prim& p = ctx->prims[i];
+            if (static_cast<PrimKind>(p.style.x & 0xFu) == PrimKind::Glyph &&
+                ((p.style.x >> 10) & 0xFu) == 0u)
+            {
+                has_hinted_glyph = true;
+                break;
+            }
+        }
+        if (!has_hinted_glyph) {
+            const Prim synthetic = Prim::make_glyph(
+                Rect{10.0f, 10.0f, 8.0f, 12.0f},
+                Rect{0.0f, 0.0f, 400.0f, 200.0f},
+                Color::rgb_hex(0xE8ECF4),
+                Vec2{0.01f, 0.01f},
+                Vec2{0.03f, 0.04f},
+                0u,
+                0.0f,
+                PrimFlag_StemDarken);
+            push_prim(ctx, synthetic, nullptr);
+        }
+
+        // Exhaust frame_arena completely before running optimize_render_batches.
+        const size_t saved_offset = ctx->frame_arena.offset;
+        ctx->frame_arena.offset = ctx->frame_arena.capacity;
+        optimize_render_batches(ctx);
+        ctx->frame_arena.offset = saved_offset;
+
+        uint32_t gray_glyphs = 0u;
+        uint32_t misrouted_glyphs = 0u;
+        uint32_t total_gpu_prims = 0u;
+        for (uint32_t b = 0u; b < ctx->gpu_batch_count; ++b) {
+            const DrawBatch& gb = ctx->gpu_batches[b];
+            total_gpu_prims += gb.prim_count;
+            for (uint32_t k = 0u; k < gb.prim_count; ++k) {
+                const Prim& gp = ctx->gpu_prims[gb.first_prim + k];
+                const PrimKind kind = static_cast<PrimKind>(gp.style.x & 0xFu);
+                const uint32_t tex_slot = (gp.style.x >> 10) & 0xFu;
+                if (kind == PrimKind::Glyph && tex_slot == 0u) {
+                    if (gb.pipeline == GpuPipelineKind::GrayscaleText) {
+                        ++gray_glyphs;
+                    } else {
+                        ++misrouted_glyphs;
+                    }
+                }
+            }
+        }
+        // Also verify opt-in LCD mode routes PrimKind::Glyph to SubpixelText.
+        ctx->atlas.lcd_subpixel_text = true;
+        ctx->atlas.subpixel_is_r8 = false;
+        ctx->frame_arena.offset = ctx->frame_arena.capacity;
+        optimize_render_batches(ctx);
+        ctx->frame_arena.offset = saved_offset;
+        uint32_t lcd_glyphs = 0u;
+        for (uint32_t b = 0u; b < ctx->gpu_batch_count; ++b) {
+            const DrawBatch& gb = ctx->gpu_batches[b];
+            for (uint32_t k = 0u; k < gb.prim_count; ++k) {
+                const Prim& gp = ctx->gpu_prims[gb.first_prim + k];
+                const PrimKind kind = static_cast<PrimKind>(gp.style.x & 0xFu);
+                const uint32_t tex_slot = (gp.style.x >> 10) & 0xFu;
+                if (kind == PrimKind::Glyph && tex_slot == 0u) {
+                    if (gb.pipeline == GpuPipelineKind::SubpixelText) ++lcd_glyphs;
+                    else ++misrouted_glyphs;
+                }
+            }
+        }
+        destroy_context(ctx);
+        set_current_context(prev_ctx);
+        if (gray_glyphs == 0u || lcd_glyphs == 0u || misrouted_glyphs != 0u || total_gpu_prims == 0u) {
+            return false;
+        }
+    }
+
+    // 2. Exhausted frame_arena during get_or_cache_hinted_glyph & slug_get_glyph must still produce
+    //    valid glyphs and never poison caches on transient failure.
+    {
+        Context* ctx = create_context({.headless = true});
+        if (!ctx) return false;
+        Context* prev_ctx = current_context();
+        set_current_context(ctx);
+
+        const FontSlot& fs = ctx->atlas.slots[kFontSans];
+        if (!fs.loaded || !fs.has_outlines) {
+            destroy_context(ctx);
+            set_current_context(prev_ctx);
+            return false;
+        }
+        const int gid_w = stbtt_FindGlyphIndex(&fs.font_info, 'W');
+        const int gid_m = stbtt_FindGlyphIndex(&fs.font_info, 'M');
+        const int gid_g = stbtt_FindGlyphIndex(&fs.font_info, 'g');
+        const int gid_sp = stbtt_FindGlyphIndex(&fs.font_info, ' ');
+        if (gid_w <= 0 || gid_m <= 0 || gid_g <= 0 || gid_sp <= 0) {
+            destroy_context(ctx);
+            set_current_context(prev_ctx);
+            return false;
+        }
+
+        const size_t saved_offset = ctx->frame_arena.offset;
+        ctx->frame_arena.offset = ctx->frame_arena.capacity;
+
+        // Slug glyph compilation with 100% exhausted frame_arena must succeed via stack buffer.
+        const SlugGlyphEntry ge = slug_get_glyph(&ctx->atlas, kFontSans, static_cast<uint32_t>(gid_w));
+        if (!ge.has_outline || ge.num_hbands == 0u || ge.num_vbands == 0u) {
+            ctx->frame_arena.offset = saved_offset;
+            destroy_context(ctx);
+            set_current_context(prev_ctx);
+            return false;
+        }
+
+#if defined(_WIN32)
+        // Hinted DirectWrite glyph with 100% exhausted frame_arena must succeed via stack buffer.
+        const EmojiBitmapEntry he_m = get_or_cache_hinted_glyph(ctx, kFontSans, static_cast<uint32_t>(gid_m), 14.0f, 0u);
+        if (!he_m.has_bitmap || he_m.width_px == 0u || he_m.height_px == 0u) {
+            ctx->frame_arena.offset = saved_offset;
+            destroy_context(ctx);
+            set_current_context(prev_ctx);
+            return false;
+        }
+        // Space glyph genuinely reports empty bounds and may cache negative safely.
+        const EmojiBitmapEntry he_sp = get_or_cache_hinted_glyph(ctx, kFontSans, static_cast<uint32_t>(gid_sp), 14.0f, 0u);
+        if (he_sp.has_bitmap || he_sp.key == 0u) {
+            ctx->frame_arena.offset = saved_offset;
+            destroy_context(ctx);
+            set_current_context(prev_ctx);
+            return false;
+        }
+        // Transient atlas failure must NOT poison a.hinted_glyphs so a subsequent lookup succeeds.
+        auto& a = ctx->atlas;
+        const uint32_t sv_w = a.subpixel_w, sv_h = a.subpixel_h;
+        const uint32_t sv_x0 = a.subpixel_shelf_x0, sv_x = a.subpixel_shelf_x, sv_y = a.subpixel_shelf_y, sv_sh = a.subpixel_shelf_h;
+        const uint32_t sv_sc = a.hinted_shelf_count;
+        a.subpixel_w = 4096u;
+        a.subpixel_h = 4096u;
+        a.subpixel_shelf_x0 = 4096u;
+        a.subpixel_shelf_x = 4096u;
+        a.subpixel_shelf_y = 4096u;
+        a.subpixel_shelf_h = 0u;
+        a.hinted_shelf_count = 0u;
+        const EmojiBitmapEntry he_fail = get_or_cache_hinted_glyph(ctx, kFontSans, static_cast<uint32_t>(gid_g), 14.0f, 0u);
+        a.subpixel_w = sv_w;
+        a.subpixel_h = sv_h;
+        a.subpixel_shelf_x0 = sv_x0;
+        a.subpixel_shelf_x = sv_x;
+        a.subpixel_shelf_y = sv_y;
+        a.subpixel_shelf_h = sv_sh;
+        a.hinted_shelf_count = sv_sc;
+        a.hinted_gc_pending = false;
+        if (he_fail.has_bitmap) {
+            ctx->frame_arena.offset = saved_offset;
+            destroy_context(ctx);
+            set_current_context(prev_ctx);
+            return false;
+        }
+        const EmojiBitmapEntry he_retry = get_or_cache_hinted_glyph(ctx, kFontSans, static_cast<uint32_t>(gid_g), 14.0f, 0u);
+        if (!he_retry.has_bitmap || he_retry.width_px == 0u || he_retry.height_px == 0u) {
+            ctx->frame_arena.offset = saved_offset;
+            destroy_context(ctx);
+            set_current_context(prev_ctx);
+            return false;
+        }
+#endif
+
+        ctx->frame_arena.offset = saved_offset;
+        destroy_context(ctx);
+        set_current_context(prev_ctx);
+    }
+
+    // 3. ensure_subpixel_atlas crossing 512x512 -> 512x1024 -> 1024x1024 -> 1024x2048 -> 2048x2048 must never
+    //    drop boundary-triggering glyphs or overlap any allocated tile, and LRU GC must reclaim cleanly.
+    {
+        Context* ctx = create_context({.headless = true});
+        if (!ctx) return false;
+        auto& a = ctx->atlas;
+        constexpr uint32_t kTileW = 20u;
+        constexpr uint32_t kTileH = 20u;
+        bool saw_512x512 = false;
+        bool saw_512x1024 = false;
+        bool saw_1024x1024 = false;
+        bool saw_1024x2048 = false;
+        bool saw_2048x2048 = false;
+        bool ok = true;
+        for (uint32_t n = 0u; n < 12000u; ++n) {
+            uint32_t tx = 0u, ty = 0u;
+            if (!ensure_subpixel_atlas(ctx, kTileW, kTileH, &tx, &ty)) {
+                ok = false;
+                break;
+            }
+            if (tx + kTileW > a.subpixel_w || ty + kTileH > a.subpixel_h) {
+                ok = false;
+                break;
+            }
+            // Verify zero overlap with any prior tile, then mark sentinel byte (R8_UNORM default).
+            for (uint32_t row = 0u; row < kTileH && ok; ++row) {
+                uint8_t* dst = a.subpixel_pixels + size_t(ty + row) * a.subpixel_w + tx;
+                for (uint32_t col = 0u; col < kTileW; ++col) {
+                    if (dst[col] != 0u) {
+                        ok = false;
+                        break;
+                    }
+                    dst[col] = 0xA5u;
+                }
+            }
+            if (!ok) break;
+            if (a.subpixel_w == 512u && a.subpixel_h == 512u) saw_512x512 = true;
+            else if (a.subpixel_w == 512u && a.subpixel_h == 1024u) saw_512x1024 = true;
+            else if (a.subpixel_w == 1024u && a.subpixel_h == 1024u) saw_1024x1024 = true;
+            else if (a.subpixel_w == 1024u && a.subpixel_h == 2048u) saw_1024x2048 = true;
+            else if (a.subpixel_w == 2048u && a.subpixel_h == 2048u) {
+                saw_2048x2048 = true;
+                break;
+            }
+        }
+        const bool gc_flagged = a.hinted_gc_pending;
+        const uint32_t prev_epoch = a.uv_epoch;
+        // Verify real multi-frame begin_frame triggers GC automatically even when previous frame had prims.
+        ctx->prim_count = 32u;
+        Context* prev_ctx3 = current_context();
+        begin_frame(ctx, {.viewport_w = 200, .viewport_h = 100});
+        const bool gc_reclaimed = gc_flagged && !a.hinted_gc_pending && a.subpixel_pixels == nullptr &&
+                                  a.subpixel_w == 0u && a.subpixel_h == 0u && a.uv_epoch == prev_epoch + 1u;
+        end_frame(ctx);
+        // Verify mid-frame set_lcd_subpixel_text defers format switch until next begin_frame without corrupting in-frame prims.
+        begin_frame(ctx, {.viewport_w = 200, .viewport_h = 100});
+        text(str_lit("Deferred LCD toggle"), {.color = Color::white(), .font_size_px = 14.0f});
+        set_lcd_subpixel_text(ctx, true);
+        const bool deferred_mid = a.lcd_subpixel_text && a.subpixel_is_r8 && a.hinted_gc_pending;
+        end_frame(ctx);
+        const bool deferred_ok = deferred_mid && a.subpixel_is_r8 && a.subpixel_pixels != nullptr && a.hinted_gc_pending;
+        begin_frame(ctx, {.viewport_w = 200, .viewport_h = 100});
+        const bool switched_next_frame = a.lcd_subpixel_text && !a.subpixel_is_r8 && !a.hinted_gc_pending && a.subpixel_pixels == nullptr;
+        end_frame(ctx);
+        destroy_context(ctx);
+        set_current_context(prev_ctx3);
+        if (!ok || !saw_512x512 || !saw_512x1024 || !saw_1024x1024 || !saw_1024x2048 || !saw_2048x2048 ||
+            !gc_reclaimed || !deferred_ok || !switched_next_frame)
+        {
+            std::fprintf(stderr, "atlas test3 failed: ok=%d 512=%d 512x1024=%d 1024=%d 1024x2048=%d 2048=%d gc=%d def=%d sw=%d\n",
+                         int(ok), int(saw_512x512), int(saw_512x1024), int(saw_1024x1024), int(saw_1024x2048), int(saw_2048x2048),
+                         int(gc_reclaimed), int(deferred_ok), int(switched_next_frame));
+            return false;
+        }
+    }
+
+    // 4. True LRU hinted atlas shelf reclamation, burst hot-glyph compaction, and 1024-entry ShapeCache.
+    {
+        Context* ctx = create_context({.headless = true});
+        if (!ctx) return false;
+        Context* prev_ctx4 = current_context();
+        // Initialize headless active_ui once so frame_index tracking matches real frames.
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 200});
+        end_frame(ctx);
+        auto& a = ctx->atlas;
+        auto insert_synthetic = [&](uint64_t key, uint32_t frame, uint8_t sentinel) noexcept -> bool {
+            ctx->active_ui->frame_index = frame;
+            if (!a.hinted_cap || (a.hinted_count + 1u) * 4u > a.hinted_cap * 3u) {
+                if (!hinted_rehash(&a)) return false;
+            }
+            uint32_t tx = 0u, ty = 0u;
+            uint16_t si = UINT16_MAX;
+            if (!ensure_subpixel_atlas(ctx, 24u, 24u, &tx, &ty, &si)) return false;
+            for (uint32_t r = 0u; r < 24u; ++r) {
+                std::memset(a.subpixel_pixels + size_t(ty + r) * a.subpixel_w + tx, sentinel, 24u);
+            }
+            uint32_t idx = uint32_t(hash_u64(key)) & (a.hinted_cap - 1u);
+            while (a.hinted_glyphs[idx].key) idx = (idx + 1u) & (a.hinted_cap - 1u);
+            EmojiBitmapEntry e{};
+            e.key = key;
+            e.tile_x = tx;
+            e.tile_y = ty;
+            e.width_px = 24u;
+            e.height_px = 24u;
+            e.last_used_frame = frame;
+            e.shelf_idx = si;
+            e.has_bitmap = true;
+            a.hinted_glyphs[idx] = e;
+            ++a.hinted_count;
+            return true;
+        };
+        auto find_synthetic = [&](uint64_t key) noexcept -> const EmojiBitmapEntry* {
+            if (!a.hinted_glyphs || !a.hinted_cap) return nullptr;
+            uint32_t idx = uint32_t(hash_u64(key)) & (a.hinted_cap - 1u);
+            while (a.hinted_glyphs[idx].key) {
+                if (a.hinted_glyphs[idx].key == key) return &a.hinted_glyphs[idx];
+                idx = (idx + 1u) & (a.hinted_cap - 1u);
+            }
+            return nullptr;
+        };
+
+        bool ok = true;
+        // Fill steady-state 2048x2048 R8 atlas with cold glyphs (frames 1..5), then hot glyphs (frame 200).
+        for (uint32_t i = 0u; i < 7000u; ++i) {
+            if (!insert_synthetic(0x0100000000000000ULL | uint64_t(i + 1u), 1u + (i / 1000u), 0x33u)) {
+                ok = false;
+                break;
+            }
+            if (a.subpixel_w == 2048u && a.subpixel_h == 2048u && a.subpixel_shelf_y >= 1800u) break;
+        }
+        constexpr uint32_t kHotCount = 16u;
+        uint32_t hot_x[kHotCount] = {};
+        uint32_t hot_y[kHotCount] = {};
+        for (uint32_t i = 0u; i < kHotCount && ok; ++i) {
+            const uint64_t hk = 0x0200000000000000ULL | uint64_t(i + 1u);
+            ok &= insert_synthetic(hk, 200u, 0x7Au);
+            if (const auto* e = find_synthetic(hk)) {
+                hot_x[i] = e->tile_x;
+                hot_y[i] = e->tile_y;
+            } else {
+                ok = false;
+            }
+        }
+        const uint32_t before_gc_count = a.hinted_count;
+        a.hinted_gc_pending = true;
+        ctx->active_ui->frame_index = 200u;
+        maybe_gc_hinted_atlas(ctx);
+        // Steady-state LRU must keep 2048x2048 alive, evict cold shelves (>= 120 frames old), and keep hot glyphs untouched in place.
+        const bool steady_dim_ok = (a.subpixel_pixels != nullptr && a.subpixel_w == 2048u && a.subpixel_h == 2048u);
+        const bool steady_cnt_ok = (a.hinted_count < before_gc_count && a.hinted_count >= kHotCount);
+        bool steady_hot_ok = true;
+        for (uint32_t i = 0u; i < kHotCount; ++i) {
+            const auto* e = find_synthetic(0x0200000000000000ULL | uint64_t(i + 1u));
+            steady_hot_ok &= (e != nullptr && e->tile_x == hot_x[i] && e->tile_y == hot_y[i] &&
+                              a.subpixel_pixels && a.subpixel_pixels[size_t(e->tile_y) * a.subpixel_w + e->tile_x] == 0x7Au);
+        }
+        // New allocations reuse reclaimed shelves without bursting to 4096x2048.
+        bool reuse_ok = true;
+        for (uint32_t i = 0u; i < 64u && reuse_ok; ++i) {
+            reuse_ok &= insert_synthetic(0x0300000000000000ULL | uint64_t(i + 1u), 201u, 0x55u);
+        }
+        reuse_ok &= (a.subpixel_w == 2048u && a.subpixel_h == 2048u);
+
+        // Now force burst to 4096x2048, verify next-frame GC does NOT thrash-shrink while hot, then verify shrink-back after 120 cold frames.
+        for (uint32_t i = 0u; i < 8000u && ok && a.subpixel_w < 4096u; ++i) {
+            ok &= insert_synthetic(0x0400000000000000ULL | uint64_t(i + 1u), 205u, 0x44u);
+        }
+        const bool burst_reached = (a.subpixel_w == 4096u && a.subpixel_h == 2048u && a.hinted_gc_pending);
+        ctx->active_ui->frame_index = 206u;
+        maybe_gc_hinted_atlas(ctx);
+        const bool no_next_frame_thrash = (a.subpixel_w == 4096u && a.subpixel_h == 2048u);
+        for (uint32_t i = 0u; i < kHotCount && ok; ++i) {
+            ok &= insert_synthetic(0x0500000000000000ULL | uint64_t(i + 1u), 400u, 0xC3u);
+        }
+        const uint32_t burst_count = a.hinted_count;
+        ctx->active_ui->frame_index = 400u;
+        maybe_gc_hinted_atlas(ctx);
+        const bool compact_dim_ok = no_next_frame_thrash && (a.subpixel_pixels != nullptr && a.subpixel_w == 2048u && a.subpixel_h == 2048u && !a.hinted_gc_pending);
+        const bool compact_cnt_ok = (a.hinted_count < burst_count && a.hinted_count >= kHotCount);
+        bool compact_hot_ok = true;
+        for (uint32_t i = 0u; i < kHotCount; ++i) {
+            const auto* e = find_synthetic(0x0500000000000000ULL | uint64_t(i + 1u));
+            compact_hot_ok &= (e != nullptr && e->tile_x + 24u <= 2048u && e->tile_y + 24u <= 2048u &&
+                               a.subpixel_pixels && a.subpixel_pixels[size_t(e->tile_y) * a.subpixel_w + e->tile_x] == 0xC3u);
+        }
+
+        // Verify ShapeCache handles >1500 distinct strings via elastic growth (1024 -> 4096/8192).
+        static_assert(Context::ShapeCache::kEntryCap >= 1024u, "ShapeCache bank must support high-density frames");
+        bool shape_ok = true;
+        for (int pass = 0; pass < 2 && shape_ok; ++pass) {
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 200});
+            for (uint32_t i = 0u; i < 1500u && shape_ok; ++i) {
+                char buf[32];
+                const int len = std::snprintf(buf, sizeof(buf), "cell_%04u_val", i);
+                const Vec2 sz = measure_text(Str{buf, static_cast<uint32_t>(len)}, kFontSans, 13.0f);
+                shape_ok &= (sz.x > 0.0f);
+            }
+            end_frame(ctx);
+        }
+        const uint32_t sc_entries = ctx->shape_cache.initialized ? ctx->shape_cache.banks[ctx->shape_cache.active_bank].entry_count : 0u;
+        const uint32_t sc_cap = ctx->shape_cache.initialized ? ctx->shape_cache.banks[ctx->shape_cache.active_bank].entry_cap : 0u;
+        shape_ok &= (sc_cap >= 2048u && sc_entries >= 1450u);
+        ok &= steady_dim_ok && steady_cnt_ok && steady_hot_ok && reuse_ok &&
+              burst_reached && compact_dim_ok && compact_cnt_ok && compact_hot_ok && shape_ok;
+        if (!ok) {
+            std::fprintf(stderr, "atlas test4 failed: sdim=%d scnt=%d shot=%d reuse=%d brea=%d cdim=%d ccnt=%d chot=%d shape=%d(n=%u)\n",
+                         int(steady_dim_ok), int(steady_cnt_ok), int(steady_hot_ok), int(reuse_ok),
+                         int(burst_reached), int(compact_dim_ok), int(compact_cnt_ok), int(compact_hot_ok),
+                         int(shape_ok), sc_entries);
+        }
+        destroy_context(ctx);
+        set_current_context(prev_ctx4);
+        if (!ok) return false;
+    }
+
+    return true;
+}
+
+
+} // namespace etch

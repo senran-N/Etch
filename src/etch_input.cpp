@@ -1,0 +1,1238 @@
+// SDL event loop, pointer velocity estimator, touch/pen tracking, clipboard, drag bus & input queries.
+
+#include "etch_internal.h"
+
+namespace etch {
+
+bool needs_redraw(const Context* ctx) noexcept {
+    if (!ctx) return false;
+    if ((ctx->headless || ctx->claimed_window_count == 0u) && ctx->headless_ui &&
+        (ctx->headless_ui->redraw_budget || ctx->headless_ui->active_anim_count))
+    {
+        return true;
+    }
+    for (uint32_t i = 0; i < ctx->claimed_window_cap; ++i) {
+        if (!ctx->claimed_windows[i]) continue;
+        const ClaimedWindowSlot& slot = *ctx->claimed_windows[i];
+        if (!slot.window) continue;
+        if ((SDL_GetWindowFlags(slot.window) & SDL_WINDOW_MINIMIZED) != 0u) continue;
+        if (slot.ui.redraw_budget || slot.ui.active_anim_count) return true;
+    }
+    return shader_surface_timeout(ctx, nullptr, true, -1) == 0;
+}
+
+void request_redraw(Context* ctx_arg) noexcept {
+    Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (ctx && ctx->active_ui) {
+        ctx->active_ui->redraw_budget = 2u;
+    }
+}
+
+void wake_up(Context* ctx_arg) noexcept {
+    Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (!ctx) {
+        return;
+    }
+    if (ctx->wake_event_type != 0u) {
+        SDL_Event ev = {};
+        ev.type = ctx->wake_event_type;
+        SDL_PushEvent(&ev);
+    } else if (ctx->headless && ctx->active_ui) {
+        ctx->active_ui->redraw_budget = 2u;
+    }
+}
+
+bool wait_events(Context* ctx, SDL_Event* first_event_out, int32_t timeout_ms) noexcept {
+    if (!first_event_out) {
+        return false;
+    }
+    const uint64_t now = SDL_GetTicks();
+    if (ctx) timeout_ms = idle_gpu_timeout(ctx, now, timeout_ms);
+    WindowUiState* caret_ui = ctx ? window_ui(ctx, ctx->ime_active_window) : nullptr;
+    if (caret_ui && caret_ui->ime_focused_id != 0u && caret_ui->caret_blink_cycles < 20u) {
+        if (!caret_ui->caret_blink_tick) caret_ui->caret_blink_tick = now;
+        const uint64_t elapsed = now - caret_ui->caret_blink_tick;
+        if (elapsed >= 500) {
+            caret_ui->caret_blink_on = !caret_ui->caret_blink_on;
+            ++caret_ui->caret_blink_cycles;
+            if (caret_ui->caret_blink_cycles == 20u) caret_ui->caret_blink_on = true;
+            caret_ui->caret_blink_tick = now;
+            caret_ui->redraw_budget = 2;
+        }
+        const int32_t remaining = elapsed >= 500 ? 500 : int32_t(500 - elapsed);
+        if (timeout_ms < 0 || remaining < timeout_ms) timeout_ms = remaining;
+    }
+    if (ctx) {
+        auto check_tooltip_deadline = [&](WindowUiState& wui) noexcept {
+            if (wui.tooltip_wake_tick == 0u) return;
+            if (now >= wui.tooltip_wake_tick) {
+                wui.tooltip_wake_tick = 0u;
+                if (wui.redraw_budget < 2u) wui.redraw_budget = 2u;
+            } else {
+                const uint64_t diff = wui.tooltip_wake_tick - now;
+                const int32_t rem = diff > 60000u ? 60000 : static_cast<int32_t>(diff);
+                if (timeout_ms < 0 || rem < timeout_ms) timeout_ms = rem;
+            }
+        };
+        if ((ctx->headless || ctx->claimed_window_count == 0u) && ctx->headless_ui) {
+            check_tooltip_deadline(*ctx->headless_ui);
+        }
+        for (uint32_t i = 0; i < ctx->claimed_window_cap; ++i) {
+            ClaimedWindowSlot* slot = ctx->claimed_windows[i];
+            if (!slot || !slot->window) continue;
+            if ((SDL_GetWindowFlags(slot->window) & SDL_WINDOW_MINIMIZED) != 0u) continue;
+            check_tooltip_deadline(slot->ui);
+        }
+    }
+    if (needs_redraw(ctx)) return SDL_PollEvent(first_event_out);
+    if (ctx) timeout_ms = shader_surface_timeout(ctx, nullptr, true, timeout_ms);
+    if (timeout_ms < 0) {
+        return SDL_WaitEvent(first_event_out);
+    }
+    const bool received = SDL_WaitEventTimeout(first_event_out, timeout_ms);
+    if (ctx) idle_gpu_timeout(ctx, SDL_GetTicks(), 0);
+    return received;
+}
+
+static void touch_track_upsert(WindowUiState* ui, uint64_t finger_id, Vec2 pos, float pressure) noexcept {
+    const TouchPoint tp = { .finger_id = finger_id, .pos = pos, .pressure = pressure };
+    for (uint32_t i = 0u; i < ui->active_touch_count; ++i) {
+        if (ui->active_touch_ids[i] == finger_id) {
+            ui->active_touch_points[i] = tp;
+            return;
+        }
+    }
+    if (ui->active_touch_count < ETCH_COUNTOF(ui->active_touch_ids)) {
+        const uint32_t idx = ui->active_touch_count++;
+        ui->active_touch_ids[idx] = finger_id;
+        ui->active_touch_points[idx] = tp;
+    }
+}
+
+static void touch_track_remove(WindowUiState* ui, uint64_t finger_id) noexcept {
+    for (uint32_t i = 0u; i < ui->active_touch_count; ++i) {
+        if (ui->active_touch_ids[i] == finger_id) {
+            for (uint32_t j = i + 1u; j < ui->active_touch_count; ++j) {
+                ui->active_touch_ids[j - 1u] = ui->active_touch_ids[j];
+                ui->active_touch_points[j - 1u] = ui->active_touch_points[j];
+            }
+            --ui->active_touch_count;
+            ui->active_touch_ids[ui->active_touch_count] = 0u;
+            ui->active_touch_points[ui->active_touch_count] = {};
+            return;
+        }
+    }
+}
+
+void pointer_vel_reset(WindowUiState* ui, Vec2 pos, double t_sec, bool is_sdl) noexcept {
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(t_sec)) return;
+    ui->pointer_clock_is_sdl = is_sdl;
+    ui->pointer_now_sec = t_sec;
+    ui->pointer_vel_ring[0] = WindowUiState::PointerVelSample{ pos, t_sec };
+    ui->pointer_vel_head = 1u;
+    ui->pointer_vel_count = 1u;
+}
+
+void pointer_vel_push(WindowUiState* ui, Vec2 pos, double t_sec, bool is_sdl) noexcept {
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(t_sec)) return;
+    if (ui->pointer_vel_count == 0u || ui->pointer_clock_is_sdl != is_sdl) {
+        pointer_vel_reset(ui, pos, t_sec, is_sdl);
+        return;
+    }
+    if (t_sec > ui->pointer_now_sec) ui->pointer_now_sec = t_sec;
+    const uint32_t last_idx = (ui->pointer_vel_head + WindowUiState::kPointerVelSamples - 1u) % WindowUiState::kPointerVelSamples;
+    const auto& last = ui->pointer_vel_ring[last_idx];
+    if (t_sec < last.time_sec) {
+        pointer_vel_reset(ui, pos, t_sec, is_sdl);
+        return;
+    }
+    const float dx = pos.x - last.pos.x;
+    const float dy = pos.y - last.pos.y;
+    if (dx * dx + dy * dy <= 1e-6f) {
+        return;
+    }
+    // Coalesce sub-4ms high-rate mouse bursts so the 8-sample ring always spans the gesture horizon.
+    if (ui->pointer_vel_count >= 2u) {
+        const uint32_t prev_idx = (ui->pointer_vel_head + WindowUiState::kPointerVelSamples - 2u) % WindowUiState::kPointerVelSamples;
+        if ((t_sec - ui->pointer_vel_ring[prev_idx].time_sec) < 0.004) {
+            ui->pointer_vel_ring[last_idx] = WindowUiState::PointerVelSample{ pos, t_sec };
+            return;
+        }
+    }
+    ui->pointer_vel_ring[ui->pointer_vel_head] = WindowUiState::PointerVelSample{ pos, t_sec };
+    ui->pointer_vel_head = (ui->pointer_vel_head + 1u) % WindowUiState::kPointerVelSamples;
+    if (ui->pointer_vel_count < WindowUiState::kPointerVelSamples) ++ui->pointer_vel_count;
+}
+
+void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
+    if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+        if (SDL_Window* window = SDL_GetWindowFromID(event.window.windowID)) sync_desktop_window(window, ctx);
+    }
+    if (ctx->wake_event_type != 0u && event.type == ctx->wake_event_type) {
+        request_redraw(ctx);
+        return;
+    }
+
+    switch (event.type) {
+        case SDL_EVENT_MOUSE_MOTION:
+            ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
+                ctx, SDL_GetWindowFromID(event.motion.windowID), event.motion.x, event.motion.y);
+            ctx->active_ui->has_event_pointer = true;
+            pointer_vel_push(ctx->active_ui, ctx->active_ui->event_pointer_pos,
+                             sdl_event_time_sec(event.common.timestamp), true);
+            if (event.motion.which != SDL_PEN_MOUSEID && event.motion.which != SDL_TOUCH_MOUSEID) {
+                PointerState& ps = ctx->active_ui->pointer_state;
+                ps.kind = PointerKind::Mouse;
+                ps.pointer_id = static_cast<uint32_t>(event.motion.which);
+                ps.pressure = (event.motion.state != 0u) ? 1.0f : 0.0f;
+                ps.tilt_x = 0.0f;
+                ps.tilt_y = 0.0f;
+                ps.pen_eraser = false;
+            }
+            request_redraw(ctx);
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (event.button.which != SDL_PEN_MOUSEID && event.button.which != SDL_TOUCH_MOUSEID) {
+                PointerState& ps = ctx->active_ui->pointer_state;
+                ps.kind = PointerKind::Mouse;
+                ps.pointer_id = static_cast<uint32_t>(event.button.which);
+                ps.pressure = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN) ? 1.0f : 0.0f;
+                ps.tilt_x = 0.0f;
+                ps.tilt_y = 0.0f;
+                ps.pen_eraser = false;
+            }
+            if (event.button.button == SDL_BUTTON_LEFT) {
+                ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
+                    ctx, SDL_GetWindowFromID(event.button.windowID), event.button.x, event.button.y);
+                const bool down = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                ctx->active_ui->event_pointer_down = down;
+                if (down) ctx->active_ui->event_left_pressed_edge = true;
+                else ctx->active_ui->event_left_released_edge = true;
+                ctx->active_ui->has_event_pointer = true;
+                if (down) {
+                    pointer_vel_reset(ctx->active_ui, ctx->active_ui->event_pointer_pos,
+                                      sdl_event_time_sec(event.common.timestamp), true);
+                    ctx->active_ui->last_mouse_clicks = (event.button.clicks > 0u) ? event.button.clicks : 1u;
+                    ctx->active_ui->caret_blink_on = true;
+                    ctx->active_ui->caret_blink_cycles = 0u;
+                    ctx->active_ui->caret_blink_tick = SDL_GetTicks();
+                } else {
+                    pointer_vel_push(ctx->active_ui, ctx->active_ui->event_pointer_pos,
+                                     sdl_event_time_sec(event.common.timestamp), true);
+                }
+                request_redraw(ctx);
+            } else if (event.button.button == SDL_BUTTON_MIDDLE) {
+                ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
+                    ctx, SDL_GetWindowFromID(event.button.windowID), event.button.x, event.button.y);
+                ctx->active_ui->has_event_pointer = true;
+                ctx->active_ui->event_middle_down = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                request_redraw(ctx);
+            } else if (event.button.button == SDL_BUTTON_RIGHT) {
+                ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
+                    ctx, SDL_GetWindowFromID(event.button.windowID), event.button.x, event.button.y);
+                ctx->active_ui->has_event_pointer = true;
+                const bool rdown = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                ctx->active_ui->event_right_down = rdown;
+                if (rdown) ctx->active_ui->event_right_pressed_edge = true;
+                else ctx->active_ui->event_right_released_edge = true;
+                request_redraw(ctx);
+            }
+            break;
+        case SDL_EVENT_MOUSE_WHEEL: {
+            float wx = event.wheel.x;
+            float wy = event.wheel.y;
+            if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
+                wx = -wx;
+                wy = -wy;
+            }
+            ctx->active_ui->event_scroll_delta.x += wx;
+            ctx->active_ui->event_scroll_delta.y += wy;
+            if (std::fabs(wx - std::round(wx)) > 0.01f || std::fabs(wy - std::round(wy)) > 0.01f) {
+                ctx->active_ui->pointer_state.precise_scroll = true;
+            }
+            if (event.wheel.mouse_x >= 0.0f && event.wheel.mouse_y >= 0.0f) {
+                ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
+                    ctx, SDL_GetWindowFromID(event.wheel.windowID), event.wheel.mouse_x, event.wheel.mouse_y);
+                ctx->active_ui->has_event_pointer = true;
+            }
+            request_redraw(ctx);
+            break;
+        }
+        case SDL_EVENT_PEN_PROXIMITY_IN:
+        case SDL_EVENT_PEN_PROXIMITY_OUT: {
+            PointerState& ps = ctx->active_ui->pointer_state;
+            ps.kind = PointerKind::Pen;
+            ps.pointer_id = static_cast<uint32_t>(event.pproximity.which);
+            if (event.type == SDL_EVENT_PEN_PROXIMITY_OUT) {
+                ps.pressure = 0.0f;
+                ps.tilt_x = 0.0f;
+                ps.tilt_y = 0.0f;
+                ps.pen_eraser = false;
+            } else {
+                ps.pen_eraser = (event.pproximity.pen_state & SDL_PEN_INPUT_ERASER_TIP) != 0u;
+            }
+            request_redraw(ctx);
+            break;
+        }
+        case SDL_EVENT_PEN_DOWN:
+        case SDL_EVENT_PEN_UP: {
+            const bool down = (event.type == SDL_EVENT_PEN_DOWN);
+            PointerState& ps = ctx->active_ui->pointer_state;
+            ps.kind = PointerKind::Pen;
+            ps.pointer_id = static_cast<uint32_t>(event.ptouch.which);
+            ps.pen_eraser = event.ptouch.eraser || ((event.ptouch.pen_state & SDL_PEN_INPUT_ERASER_TIP) != 0u);
+            if (!down) {
+                ps.pressure = 0.0f;
+            } else if (ps.pressure <= 0.0f) {
+                ps.pressure = 1.0f;
+            }
+            ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
+                ctx, SDL_GetWindowFromID(event.ptouch.windowID), event.ptouch.x, event.ptouch.y);
+            ctx->active_ui->has_event_pointer = true;
+            ctx->active_ui->event_pointer_down = down;
+            if (down) {
+                pointer_vel_reset(ctx->active_ui, ctx->active_ui->event_pointer_pos,
+                                  sdl_event_time_sec(event.common.timestamp), true);
+                ctx->active_ui->event_left_pressed_edge = true;
+                ctx->active_ui->last_mouse_clicks = 1u;
+                ctx->active_ui->caret_blink_on = true;
+                ctx->active_ui->caret_blink_cycles = 0u;
+                ctx->active_ui->caret_blink_tick = SDL_GetTicks();
+            } else {
+                pointer_vel_push(ctx->active_ui, ctx->active_ui->event_pointer_pos,
+                                 sdl_event_time_sec(event.common.timestamp), true);
+                ctx->active_ui->event_left_released_edge = true;
+            }
+            request_redraw(ctx);
+            break;
+        }
+        case SDL_EVENT_PEN_MOTION: {
+            PointerState& ps = ctx->active_ui->pointer_state;
+            ps.kind = PointerKind::Pen;
+            ps.pointer_id = static_cast<uint32_t>(event.pmotion.which);
+            ps.pen_eraser = (event.pmotion.pen_state & SDL_PEN_INPUT_ERASER_TIP) != 0u;
+            ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
+                ctx, SDL_GetWindowFromID(event.pmotion.windowID), event.pmotion.x, event.pmotion.y);
+            ctx->active_ui->has_event_pointer = true;
+            pointer_vel_push(ctx->active_ui, ctx->active_ui->event_pointer_pos,
+                             sdl_event_time_sec(event.common.timestamp), true);
+            request_redraw(ctx);
+            break;
+        }
+        case SDL_EVENT_PEN_AXIS: {
+            PointerState& ps = ctx->active_ui->pointer_state;
+            ps.kind = PointerKind::Pen;
+            ps.pointer_id = static_cast<uint32_t>(event.paxis.which);
+            ps.pen_eraser = (event.paxis.pen_state & SDL_PEN_INPUT_ERASER_TIP) != 0u;
+            if (std::isfinite(event.paxis.value)) {
+                switch (event.paxis.axis) {
+                    case SDL_PEN_AXIS_PRESSURE:
+                        ps.pressure = clamp_range(event.paxis.value, 0.0f, 1.0f);
+                        break;
+                    case SDL_PEN_AXIS_XTILT:
+                        ps.tilt_x = clamp_range(event.paxis.value, -90.0f, 90.0f);
+                        break;
+                    case SDL_PEN_AXIS_YTILT:
+                        ps.tilt_y = clamp_range(event.paxis.value, -90.0f, 90.0f);
+                        break;
+                    default:
+                        break;
+                }
+            }
+            if (std::isfinite(event.paxis.x) && std::isfinite(event.paxis.y) &&
+                (event.paxis.x != 0.0f || event.paxis.y != 0.0f))
+            {
+                ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
+                    ctx, SDL_GetWindowFromID(event.paxis.windowID), event.paxis.x, event.paxis.y);
+                ctx->active_ui->has_event_pointer = true;
+            }
+            request_redraw(ctx);
+            break;
+        }
+        case SDL_EVENT_FINGER_DOWN:
+        case SDL_EVENT_FINGER_MOTION:
+        case SDL_EVENT_FINGER_UP:
+        case SDL_EVENT_FINGER_CANCELED: {
+            const uint64_t fid = static_cast<uint64_t>(event.tfinger.fingerID);
+            const bool is_down = (event.type == SDL_EVENT_FINGER_DOWN);
+            const bool is_canceled = (event.type == SDL_EVENT_FINGER_CANCELED);
+            const bool is_up = (event.type == SDL_EVENT_FINGER_UP || is_canceled);
+            const bool was_primary = (ctx->active_ui->active_touch_count == 0u) ||
+                                     (ctx->active_ui->active_touch_ids[0] == fid);
+            const float dpi = (ctx->active_ui->dpi_scale > 0.0f) ? ctx->active_ui->dpi_scale : 1.0f;
+            const float lw = static_cast<float>(ctx->active_ui->viewport_w) / dpi;
+            const float lh = static_cast<float>(ctx->active_ui->viewport_h) / dpi;
+            const bool valid_xy = std::isfinite(event.tfinger.x) && std::isfinite(event.tfinger.y);
+            const Vec2 logical_pos = valid_xy ? Vec2{ event.tfinger.x * lw, event.tfinger.y * lh } : Vec2{};
+            const float touch_pressure = (!is_up && std::isfinite(event.tfinger.pressure))
+                ? clamp_range(event.tfinger.pressure, 0.0f, 1.0f)
+                : 0.0f;
+            if (is_up) {
+                touch_track_remove(ctx->active_ui, fid);
+            } else {
+                touch_track_upsert(ctx->active_ui, fid, logical_pos, touch_pressure);
+            }
+            if (is_canceled) {
+                ctx->active_ui->gesture_phase = PointerGesturePhase::Cancel;
+            }
+            PointerState& ps = ctx->active_ui->pointer_state;
+            ps.kind = PointerKind::Touch;
+            ps.pointer_id = static_cast<uint32_t>(fid);
+            ps.active_touches = ctx->active_ui->active_touch_count;
+            ps.pressure = touch_pressure;
+            ps.tilt_x = 0.0f;
+            ps.tilt_y = 0.0f;
+            ps.pen_eraser = false;
+            if (was_primary && valid_xy) {
+                ctx->active_ui->event_pointer_pos = logical_pos;
+                ctx->active_ui->has_event_pointer = true;
+                if (is_down) {
+                    pointer_vel_reset(ctx->active_ui, logical_pos,
+                                      sdl_event_time_sec(event.common.timestamp), true);
+                    ctx->active_ui->event_pointer_down = true;
+                    ctx->active_ui->event_left_pressed_edge = true;
+                    ctx->active_ui->last_mouse_clicks = 1u;
+                    ctx->active_ui->caret_blink_on = true;
+                    ctx->active_ui->caret_blink_cycles = 0u;
+                    ctx->active_ui->caret_blink_tick = SDL_GetTicks();
+                } else if (is_up) {
+                    pointer_vel_push(ctx->active_ui, logical_pos,
+                                     sdl_event_time_sec(event.common.timestamp), true);
+                    ctx->active_ui->event_pointer_down = false;
+                    ctx->active_ui->event_left_released_edge = true;
+                } else {
+                    pointer_vel_push(ctx->active_ui, logical_pos,
+                                     sdl_event_time_sec(event.common.timestamp), true);
+                }
+            }
+            request_redraw(ctx);
+            break;
+        }
+        case SDL_EVENT_PINCH_BEGIN:
+            ctx->active_ui->gesture_phase = PointerGesturePhase::Begin;
+            request_redraw(ctx);
+            break;
+        case SDL_EVENT_PINCH_UPDATE:
+            ctx->active_ui->gesture_phase = PointerGesturePhase::Update;
+            if (std::isfinite(event.pinch.scale)) {
+                ctx->active_ui->pointer_state.pinch_delta += (event.pinch.scale - 1.0f);
+            }
+            request_redraw(ctx);
+            break;
+        case SDL_EVENT_PINCH_END:
+            ctx->active_ui->gesture_phase = PointerGesturePhase::End;
+            request_redraw(ctx);
+            break;
+        case SDL_EVENT_TEXT_EDITING: {
+            const char* src = event.edit.text ? event.edit.text : "";
+            const uint32_t raw_len = static_cast<uint32_t>(std::strlen(src));
+            const uint32_t max_copy = (raw_len < (kMaxImeCompBytes - 1u)) ? raw_len : (kMaxImeCompBytes - 1u);
+            const uint32_t clamped = utf8_clamp_boundary(src, raw_len, max_copy);
+            if (clamped > 0u) {
+                std::memcpy(ctx->active_ui->ime_comp_utf8, src, clamped);
+            }
+            ctx->active_ui->ime_comp_utf8[clamped] = '\0';
+            ctx->active_ui->ime_comp_len = clamped;
+            ctx->active_ui->ime_comp_cursor_byte = (event.edit.start < 0)
+                ? clamped
+                : utf8_codepoint_to_byte_offset(ctx->active_ui->ime_comp_utf8, clamped, event.edit.start);
+            ctx->active_ui->ime_comp_sel_len_byte = (event.edit.length <= 0)
+                ? 0u
+                : utf8_codepoint_to_byte_offset(
+                    ctx->active_ui->ime_comp_utf8 + ctx->active_ui->ime_comp_cursor_byte,
+                    clamped - ctx->active_ui->ime_comp_cursor_byte,
+                    event.edit.length);
+            ctx->active_ui->caret_blink_on = true;
+            ctx->active_ui->caret_blink_cycles = 0u;
+            ctx->active_ui->caret_blink_tick = SDL_GetTicks();
+            ctx->active_ui->pending_ime_comp_edited = true;
+            request_redraw(ctx);
+            break;
+        }
+        case SDL_EVENT_TEXT_INPUT: {
+            clear_ime_composition(ctx);
+            if (event.text.text && event.text.text[0] != '\0') {
+                push_pending_text_op(
+                    ctx,
+                    PendingTextOp{ .kind = TextEditOpKind::InsertText },
+                    str_cstr(event.text.text));
+            }
+            ctx->active_ui->caret_blink_on = true;
+            ctx->active_ui->caret_blink_cycles = 0u;
+            ctx->active_ui->caret_blink_tick = SDL_GetTicks();
+            request_redraw(ctx);
+            break;
+        }
+        case SDL_EVENT_KEY_DOWN:
+            ctx->active_ui->event_key_mods = sdl_mod_to_etch(event.key.mod);
+            if (event.key.key == SDLK_F12 && !event.key.repeat) {
+                ctx->active_ui->debug_hud_open = !ctx->active_ui->debug_hud_open;
+                request_redraw(ctx);
+                break;
+            }
+            if (event.key.key == SDLK_F11 && !event.key.repeat && ctx->active_ui->debug_hud_open) {
+                ctx->active_ui->debug_wireframe_open = !ctx->active_ui->debug_wireframe_open;
+                request_redraw(ctx);
+                break;
+            }
+            if (event.key.key == SDLK_F10 && !event.key.repeat && ctx->active_ui->debug_hud_open) {
+                set_time_scale(ctx, ctx->time_scale == 1.f ? .2f : 1.f);
+                break;
+            }
+            if (event.key.key == SDLK_SPACE) {
+                ctx->active_ui->space_down = true;
+            }
+            if (event.key.key == SDLK_ESCAPE && !event.key.repeat) {
+                if (ctx->active_ui->drag_active) {
+                    ctx->active_ui->drag_active = false;
+                    ctx->active_ui->drag_drop_pending = false;
+                    ctx->active_ui->drag_accepted_this_frame = false;
+                }
+                if (ctx->active_ui->marquee_canvas_id != 0u) {
+                    if (WidgetState* mws = state_map_find(&ctx->active_ui->states, ctx->active_ui->marquee_canvas_id)) {
+                        if (mws->cold) mws->cold->canvas_marquee_active = false;
+                    }
+                    ctx->active_ui->marquee_canvas_id = 0u;
+                }
+            }
+            if (ctx->active_ui->pending_key_count < kMaxKeyEventsPerFrame) {
+                ctx->active_ui->pending_keys[ctx->active_ui->pending_key_count++] = KeyEventEntry{
+                    .key = static_cast<uint32_t>(event.key.key),
+                    .mods = ctx->active_ui->event_key_mods,
+                    .repeat = event.key.repeat,
+                };
+            }
+            ctx->active_ui->caret_blink_on = true;
+            ctx->active_ui->caret_blink_cycles = 0u;
+            ctx->active_ui->caret_blink_tick = SDL_GetTicks();
+            if (ctx->active_ui->ime_comp_len > 0u) {
+                if (event.key.key == SDLK_ESCAPE) {
+                    clear_ime_composition(ctx);
+                    ctx->active_ui->pending_escape_consumed_by_ime = true;
+                    if (!ctx->headless && ctx->active_window) {
+                        SDL_ClearComposition(ctx->active_window);
+                    }
+                }
+            } else {
+                const WidgetState* tab_ws=state_map_find(&ctx->active_ui->states,ctx->active_ui->focus_id);
+                const bool tab_shift = (event.key.mod & SDL_KMOD_SHIFT) != 0u;
+                const bool tab_has_buf = tab_ws && tab_ws->cold && tab_ws->cold->edit_text_buffer != nullptr;
+                if (event.key.key == SDLK_TAB && !(tab_ws && (tab_has_buf || tab_ws->suppress_popup_keys || (tab_ws->accept_ghost_on_tab && !tab_shift)))) {
+                    ctx->active_ui->pending_tab_delta += tab_shift ? -1 : 1;
+                } else {
+                    push_pending_text_op(
+                        ctx,
+                        PendingTextOp{
+                            .kind = TextEditOpKind::KeyPress,
+                            .mod = event.key.mod,
+                            .key = event.key.key,
+                        },
+                        {});
+                }
+            }
+            request_redraw(ctx);
+            break;
+        case SDL_EVENT_KEY_UP:
+            ctx->active_ui->event_key_mods = sdl_mod_to_etch(event.key.mod);
+            if (event.key.key == SDLK_SPACE) {
+                ctx->active_ui->space_down = false;
+            }
+            request_redraw(ctx);
+            break;
+        case SDL_EVENT_DROP_BEGIN:
+        case SDL_EVENT_DROP_POSITION:
+        case SDL_EVENT_DROP_COMPLETE: {
+            const Vec2 pos = window_to_logical_pos_for(ctx, ctx->active_window, event.drop.x, event.drop.y);
+            if (event.type == SDL_EVENT_DROP_BEGIN) {
+                ctx->active_ui->pending_drop_count = 0;
+                ctx->active_ui->pending_text_drop_count = 0;
+                ctx->active_ui->pending_drop_bytes = 0;
+                ctx->active_ui->has_delivered_drop_pos = false;
+            }
+            ctx->active_ui->os_drop_pos = pos;
+            ctx->active_ui->has_os_drop_pos = true;
+            ctx->active_ui->os_dragging = event.type != SDL_EVENT_DROP_COMPLETE;
+            if (event.type == SDL_EVENT_DROP_COMPLETE) {
+                ctx->active_ui->delivered_drop_pos = pos;
+                ctx->active_ui->has_delivered_drop_pos = true;
+            }
+            request_redraw(ctx);
+            break;
+        }
+        case SDL_EVENT_DROP_FILE:
+            if (event.drop.data) inject_drop_file(ctx, str_cstr(event.drop.data), ctx->active_window);
+            break;
+        case SDL_EVENT_DROP_TEXT:
+            if (event.drop.data) inject_drop_text(ctx, str_cstr(event.drop.data), ctx->active_window);
+            break;
+        case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+            if (!ctx->active_ui->mouse_captured) {
+                ctx->active_ui->event_pointer_pos = Vec2{-1.0f, -1.0f};
+                ctx->active_ui->has_event_pointer = false;
+            }
+            request_redraw(ctx);
+            break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            ctx->active_ui->event_pointer_down = false;
+            ctx->active_ui->event_middle_down = false;
+            ctx->active_ui->event_right_down = false;
+            ctx->active_ui->event_key_mods = 0u;
+            ctx->active_ui->right_active_id = 0u;
+            ctx->active_ui->right_drag_exceeded = false;
+            ctx->active_ui->pan_canvas_id = 0u;
+            if (ctx->active_ui->marquee_canvas_id != 0u) {
+                if (WidgetState* mws = state_map_find(&ctx->active_ui->states, ctx->active_ui->marquee_canvas_id)) {
+                    if (mws->cold) mws->cold->canvas_marquee_active = false;
+                }
+                ctx->active_ui->marquee_canvas_id = 0u;
+            }
+            ctx->active_ui->drag_active = false;
+            ctx->active_ui->drag_drop_pending = false;
+            ctx->active_ui->drag_accepted_this_frame = false;
+            ctx->active_ui->space_down = false;
+            ctx->active_ui->active_id = 0u;
+            if (ctx->active_ui->active_touch_count > 0u ||
+                ctx->active_ui->gesture_phase == PointerGesturePhase::Begin ||
+                ctx->active_ui->gesture_phase == PointerGesturePhase::Update)
+            {
+                ctx->active_ui->gesture_phase = PointerGesturePhase::Cancel;
+            }
+            ctx->active_ui->active_touch_count = 0u;
+            ctx->active_ui->pointer_state.active_touches = 0u;
+            ctx->active_ui->pointer_state.pressure = 0.0f;
+            clear_ime_composition(ctx);
+            if (ctx->active_ui->mouse_captured) {
+                if (ctx->mouse_capture_window == ctx->active_window) { SDL_CaptureMouse(false); ctx->mouse_capture_window = nullptr; }
+                ctx->active_ui->mouse_captured = false;
+            }
+            request_redraw(ctx);
+            break;
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        case SDL_EVENT_WINDOW_METAL_VIEW_RESIZED:
+        case SDL_EVENT_WINDOW_RESIZED:
+        case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
+        case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+        case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+        case SDL_EVENT_WINDOW_MAXIMIZED:
+        case SDL_EVENT_WINDOW_RESTORED: {
+            if (ctx->active_window && !ctx->headless) {
+                sync_window_metrics_from_os(ctx->active_ui, ctx->active_window);
+            } else if ((event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                        event.type == SDL_EVENT_WINDOW_METAL_VIEW_RESIZED) &&
+                       event.window.data1 > 0 && event.window.data2 > 0)
+            {
+                ctx->active_ui->viewport_w = static_cast<uint32_t>(event.window.data1);
+                ctx->active_ui->viewport_h = static_cast<uint32_t>(event.window.data2);
+            }
+            if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED ||
+                event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
+                event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                event.type == SDL_EVENT_WINDOW_METAL_VIEW_RESIZED)
+            {
+                if (event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+                    ctx->atlas.hinted_gc_pending = true;
+                }
+                ctx->active_ui->applied_ime_rect = {-1, -1, 0, 0};
+                ctx->active_ui->applied_ime_cursor = -1;
+            }
+            if (ctx->active_ui->redraw_budget < 2u) {
+                ctx->active_ui->redraw_budget = 2u;
+            }
+            request_redraw(ctx);
+            break;
+        }
+        case SDL_EVENT_WINDOW_EXPOSED:
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        case SDL_EVENT_WINDOW_MOUSE_ENTER:
+            request_redraw(ctx);
+            break;
+        default:
+            break;
+    }
+}
+
+bool begin_drag_payload(
+    uint32_t source_id,
+    uint32_t kind_hash,
+    Str label,
+    const void* data,
+    uint32_t size,
+    uint64_t u64,
+    uint32_t u32) noexcept
+{
+    Context* ctx = current_context();
+    if (!ctx || !ctx->in_frame || !ctx->active_ui->prev_pointer_down || kind_hash == 0u ||
+        size > (1u << 20) || (size > 0u && !data))
+    {
+        return false;
+    }
+
+    auto& ui = *ctx->active_ui;
+    if (size > 64u && size > ui.drag_heap_cap) {
+        uint32_t cap = ui.drag_heap_cap ? ui.drag_heap_cap : 128u; while(cap < size) cap *= 2u;
+        void* p = std::realloc(ui.drag_heap, cap); if(!p)return false;
+        ui.drag_heap=static_cast<uint8_t*>(p);ui.drag_heap_cap=cap;
+    }
+    ctx->active_ui->drag_source_id = source_id;
+    ctx->active_ui->drag_kind_hash = kind_hash;
+    ctx->active_ui->drag_u64 = u64;
+    ctx->active_ui->drag_u32 = u32;
+    ctx->active_ui->drag_size = size;
+    if (size > 0u) {
+        std::memcpy((ctx->active_ui->drag_size > 64u ? ctx->active_ui->drag_heap : ctx->active_ui->drag_inline), data, size);
+    }
+
+    uint32_t copy_len = 0u;
+    if (label.chars && label.length > 0u) {
+        const uint32_t raw_cap = (label.length < (kMaxDragLabelBytes - 1u))
+            ? label.length
+            : (kMaxDragLabelBytes - 1u);
+        copy_len = utf8_clamp_boundary(label.chars, label.length, raw_cap);
+        if (copy_len > 0u) {
+            std::memcpy(ctx->active_ui->drag_label, label.chars, copy_len);
+        }
+    }
+    ctx->active_ui->drag_label[copy_len] = '\0';
+    ctx->active_ui->drag_label_len = copy_len;
+
+    ctx->active_ui->drag_active = true;
+    ctx->active_ui->drag_drop_pending = false;
+    ctx->active_ui->drag_accepted_this_frame = false;
+    request_redraw(ctx);
+    return true;
+}
+
+bool is_dragging_payload(uint32_t kind_hash) noexcept {
+    const Context* ctx = current_context();
+    return ctx != nullptr && ctx->active_ui->drag_active && (kind_hash == 0u || ctx->active_ui->drag_kind_hash == kind_hash);
+}
+
+bool peek_drag_payload(DragPayloadView* out_view, uint32_t kind_hash) noexcept {
+    const Context* ctx = current_context();
+    if (!ctx || (!ctx->active_ui->drag_active && !(ctx->active_ui->drag_drop_pending && !ctx->active_ui->drag_accepted_this_frame))) {
+        return false;
+    }
+    if (kind_hash != 0u && ctx->active_ui->drag_kind_hash != kind_hash) {
+        return false;
+    }
+    if (out_view) {
+        *out_view = DragPayloadView{
+            .kind_hash = ctx->active_ui->drag_kind_hash,
+            .label = (ctx->active_ui->drag_label_len > 0u) ? Str{ ctx->active_ui->drag_label, ctx->active_ui->drag_label_len, false } : Str{},
+            .u64 = ctx->active_ui->drag_u64,
+            .u32 = ctx->active_ui->drag_u32,
+            .data = (ctx->active_ui->drag_size > 0u) ? (ctx->active_ui->drag_size > 64u ? ctx->active_ui->drag_heap : ctx->active_ui->drag_inline) : nullptr,
+            .size = ctx->active_ui->drag_size,
+        };
+    }
+    return true;
+}
+
+bool accept_drag_payload(uint32_t target_id, uint32_t kind_hash, DragPayloadView* out_view) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || !ctx->active_ui->drag_drop_pending || ctx->active_ui->drag_accepted_this_frame || kind_hash == 0u) {
+        return false;
+    }
+    if (ctx->active_ui->drag_kind_hash != kind_hash) {
+        return false;
+    }
+    if (target_id != 0u) {
+        const bool over_target = hovered(target_id) || element_bounds(target_id).contains(ctx->active_ui->pointer_pos);
+        if (!over_target) {
+            return false;
+        }
+    }
+    if (out_view) {
+        *out_view = DragPayloadView{
+            .kind_hash = ctx->active_ui->drag_kind_hash,
+            .label = (ctx->active_ui->drag_label_len > 0u) ? Str{ ctx->active_ui->drag_label, ctx->active_ui->drag_label_len, false } : Str{},
+            .u64 = ctx->active_ui->drag_u64,
+            .u32 = ctx->active_ui->drag_u32,
+            .data = (ctx->active_ui->drag_size > 0u) ? (ctx->active_ui->drag_size > 64u ? ctx->active_ui->drag_heap : ctx->active_ui->drag_inline) : nullptr,
+            .size = ctx->active_ui->drag_size,
+        };
+    }
+    ctx->active_ui->drag_accepted_this_frame = true;
+    return true;
+}
+
+bool set_clipboard_text(const char* utf8_text) noexcept {
+    const char* src = utf8_text ? utf8_text : "";
+    Context* ctx = current_context();
+    bool fallback_ok = true;
+    if (ctx) {
+        const size_t len = std::strlen(src);
+        const uint32_t need = static_cast<uint32_t>(len + 1u);
+        if (need > ctx->clipboard_fallback_cap) {
+            uint32_t new_cap = (ctx->clipboard_fallback_cap > 0u) ? ctx->clipboard_fallback_cap : 128u;
+            while (new_cap < need) {
+                new_cap *= 2u;
+            }
+            char* new_buf = static_cast<char*>(std::realloc(ctx->clipboard_fallback, new_cap));
+            if (new_buf) {
+                ctx->clipboard_fallback = new_buf;
+                ctx->clipboard_fallback_cap = new_cap;
+            } else {
+                fallback_ok = false;
+            }
+        }
+        if (ctx->clipboard_fallback && ctx->clipboard_fallback_cap >= need) {
+            if (len > 0u) {
+                std::memcpy(ctx->clipboard_fallback, src, len);
+            }
+            ctx->clipboard_fallback[len] = '\0';
+        }
+    }
+    if (!ctx || !ctx->headless) {
+        return SDL_SetClipboardText(src) && fallback_ok;
+    }
+    return fallback_ok;
+}
+
+Str get_clipboard_text(Arena* arena) noexcept {
+    Context* ctx = current_context();
+    Arena* dst_arena = arena ? arena : (ctx ? &ctx->frame_arena : nullptr);
+    if (!dst_arena) {
+        return Str{};
+    }
+    if (ctx && ctx->headless) {
+        if (!ctx->clipboard_fallback || ctx->clipboard_fallback[0] == '\0') {
+            return Str{};
+        }
+        return dst_arena->push_str(ctx->clipboard_fallback, std::strlen(ctx->clipboard_fallback));
+    }
+    char* sdl_clip = SDL_GetClipboardText();
+    if (sdl_clip) {
+        const size_t len = std::strlen(sdl_clip);
+        const Str out = (len > 0u) ? dst_arena->push_str(sdl_clip, len) : Str{};
+        SDL_free(sdl_clip);
+        return out;
+    }
+    if (ctx && ctx->clipboard_fallback && ctx->clipboard_fallback[0] != '\0') {
+        return dst_arena->push_str(ctx->clipboard_fallback, std::strlen(ctx->clipboard_fallback));
+    }
+    return Str{};
+}
+
+ClipboardImageData get_clipboard_image(Arena* arena) noexcept {
+    Context* ctx = current_context();
+    Arena* dst_arena = arena ? arena : (ctx ? &ctx->frame_arena : nullptr);
+    if (!dst_arena || (ctx && ctx->headless)) {
+        return ClipboardImageData{};
+    }
+    static constexpr const char* kMimes[] = { "image/png", "image/jpeg", "image/webp", "image/bmp" };
+    for (const char* mime : kMimes) {
+        if (!SDL_HasClipboardData(mime)) {
+            continue;
+        }
+        size_t sz = 0;
+        void* raw = SDL_GetClipboardData(mime, &sz);
+        if (!raw) {
+            continue;
+        }
+        ClipboardImageData out = {};
+        if (sz > 0u && sz <= static_cast<size_t>(UINT32_MAX) && sz <= dst_arena->remaining()) {
+            uint8_t* copy = dst_arena->alloc_uninit<uint8_t>(sz);
+            if (copy) {
+                std::memcpy(copy, raw, sz);
+                out.bytes = copy;
+                out.size_bytes = static_cast<uint32_t>(sz);
+                out.mime_type = str_cstr(mime);
+            }
+        }
+        SDL_free(raw);
+        if (out.bytes) {
+            return out;
+        }
+    }
+    return ClipboardImageData{};
+}
+
+bool hovered(uint32_t element_id) noexcept {
+    Context* ctx = current_context();
+    if (element_id == 0u || !ctx || !ctx->active_ui->layout) {
+        return false;
+    }
+    if (ctx->active_ui->active_id != 0u && ctx->active_ui->active_id != element_id) {
+        return false;
+    }
+    if (const WidgetState* ws = state_map_find(&ctx->active_ui->states, element_id)) {
+        if (ws->is_text_span) {
+            return ws->span_hovered;
+        }
+    }
+    return pointer_over_id(ctx->active_ui, element_id);
+}
+
+uint32_t topmost_hovered_id() noexcept {
+    const Context* ctx = current_context();
+    return (ctx && ctx->active_ui) ? ctx->active_ui->topmost_hovered_id : 0u;
+}
+
+bool clicked_without_drag(uint32_t element_id, float max_drag_px) noexcept {
+    if (!clicked(element_id)) return false;
+    const Context* ctx = current_context();
+    if (!ctx || !ctx->active_ui) return false;
+    const float th = (std::isfinite(max_drag_px) && max_drag_px > 0.0f) ? max_drag_px : 0.0f;
+    return ctx->active_ui->last_released_drag_dist_sq <= (th * th);
+}
+
+bool pressed(uint32_t element_id) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || element_id == 0u) {
+        return false;
+    }
+    const WidgetState* ws = state_map_find(&ctx->active_ui->states, element_id);
+    return ws != nullptr && ws->pressed_down;
+}
+
+bool clicked(uint32_t element_id) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || element_id == 0u) {
+        return false;
+    }
+    const WidgetState* ws = state_map_find(&ctx->active_ui->states, element_id);
+    return (ctx->in_frame && a11y_take(element_id,A11yAction::Press)) || (ws != nullptr && ws->clicked_this_frame);
+}
+
+bool active(uint32_t element_id) noexcept {
+    Context* ctx = current_context();
+    return ctx != nullptr && element_id != 0u && ctx->active_ui->active_id == element_id;
+}
+
+uint32_t active_id() noexcept {
+    Context* ctx = current_context();
+    return ctx ? ctx->active_ui->active_id : 0u;
+}
+
+void set_active(uint32_t element_id) noexcept {
+    if (Context* ctx = current_context()) {
+        ctx->active_ui->active_id = element_id;
+        request_redraw(ctx);
+    }
+}
+
+bool focused(uint32_t element_id) noexcept {
+    Context* ctx = current_context();
+    return ctx != nullptr && element_id != 0u && ctx->active_ui->focus_id == element_id;
+}
+
+uint32_t focused_id() noexcept {
+    Context* ctx = current_context();
+    return ctx ? ctx->active_ui->focus_id : 0u;
+}
+
+void request_focus(uint32_t element_id) noexcept {
+    if (Context* ctx = current_context()) {
+        if (element_id != ctx->active_ui->focus_id) {
+            clear_ime_composition(ctx);
+        }
+        ctx->active_ui->focus_id = element_id;
+        ctx->active_ui->caret_blink_on = true;
+        ctx->active_ui->caret_blink_cycles = 0u;
+        ctx->active_ui->caret_blink_tick = SDL_GetTicks();
+        request_redraw(ctx);
+    }
+}
+
+void set_cursor(Cursor cursor) noexcept {
+    if (Context* ctx = current_context()) {
+        ctx->active_ui->desired_cursor = cursor;
+    }
+}
+
+uint16_t key_mods() noexcept {
+    const Context* ctx = current_context();
+    return ctx ? ctx->active_ui->frame_key_mods : uint16_t(Mod_None);
+}
+
+bool key_pressed(uint32_t keycode, bool include_repeat) noexcept {
+    const Context* ctx = current_context();
+    if (!ctx || keycode == 0u) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < ctx->active_ui->frame_key_count; ++i) {
+        const KeyEventEntry& ev = ctx->active_ui->frame_keys[i];
+        if (!ev.consumed && ev.key == keycode && (include_repeat || !ev.repeat)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool consume_key_pressed(uint32_t keycode, bool include_repeat) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || keycode == 0u) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < ctx->active_ui->frame_key_count; ++i) {
+        KeyEventEntry& ev = ctx->active_ui->frame_keys[i];
+        if (!ev.consumed && ev.key == keycode && (include_repeat || !ev.repeat)) {
+            ev.consumed = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t frame_key_count() noexcept {
+    const Context* ctx = current_context();
+    return (ctx && ctx->active_ui) ? ctx->active_ui->frame_key_count : 0u;
+}
+
+bool frame_key_at(uint32_t index, FrameKeyEvent* out_event) noexcept {
+    const Context* ctx = current_context();
+    if (!ctx || !ctx->active_ui || !out_event || index >= ctx->active_ui->frame_key_count) {
+        return false;
+    }
+    const KeyEventEntry& ev = ctx->active_ui->frame_keys[index];
+    *out_event = { ev.key, ev.mods, ev.repeat, ev.consumed };
+    return true;
+}
+
+bool consume_frame_key_at(uint32_t index) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || !ctx->active_ui || index >= ctx->active_ui->frame_key_count) {
+        return false;
+    }
+    KeyEventEntry& ev = ctx->active_ui->frame_keys[index];
+    if (ev.consumed) return false;
+    ev.consumed = true;
+    return true;
+}
+
+bool shortcut(uint16_t required_mods, uint32_t keycode, bool allow_when_typing) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || keycode == 0u) {
+        return false;
+    }
+    if (ctx->active_ui->modal_scope && !focus_scope_contains(*ctx->active_ui, ctx->active_ui->modal_scope)) return false;
+    if (!allow_when_typing) {
+        if (ctx->active_ui->ime_comp_len > 0u) {
+            return false;
+        }
+        if (ctx->active_ui->focus_id != 0u) {
+            const WidgetState* fws = state_map_find(&ctx->active_ui->states, ctx->active_ui->focus_id);
+            if (fws && fws->is_text_input_writable && (fws->last_seen_frame + 1u >= ctx->active_ui->frame_index)) {
+                return false;
+            }
+        }
+    }
+    constexpr uint16_t kModMask = static_cast<uint16_t>(Mod_Shift | Mod_Ctrl | Mod_Alt | Mod_Super);
+    for (uint32_t i = 0u; i < ctx->active_ui->frame_key_count; ++i) {
+        const KeyEventEntry& ev = ctx->active_ui->frame_keys[i];
+        if (!ev.consumed && !ev.repeat && ev.key == keycode && (ev.mods & kModMask) == required_mods) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool consume_shortcut(uint16_t required_mods, uint32_t keycode, bool allow_when_typing) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || keycode == 0u) {
+        return false;
+    }
+    if (ctx->active_ui->modal_scope && !focus_scope_contains(*ctx->active_ui, ctx->active_ui->modal_scope)) return false;
+    if (!allow_when_typing) {
+        if (ctx->active_ui->ime_comp_len > 0u) {
+            return false;
+        }
+        if (ctx->active_ui->focus_id != 0u) {
+            const WidgetState* fws = state_map_find(&ctx->active_ui->states, ctx->active_ui->focus_id);
+            if (fws && fws->is_text_input_writable && (fws->last_seen_frame + 1u >= ctx->active_ui->frame_index)) {
+                return false;
+            }
+        }
+    }
+    constexpr uint16_t kModMask = static_cast<uint16_t>(Mod_Shift | Mod_Ctrl | Mod_Alt | Mod_Super);
+    for (uint32_t i = 0u; i < ctx->active_ui->frame_key_count; ++i) {
+        KeyEventEntry& ev = ctx->active_ui->frame_keys[i];
+        if (!ev.consumed && !ev.repeat && ev.key == keycode && (ev.mods & kModMask) == required_mods) {
+            ev.consumed = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+Vec2 pointer_pos() noexcept {
+    const Context* ctx = current_context();
+    return ctx ? ctx->active_ui->pointer_pos : Vec2{-1.0f, -1.0f};
+}
+
+Vec2 pointer_delta() noexcept {
+    const Context* ctx = current_context();
+    return ctx ? ctx->active_ui->pointer_delta : Vec2{0.0f, 0.0f};
+}
+
+Vec2 pointer_velocity() noexcept {
+    const Context* ctx = current_context();
+    if (!ctx || !ctx->active_ui) return {};
+    const WindowUiState& ui = *ctx->active_ui;
+    if (ui.pointer_vel_count < 2u) return {};
+    constexpr double kMinWindowSec = 0.008;
+    constexpr double kMaxWindowSec = 0.090;
+    const uint32_t newest_idx = (ui.pointer_vel_head + WindowUiState::kPointerVelSamples - 1u) % WindowUiState::kPointerVelSamples;
+    const auto& newest = ui.pointer_vel_ring[newest_idx];
+    const double now = (ui.pointer_now_sec > newest.time_sec) ? ui.pointer_now_sec : newest.time_sec;
+    // Stationary guard: zero velocity if the pointer paused for > 90 ms before query/release.
+    if ((now - newest.time_sec) > kMaxWindowSec) return {};
+    int32_t anchor_i = -1;
+    for (uint32_t back = 1u; back < ui.pointer_vel_count; ++back) {
+        const uint32_t idx = (ui.pointer_vel_head + WindowUiState::kPointerVelSamples - 1u - back) % WindowUiState::kPointerVelSamples;
+        const auto& s = ui.pointer_vel_ring[idx];
+        const double age_from_now = now - s.time_sec;
+        const double span = newest.time_sec - s.time_sec;
+        if (age_from_now > kMaxWindowSec || span > kMaxWindowSec) break;
+        if (span >= kMinWindowSec) anchor_i = static_cast<int32_t>(idx);
+    }
+    if (anchor_i < 0) return {};
+    const auto& anchor = ui.pointer_vel_ring[anchor_i];
+    const double dt = newest.time_sec - anchor.time_sec;
+    if (dt < kMinWindowSec) return {};
+    const float vx = static_cast<float>((newest.pos.x - anchor.pos.x) / dt);
+    const float vy = static_cast<float>((newest.pos.y - anchor.pos.y) / dt);
+    return (std::isfinite(vx) && std::isfinite(vy)) ? Vec2{vx, vy} : Vec2{};
+}
+
+PointerState pointer_state(const Context* ctx_arg) noexcept {
+    const Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (!ctx) {
+        return {};
+    }
+    const WindowUiState* ui = ctx->active_ui
+        ? ctx->active_ui
+        : (ctx->headless ? ctx->headless_ui : window_ui(ctx, nullptr));
+    return ui ? ui->pointer_state : PointerState{};
+}
+
+PointerGesturePhase pointer_gesture_phase(const Context* ctx_arg) noexcept {
+    const Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (!ctx) {
+        return PointerGesturePhase::None;
+    }
+    const WindowUiState* ui = ctx->active_ui
+        ? ctx->active_ui
+        : (ctx->headless ? ctx->headless_ui : window_ui(ctx, nullptr));
+    return ui ? ui->gesture_phase : PointerGesturePhase::None;
+}
+
+uint32_t active_touch_points(TouchPoint* out_points, uint32_t max_points, const Context* ctx_arg) noexcept {
+    const Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (!ctx) {
+        return 0u;
+    }
+    const WindowUiState* ui = ctx->active_ui
+        ? ctx->active_ui
+        : (ctx->headless ? ctx->headless_ui : window_ui(ctx, nullptr));
+    if (!ui) {
+        return 0u;
+    }
+    const uint32_t total = ui->active_touch_count;
+    if (!out_points || max_points == 0u) {
+        return total;
+    }
+    const uint32_t copy_n = (total < max_points) ? total : max_points;
+    if (copy_n > 0u) {
+        std::memcpy(out_points, ui->active_touch_points, static_cast<size_t>(copy_n) * sizeof(TouchPoint));
+    }
+    return copy_n;
+}
+
+bool right_clicked(uint32_t element_id) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || element_id == 0u) {
+        return false;
+    }
+    const WidgetState* ws = state_map_find(&ctx->active_ui->states, element_id);
+    return ws != nullptr && ws->right_clicked_this_frame;
+}
+
+bool right_clicked_anywhere() noexcept {
+    const Context* ctx = current_context();
+    return ctx != nullptr && ctx->active_ui->right_clicked_any_this_frame;
+}
+
+bool double_clicked(uint32_t element_id) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || element_id == 0u) {
+        return false;
+    }
+    const WidgetState* ws = state_map_find(&ctx->active_ui->states, element_id);
+    return ws != nullptr && ws->double_clicked_this_frame;
+}
+
+bool dragging(uint32_t element_id, float threshold_px) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || element_id == 0u || ctx->active_ui->active_id != element_id) {
+        return false;
+    }
+    const WidgetState* ws = state_map_find(&ctx->active_ui->states, element_id);
+    if (!ws || !ws->pressed_down) {
+        return false;
+    }
+    const float th = (threshold_px > 0.0f) ? threshold_px : 0.0f;
+    return ctx->active_ui->left_max_drag_dist_sq >= (th * th);
+}
+
+bool should_close_popover(uint32_t popover_id, uint32_t trigger_id) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || !ctx->active_ui->layout || popover_id == 0u || ctx->active_ui->frame_index <= 1u) {
+        return false;
+    }
+    const WidgetState* pop_ws = state_map_find(&ctx->active_ui->states, popover_id);
+    if (!pop_ws) {
+        return false;
+    }
+    const bool seen_prev_frame =
+        (pop_ws->last_seen_frame == (ctx->active_ui->frame_index - 1u)) ||
+        (pop_ws->last_seen_frame == ctx->active_ui->frame_index && pop_ws->prev_seen_frame == (ctx->active_ui->frame_index - 1u));
+    if (!seen_prev_frame) {
+        return false;
+    }
+    if (!ctx->active_ui->frame_escape_consumed_by_ime && consume_key_pressed(SDLK_ESCAPE, false)) {
+        return true;
+    }
+    if (!ctx->active_ui->left_pressed_this_frame && !ctx->active_ui->right_pressed_this_frame) {
+        return false;
+    }
+    const auto is_over_elem = [&](uint32_t id, const WidgetState* ws) noexcept -> bool {
+        if (id == 0u) {
+            return false;
+        }
+        if (pointer_over_id(ctx->active_ui, id)) {
+            return true;
+        }
+        if (ws && (ws->last_seen_frame + 1u >= ctx->active_ui->frame_index) &&
+            ws->last_box_logical.w > 0.0f && ws->last_box_logical.h > 0.0f &&
+            ws->last_box_logical.contains(ctx->active_ui->pointer_pos))
+        {
+            return true;
+        }
+        return false;
+    };
+    if (is_over_elem(popover_id, pop_ws)) {
+        return false;
+    }
+    if (trigger_id != 0u) {
+        const WidgetState* trig_ws = state_map_find(&ctx->active_ui->states, trigger_id);
+        if (is_over_elem(trigger_id, trig_ws)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::span<const Str> dropped_files() noexcept {
+    const Context* ctx = current_context();
+    if (!ctx || ctx->active_ui->frame_drop_count == 0u) {
+        return {};
+    }
+    return std::span<const Str>(ctx->active_ui->frame_drops, ctx->active_ui->frame_drop_count);
+}
+
+} // namespace etch

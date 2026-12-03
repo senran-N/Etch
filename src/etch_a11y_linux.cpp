@@ -1,0 +1,890 @@
+// Linux AT-SPI2 D-Bus accessibility backend.
+
+#include "etch_internal.h"
+
+#ifndef ETCH_ENABLE_OS_A11Y
+#    define ETCH_ENABLE_OS_A11Y 1
+#endif
+
+#if !defined(ETCH_USE_ACCESSKIT) && defined(__linux__) && ETCH_ENABLE_OS_A11Y
+#    include <dlfcn.h>
+namespace etch {
+namespace {
+
+struct DBusConnection;
+struct DBusMessage;
+
+struct DBusError {
+    const char* name;
+    const char* message;
+    unsigned int dummy1 : 1;
+    unsigned int dummy2 : 1;
+    unsigned int dummy3 : 1;
+    unsigned int dummy4 : 1;
+    unsigned int dummy5 : 1;
+    void* padding1;
+};
+
+struct DBusMessageIter {
+    void* dummy1;
+    void* dummy2;
+    uint32_t dummy3;
+    int dummy4;
+    int dummy5;
+    int dummy6;
+    int dummy7;
+    int dummy8;
+    int dummy9;
+    int dummy10;
+    int dummy11;
+    int pad1;
+    void* pad2;
+    void* pad3;
+};
+
+enum DBusHandlerResult : int {
+    DBUS_HANDLER_RESULT_HANDLED = 0,
+    DBUS_HANDLER_RESULT_NOT_YET_HANDLED = 1,
+    DBUS_HANDLER_RESULT_NEED_MEMORY = 2,
+};
+
+using DBusHandleMessageFn = DBusHandlerResult (*)(DBusConnection*, DBusMessage*, void*);
+
+struct LinuxDBusApi {
+    void* so;
+    bool loaded;
+    bool ok;
+    void (*error_init)(DBusError*);
+    int (*error_is_set)(const DBusError*);
+    void (*error_free)(DBusError*);
+    DBusConnection* (*bus_get)(int, DBusError*);
+    DBusConnection* (*conn_open)(const char*, DBusError*);
+    int (*bus_register)(DBusConnection*, DBusError*);
+    const char* (*bus_get_unique_name)(DBusConnection*);
+    void (*conn_unref)(DBusConnection*);
+    int (*conn_send)(DBusConnection*, DBusMessage*, uint32_t*);
+    DBusMessage* (*conn_send_block)(DBusConnection*, DBusMessage*, int, DBusError*);
+    void (*conn_flush)(DBusConnection*);
+    int (*conn_dispatch)(DBusConnection*, int);
+    int (*conn_add_filter)(DBusConnection*, DBusHandleMessageFn, void*, void (*)(void*));
+    void (*conn_remove_filter)(DBusConnection*, DBusHandleMessageFn, void*);
+    DBusMessage* (*msg_new_call)(const char*, const char*, const char*, const char*);
+    DBusMessage* (*msg_new_return)(DBusMessage*);
+    DBusMessage* (*msg_new_signal)(const char*, const char*, const char*);
+    void (*msg_unref)(DBusMessage*);
+    int (*msg_iter_init)(DBusMessage*, DBusMessageIter*);
+    int (*msg_iter_next)(DBusMessageIter*);
+    void (*msg_iter_recurse)(DBusMessageIter*, DBusMessageIter*);
+    void (*msg_iter_init_append)(DBusMessage*, DBusMessageIter*);
+    int (*msg_iter_append_basic)(DBusMessageIter*, int, const void*);
+    int (*msg_iter_open_container)(DBusMessageIter*, int, const char*, DBusMessageIter*);
+    int (*msg_iter_close_container)(DBusMessageIter*, DBusMessageIter*);
+    int (*msg_iter_get_arg_type)(DBusMessageIter*);
+    void (*msg_iter_get_basic)(DBusMessageIter*, void*);
+    int (*msg_is_call)(DBusMessage*, const char*, const char*);
+    const char* (*msg_get_path)(DBusMessage*);
+};
+
+LinuxDBusApi g_linux_dbus = {};
+
+struct LinuxAtSpiSlot {
+    Context* ctx;
+    ClaimedWindowSlot* claimed;
+    SDL_Window* window;
+    DBusConnection* a11y_conn;
+    char unique_name[128];
+    uint64_t prev_struct_hash;
+    uint32_t prev_focus_id;
+    bool has_prev_snapshot;
+};
+
+template <typename Fn>
+Fn linux_load_sym(void* so, const char* name) noexcept {
+    return reinterpret_cast<Fn>(dlsym(so, name));
+}
+
+bool ensure_linux_dbus_api() noexcept {
+    if (g_linux_dbus.loaded) return g_linux_dbus.ok;
+    g_linux_dbus.loaded = true;
+    g_linux_dbus.so = dlopen("libdbus-1.so.3", RTLD_LAZY | RTLD_LOCAL);
+    if (!g_linux_dbus.so) return false;
+    g_linux_dbus.error_init = linux_load_sym<decltype(g_linux_dbus.error_init)>(g_linux_dbus.so, "dbus_error_init");
+    g_linux_dbus.error_is_set = linux_load_sym<decltype(g_linux_dbus.error_is_set)>(g_linux_dbus.so, "dbus_error_is_set");
+    g_linux_dbus.error_free = linux_load_sym<decltype(g_linux_dbus.error_free)>(g_linux_dbus.so, "dbus_error_free");
+    g_linux_dbus.bus_get = linux_load_sym<decltype(g_linux_dbus.bus_get)>(g_linux_dbus.so, "dbus_bus_get");
+    g_linux_dbus.conn_open = linux_load_sym<decltype(g_linux_dbus.conn_open)>(g_linux_dbus.so, "dbus_connection_open");
+    g_linux_dbus.bus_register = linux_load_sym<decltype(g_linux_dbus.bus_register)>(g_linux_dbus.so, "dbus_bus_register");
+    g_linux_dbus.bus_get_unique_name = linux_load_sym<decltype(g_linux_dbus.bus_get_unique_name)>(g_linux_dbus.so, "dbus_bus_get_unique_name");
+    g_linux_dbus.conn_unref = linux_load_sym<decltype(g_linux_dbus.conn_unref)>(g_linux_dbus.so, "dbus_connection_unref");
+    g_linux_dbus.conn_send = linux_load_sym<decltype(g_linux_dbus.conn_send)>(g_linux_dbus.so, "dbus_connection_send");
+    g_linux_dbus.conn_send_block = linux_load_sym<decltype(g_linux_dbus.conn_send_block)>(g_linux_dbus.so, "dbus_connection_send_with_reply_and_block");
+    g_linux_dbus.conn_flush = linux_load_sym<decltype(g_linux_dbus.conn_flush)>(g_linux_dbus.so, "dbus_connection_flush");
+    g_linux_dbus.conn_dispatch = linux_load_sym<decltype(g_linux_dbus.conn_dispatch)>(g_linux_dbus.so, "dbus_connection_read_write_dispatch");
+    g_linux_dbus.conn_add_filter = linux_load_sym<decltype(g_linux_dbus.conn_add_filter)>(g_linux_dbus.so, "dbus_connection_add_filter");
+    g_linux_dbus.conn_remove_filter = linux_load_sym<decltype(g_linux_dbus.conn_remove_filter)>(g_linux_dbus.so, "dbus_connection_remove_filter");
+    g_linux_dbus.msg_new_call = linux_load_sym<decltype(g_linux_dbus.msg_new_call)>(g_linux_dbus.so, "dbus_message_new_method_call");
+    g_linux_dbus.msg_new_return = linux_load_sym<decltype(g_linux_dbus.msg_new_return)>(g_linux_dbus.so, "dbus_message_new_method_return");
+    g_linux_dbus.msg_new_signal = linux_load_sym<decltype(g_linux_dbus.msg_new_signal)>(g_linux_dbus.so, "dbus_message_new_signal");
+    g_linux_dbus.msg_unref = linux_load_sym<decltype(g_linux_dbus.msg_unref)>(g_linux_dbus.so, "dbus_message_unref");
+    g_linux_dbus.msg_iter_init = linux_load_sym<decltype(g_linux_dbus.msg_iter_init)>(g_linux_dbus.so, "dbus_message_iter_init");
+    g_linux_dbus.msg_iter_next = linux_load_sym<decltype(g_linux_dbus.msg_iter_next)>(g_linux_dbus.so, "dbus_message_iter_next");
+    g_linux_dbus.msg_iter_recurse = linux_load_sym<decltype(g_linux_dbus.msg_iter_recurse)>(g_linux_dbus.so, "dbus_message_iter_recurse");
+    g_linux_dbus.msg_iter_init_append = linux_load_sym<decltype(g_linux_dbus.msg_iter_init_append)>(g_linux_dbus.so, "dbus_message_iter_init_append");
+    g_linux_dbus.msg_iter_append_basic = linux_load_sym<decltype(g_linux_dbus.msg_iter_append_basic)>(g_linux_dbus.so, "dbus_message_iter_append_basic");
+    g_linux_dbus.msg_iter_open_container = linux_load_sym<decltype(g_linux_dbus.msg_iter_open_container)>(g_linux_dbus.so, "dbus_message_iter_open_container");
+    g_linux_dbus.msg_iter_close_container = linux_load_sym<decltype(g_linux_dbus.msg_iter_close_container)>(g_linux_dbus.so, "dbus_message_iter_close_container");
+    g_linux_dbus.msg_iter_get_arg_type = linux_load_sym<decltype(g_linux_dbus.msg_iter_get_arg_type)>(g_linux_dbus.so, "dbus_message_iter_get_arg_type");
+    g_linux_dbus.msg_iter_get_basic = linux_load_sym<decltype(g_linux_dbus.msg_iter_get_basic)>(g_linux_dbus.so, "dbus_message_iter_get_basic");
+    g_linux_dbus.msg_is_call = linux_load_sym<decltype(g_linux_dbus.msg_is_call)>(g_linux_dbus.so, "dbus_message_is_method_call");
+    g_linux_dbus.msg_get_path = linux_load_sym<decltype(g_linux_dbus.msg_get_path)>(g_linux_dbus.so, "dbus_message_get_path");
+    g_linux_dbus.ok = (g_linux_dbus.error_init && g_linux_dbus.error_is_set && g_linux_dbus.error_free &&
+                       g_linux_dbus.bus_get && g_linux_dbus.conn_open && g_linux_dbus.bus_register &&
+                       g_linux_dbus.bus_get_unique_name && g_linux_dbus.conn_unref && g_linux_dbus.conn_send &&
+                       g_linux_dbus.conn_send_block && g_linux_dbus.conn_flush && g_linux_dbus.conn_dispatch &&
+                       g_linux_dbus.conn_add_filter && g_linux_dbus.conn_remove_filter && g_linux_dbus.msg_new_call &&
+                       g_linux_dbus.msg_new_return && g_linux_dbus.msg_new_signal && g_linux_dbus.msg_unref &&
+                       g_linux_dbus.msg_iter_init && g_linux_dbus.msg_iter_next && g_linux_dbus.msg_iter_recurse &&
+                       g_linux_dbus.msg_iter_init_append && g_linux_dbus.msg_iter_append_basic &&
+                       g_linux_dbus.msg_iter_open_container && g_linux_dbus.msg_iter_close_container &&
+                       g_linux_dbus.msg_iter_get_arg_type && g_linux_dbus.msg_iter_get_basic &&
+                       g_linux_dbus.msg_is_call && g_linux_dbus.msg_get_path);
+    return g_linux_dbus.ok;
+}
+
+uint32_t etch_to_atspi_role(A11yRole role) noexcept {
+    // Standard AT-SPI2 AtspiRole enum values.
+    switch (role) {
+        case A11yRole::Window:      return 23u; // ATSPI_ROLE_FRAME
+        case A11yRole::Group:       return 39u; // ATSPI_ROLE_PANEL
+        case A11yRole::Region:      return 39u; // ATSPI_ROLE_PANEL
+        case A11yRole::Toolbar:     return 63u; // ATSPI_ROLE_TOOL_BAR
+        case A11yRole::MenuBar:     return 33u; // ATSPI_ROLE_MENU_BAR
+        case A11yRole::Menu:        return 32u; // ATSPI_ROLE_MENU
+        case A11yRole::MenuItem:    return 34u; // ATSPI_ROLE_MENU_ITEM
+        case A11yRole::TabList:     return 37u; // ATSPI_ROLE_PAGE_TAB_LIST
+        case A11yRole::Tab:         return 36u; // ATSPI_ROLE_PAGE_TAB
+        case A11yRole::Dialog:      return 16u; // ATSPI_ROLE_DIALOG
+        case A11yRole::ScrollArea:  return 49u; // ATSPI_ROLE_SCROLL_PANE
+        case A11yRole::List:        return 30u; // ATSPI_ROLE_LIST
+        case A11yRole::ListItem:    return 31u; // ATSPI_ROLE_LIST_ITEM
+        case A11yRole::Table:       return 55u; // ATSPI_ROLE_TABLE
+        case A11yRole::Tree:        return 65u; // ATSPI_ROLE_TREE
+        case A11yRole::TreeItem:    return 66u; // ATSPI_ROLE_TREE_ITEM
+        case A11yRole::StaticText:  return 29u; // ATSPI_ROLE_LABEL
+        case A11yRole::Button:      return 43u; // ATSPI_ROLE_PUSH_BUTTON
+        case A11yRole::Checkbox:    return 7u;  // ATSPI_ROLE_CHECK_BOX
+        case A11yRole::Switch:      return 62u; // ATSPI_ROLE_TOGGLE_BUTTON
+        case A11yRole::Slider:      return 51u; // ATSPI_ROLE_SLIDER
+        case A11yRole::SpinButton:  return 52u; // ATSPI_ROLE_SPIN_BUTTON
+        case A11yRole::ProgressBar: return 42u; // ATSPI_ROLE_PROGRESS_BAR
+        case A11yRole::ComboBox:    return 11u; // ATSPI_ROLE_COMBO_BOX
+        case A11yRole::TextInput:   return 61u; // ATSPI_ROLE_TEXT
+        case A11yRole::CodeEditor:  return 61u; // ATSPI_ROLE_TEXT
+        case A11yRole::Canvas:      return 6u;   // ATSPI_ROLE_CANVAS
+        case A11yRole::Tooltip:     return 64u;  // ATSPI_ROLE_TOOL_TIP
+        case A11yRole::Heading:     return 81u;  // ATSPI_ROLE_HEADING
+        case A11yRole::Link:        return 86u;  // ATSPI_ROLE_LINK
+        case A11yRole::Document:    return 80u;  // ATSPI_ROLE_DOCUMENT_FRAME
+        case A11yRole::Math:        return 115u; // ATSPI_ROLE_MATH
+        case A11yRole::Figure:      return 26u;  // ATSPI_ROLE_IMAGE
+        case A11yRole::Alert:       return 2u;   // ATSPI_ROLE_ALERT
+        case A11yRole::Status:      return 53u;  // ATSPI_ROLE_STATUS_BAR
+        default:                    return 0u;   // ATSPI_ROLE_INVALID
+    }
+}
+
+void linux_atspi_emit_object_signal(
+    DBusConnection* conn,
+    uint32_t elem_id,
+    const char* member,
+    const char* detail,
+    int32_t detail1,
+    int32_t detail2) noexcept
+{
+    if (!conn || !g_linux_dbus.ok) return;
+    char path[64];
+    std::snprintf(path, sizeof(path), "/org/a11y/atspi/accessible/etch_%08X", elem_id);
+    DBusMessage* sig = g_linux_dbus.msg_new_signal(path, "org.a11y.atspi.Event.Object", member);
+    if (!sig) return;
+    DBusMessageIter it = {};
+    DBusMessageIter var = {};
+    DBusMessageIter dict = {};
+    g_linux_dbus.msg_iter_init_append(sig, &it);
+    const char* det = detail ? detail : "";
+    g_linux_dbus.msg_iter_append_basic(&it, 's', &det);
+    g_linux_dbus.msg_iter_append_basic(&it, 'i', &detail1);
+    g_linux_dbus.msg_iter_append_basic(&it, 'i', &detail2);
+    if (g_linux_dbus.msg_iter_open_container(&it, 'v', "i", &var)) {
+        const int32_t zero = 0;
+        g_linux_dbus.msg_iter_append_basic(&var, 'i', &zero);
+        g_linux_dbus.msg_iter_close_container(&it, &var);
+    }
+    if (g_linux_dbus.msg_iter_open_container(&it, 'a', "{sv}", &dict)) {
+        g_linux_dbus.msg_iter_close_container(&it, &dict);
+    }
+    g_linux_dbus.conn_send(conn, sig, nullptr);
+    g_linux_dbus.msg_unref(sig);
+}
+
+const char* etch_to_atspi_role_name(A11yRole role) noexcept {
+    switch (role) {
+        case A11yRole::Window:      return "frame";
+        case A11yRole::Group:       return "panel";
+        case A11yRole::Region:      return "panel";
+        case A11yRole::Toolbar:     return "tool bar";
+        case A11yRole::MenuBar:     return "menu bar";
+        case A11yRole::Menu:        return "menu";
+        case A11yRole::MenuItem:    return "menu item";
+        case A11yRole::TabList:     return "page tab list";
+        case A11yRole::Tab:         return "page tab";
+        case A11yRole::Dialog:      return "dialog";
+        case A11yRole::ScrollArea:  return "scroll pane";
+        case A11yRole::List:        return "list";
+        case A11yRole::ListItem:    return "list item";
+        case A11yRole::Table:       return "table";
+        case A11yRole::Tree:        return "tree";
+        case A11yRole::TreeItem:    return "tree item";
+        case A11yRole::StaticText:  return "label";
+        case A11yRole::Button:      return "push button";
+        case A11yRole::Checkbox:    return "check box";
+        case A11yRole::Switch:      return "toggle button";
+        case A11yRole::Slider:      return "slider";
+        case A11yRole::SpinButton:  return "spin button";
+        case A11yRole::ProgressBar: return "progress bar";
+        case A11yRole::ComboBox:    return "combo box";
+        case A11yRole::TextInput:   return "text";
+        case A11yRole::CodeEditor:  return "text";
+        case A11yRole::Canvas:      return "canvas";
+        case A11yRole::Tooltip:     return "tool tip";
+        case A11yRole::Heading:     return "heading";
+        case A11yRole::Link:        return "link";
+        case A11yRole::Document:    return "document frame";
+        case A11yRole::Math:        return "math";
+        case A11yRole::Figure:      return "image";
+        case A11yRole::Alert:       return "alert";
+        case A11yRole::Status:      return "status bar";
+        default:                    return "invalid";
+    }
+}
+
+void linux_atspi_format_path(char* out, size_t cap, uint32_t elem_id, uint32_t root_id) noexcept {
+    if (elem_id == 0u || elem_id == root_id) {
+        std::snprintf(out, cap, "/org/a11y/atspi/accessible/root");
+    } else {
+        std::snprintf(out, cap, "/org/a11y/atspi/accessible/etch_%08X", elem_id);
+    }
+}
+
+void linux_atspi_append_ref(DBusMessageIter* it, const char* bus_name, const char* obj_path) noexcept {
+    DBusMessageIter st = {};
+    if (g_linux_dbus.msg_iter_open_container(it, 'r', nullptr, &st)) {
+        const char* bn = bus_name ? bus_name : "";
+        const char* op = (obj_path && obj_path[0]) ? obj_path : "/org/a11y/atspi/null";
+        g_linux_dbus.msg_iter_append_basic(&st, 's', &bn);
+        g_linux_dbus.msg_iter_append_basic(&st, 'o', &op);
+        g_linux_dbus.msg_iter_close_container(it, &st);
+    }
+}
+
+void linux_atspi_fill_cstr(Str s, char* buf, size_t cap) noexcept {
+    if (!buf || cap == 0u) return;
+    if (!s.chars || s.length == 0u) {
+        buf[0] = '\0';
+        return;
+    }
+    const size_t n = (s.length < cap - 1u) ? s.length : (cap - 1u);
+    std::memcpy(buf, s.chars, n);
+    buf[n] = '\0';
+}
+
+void linux_atspi_node_extents(SDL_Window* win, const A11yNode& an, int32_t* x, int32_t* y, int32_t* w, int32_t* h, uint32_t coord_type) noexcept {
+    int wx = 0, wy = 0;
+    if (win && coord_type == 0u) { // ATSPI_COORD_TYPE_SCREEN = 0
+        SDL_GetWindowPosition(win, &wx, &wy);
+    }
+    *x = wx + static_cast<int32_t>(std::lround(an.bounds.x));
+    *y = wy + static_cast<int32_t>(std::lround(an.bounds.y));
+    *w = static_cast<int32_t>(std::lround(an.bounds.w));
+    *h = static_cast<int32_t>(std::lround(an.bounds.h));
+}
+
+DBusHandlerResult linux_atspi_filter(DBusConnection* conn, DBusMessage* msg, void* userdata) noexcept {
+    auto* ats = static_cast<LinuxAtSpiSlot*>(userdata);
+    if (!ats || !ats->ctx || !ats->window || !msg) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    const char* path = g_linux_dbus.msg_get_path(msg);
+    if (!path) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+
+    const auto span = frame_a11y_nodes(ats->ctx, ats->window);
+    const uint32_t count = static_cast<uint32_t>(span.size());
+    const uint32_t root_id = (count > 0u) ? span[0].id : 0u;
+    uint32_t elem_id = 0u;
+    const bool is_root_path = (std::strcmp(path, "/org/a11y/atspi/accessible/root") == 0);
+    if (is_root_path) {
+        elem_id = root_id;
+    } else {
+        constexpr const char* kPrefix = "/org/a11y/atspi/accessible/etch_";
+        constexpr size_t kPrefixLen = 32u;
+        if (std::strncmp(path, kPrefix, kPrefixLen) != 0) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+        if (std::sscanf(path + kPrefixLen, "%X", &elem_id) != 1) return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    }
+
+    const A11yNode* an = (elem_id != 0u) ? find_a11y_node(elem_id, ats->ctx, ats->window) : nullptr;
+    auto send_reply = [&](DBusMessage* rep) noexcept {
+        g_linux_dbus.conn_send(conn, rep, nullptr);
+        g_linux_dbus.msg_unref(rep);
+        return DBUS_HANDLER_RESULT_HANDLED;
+    };
+
+    if (g_linux_dbus.msg_is_call(msg, "org.freedesktop.DBus.Properties", "Get")) {
+        DBusMessageIter arg = {};
+        const char* iface = nullptr;
+        const char* prop = nullptr;
+        if (g_linux_dbus.msg_iter_init(msg, &arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 's') {
+            g_linux_dbus.msg_iter_get_basic(&arg, &iface);
+            if (g_linux_dbus.msg_iter_next(&arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 's') {
+                g_linux_dbus.msg_iter_get_basic(&arg, &prop);
+            }
+        }
+        if (iface && prop) {
+            if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+                DBusMessageIter it = {}, var = {};
+                g_linux_dbus.msg_iter_init_append(rep, &it);
+                if (std::strcmp(iface, "org.a11y.atspi.Accessible") == 0) {
+                    if (std::strcmp(prop, "Name") == 0) {
+                        char name_buf[512];
+                        linux_atspi_fill_cstr(an ? an->label : Str{}, name_buf, sizeof(name_buf));
+                        const char* p = name_buf;
+                        if (g_linux_dbus.msg_iter_open_container(&it, 'v', "s", &var)) {
+                            g_linux_dbus.msg_iter_append_basic(&var, 's', &p);
+                            g_linux_dbus.msg_iter_close_container(&it, &var);
+                        }
+                        return send_reply(rep);
+                    }
+                    if (std::strcmp(prop, "Description") == 0 || std::strcmp(prop, "Locale") == 0) {
+                        const char* empty = "";
+                        if (g_linux_dbus.msg_iter_open_container(&it, 'v', "s", &var)) {
+                            g_linux_dbus.msg_iter_append_basic(&var, 's', &empty);
+                            g_linux_dbus.msg_iter_close_container(&it, &var);
+                        }
+                        return send_reply(rep);
+                    }
+                    if (std::strcmp(prop, "ChildCount") == 0) {
+                        int32_t cc = 0;
+                        if (an) {
+                            for (uint32_t ci = an->first_child_idx; ci < count; ci = span[ci].next_sibling_idx) ++cc;
+                        }
+                        if (g_linux_dbus.msg_iter_open_container(&it, 'v', "i", &var)) {
+                            g_linux_dbus.msg_iter_append_basic(&var, 'i', &cc);
+                            g_linux_dbus.msg_iter_close_container(&it, &var);
+                        }
+                        return send_reply(rep);
+                    }
+                    if (std::strcmp(prop, "Parent") == 0) {
+                        char ppath[64] = "/org/a11y/atspi/null";
+                        const char* pbus = "";
+                        if (an && an->parent_id != 0u && elem_id != root_id) {
+                            linux_atspi_format_path(ppath, sizeof(ppath), an->parent_id, root_id);
+                            pbus = ats->unique_name;
+                        }
+                        if (g_linux_dbus.msg_iter_open_container(&it, 'v', "(so)", &var)) {
+                            linux_atspi_append_ref(&var, pbus, ppath);
+                            g_linux_dbus.msg_iter_close_container(&it, &var);
+                        }
+                        return send_reply(rep);
+                    }
+                } else if (std::strcmp(iface, "org.a11y.atspi.Value") == 0) {
+                    double val = 0.0;
+                    if (std::strcmp(prop, "CurrentValue") == 0) val = an ? static_cast<double>(an->value_num) : 0.0;
+                    else if (std::strcmp(prop, "MinimumValue") == 0) val = an ? static_cast<double>(an->min_value) : 0.0;
+                    else if (std::strcmp(prop, "MaximumValue") == 0) val = an ? static_cast<double>(an->max_value) : 0.0;
+                    else if (std::strcmp(prop, "MinimumIncrement") == 0) val = 1.0;
+                    if (g_linux_dbus.msg_iter_open_container(&it, 'v', "d", &var)) {
+                        g_linux_dbus.msg_iter_append_basic(&var, 'd', &val);
+                        g_linux_dbus.msg_iter_close_container(&it, &var);
+                    }
+                    return send_reply(rep);
+                } else if (std::strcmp(iface, "org.a11y.atspi.Text") == 0) {
+                    int32_t v = (std::strcmp(prop, "CharacterCount") == 0 && an) ? static_cast<int32_t>(an->value_text.length) : 0;
+                    if (g_linux_dbus.msg_iter_open_container(&it, 'v', "i", &var)) {
+                        g_linux_dbus.msg_iter_append_basic(&var, 'i', &v);
+                        g_linux_dbus.msg_iter_close_container(&it, &var);
+                    }
+                    return send_reply(rep);
+                }
+                g_linux_dbus.msg_unref(rep);
+            }
+        }
+        return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    }
+
+    if (g_linux_dbus.msg_is_call(msg, "org.freedesktop.DBus.Properties", "Set")) {
+        DBusMessageIter arg = {};
+        const char* iface = nullptr;
+        const char* prop = nullptr;
+        if (g_linux_dbus.msg_iter_init(msg, &arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 's') {
+            g_linux_dbus.msg_iter_get_basic(&arg, &iface);
+            if (g_linux_dbus.msg_iter_next(&arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 's') {
+                g_linux_dbus.msg_iter_get_basic(&arg, &prop);
+                if (iface && prop && std::strcmp(iface, "org.a11y.atspi.Value") == 0 &&
+                    std::strcmp(prop, "CurrentValue") == 0 && g_linux_dbus.msg_iter_next(&arg) &&
+                    g_linux_dbus.msg_iter_get_arg_type(&arg) == 'v')
+                {
+                    DBusMessageIter sub = {};
+                    g_linux_dbus.msg_iter_recurse(&arg, &sub);
+                    if (g_linux_dbus.msg_iter_get_arg_type(&sub) == 'd') {
+                        double val = 0.0;
+                        g_linux_dbus.msg_iter_get_basic(&sub, &val);
+                        (void)perform_a11y_action(elem_id, A11yAction::SetValue, static_cast<float>(val), {}, ats->ctx, ats->window);
+                        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) return send_reply(rep);
+                    }
+                }
+            }
+        }
+        return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+    }
+
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Accessible", "GetRole")) {
+        const uint32_t role = an ? etch_to_atspi_role(an->role) : 0u;
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            g_linux_dbus.msg_iter_append_basic(&it, 'u', &role);
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Accessible", "GetRoleName")) {
+        const char* rname = an ? etch_to_atspi_role_name(an->role) : "invalid";
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            g_linux_dbus.msg_iter_append_basic(&it, 's', &rname);
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Accessible", "GetChildAtIndex")) {
+        int32_t req_idx = -1;
+        DBusMessageIter arg = {};
+        if (g_linux_dbus.msg_iter_init(msg, &arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 'i') {
+            g_linux_dbus.msg_iter_get_basic(&arg, &req_idx);
+        }
+        char cpath[64] = "/org/a11y/atspi/null";
+        const char* cbus = "";
+        if (an && req_idx >= 0) {
+            int32_t cur = 0;
+            for (uint32_t ci = an->first_child_idx; ci < count; ci = span[ci].next_sibling_idx) {
+                if (cur == req_idx) {
+                    linux_atspi_format_path(cpath, sizeof(cpath), span[ci].id, root_id);
+                    cbus = ats->unique_name;
+                    break;
+                }
+                ++cur;
+            }
+        }
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            linux_atspi_append_ref(&it, cbus, cpath);
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Accessible", "GetChildren")) {
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {}, arr = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            if (g_linux_dbus.msg_iter_open_container(&it, 'a', "(so)", &arr)) {
+                if (an) {
+                    for (uint32_t ci = an->first_child_idx; ci < count; ci = span[ci].next_sibling_idx) {
+                        char cpath[64];
+                        linux_atspi_format_path(cpath, sizeof(cpath), span[ci].id, root_id);
+                        linux_atspi_append_ref(&arr, ats->unique_name, cpath);
+                    }
+                }
+                g_linux_dbus.msg_iter_close_container(&it, &arr);
+            }
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Accessible", "GetIndexInParent")) {
+        int32_t idx_in_parent = -1;
+        if (an && an->parent_id != 0u) {
+            if (const A11yNode* parent = find_a11y_node(an->parent_id, ats->ctx, ats->window)) {
+                int32_t cur = 0;
+                for (uint32_t ci = parent->first_child_idx; ci < count; ci = span[ci].next_sibling_idx) {
+                    if (span[ci].id == elem_id) { idx_in_parent = cur; break; }
+                    ++cur;
+                }
+            }
+        }
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            g_linux_dbus.msg_iter_append_basic(&it, 'i', &idx_in_parent);
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Accessible", "GetState")) {
+        // AT-SPI2 state bit indices: ENABLED=7, EXPANDED=9, FOCUSABLE=11, FOCUSED=12,
+        // PRESSED=19, SELECTED=22, SENSITIVE=23, SHOWING=24, VISIBLE=28, CHECKED=3 (word0), EDITABLE=6.
+        uint32_t words[2] = {0u, 0u};
+        if (an) {
+            auto set_bit = [&](uint32_t b) noexcept { words[b >> 5] |= (1u << (b & 31u)); };
+            set_bit(24u); // SHOWING
+            set_bit(28u); // VISIBLE
+            if ((an->state_flags & A11yState_Disabled) == 0u) {
+                set_bit(7u);  // ENABLED
+                set_bit(23u); // SENSITIVE
+            }
+            if ((an->actions_mask & a11y_action_bit(A11yAction::Focus)) != 0u) set_bit(11u); // FOCUSABLE
+            if ((an->state_flags & A11yState_Focused) != 0u) set_bit(12u);  // FOCUSED
+            if ((an->state_flags & A11yState_Checked) != 0u) set_bit(3u);   // CHECKED
+            if ((an->state_flags & A11yState_Expanded) != 0u) set_bit(9u);  // EXPANDED
+            if ((an->state_flags & A11yState_Pressed) != 0u) set_bit(19u);  // PRESSED
+            if ((an->state_flags & A11yState_Selected) != 0u) set_bit(22u); // SELECTED
+            if ((an->state_flags & A11yState_Busy) != 0u) set_bit(2u);      // BUSY
+            if ((an->state_flags & A11yState_Invalid) != 0u) set_bit(33u);  // INVALID_ENTRY
+            if ((an->role == A11yRole::TextInput || an->role == A11yRole::CodeEditor) &&
+                (an->state_flags & A11yState_ReadOnly) == 0u)
+            {
+                set_bit(6u); // EDITABLE
+            }
+        }
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {}, arr = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            if (g_linux_dbus.msg_iter_open_container(&it, 'a', "u", &arr)) {
+                g_linux_dbus.msg_iter_append_basic(&arr, 'u', &words[0]);
+                g_linux_dbus.msg_iter_append_basic(&arr, 'u', &words[1]);
+                g_linux_dbus.msg_iter_close_container(&it, &arr);
+            }
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Accessible", "GetInterfaces")) {
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {}, arr = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            if (g_linux_dbus.msg_iter_open_container(&it, 'a', "s", &arr)) {
+                const char* i_acc = "org.a11y.atspi.Accessible";
+                const char* i_cmp = "org.a11y.atspi.Component";
+                g_linux_dbus.msg_iter_append_basic(&arr, 's', &i_acc);
+                g_linux_dbus.msg_iter_append_basic(&arr, 's', &i_cmp);
+                constexpr uint32_t kAtspiActionBits =
+                    a11y_action_bit(A11yAction::Press) |
+                    a11y_action_bit(A11yAction::ScrollUp) |
+                    a11y_action_bit(A11yAction::ScrollDown);
+                if (an && (an->actions_mask & kAtspiActionBits) != 0u) {
+                    const char* i_act = "org.a11y.atspi.Action";
+                    g_linux_dbus.msg_iter_append_basic(&arr, 's', &i_act);
+                }
+                if (an && (an->role == A11yRole::Slider || an->role == A11yRole::SpinButton || an->role == A11yRole::ProgressBar)) {
+                    const char* i_val = "org.a11y.atspi.Value";
+                    g_linux_dbus.msg_iter_append_basic(&arr, 's', &i_val);
+                }
+                if (an && (an->role == A11yRole::TextInput || an->role == A11yRole::CodeEditor || an->role == A11yRole::StaticText)) {
+                    const char* i_txt = "org.a11y.atspi.Text";
+                    g_linux_dbus.msg_iter_append_basic(&arr, 's', &i_txt);
+                }
+                g_linux_dbus.msg_iter_close_container(&it, &arr);
+            }
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Accessible", "GetApplication")) {
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            linux_atspi_append_ref(&it, ats->unique_name, "/org/a11y/atspi/accessible/root");
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Component", "GetExtents")) {
+        uint32_t coord_type = 0u;
+        DBusMessageIter arg = {};
+        if (g_linux_dbus.msg_iter_init(msg, &arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 'u') {
+            g_linux_dbus.msg_iter_get_basic(&arg, &coord_type);
+        }
+        int32_t rx = 0, ry = 0, rw = 0, rh = 0;
+        if (an) linux_atspi_node_extents(ats->window, *an, &rx, &ry, &rw, &rh, coord_type);
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {}, st = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            if (g_linux_dbus.msg_iter_open_container(&it, 'r', nullptr, &st)) {
+                g_linux_dbus.msg_iter_append_basic(&st, 'i', &rx);
+                g_linux_dbus.msg_iter_append_basic(&st, 'i', &ry);
+                g_linux_dbus.msg_iter_append_basic(&st, 'i', &rw);
+                g_linux_dbus.msg_iter_append_basic(&st, 'i', &rh);
+                g_linux_dbus.msg_iter_close_container(&it, &st);
+            }
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Component", "Contains")) {
+        int32_t px = 0, py = 0;
+        uint32_t coord_type = 0u;
+        DBusMessageIter arg = {};
+        if (g_linux_dbus.msg_iter_init(msg, &arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 'i') {
+            g_linux_dbus.msg_iter_get_basic(&arg, &px);
+            if (g_linux_dbus.msg_iter_next(&arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 'i') {
+                g_linux_dbus.msg_iter_get_basic(&arg, &py);
+                if (g_linux_dbus.msg_iter_next(&arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 'u') {
+                    g_linux_dbus.msg_iter_get_basic(&arg, &coord_type);
+                }
+            }
+        }
+        uint32_t inside = 0u;
+        if (an) {
+            int32_t rx = 0, ry = 0, rw = 0, rh = 0;
+            linux_atspi_node_extents(ats->window, *an, &rx, &ry, &rw, &rh, coord_type);
+            inside = (px >= rx && py >= ry && px < rx + rw && py < ry + rh) ? 1u : 0u;
+        }
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            g_linux_dbus.msg_iter_append_basic(&it, 'b', &inside);
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    const auto collect_atspi_actions = [](const A11yNode* node, A11yAction (&acts)[3], const char* (&names)[3]) noexcept -> int32_t {
+        int32_t n = 0;
+        if (!node) return 0;
+        if ((node->actions_mask & a11y_action_bit(A11yAction::Press)) != 0u) {
+            acts[n] = A11yAction::Press;
+            names[n++] = "press";
+        }
+        if ((node->actions_mask & a11y_action_bit(A11yAction::ScrollUp)) != 0u) {
+            acts[n] = A11yAction::ScrollUp;
+            names[n++] = "scroll_up";
+        }
+        if ((node->actions_mask & a11y_action_bit(A11yAction::ScrollDown)) != 0u) {
+            acts[n] = A11yAction::ScrollDown;
+            names[n++] = "scroll_down";
+        }
+        return n;
+    };
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Action", "DoAction")) {
+        int32_t action_idx = 0;
+        DBusMessageIter arg = {};
+        if (g_linux_dbus.msg_iter_init(msg, &arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 'i') {
+            g_linux_dbus.msg_iter_get_basic(&arg, &action_idx);
+        }
+        A11yAction acts[3] = {};
+        const char* names[3] = {};
+        const int32_t nact = collect_atspi_actions(an, acts, names);
+        const uint32_t ok = (action_idx >= 0 && action_idx < nact &&
+            perform_a11y_action(elem_id, acts[action_idx], 0.0f, {}, ats->ctx, ats->window)) ? 1u : 0u;
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            g_linux_dbus.msg_iter_append_basic(&it, 'b', &ok);
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Action", "GetNActions")) {
+        A11yAction acts[3] = {};
+        const char* names[3] = {};
+        const int32_t nact = collect_atspi_actions(an, acts, names);
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            g_linux_dbus.msg_iter_append_basic(&it, 'i', &nact);
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Action", "GetName")) {
+        int32_t action_idx = 0;
+        DBusMessageIter arg = {};
+        if (g_linux_dbus.msg_iter_init(msg, &arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 'i') {
+            g_linux_dbus.msg_iter_get_basic(&arg, &action_idx);
+        }
+        A11yAction acts[3] = {};
+        const char* names[3] = {};
+        const int32_t nact = collect_atspi_actions(an, acts, names);
+        const char* act_name = (action_idx >= 0 && action_idx < nact) ? names[action_idx] : "";
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            g_linux_dbus.msg_iter_append_basic(&it, 's', &act_name);
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Component", "GrabFocus")) {
+        const uint32_t ok = perform_a11y_action(elem_id, A11yAction::Focus, 0.0f, {}, ats->ctx, ats->window) ? 1u : 0u;
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            g_linux_dbus.msg_iter_append_basic(&it, 'b', &ok);
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Text", "GetText")) {
+        int32_t start_off = 0, end_off = -1;
+        DBusMessageIter arg = {};
+        if (g_linux_dbus.msg_iter_init(msg, &arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 'i') {
+            g_linux_dbus.msg_iter_get_basic(&arg, &start_off);
+            if (g_linux_dbus.msg_iter_next(&arg) && g_linux_dbus.msg_iter_get_arg_type(&arg) == 'i') {
+                g_linux_dbus.msg_iter_get_basic(&arg, &end_off);
+            }
+        }
+        char tbuf[1024] = {};
+        const Str src = an ? ((an->value_text.length > 0u) ? an->value_text : an->label) : Str{};
+        if (src.chars && src.length > 0u) {
+            const uint32_t s0 = (start_off > 0) ? (uint32_t(start_off) < src.length ? uint32_t(start_off) : src.length) : 0u;
+            const uint32_t e0 = (end_off < 0 || uint32_t(end_off) > src.length) ? src.length : uint32_t(end_off);
+            if (e0 > s0) {
+                const uint32_t len = (e0 - s0 < sizeof(tbuf) - 1u) ? (e0 - s0) : static_cast<uint32_t>(sizeof(tbuf) - 1u);
+                std::memcpy(tbuf, src.chars + s0, len);
+                tbuf[len] = '\0';
+            }
+        }
+        const char* out_p = tbuf;
+        if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
+            DBusMessageIter it = {};
+            g_linux_dbus.msg_iter_init_append(rep, &it);
+            g_linux_dbus.msg_iter_append_basic(&it, 's', &out_p);
+            return send_reply(rep);
+        }
+        return DBUS_HANDLER_RESULT_HANDLED;
+    }
+    return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;
+}
+
+} // namespace
+
+void linux_atspi_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
+    if (!ctx || !slot || !slot->window || ctx->headless || !ctx->enable_os_a11y || slot->os_a11y != nullptr) return;
+    if (!ensure_linux_dbus_api()) return;
+    DBusError err = {};
+    g_linux_dbus.error_init(&err);
+    DBusConnection* session = g_linux_dbus.bus_get(0, &err); // DBUS_BUS_SESSION = 0
+    if (!session || g_linux_dbus.error_is_set(&err)) {
+        g_linux_dbus.error_free(&err);
+        if (session) g_linux_dbus.conn_unref(session);
+        return;
+    }
+    DBusMessage* req = g_linux_dbus.msg_new_call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress");
+    DBusConnection* a11y_conn = nullptr;
+    if (req) {
+        DBusMessage* rep = g_linux_dbus.conn_send_block(session, req, 250, &err);
+        g_linux_dbus.msg_unref(req);
+        if (rep && !g_linux_dbus.error_is_set(&err)) {
+            DBusMessageIter it = {};
+            if (g_linux_dbus.msg_iter_init(rep, &it) && g_linux_dbus.msg_iter_get_arg_type(&it) == 's') {
+                const char* addr = nullptr;
+                g_linux_dbus.msg_iter_get_basic(&it, &addr);
+                if (addr && addr[0] != '\0') {
+                    a11y_conn = g_linux_dbus.conn_open(addr, &err);
+                    if (a11y_conn && !g_linux_dbus.error_is_set(&err)) {
+                        if (!g_linux_dbus.bus_register(a11y_conn, &err) || g_linux_dbus.error_is_set(&err)) {
+                            g_linux_dbus.conn_unref(a11y_conn);
+                            a11y_conn = nullptr;
+                        }
+                    } else if (a11y_conn) {
+                        g_linux_dbus.conn_unref(a11y_conn);
+                        a11y_conn = nullptr;
+                    }
+                }
+            }
+            g_linux_dbus.msg_unref(rep);
+        }
+        g_linux_dbus.error_free(&err);
+    }
+    g_linux_dbus.conn_unref(session);
+    if (!a11y_conn) return;
+
+    auto* ats = static_cast<LinuxAtSpiSlot*>(std::calloc(1u, sizeof(LinuxAtSpiSlot)));
+    if (!ats) {
+        g_linux_dbus.conn_unref(a11y_conn);
+        return;
+    }
+    ats->ctx = ctx;
+    ats->claimed = slot;
+    ats->window = slot->window;
+    ats->a11y_conn = a11y_conn;
+    if (const char* uname = g_linux_dbus.bus_get_unique_name(a11y_conn)) {
+        std::snprintf(ats->unique_name, sizeof(ats->unique_name), "%s", uname);
+    }
+    g_linux_dbus.conn_add_filter(a11y_conn, linux_atspi_filter, ats, nullptr);
+    if (ats->unique_name[0] != '\0') {
+        if (DBusMessage* embed = g_linux_dbus.msg_new_call(
+                "org.a11y.atspi.Registry", "/org/a11y/atspi/registry/root",
+                "org.a11y.atspi.Socket", "Embed"))
+        {
+            DBusMessageIter it = {};
+            g_linux_dbus.msg_iter_init_append(embed, &it);
+            linux_atspi_append_ref(&it, ats->unique_name, "/org/a11y/atspi/accessible/root");
+            g_linux_dbus.conn_send(a11y_conn, embed, nullptr);
+            g_linux_dbus.msg_unref(embed);
+            g_linux_dbus.conn_flush(a11y_conn);
+        }
+    }
+    slot->os_a11y = ats;
+}
+
+void linux_atspi_detach_window(ClaimedWindowSlot* slot) noexcept {
+    if (!slot || !slot->os_a11y) return;
+    auto* ats = static_cast<LinuxAtSpiSlot*>(slot->os_a11y);
+    slot->os_a11y = nullptr;
+    if (ats->a11y_conn && g_linux_dbus.ok) {
+        g_linux_dbus.conn_remove_filter(ats->a11y_conn, linux_atspi_filter, ats);
+        g_linux_dbus.conn_unref(ats->a11y_conn);
+    }
+    std::free(ats);
+}
+
+void linux_atspi_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
+    if (!ctx || !slot || !slot->os_a11y) return;
+    auto* ats = static_cast<LinuxAtSpiSlot*>(slot->os_a11y);
+    if (!ats->a11y_conn || !g_linux_dbus.ok) return;
+    const auto span = frame_a11y_nodes(ctx, slot->window);
+    const uint32_t count = static_cast<uint32_t>(span.size());
+    uint64_t sh = 14695981039346656037ULL ^ count;
+    sh *= 1099511628211ULL;
+    for (uint32_t i = 0u; i < count; ++i) {
+        sh ^= span[i].id;
+        sh *= 1099511628211ULL;
+        sh ^= static_cast<uint8_t>(span[i].role);
+        sh *= 1099511628211ULL;
+    }
+    if (ats->has_prev_snapshot && sh != ats->prev_struct_hash && count > 0u) {
+        linux_atspi_emit_object_signal(ats->a11y_conn, span[0].id, "ChildrenChanged", "add", 0, 0);
+    }
+    ats->prev_struct_hash = sh;
+    ats->has_prev_snapshot = true;
+
+    const uint32_t focus_id = slot->ui.focus_id;
+    if (focus_id != ats->prev_focus_id) {
+        if (ats->prev_focus_id != 0u) {
+            linux_atspi_emit_object_signal(ats->a11y_conn, ats->prev_focus_id, "StateChanged", "focused", 0, 0);
+        }
+        ats->prev_focus_id = focus_id;
+        if (focus_id != 0u) {
+            linux_atspi_emit_object_signal(ats->a11y_conn, focus_id, "StateChanged", "focused", 1, 0);
+        }
+    }
+    if (slot->ui.a11y_announce_dirty) {
+        if (count > 0u && slot->ui.a11y_announce_len > 0u) {
+            const int32_t politeness = (slot->ui.a11y_announce_priority == A11yLiveMode::Assertive) ? 2 : 1;
+            linux_atspi_emit_object_signal(ats->a11y_conn, span[0].id, "Announcement", slot->ui.a11y_announce_buf, politeness, 0);
+        }
+        slot->ui.a11y_announce_dirty = false;
+    }
+    g_linux_dbus.conn_flush(ats->a11y_conn);
+    g_linux_dbus.conn_dispatch(ats->a11y_conn, 0);
+}
+
+} // namespace etch
+#endif
