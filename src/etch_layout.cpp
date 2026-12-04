@@ -2755,7 +2755,6 @@ void draw_image(const ImageDrawDesc& desc) noexcept {
 
 namespace {
 void build_geometry_index(WindowUiState& ui) noexcept {
-    // Keep at least one empty slot and leave the linear lookup available on allocation failure.
     ui.geometry_scan_budget = UINT32_MAX;
     if (ui.hitboxes.count > (1u << 30u)) return;
     const uint32_t slots = std::bit_ceil(ui.hitboxes.count * 2u);
@@ -2776,8 +2775,6 @@ void build_geometry_index(WindowUiState& ui) noexcept {
 }
 
 const HitboxEntry* element_geometry_hitbox(WindowUiState& ui, uint32_t id) noexcept {
-    // A caller making an isolated query only pays for its scan. Index once repeated
-    // queries have inspected as many entries as building the index would visit.
     if (!ui.geometry_scan_budget) build_geometry_index(ui);
     const auto& index = ui.geometry_index;
     if (index.count) {
