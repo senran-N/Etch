@@ -547,7 +547,7 @@ bool ensure_subpixel_atlas(
         const float sx = float(old_w) / float(next_w);
         const float sy = float(old_h) / float(next_h);
         remap_subpixel_prims_scale(ctx->prims, ctx->prim_count, sx, sy);
-        if (ctx->gpu_prims && ctx->gpu_prims != ctx->prims)
+        if (!ctx->in_frame && ctx->gpu_batch_count != 0u)
             remap_subpixel_prims_scale(ctx->gpu_prims, ctx->prim_count, sx, sy);
         remap_subpixel_prims_scale(ctx->filter_prims, ctx->filter_prim_count, sx, sy);
     }

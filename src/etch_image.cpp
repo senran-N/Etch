@@ -183,7 +183,7 @@ bool grow_sprite_atlas(Context* ctx) noexcept {
         std::memset(pixels + size_t(y) * n * 4, 255, 32);
     const float sx = float(a.width) / float(n), sy = float(a.height) / float(n);
     remap_atlas_prims_scale(ctx->prims, ctx->prim_count, sx, sy);
-    if (ctx->gpu_prims && ctx->gpu_prims != ctx->prims)
+    if (!ctx->in_frame && ctx->gpu_batch_count != 0u)
         remap_atlas_prims_scale(ctx->gpu_prims, ctx->prim_count, sx, sy);
     remap_atlas_prims_scale(ctx->filter_prims, ctx->filter_prim_count, sx, sy);
     std::free(a.pixels);
@@ -216,7 +216,7 @@ bool compact_sprite_atlas(Context* ctx) noexcept {
         s.x=x;s.y=y;s.alloc_w=w;s.alloc_h=h;x+=w;shelf=shelf>h?shelf:h;
     }
     remap_atlas_prims_compact(ctx->prims, ctx->prim_count, a, plan);
-    if (ctx->gpu_prims && ctx->gpu_prims != ctx->prims)
+    if (!ctx->in_frame && ctx->gpu_batch_count != 0u)
         remap_atlas_prims_compact(ctx->gpu_prims, ctx->prim_count, a, plan);
     remap_atlas_prims_compact(ctx->filter_prims, ctx->filter_prim_count, a, plan);
     for(uint32_t row=0;row<8;++row)std::memset(pixels+size_t(row)*a.width*4,255,32);
@@ -490,7 +490,7 @@ bool update_sprite_rgba(Context* ctx, uint32_t id, uint32_t w, uint32_t h, const
             }
         };
         remap_list(ctx->prims, ctx->prim_count);
-        if (ctx->gpu_prims && ctx->gpu_prims != ctx->prims)
+        if (!ctx->in_frame && ctx->gpu_batch_count != 0u)
             remap_list(ctx->gpu_prims, ctx->prim_count);
         remap_list(ctx->filter_prims, ctx->filter_prim_count);
         ++ctx->atlas.uv_epoch;

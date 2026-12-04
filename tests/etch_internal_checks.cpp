@@ -58,6 +58,35 @@ void rebuild_gpu_batches_for_test(Context* ctx) noexcept {
 }
 
 bool verify_arena_exhausted_glyph_pipeline_and_caches() noexcept {
+    {
+        Context* ctx = create_context({.headless = true});
+        if (!ctx) return false;
+        const Prim glyph = Prim::make_glyph({1.0f, 1.0f, 12.0f, 12.0f}, {0.0f, 0.0f, 64.0f, 64.0f},
+                                           Color::white(), {}, {1.0f, 1.0f});
+        begin_frame(ctx, {.viewport_w = 64u, .viewport_h = 64u});
+        push_prim(ctx, glyph);
+        end_frame(ctx);
+        bool valid = ctx->gpu_batch_count != 0u;
+        if (valid) {
+            const uint32_t previous_uv = ctx->gpu_prims[0].payload.y;
+            begin_frame(ctx, {.viewport_w = 64u, .viewport_h = 64u});
+            push_prim(ctx, glyph);
+            uint32_t x = 0u, y = 0u;
+            valid = ensure_subpixel_atlas(ctx, 400u, 400u, &x, &y) &&
+                    ensure_subpixel_atlas(ctx, 400u, 400u, &x, &y) &&
+                    ctx->atlas.subpixel_h == 1024u &&
+                    ctx->prims[0].payload.y == pack_unorm16x2(1.0f, 0.5f) &&
+                    ctx->gpu_prims[0].payload.y == previous_uv;
+            end_frame(ctx);
+            valid &= ctx->gpu_batch_count != 0u && ctx->gpu_prims[0].payload.y == pack_unorm16x2(1.0f, 0.5f);
+        }
+        destroy_context(ctx);
+        set_current_context(nullptr);
+        if (!valid) {
+            std::fprintf(stderr, "atlas growth did not preserve frame ownership\n");
+            return false;
+        }
+    }
     // 1. Exhausted frame_arena during optimize_render_batches must still classify PrimKind::Glyph
     //    into GpuPipelineKind::SubpixelText (never Uber with tex_slot == 0).
     {

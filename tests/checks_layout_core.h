@@ -505,6 +505,7 @@ inline bool verify_cached_subtree_gpu() noexcept {
         check(frame_stats(ctx).cached_subtree_hits == 0u && viewport_pixel(57, 0) == 0xffffffffu, __LINE__);
         run_viewport(32.0f, 6u, EdgeCase::Dashes);
         check(frame_stats(ctx).cached_subtree_hits == 1u && viewport_pixel(65, 0) == 0xffffffffu, __LINE__);
+        std::remove(viewport_png);
     }
 
     {

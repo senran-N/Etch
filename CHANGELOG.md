@@ -13,6 +13,7 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Update glyph and sprite atlas coordinates only in the draw lists that own them.
 - Preserve layout bounds and floating anchors through cached subtree replay.
 - Preserve scroll reveal and sticky positioning for cached content.
 - Preserve viewport-edge pixels and hit bounds when cached content moves on screen.
