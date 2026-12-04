@@ -1404,6 +1404,7 @@ void build_studio_ui(StudioApp* app, const etch::FrameStats& prev_stats) noexcep
             });
 
             // Inertial scrollable node directory
+            const bool cache_labels = etch::active_layout_direction(app->ctx) == etch::LayoutDirection::Ltr;
             ETCH_BOX({
                 .id = etch::id("studio_node_scroll"),
                 .axis = etch::Axis::Col,
@@ -1455,28 +1456,35 @@ void build_studio_ui(StudioApp* app, const etch::FrameStats& prev_stats) noexcep
                         .border_width = 1.0f,
                         .radius = etch::Corners::all(th.radius_small_px),
                     }) {
+                        const GraphNode& item = app->nodes[i];
                         etch::box({
                             .width = etch::Sizing::fixed(6.0f),
                             .height = etch::Sizing::fixed(6.0f),
-                            .background = app->nodes[i].accent,
+                            .background = item.accent,
                             .radius = etch::Corners::all(3.0f),
                         });
-                        ETCH_BOX({
-                            .axis = etch::Axis::Col,
-                            .width = etch::Sizing::grow(),
-                            .gap = 1.0f,
-                        }) {
-                            etch::text(etch::str_cstr(app->nodes[i].title), {
-                                .color = th.text_primary,
-                                .font_size_px = 11.5f,
-                                .wrap = false,
-                            });
-                            etch::text(etch::str_cstr(app->nodes[i].subtitle), {
-                                .color = th.text_muted,
-                                .font_size_px = 10.0f,
-                                .font_id = etch::kFontMono,
-                                .wrap = false,
-                            });
+                        const uint64_t revision = (uint64_t(etch::id(item.title)) << 32u) | etch::id(item.subtitle);
+                        if (!cache_labels || etch::begin_cached_layout(etch::id_index(item_id, 2u), revision)) {
+                            ETCH_BOX({
+                                .axis = etch::Axis::Col,
+                                .width = cache_labels ? etch::Sizing::fit() : etch::Sizing::grow(),
+                                .gap = 1.0f,
+                            }) {
+                                etch::text(etch::str_cstr(item.title), {
+                                    .color = th.text_primary,
+                                    .font_size_px = 11.5f,
+                                    .wrap = false,
+                                    .id = etch::id_index(item_id, 0u),
+                                });
+                                etch::text(etch::str_cstr(item.subtitle), {
+                                    .color = th.text_muted,
+                                    .font_size_px = 10.0f,
+                                    .font_id = etch::kFontMono,
+                                    .wrap = false,
+                                    .id = etch::id_index(item_id, 1u),
+                                });
+                            }
+                            if (cache_labels) etch::end_cached_subtree();
                         }
                     }
                 }
@@ -2990,8 +2998,42 @@ int run_headless(const char* out_png_path) noexcept {
         cleanup_release();
         return 1;
     }
+
+    // [S18] Node directory refreshes the changed row and keeps the remaining rows cached.
+    const uint32_t directory = etch::id("studio_node_scroll");
+    const uint32_t first_row = etch::id_index(etch::id("studio_node_dir"), 0u);
+    const uint32_t second_row = etch::id_index(etch::id("studio_node_dir"), 1u);
+    const uint32_t first_title = etch::id_index(first_row, 0u);
+    const etch::Rect directory_bounds = etch::element_bounds(directory);
+    const auto old_hits = etch::frame_stats(ctx).cached_subtree_hits;
+    app.nodes[0].title = "Renamed camera";
+    step_headless_frame(&app, kW, kH, kDt);
+    const auto* renamed = etch::find_a11y_node(first_title, ctx);
+    bool directory_ok = directory_bounds.w > 0.0f && old_hits == app.node_count &&
+        etch::frame_stats(ctx).cached_subtree_hits + 1u == old_hits &&
+        renamed && renamed->role == etch::A11yRole::StaticText &&
+        renamed->label.length == sizeof("Renamed camera") - 1u &&
+        std::memcmp(renamed->label.chars, "Renamed camera", sizeof("Renamed camera") - 1u) == 0;
+    directory_ok &= etch::perform_a11y_action(second_row, etch::A11yAction::Press, 0.0f, {}, ctx);
+    step_headless_frame(&app, kW, kH, kDt);
+    directory_ok &= app.selected_node == 1u && etch::frame_stats(ctx).cached_subtree_hits == old_hits;
+    etch::scroll_into_view(kInspectorScroll, first_row, 0.0f);
+    step_headless_frame(&app, kW, kH, kDt);
+    etch::ElementGeometry row_geometry = {};
+    directory_ok &= etch::element_geometry(first_row, &row_geometry) && row_geometry.visible_bounds.h > 0.0f;
+    const etch::Vec2 row_pointer = {row_geometry.visible_bounds.x + row_geometry.visible_bounds.w * 0.5f,
+                                   row_geometry.visible_bounds.y + row_geometry.visible_bounds.h * 0.5f};
+    click_point(row_pointer);
+    directory_ok &= app.selected_node == 0u && etch::frame_stats(ctx).cached_subtree_hits == old_hits;
+    if (!directory_ok) {
+        std::fprintf(stderr, "Headless Studio [S18] failed: directory reuse, semantics or activation (hits=%u/%u selected=%u)\n",
+            etch::frame_stats(ctx).cached_subtree_hits, old_hits, app.selected_node);
+        cleanup_release();
+        return 1;
+    }
+
     std::printf(
-        "Headless Studio OK (%s) -> %s (asserts=18/18, prims=%u, draw_calls=%u, blur_pass=%u, slug_glyphs=%u, grid=%u, wire=%u, layout_us=%.0f, vrows=[%u..%u))\n",
+        "Headless Studio OK (%s) -> %s (asserts=19/19, prims=%u, draw_calls=%u, blur_pass=%u, slug_glyphs=%u, grid=%u, wire=%u, layout_us=%.0f, vrows=[%u..%u))\n",
         driver ? driver : "unknown",
         out_png_path,
         final_stats.prim_count,

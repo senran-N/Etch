@@ -88,6 +88,62 @@ inline LayoutBoundsEntry* layout_bounds_map_find_mut(LayoutBoundsEntry* map, uin
     return const_cast<LayoutBoundsEntry*>(layout_bounds_map_find(map, cap, id));
 }
 
+static uint32_t retained_bounds_slot(const CachedLayoutBounds& table, uint32_t id) noexcept {
+    const uint32_t mask = table.slots.count - 1u;
+    uint32_t slot = hash_u32(id) & mask;
+    while (table.slots.data[slot] && table.entries.data[table.slots.data[slot] - 1u].id != id) {
+        slot = (slot + 1u) & mask;
+    }
+    return slot;
+}
+
+static void release_retained_bounds(CachedLayoutBounds* table) noexcept {
+    if (table && --table->refs == 0u) {
+        table->entries.destroy();
+        table->slots.destroy();
+        std::free(table);
+    }
+}
+
+static void clear_retained_bounds(PodBuf<LayoutBoundsReplay>& scopes) noexcept {
+    for (uint32_t i = 0u; i < scopes.count; ++i) release_retained_bounds(scopes.data[i].source);
+    scopes.clear();
+}
+
+struct LayoutBoundsHit {
+    const LayoutBoundsEntry* entry = nullptr;
+    const LayoutBoundsReplay* replay = nullptr;
+
+    uint32_t node_idx() const noexcept {
+        return replay ? replay->node_idx : entry->node_idx;
+    }
+
+    Rect bounds() const noexcept {
+        Rect bounds = entry->bounds;
+        if (replay) {
+            bounds.x += replay->origin.x;
+            bounds.y += replay->origin.y;
+        }
+        return bounds;
+    }
+};
+
+static LayoutBoundsHit layout_bounds_lookup(const LayoutEngine& le, uint32_t id, bool completed) noexcept {
+    const auto* ordinary = layout_bounds_map_find(completed ? le.prev_map : le.cur_map,
+        completed ? le.prev_map_cap : le.cur_map_cap, id);
+    const auto& scopes = completed ? le.prev_retained_bounds : le.cur_retained_bounds;
+    for (uint32_t i = scopes.count; i > 0u; --i) {
+        const auto& replay = scopes.data[i - 1u];
+        // The last declaration still wins when live and cached IDs overlap.
+        if (ordinary && ordinary->node_idx > replay.node_idx) break;
+        const uint32_t slot = retained_bounds_slot(*replay.source, id);
+        if (const uint32_t found = replay.source->slots.data[slot]) {
+            return {&replay.source->entries.data[found - 1u], &replay};
+        }
+    }
+    return {.entry = ordinary};
+}
+
 // ============================================================================
 // Lifecycle
 // ============================================================================
@@ -137,6 +193,10 @@ void layout_engine_destroy(LayoutEngine* le) noexcept {
     le->scratch_track_flags.destroy();
     std::free(le->cur_map);
     std::free(le->prev_map);
+    clear_retained_bounds(le->cur_retained_bounds);
+    clear_retained_bounds(le->prev_retained_bounds);
+    le->cur_retained_bounds.destroy();
+    le->prev_retained_bounds.destroy();
     std::free(le->text_cache);
     le->cached_words.destroy();
     le->frame_words.destroy();
@@ -149,24 +209,19 @@ void layout_engine_set_viewport(LayoutEngine* le, float w, float h) noexcept {
 }
 
 Rect layout_engine_bounds(const LayoutEngine* le, uint32_t id, bool* found_out) noexcept {
-    if (found_out) *found_out = false;
-    if (!le || id == 0u) return {};
-    if (const LayoutBoundsEntry* e = layout_bounds_map_find(le->prev_map, le->prev_map_cap, id)) {
-        if (found_out) *found_out = true;
-        return e->bounds;
-    }
-    return {};
+    const LayoutBoundsHit hit = le && id ? layout_bounds_lookup(*le, id, true) : LayoutBoundsHit{};
+    if (found_out) *found_out = hit.entry != nullptr;
+    return hit.entry ? hit.bounds() : Rect{};
 }
 
 LayoutScrollData layout_engine_scroll_data(const LayoutEngine* le, uint32_t id) noexcept {
     LayoutScrollData out = {};
     if (!le || id == 0u) return out;
-    if (const LayoutBoundsEntry* e = layout_bounds_map_find(le->prev_map, le->prev_map_cap, id)) {
-        if (e->has_scroll) {
-            out.found = true;
-            out.viewport_dim = {e->bounds.w, e->bounds.h};
-            out.content_dim = e->content_size;
-        }
+    const auto* entry = layout_bounds_lookup(*le, id, true).entry;
+    if (entry && entry->has_scroll) {
+        out.found = true;
+        out.viewport_dim = {entry->bounds.w, entry->bounds.h};
+        out.content_dim = entry->content_size;
     }
     return out;
 }
@@ -179,10 +234,14 @@ LayoutNode* layout_engine_open_node(LayoutEngine* le) noexcept {
 
 const LayoutNode* layout_engine_find_completed_node(const LayoutEngine* le, uint32_t id) noexcept {
     if (!le || id == 0u) return nullptr;
-    if (const LayoutBoundsEntry* e = layout_bounds_map_find(le->prev_map, le->prev_map_cap, id)) {
-        if (!e->is_replayed && e->node_idx < le->nodes.count) return &le->nodes.data[e->node_idx];
-    }
-    return nullptr;
+    const auto* entry = layout_bounds_lookup(*le, id, true).entry;
+    return entry && !entry->is_replayed && entry->node_idx < le->nodes.count ? &le->nodes.data[entry->node_idx] : nullptr;
+}
+
+bool layout_engine_is_passive_container(const LayoutEngine* le, uint32_t id) noexcept {
+    if (!le || !id) return false;
+    const auto* entry = layout_bounds_lookup(*le, id, true).entry;
+    return entry && entry->is_passive_container;
 }
 
 // ============================================================================
@@ -628,6 +687,7 @@ void layout_begin(LayoutEngine* le, float viewport_w, float viewport_h) noexcept
     le->text_nodes.clear();
     le->aspect_nodes.clear();
     layout_bounds_map_clear(le->cur_map, le->cur_map_cap);
+    clear_retained_bounds(le->cur_retained_bounds);
     le->cur_map_count = 0;
 
     // Allocate synthetic Root node 0.
@@ -668,7 +728,15 @@ void layout_configure_open(LayoutEngine* le, const LayoutNodeConfig& cfg) noexce
     const uint32_t idx = le->open_stack.data[le->open_stack.count - 1u];
     n->cfg = cfg;
     if (cfg.cached_subtree_hit) {
-        const auto* meta = static_cast<const SubtreeMeta*>(cfg.user_data);
+        auto* meta = static_cast<SubtreeMeta*>(cfg.user_data);
+        if (auto* table = meta->retained_bounds) {
+            if (le->cur_retained_bounds.push({.source = table, .node_idx = idx})) {
+                ++table->refs;
+                meta->retained_bounds_slot = le->cur_retained_bounds.count - 1u;
+            } else {
+                meta->replay_bounds = {table->entries.data, table->entries.count};
+            }
+        }
         for (auto entry : meta->replay_bounds) {
             entry.node_idx = idx;
             layout_bounds_map_put(&le->cur_map, &le->cur_map_cap, &le->cur_map_count, entry);
@@ -2087,9 +2155,13 @@ inline void layout_position_subtree(LayoutEngine* le, uint32_t root_idx, Vec2 ro
             entry->bounds = n.bounds;
             entry->content_size = n.content_size;
             entry->has_scroll = has_scroll;
+            entry->is_passive_container = layout_node_is_passive_container(n);
         }
         if (c.cached_subtree_hit) {
             const auto* meta = static_cast<const SubtreeMeta*>(c.user_data);
+            if (meta->retained_bounds_slot != kLayoutInvalidNode) {
+                le->cur_retained_bounds.data[meta->retained_bounds_slot].origin = {n.bounds.x, n.bounds.y};
+            }
             for (const auto& saved : meta->replay_bounds) {
                 if (auto* entry = layout_bounds_map_find_mut(le->cur_map, le->cur_map_cap, saved.id);
                     entry && entry->node_idx == idx && entry->is_replayed) {
@@ -2110,13 +2182,13 @@ inline Rect layout_resolve_floating_target_rect(LayoutEngine* le, const LayoutRo
         return le->nodes.data[r.parent_idx].bounds;
     }
     if (n.cfg.attach_to == AttachTo::Element && n.cfg.attach_element_id != 0u) {
-        if (const LayoutBoundsEntry* e = layout_bounds_map_find(le->cur_map, le->cur_map_cap, n.cfg.attach_element_id)) {
-            if (e->node_idx < le->nodes.count && le->nodes.data[e->node_idx].positioned) {
-                return e->is_replayed ? e->bounds : le->nodes.data[e->node_idx].bounds;
-            }
+        const LayoutBoundsHit current = layout_bounds_lookup(*le, n.cfg.attach_element_id, false);
+        if (current.entry && current.node_idx() < le->nodes.count && le->nodes.data[current.node_idx()].positioned) {
+            return current.entry->is_replayed ? current.bounds() : le->nodes.data[current.node_idx()].bounds;
         }
-        if (const LayoutBoundsEntry* pe = layout_bounds_map_find(le->prev_map, le->prev_map_cap, n.cfg.attach_element_id)) {
-            return pe->bounds;
+        const LayoutBoundsHit previous = layout_bounds_lookup(*le, n.cfg.attach_element_id, true);
+        if (previous.entry) {
+            return previous.bounds();
         }
     }
     return {0.0f, 0.0f, le->viewport.x, le->viewport.y};
@@ -2129,11 +2201,10 @@ inline Vec2 layout_resolve_floating_target_size(LayoutEngine* le, const LayoutRo
         return {le->nodes.data[r.parent_idx].width, le->nodes.data[r.parent_idx].height};
     }
     if (n.cfg.attach_to == AttachTo::Element && n.cfg.attach_element_id != 0u) {
-        if (const LayoutBoundsEntry* e = layout_bounds_map_find(le->cur_map, le->cur_map_cap, n.cfg.attach_element_id)) {
-            if (e->node_idx < le->nodes.count) {
-                if (e->is_replayed) return {e->bounds.w, e->bounds.h};
-                return {le->nodes.data[e->node_idx].width, le->nodes.data[e->node_idx].height};
-            }
+        const LayoutBoundsHit current = layout_bounds_lookup(*le, n.cfg.attach_element_id, false);
+        if (current.entry && current.node_idx() < le->nodes.count) {
+            if (current.entry->is_replayed) return {current.entry->bounds.w, current.entry->bounds.h};
+            return {le->nodes.data[current.node_idx()].width, le->nodes.data[current.node_idx()].height};
         }
     }
     return le->viewport;
@@ -2640,6 +2711,8 @@ std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept {
 
     std::swap(le->cur_map, le->prev_map);
     std::swap(le->cur_map_cap, le->prev_map_cap);
+    std::swap(le->cur_retained_bounds, le->prev_retained_bounds);
+    clear_retained_bounds(le->cur_retained_bounds);
     return {le->cmds.data, le->cmds.count};
 }
 
@@ -2794,19 +2867,56 @@ void subtree_cache_entry_destroy(SubtreeCacheEntry* e) noexcept {
     std::free(e->a11y_nodes);
     std::free(e->a11y_strings);
     e->layout_bounds.destroy();
+    release_retained_bounds(e->retained_bounds);
     e->paint.destroy();
+    e->paint_blocks.destroy();
+    e->hitbox_blocks.destroy();
+    e->hitbox_ids.destroy();
     e->box_paint.destroy();
     e->text_paint.destroy();
     e->paint_text.destroy();
     *e = SubtreeCacheEntry{};
 }
 
+bool subtree_cache_publish_bounds(SubtreeCacheEntry& entry, bool retain_layout) noexcept {
+    if (!retain_layout || entry.layout_bounds.count == 0u) {
+        release_retained_bounds(entry.retained_bounds);
+        entry.retained_bounds = nullptr;
+        return true;
+    }
+    auto* table = static_cast<CachedLayoutBounds*>(std::malloc(sizeof(CachedLayoutBounds)));
+    if (!table) return false;
+    *table = {};
+    uint32_t slot_count = 1u;
+    while (slot_count < entry.layout_bounds.count * 2u) slot_count *= 2u;
+    if (!table->slots.reserve(slot_count)) {
+        std::free(table);
+        return false;
+    }
+    table->slots.count = slot_count;
+    std::fill_n(table->slots.data, slot_count, 0u);
+    table->entries = entry.layout_bounds;
+    for (uint32_t i = 0u; i < table->entries.count; ++i) {
+        const uint32_t id = table->entries.data[i].id;
+        if (id) table->slots.data[retained_bounds_slot(*table, id)] = i + 1u;
+    }
+    entry.layout_bounds = {};
+    release_retained_bounds(entry.retained_bounds);
+    entry.retained_bounds = table;
+    return true;
+}
+
 static size_t cached_layout_bytes(const SubtreeCacheEntry& e) noexcept {
-    return size_t(e.layout_bounds.cap) * sizeof(LayoutBoundsEntry) +
+    const auto* retained = e.retained_bounds;
+    const size_t bounds_index_bytes = retained ? sizeof(*retained) +
+        size_t(retained->entries.cap) * sizeof(LayoutBoundsEntry) + size_t(retained->slots.cap) * sizeof(uint32_t) : 0u;
+    return bounds_index_bytes + size_t(e.layout_bounds.cap) * sizeof(LayoutBoundsEntry) +
            size_t(e.paint.cap) * sizeof(CachedSubtreePaint) +
+           size_t(e.paint_blocks.cap) * sizeof(Rect) +
            size_t(e.box_paint.cap) * sizeof(CachedSubtreeBox) +
            size_t(e.text_paint.cap) * sizeof(CachedSubtreeText) + e.paint_text.cap +
            size_t(e.hitbox_cap) * sizeof(HitboxEntry) +
+           size_t(e.hitbox_blocks.cap) * sizeof(Rect) + size_t(e.hitbox_ids.cap) * sizeof(uint32_t) +
            size_t(e.a11y_cap) * sizeof(CachedA11yRecord) + e.a11y_str_cap;
 }
 

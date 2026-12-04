@@ -467,9 +467,7 @@ uint32_t uia_table_column_header_id(const WindowUiState* ui, uint32_t table_id, 
     return 0u;
 }
 
-bool uia_is_control_element(std::span<const A11yNode> span, uint32_t idx) noexcept {
-    if (idx >= span.size()) return false;
-    const A11yNode& an = span[idx];
+bool uia_has_control_semantics(const A11yNode& an) noexcept {
     if (an.role != A11yRole::Group && an.role != A11yRole::None) {
         return true;
     }
@@ -485,10 +483,12 @@ bool uia_is_control_element(std::span<const A11yNode> span, uint32_t idx) noexce
     if ((an.actions_mask & ~a11y_action_bit(A11yAction::Press)) != 0u) {
         return true;
     }
-    if (uia_is_table_row(span, idx) || uia_cell_coords(span, idx)) {
-        return true;
-    }
     return false;
+}
+
+bool uia_is_control_element(std::span<const A11yNode> span, uint32_t idx) noexcept {
+    return idx < span.size() && (uia_has_control_semantics(span[idx]) ||
+        uia_is_table_row(span, idx) || uia_cell_coords(span, idx));
 }
 
 bool uia_is_live_role(A11yRole role) noexcept {
@@ -3215,7 +3215,7 @@ const WinUiaTrackedNode* uia_tracked_find(const WinUiaSlot* uia, uint32_t elem_i
     return nullptr;
 }
 
-void uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, uint32_t focus_id) noexcept {
+void uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, const WindowUiState& ui) noexcept {
     const uint32_t n_nodes = static_cast<uint32_t>(span.size());
     const uint32_t want = (n_nodes < kUiaMaxTrackedNodes) ? n_nodes : kUiaMaxTrackedNodes;
     uint32_t cap = 64u;
@@ -3253,15 +3253,21 @@ void uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, uint32
         }
     };
     // Always prioritize focused node and live-region nodes first.
-    if (focus_id != 0u) {
-        const uint32_t fi = uia_find_index_by_id(span, focus_id);
+    if (ui.focus_id != 0u) {
+        const uint32_t fi = uia_find_index_by_id(span, ui.focus_id);
         if (fi < n_nodes) insert(span[fi]);
     }
     for (uint32_t i = 0u; i < n_nodes && uia->prev_tracked_count < kUiaMaxTrackedNodes; ++i) {
         if (uia_is_live_node(span[i])) insert(span[i]);
     }
     for (uint32_t i = 0u; i < n_nodes && uia->prev_tracked_count < kUiaMaxTrackedNodes; ++i) {
-        if (uia_is_control_element(span, i)) insert(span[i]);
+        const uint32_t parent = ui.a11y_parent_indices[i];
+        const uint32_t grandparent = parent < n_nodes ? ui.a11y_parent_indices[parent] : UINT32_MAX;
+        if (uia_has_control_semantics(span[i]) ||
+            (parent < n_nodes && span[parent].role == A11yRole::Table) ||
+            (grandparent < n_nodes && span[grandparent].role == A11yRole::Table)) {
+            insert(span[i]);
+        }
     }
 }
 
@@ -3615,7 +3621,7 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
     uia->has_prev_snapshot = true;
     uia->prev_node_count = count;
     uia->prev_struct_hash = struct_hash;
-    uia_tracked_rebuild(uia, span, ui.focus_id);
+    uia_tracked_rebuild(uia, span, ui);
 }
 #endif // _WIN32 && ETCH_ENABLE_OS_A11Y
 

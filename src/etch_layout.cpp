@@ -2789,7 +2789,7 @@ void build_geometry_index(WindowUiState& ui) noexcept {
     index.count = slots;
 }
 
-const HitboxEntry* element_geometry_hitbox(WindowUiState& ui, uint32_t id) noexcept {
+const HitboxEntry* live_geometry_hitbox(WindowUiState& ui, uint32_t id) noexcept {
     if (!ui.geometry_scan_budget) build_geometry_index(ui);
     const auto& index = ui.geometry_index;
     if (index.count) {
@@ -2818,12 +2818,28 @@ const HitboxEntry* element_geometry_hitbox(WindowUiState& ui, uint32_t id) noexc
     }
     return found;
 }
+
+const HitboxEntry* element_geometry_hitbox(WindowUiState& ui, uint32_t id, HitboxEntry& cached) noexcept {
+    const HitboxEntry* live = live_geometry_hitbox(ui, id);
+    for (uint32_t i = ui.cached_hitbox_ranges.count; i > 0u; --i) {
+        const auto& range = ui.cached_hitbox_ranges.data[i - 1u];
+        if (live && live->paint_order >= range.end_paint_order) break;
+        const auto match = std::lower_bound(range.ids.begin(), range.ids.end(), id,
+            [&](uint32_t index, uint32_t value) noexcept { return range.hitboxes[index].id < value; });
+        if (match == range.ids.end() || range.hitboxes[*match].id != id) continue;
+        cached = translated_cached_hitbox(range.hitboxes[*match], range);
+        cached.visible_rect = rect_intersect(cached.visual_rect, range.clip);
+        return &cached;
+    }
+    return live;
+}
 }
 
 bool element_geometry(uint32_t element_id, ElementGeometry* out_geometry) noexcept {
     Context* ctx = current_context();
     if (!ctx || !element_id || !out_geometry) return false;
-    const auto* h = element_geometry_hitbox(*ctx->active_ui, element_id);
+    HitboxEntry cached;
+    const auto* h = element_geometry_hitbox(*ctx->active_ui, element_id, cached);
     if (!h) return false;
     *out_geometry = {h->visual_rect, h->visible_rect, h->local_scale, h->visual_opacity};
     return true;
@@ -2831,7 +2847,8 @@ bool element_geometry(uint32_t element_id, ElementGeometry* out_geometry) noexce
 bool screen_to_element_local(uint32_t element_id, Vec2 screen_pos, Vec2* out_local) noexcept {
     Context* ctx = current_context();
     if (!ctx || !element_id || !out_local || !std::isfinite(screen_pos.x) || !std::isfinite(screen_pos.y)) return false;
-    const auto* hitbox = element_geometry_hitbox(*ctx->active_ui, element_id);
+    HitboxEntry cached;
+    const auto* hitbox = element_geometry_hitbox(*ctx->active_ui, element_id, cached);
     if (!hitbox) return false;
     const auto& h = *hitbox;
     if (h.local_scale.x <= 0.0f || h.local_scale.y <= 0.0f || h.world_scale <= 0.0f) return false;
@@ -2898,29 +2915,6 @@ Rect element_bounds(uint32_t element_id) noexcept {
     return found ? b : Rect{};
 }
 
-static void replay_cached_layout_a11y(Context* ctx, SubtreeMeta* meta, const SubtreeCacheEntry& entry,
-                                     A11yBuild** replayed) noexcept {
-    auto* parent = ctx->a11y_parent;
-    for (uint32_t i = 0u; i < entry.a11y_count; ++i) {
-        const auto& record = entry.a11y_nodes[i];
-        const A11yNode& n = record.node;
-        const Str label = {entry.a11y_strings + record.label_off, n.label.length};
-        const Str value = {entry.a11y_strings + record.value_off, n.value_text.length};
-        ctx->a11y_parent = record.parent_rel == UINT32_MAX ? parent : replayed[record.parent_rel];
-        auto* build = a11y_emit(ctx, n.id, n.role, label, value, n.state_flags, n.actions_mask);
-        replayed[i] = build;
-        if (build) {
-            build->node.bounds = n.bounds;
-            build->node.value_num = n.value_num;
-            build->node.min_value = n.min_value;
-            build->node.max_value = n.max_value;
-            build->has_explicit_bounds = true;
-        }
-    }
-    ctx->a11y_parent = parent;
-    meta->a11y_end = ctx->a11y_count;
-}
-
 static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool retain_layout) noexcept {
     Context* ctx = current_context();
     if (!ctx || !ctx->in_frame || !ctx->active_ui || !ctx->active_ui->layout) {
@@ -2933,10 +2927,10 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
         ui.current_layer == nullptr &&
         ui.canvas_depth == 0u &&
         ui.subtree_depth == 0u &&
-        (!retain_layout || (!ui.popup_depth && !ui.focus_scope && !ui.modal_scope && !ui.chrome_desc.enabled));
+        (!retain_layout || (!ui.popup_depth && !ui.focus_scope && !ui.modal_scope));
 
     bool rectangular_ancestors = true;
-    if (cache_eligible) {
+    if (cache_eligible && !retain_layout) {
         for (const uint32_t idx : std::span(ui.layout->open_stack.data, ui.layout->open_stack.count)) {
             if (ui.layout->nodes.data[idx].cfg.nonrect_clip) {
                 rectangular_ancestors = false;
@@ -3001,7 +2995,11 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
                         .a11y_end = ctx->a11y_count,
                         .parent_a11y = ctx->a11y_parent,
                         .a11y_before = ctx->a11y_last,
+                        .a11y_records = {entry->a11y_nodes, entry->a11y_count},
+                        .a11y_strings = entry->a11y_strings,
+                        .a11y_string_bytes = entry->a11y_str_len,
                         .replay_bounds = {entry->layout_bounds.data, entry->layout_bounds.count},
+                        .retained_bounds = entry->retained_bounds,
                         .retain_layout = retain_layout,
                     };
                     const uint32_t node_idx = layout_open(ui.layout, id_index(subtree_id, 0xCA7Eu));
@@ -3016,10 +3014,7 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
                         layout_configure_open(ui.layout, decl);
                         layout_close(ui.layout);
                         if (retain_layout) {
-                            if (entry->a11y_count) {
-                                auto** records = ctx->frame_arena.alloc_uninit<A11yBuild*>(entry->a11y_count);
-                                if (records) replay_cached_layout_a11y(ctx, meta, *entry, records);
-                            }
+                            a11y_replay_cached_layout(ctx, meta);
                             for (uint32_t i = 0u; i < entry->hitbox_count; ++i) {
                                 const uint32_t id = entry->hitboxes[i].id;
                                 if (id) state_map_get_or_insert(ui, id);

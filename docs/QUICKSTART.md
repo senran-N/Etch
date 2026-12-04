@@ -219,7 +219,7 @@ int main(void) {
 
 ## 4. Reuse an Unchanged Layout
 
-Use `begin_cached_layout` inside a rectangular scroll box for a section
+Use `begin_cached_layout` inside a scroll box for a section
 whose content changes infrequently. Etch keeps geometry, hitboxes, and
 accessibility for the entire section and paints the visible boxes and text.
 Use regular frame code around the scope for event handling and editable controls.
@@ -241,9 +241,12 @@ if (etch::begin_cached_layout(etch::id("order-rows"), orders_revision)) {
 ```
 
 Advance the revision when the declarations or their sizing constraints change.
-Hover colors update during painting. Editable controls, effects, rounded
-ancestor clips, and custom window chrome use ordinary layout. C99 callers
-can use `etch_begin_cached_layout` and `etch_end_cached_subtree`.
+Give independently changing groups separate scope IDs and revisions. Etch
+Studio uses this pattern for each node's labels while the surrounding row
+handles activation and selection.
+Hover colors update during painting. Editable controls and effects inside
+a scope use ordinary layout. C99 callers can use `etch_begin_cached_layout`
+and `etch_end_cached_subtree`.
 
 ## 5. Where to Go Next
 

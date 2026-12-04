@@ -592,11 +592,12 @@ inline bool verify_cached_subtree_gpu() noexcept {
         constexpr uint32_t row_count = 48u;
         const uint32_t target = id_index(first, row_count - 1u);
         uint32_t declarations = 0u;
-        const auto run = [&](float offset, bool down, uint64_t revision, bool cached, bool unsupported = false) noexcept {
+        const auto run = [&](float offset, bool down, uint64_t revision, bool cached,
+                             bool unsupported = false, bool override_label = false) noexcept {
             set_scroll_offset(scroll, {0.0f, offset});
             begin_frame(ctx, {.viewport_w=140u, .viewport_h=120u, .pointer_pos={4.0f, 62.0f}, .pointer_down=down});
             begin_box({.id=scroll, .axis=Axis::Col, .width=Sizing::fixed(120.0f), .height=Sizing::fixed(80.0f),
-                .background=Color::black(), .scroll_y=true, .show_scrollbar=false});
+                .background=Color::black(), .radius=Corners::all(8.0f), .scroll_y=true, .show_scrollbar=false});
             if (!cached || begin_cached_layout(cache, revision)) {
                 if (cached) ++declarations;
                 for (uint32_t i = 0u; i < row_count; ++i) {
@@ -613,6 +614,7 @@ inline bool verify_cached_subtree_gpu() noexcept {
             }
             end_box();
             box({.id=sibling,.width=Sizing::fixed(15.0f),.height=Sizing::fixed(12.0f)});
+            if (override_label) set_a11y_override({.element_id=target,.label=str_lit("Selected order"),.has_label=true});
             end_frame(ctx);
         };
         const auto pixels = [&]() noexcept {
@@ -631,22 +633,75 @@ inline bool verify_cached_subtree_gpu() noexcept {
         run(0.0f, false, 1u, true);
         run(bottom, false, 1u, true);
         run(bottom, true, 1u, true);
-        run(bottom, false, 1u, true);
+        run(bottom, false, 1u, true, false, true);
         const uint64_t cached_pixels = pixels();
         check(declarations == 1u && clicked(target) && hovered(target), __LINE__);
         ElementGeometry g = {};
         check(element_geometry(target, &g) && g.bounds.y == 60.0f && g.visible_bounds.h == 20.0f, __LINE__);
+        const uint32_t first_row = id_index(first, 0u);
+        Vec2 local = {};
+        check(element_geometry(first_row, &g) && g.bounds.y == -bottom && g.visible_bounds.is_empty() &&
+              screen_to_element_local(first_row, {2.0f, 4.0f - bottom}, &local) &&
+              local.x == 2.0f && local.y == 4.0f, __LINE__);
         const auto nodes = frame_a11y_nodes(ctx);
         const auto* row = find_a11y_node(target, ctx);
         const auto* tail = find_a11y_node(sibling, ctx);
         check(row && tail && row < tail && row->bounds.y == 60.0f &&
               (row->state_flags & A11yState_Hovered) && row->first_child_idx < nodes.size() &&
-              nodes[row->first_child_idx].label.length == 18u, __LINE__);
+              row->label.length == 14u && nodes[row->first_child_idx].label.length == 18u, __LINE__);
         run(bottom, false, 1u, false);
         check(cached_pixels == pixels(), __LINE__);
         run(0.0f, false, 2u, true, true);
         run(0.0f, false, 2u, true, true);
         check(declarations == 3u && frame_stats(ctx).cached_subtree_hits == 0u, __LINE__);
+    }
+
+    {
+        const uint32_t first = id("retained_bounds_first");
+        const uint32_t second = id("retained_bounds_second");
+        const uint32_t shared = id("retained_bounds_shared");
+        const uint32_t floating = id("retained_bounds_anchor");
+        const FrameDesc frame{.viewport_w=240u, .viewport_h=180u};
+        const auto cached = [&](uint32_t scope, float width, bool rebuild) noexcept {
+            const bool declare = begin_cached_layout(scope, 1u);
+            check(declare == rebuild, __LINE__);
+            if (declare) {
+                box({.id=shared,.width=Sizing::fixed(width),.height=Sizing::fixed(20.0f),.background=Color::white()});
+                end_cached_subtree();
+            }
+        };
+        const auto live = [&]() noexcept {
+            box({.id=shared,.width=Sizing::fixed(40.0f),.height=Sizing::fixed(20.0f)});
+        };
+        const auto run = [&](float offset, bool live_last, uint32_t expected_builds, bool invalidate = false) noexcept {
+            begin_frame(ctx, frame);
+            begin_box({.axis=Axis::Col,.width=Sizing::fixed(200.0f),.height=Sizing::fixed(140.0f),.padding={.top=offset}});
+            if (!live_last) live();
+            cached(first, 60.0f, expected_builds == 2u);
+            cached(second, 80.0f, expected_builds != 0u);
+            if (invalidate) invalidate_cached_subtree(second, ctx);
+            if (live_last) live();
+            end_box();
+            box({.id=floating,.width=Sizing::percent(0.5f),.height=Sizing::fixed(4.0f),
+                .attach_to=AttachTo::Element,.attach_element_id=shared});
+            end_frame(ctx);
+
+            const Rect bounds = element_bounds(shared);
+            const Rect anchor = element_bounds(floating);
+            check(bounds.y == offset + 40.0f && bounds.w == (live_last ? 40.0f : 80.0f), __LINE__);
+            check(anchor.y == bounds.y + 20.0f && anchor.w == 0.5f * bounds.w, __LINE__);
+            check(frame_stats(ctx).cached_subtree_hits == 2u - expected_builds, __LINE__);
+        };
+        run(10.0f, false, 2u);
+        run(15.0f, false, 0u, true);
+        run(20.0f, false, 1u);
+        run(25.0f, true, 0u);
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            begin_frame(ctx, frame);
+            end_frame(ctx);
+            check(element_bounds(shared).is_empty(), __LINE__);
+        }
+        run(8.0f, false, 2u);
     }
 
     const uint32_t first_id = id("cache_scope_first");

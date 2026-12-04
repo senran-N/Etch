@@ -32,6 +32,9 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Resolve parent relationships directly when Windows UI Automation tracks a large semantic tree.
+- Keep cached geometry in local coordinates and replay visible paint and hitboxes. Publish cached accessibility records in order with the current scroll offset.
+- Reuse individual node-directory rows in Etch Studio after a neighboring row changes.
 - Cache solved layout for revisioned flow boxes and text. Scrolling and hover reuse the full subtree while painting its visible contents.
 - Resolve bottom-up layout directly in reverse declaration order and skip unrelated accessibility state lookups.
 - Publish completed layout bounds by swapping buffers.

@@ -47,12 +47,15 @@ bool capture_subtree_layout(SubtreeCacheEntry& entry, std::span<const LayoutNode
     }
     const size_t bytes = metadata_bytes + text_bytes + size_t(boxes) * sizeof(CachedSubtreeBox) +
         size_t(texts) * sizeof(CachedSubtreeText) + (size_t(boxes) + texts) * sizeof(CachedSubtreePaint);
+    const uint32_t blocks = (boxes + texts + kCachedPaintBlockItems - 1u) / kCachedPaintBlockItems;
     if (bytes > kCachedLayoutMaxBytes ||
         !entry.paint.reserve(boxes + texts) || !entry.box_paint.reserve(boxes) ||
-        !entry.text_paint.reserve(texts) || !entry.paint_text.reserve(static_cast<uint32_t>(text_bytes))) {
+        !entry.text_paint.reserve(texts) || !entry.paint_text.reserve(static_cast<uint32_t>(text_bytes)) ||
+        !entry.paint_blocks.reserve(blocks)) {
         return false;
     }
     entry.paint.clear();
+    entry.paint_blocks.clear();
     entry.box_paint.clear();
     entry.text_paint.clear();
     entry.paint_text.clear();
@@ -102,6 +105,27 @@ bool capture_subtree_layout(SubtreeCacheEntry& entry, std::span<const LayoutNode
             };
         }
     }
+    for (uint32_t base = 0u; base < entry.paint.count; base += kCachedPaintBlockItems) {
+        const uint32_t end = std::min(base + kCachedPaintBlockItems, entry.paint.count);
+        Rect bounds = entry.paint.data[base].bounds;
+        for (uint32_t i = base; i < end; ++i) {
+            const auto& paint = entry.paint.data[i];
+            Rect rect = paint.bounds;
+            if (!paint.is_text) {
+                const auto& box = entry.box_paint.data[paint.payload_index];
+                const float pad = 3.0f / entry.dpi_scale +
+                    (box.border_align == BorderAlign::Inside ? 0.0f : box.border_width);
+                rect = {rect.x - pad, rect.y - pad, rect.w + 2.0f * pad, rect.h + 2.0f * pad};
+            }
+            const float right = std::max(bounds.x + bounds.w, rect.x + rect.w);
+            const float bottom = std::max(bounds.y + bounds.h, rect.y + rect.h);
+            bounds.x = std::min(bounds.x, rect.x);
+            bounds.y = std::min(bounds.y, rect.y);
+            bounds.w = right - bounds.x;
+            bounds.h = bottom - bounds.y;
+        }
+        entry.paint_blocks.data[entry.paint_blocks.count++] = bounds;
+    }
     return true;
 }
 
@@ -109,11 +133,11 @@ void replay_subtree_layout(Context* ctx, const SubtreeCacheEntry& entry, Rect or
     const ClipEntry& clip, float dpi, const SubtreeMeta& meta) noexcept
 {
     if (clip.rect.is_empty()) return;
-    for (const auto& paint : std::span(entry.paint.data, entry.paint.count)) {
+    const auto emit = [&](const CachedSubtreePaint& paint) noexcept {
         const Rect bounds{paint.bounds.x + origin.x, paint.bounds.y + origin.y, paint.bounds.w, paint.bounds.h};
         if (paint.is_text) {
             if (meta.replay_clipped_parent && !layout_rects_overlap(bounds, meta.replay_clip)) {
-                continue;
+                return;
             }
             const auto& typed = entry.text_paint.data[paint.payload_index];
             const LayoutCmd text_cmd{
@@ -133,7 +157,7 @@ void replay_subtree_layout(Context* ctx, const SubtreeCacheEntry& entry, Rect or
             const float pad = 2.0f + (typed.border_align == BorderAlign::Inside ? 0.0f :
                 std::max(0.0f, typed.border_width * dpi));
             const Rect extent{box.x - pad, box.y - pad, box.w + 2.0f * pad, box.h + 2.0f * pad};
-            if (!extent.intersects(clip.rect)) continue;
+            if (!extent.intersects(clip.rect)) return;
             const BoxExtra extra{
                 .retain_hover = typed.hover_background.a || typed.hover_border_color.a,
                 .desc = {
@@ -151,7 +175,108 @@ void replay_subtree_layout(Context* ctx, const SubtreeCacheEntry& entry, Rect or
             };
             emit_frame_box_background(ctx, &extra, box, clip, dpi, extra.retain_hover && hovered(typed.id));
         }
+    };
+    const Rect logical_clip{clip.rect.x / dpi, clip.rect.y / dpi, clip.rect.w / dpi, clip.rect.h / dpi};
+    for (uint32_t i = 0u; i < entry.paint_blocks.count; ++i) {
+        Rect block = entry.paint_blocks.data[i];
+        block.x += origin.x;
+        block.y += origin.y;
+        if (meta.replay_clipped_parent &&
+            !layout_rects_overlap(block, meta.replay_clip) &&
+            !layout_rects_overlap(block, logical_clip)) {
+            continue;
+        }
+        const uint32_t first = i * kCachedPaintBlockItems;
+        const uint32_t end = std::min(first + kCachedPaintBlockItems, entry.paint.count);
+        for (uint32_t j = first; j < end; ++j) emit(entry.paint.data[j]);
     }
+}
+
+bool index_cached_hitboxes(SubtreeCacheEntry& entry) noexcept {
+    auto& blocks = entry.hitbox_blocks;
+    auto& ids = entry.hitbox_ids;
+    blocks.clear();
+    ids.clear();
+    if (!blocks.reserve((entry.hitbox_count + kCachedPaintBlockItems - 1u) / kCachedPaintBlockItems) ||
+        !ids.reserve(entry.hitbox_count)) return false;
+    for (uint32_t base = 0u; base < entry.hitbox_count; base += kCachedPaintBlockItems) {
+        const uint32_t end = std::min(base + kCachedPaintBlockItems, entry.hitbox_count);
+        Rect bounds = entry.hitboxes[base].visual_rect;
+        for (uint32_t i = base; i < end; ++i) {
+            const auto& hitbox = entry.hitboxes[i];
+            const Rect r = hitbox.visual_rect;
+            const float right = std::max(bounds.x + bounds.w, r.x + r.w);
+            const float bottom = std::max(bounds.y + bounds.h, r.y + r.h);
+            bounds.x = std::min(bounds.x, r.x);
+            bounds.y = std::min(bounds.y, r.y);
+            bounds.w = right - bounds.x;
+            bounds.h = bottom - bounds.y;
+            if (hitbox.id) ids.data[ids.count++] = i;
+        }
+        blocks.data[blocks.count++] = bounds;
+    }
+    if (ids.count > 1u) {
+        std::sort(ids.data, ids.data + ids.count, [&](uint32_t a, uint32_t b) noexcept {
+            const uint32_t aid = entry.hitboxes[a].id, bid = entry.hitboxes[b].id;
+            return aid == bid ? a > b : aid < bid;
+        });
+    }
+    return true;
+}
+
+bool replay_cached_hitboxes(Context* ctx, const SubtreeCacheEntry& entry,
+    CachedHitboxRange range, uint32_t outer_parent) noexcept
+{
+    if (!entry.hitbox_count) return true;
+    auto& ui = *ctx->active_ui;
+    if (!ui.cached_hitbox_ranges.reserve(ui.cached_hitbox_ranges.count + 1u)) return false;
+    const size_t mark = ctx->frame_arena.mark();
+    auto* indices = ctx->frame_arena.alloc_uninit<uint32_t>(entry.hitbox_count);
+    if (!indices) return false;
+    std::fill_n(indices, entry.hitbox_count, UINT32_MAX);
+    const uint32_t first_hitbox = ui.hitboxes.count;
+    for (uint32_t block = 0u; block < entry.hitbox_blocks.count; ++block) {
+        Rect bounds = entry.hitbox_blocks.data[block];
+        bounds.x += range.shift.x;
+        bounds.y += range.shift.y;
+        if (!bounds.intersects(range.clip)) continue;
+        const uint32_t first = block * kCachedPaintBlockItems;
+        const uint32_t end = std::min(first + kCachedPaintBlockItems, entry.hitbox_count);
+        for (uint32_t i = first; i < end; ++i) {
+            if (indices[i] != UINT32_MAX) continue;
+            Rect visible = entry.hitboxes[i].visual_rect;
+            visible.x += range.shift.x;
+            visible.y += range.shift.y;
+            if (!visible.intersects(range.clip)) continue;
+            uint32_t head = UINT32_MAX;
+            uint32_t cursor = i;
+            while (cursor != UINT32_MAX && indices[cursor] == UINT32_MAX) {
+                indices[cursor] = head;
+                head = cursor;
+                cursor = entry.hitboxes[cursor].parent_idx;
+            }
+            uint32_t parent = cursor == UINT32_MAX ? outer_parent : indices[cursor];
+            while (head != UINT32_MAX) {
+                HitboxEntry h = translated_cached_hitbox(entry.hitboxes[head], range);
+                h.parent_idx = parent;
+                h.paint_order = ui.hitboxes.count;
+                h.visible_rect = rect_intersect(h.visual_rect, range.clip);
+                if (!ui.hitboxes.push(h)) {
+                    ui.hitboxes.count = first_hitbox;
+                    ctx->frame_arena.rewind(mark);
+                    return false;
+                }
+                parent = h.paint_order;
+                const uint32_t next = indices[head];
+                indices[head] = parent;
+                head = next;
+            }
+        }
+    }
+    range.end_paint_order = ui.hitboxes.count;
+    ui.cached_hitbox_ranges.data[ui.cached_hitbox_ranges.count++] = range;
+    ctx->frame_arena.rewind(mark);
+    return true;
 }
 
 bool locale_is_rtl(const char* locale) noexcept {
@@ -276,6 +401,7 @@ void end_frame(Context* ctx_arg) noexcept {
     handle_selection_group_keys(ctx);
 
     ctx->active_ui->hitboxes.clear();
+    ctx->active_ui->cached_hitbox_ranges.clear();
     ctx->active_ui->geometry_index.clear();
     ctx->active_ui->geometry_scan_budget = UINT32_MAX;
     const uint32_t node_count = le->nodes.count;
@@ -398,7 +524,7 @@ void end_frame(Context* ctx_arg) noexcept {
                     ctx->filter_group_count != cap.filter_group_start ||
                     ctx->active_filter_group != nullptr ||
                     cap.had_layer || cap.render_capture.incomplete ||
-                    cur_clip.shape != 0u;
+                    (!retain_layout && cur_clip.shape != 0u);
                 const Rect outer_clip = cap.render_capture.outer_clip;
                 const uint32_t p_end = ctx->prim_count;
                 if (!tainted && !retain_layout && p_end >= cap.prim_start) {
@@ -445,6 +571,7 @@ void end_frame(Context* ctx_arg) noexcept {
                 }
                 SubtreeCacheEntry* entry = subtree_cache_get_or_create(&ctx->active_ui->subtree_cache, cap.id);
                 if (!entry) break;
+                if (entry->retain_layout && entry->last_used_frame == ctx->active_ui->frame_index) break;
                 entry->valid = false;
                 const uint32_t first_node = cmd->node_idx + 1u;
                 const uint32_t hb_end = ctx->active_ui->hitboxes.count;
@@ -469,6 +596,7 @@ void end_frame(Context* ctx_arg) noexcept {
                 if (retain_layout) {
                     entry->retain_layout = true;
                     entry->last_used_frame = ctx->active_ui->frame_index;
+                    entry->dpi_scale = dpi;
                     const auto& wrapper = le->nodes.data[cmd->node_idx].cfg;
                     const size_t metadata_bytes = size_t(meta->node_end - first_node) * sizeof(LayoutBoundsEntry) +
                         size_t(hb_cnt) * sizeof(HitboxEntry) + size_t(a_cnt) * sizeof(CachedA11yRecord) + total_str;
@@ -485,9 +613,12 @@ void end_frame(Context* ctx_arg) noexcept {
                     entry->prim_cap = 0u;
                 } else if (entry->retain_layout) {
                     entry->paint.destroy();
+                    entry->paint_blocks.destroy();
                     entry->box_paint.destroy();
                     entry->text_paint.destroy();
                     entry->paint_text.destroy();
+                    entry->hitbox_blocks.destroy();
+                    entry->hitbox_ids.destroy();
                     entry->retain_layout = false;
                 }
                 auto& bounds = entry->layout_bounds;
@@ -505,7 +636,12 @@ void end_frame(Context* ctx_arg) noexcept {
                         .content_size = child.content_size,
                         .has_scroll = child.cfg.clip_x || child.cfg.clip_y,
                         .is_replayed = true,
+                        .is_passive_container = layout_node_is_passive_container(child),
                     };
+                }
+                if (!subtree_cache_publish_bounds(*entry, retain_layout)) {
+                    subtree_cache_entry_destroy(entry);
+                    break;
                 }
                 const uint32_t p_cnt = retain_layout ? 0u : p_end - cap.prim_start;
                 if (p_cnt > entry->prim_cap) {
@@ -560,6 +696,10 @@ void end_frame(Context* ctx_arg) noexcept {
                     entry->hitboxes[k] = h;
                 }
                 entry->hitbox_count = hb_cnt;
+                if (retain_layout && !index_cached_hitboxes(*entry)) {
+                    subtree_cache_entry_destroy(entry);
+                    break;
+                }
 
                 if (a_cnt > entry->a11y_cap) {
                     auto* fresh = static_cast<CachedA11yRecord*>(std::realloc(entry->a11y_nodes, size_t(a_cnt) * sizeof(CachedA11yRecord)));
@@ -635,7 +775,7 @@ void end_frame(Context* ctx_arg) noexcept {
             }
             case LayoutCmdKind::SubtreeReplay: {
                 SubtreeCacheEntry* entry = subtree_cache_find(ctx->active_ui->subtree_cache.data, ctx->active_ui->subtree_cache.count, cmd->id);
-                const auto* meta = static_cast<const SubtreeMeta*>(cmd->user_data);
+                auto* meta = static_cast<SubtreeMeta*>(cmd->user_data);
                 if (!entry || (!entry->valid && (!entry->retain_layout ||
                     entry->last_used_frame != ctx->active_ui->frame_index || entry->content_hash != meta->content_hash))) {
                     break;
@@ -678,7 +818,15 @@ void end_frame(Context* ctx_arg) noexcept {
                 const uint32_t outer_parent_hb = find_parent_hitbox_for_node(ctx, cmd->node_idx);
                 const uint32_t hb_base = ctx->active_ui->hitboxes.count;
                 const Rect cur_clip_logical = {c_x0 / dpi, c_y0 / dpi, cur_clip.rect.w / dpi, cur_clip.rect.h / dpi};
-                for (uint32_t k = 0; k < entry->hitbox_count; ++k) {
+                const bool sparse_hitboxes = entry->retain_layout && replay_cached_hitboxes(ctx, *entry, {
+                    .hitboxes = {entry->hitboxes, entry->hitbox_count},
+                    .ids = {entry->hitbox_ids.data, entry->hitbox_ids.count},
+                    .shift = {dx_logical, dy_logical},
+                    .clip = cur_clip_logical,
+                    .clip_radius = std::fabs(cur_clip.radius) / dpi,
+                    .z_index = cmd->z_index,
+                }, outer_parent_hb);
+                for (uint32_t k = 0; !sparse_hitboxes && k < entry->hitbox_count; ++k) {
                     HitboxEntry h = entry->hitboxes[k];
                     h.layout_rect.x += dx_logical;
                     h.layout_rect.y += dy_logical;
@@ -694,16 +842,14 @@ void end_frame(Context* ctx_arg) noexcept {
                     }
                     h.parent_idx = (h.parent_idx == UINT32_MAX) ? outer_parent_hb : (hb_base + h.parent_idx);
                     h.paint_order = ctx->active_ui->hitboxes.count;
-                    if (entry->retain_layout) h.z_index = cmd->z_index;
+                    if (entry->retain_layout) {
+                        h.z_index = cmd->z_index;
+                        h.clip_radius = std::fabs(cur_clip.radius) / dpi;
+                    }
                     ctx->active_ui->hitboxes.push(h);
                 }
                 if (entry->retain_layout) {
-                    auto* before = static_cast<A11yBuild*>(meta->a11y_before);
-                    auto* build = before ? before->next : ctx->a11y_first;
-                    for (uint32_t k = 0u; build && build->index < meta->a11y_end; ++k, build = build->next) {
-                        const auto& bounds = entry->a11y_nodes[k].node.bounds;
-                        build->node.bounds = {bounds.x + dx_logical, bounds.y + dy_logical, bounds.w, bounds.h};
-                    }
+                    meta->a11y_delta = {dx_logical, dy_logical};
                 } else if (entry->a11y_count > 0u) {
                     A11yBuild* outer_parent = meta ? static_cast<A11yBuild*>(meta->parent_a11y) : ctx->a11y_first;
                     A11yBuild* saved_parent = ctx->a11y_parent;
@@ -1294,10 +1440,8 @@ void end_frame(Context* ctx_arg) noexcept {
                 if (r.w <= 0.0f || r.h <= 0.0f) {
                     continue;
                 }
-                const LayoutNode* node = layout_engine_find_completed_node(active_ui.layout, ws.key);
-                const bool passive_container = node && node->child_count > 0u && !ws.is_focusable &&
-                    !node->is_floating && !node->is_absolute && node->cfg.z_index == 0 &&
-                    node->cfg.hitbox_behavior != HitboxBehavior::BlockMouse;
+                const bool passive_container = !ws.is_focusable &&
+                    layout_engine_is_passive_container(active_ui.layout, ws.key);
                 bool hits_drag = false;
                 for (uint32_t d = 0u; d < active_ui.chrome_drag_rects.count; ++d) {
                     const Rect& dr = active_ui.chrome_drag_rects.data[d];
