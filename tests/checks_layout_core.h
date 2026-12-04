@@ -420,6 +420,28 @@ inline bool verify_cached_subtree_gpu() noexcept {
     check_nested_scope(id("cache_with_disabled_scope"), 0u, 1u);
     check_nested_scope(id("cache_with_deep_scopes"), id("cache_nested_scope"), 32u);
 
+    const uint32_t fixed_cache_id = id("cache_with_fixed_child");
+    const uint32_t fixed_id = id("cache_fixed_child");
+    for (uint32_t frame = 0u; frame < 2u; ++frame) {
+        begin_frame(ctx, {.viewport_w = 240, .viewport_h = 160, .pointer_pos = {-100.0f, -100.0f}});
+        if (begin_cached_subtree(fixed_cache_id, 0x1234ull)) {
+            box({.width = Sizing::fixed(20.0f), .height = Sizing::fixed(10.0f)});
+            box({.id = fixed_id, .width = Sizing::fixed(20.0f), .height = Sizing::fixed(10.0f),
+                 .background = Color::rgb_hex(0xFF0000), .position_mode = PositionMode::Fixed,
+                 .insets = Insets::trbl(40.0f, 0.0f, 0.0f, 60.0f, InsetFlag_Top | InsetFlag_Left)});
+            end_cached_subtree();
+        }
+        end_frame(ctx);
+        check_geometry(fixed_id, 60.0f, 40.0f);
+        check(render_headless_pixels(ctx, {
+            .frame_width = 240, .frame_height = 160, .x = 70, .y = 45, .width = 1, .height = 1,
+            .clear_color = Color::white(),
+            .receive = [](const uint8_t* rgba, uint32_t, uint32_t, uint32_t, void*) noexcept {
+                return rgba[0] > 240u && rgba[1] < 16u && rgba[2] < 16u;
+            },
+        }), __LINE__);
+    }
+
     std::remove(file_miss);
     std::remove(file_hit);
     std::remove(file_shift);

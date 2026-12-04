@@ -1825,7 +1825,8 @@ void begin_box(const BoxDesc& desc_in) noexcept {
 
     if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) {
         if (desc.id != 0u) sm->has_interactive = true;
-        if (eff_desc.attach_to != AttachTo::None || eff_desc.backdrop_blur > 0.0f || has_multi_grad ||
+        if (eff_desc.attach_to != AttachTo::None || eff_desc.position_mode == PositionMode::Fixed ||
+            eff_desc.backdrop_blur > 0.0f || has_multi_grad ||
             eff_desc.opacity < 1.0f || eff_desc.animate_layout || eff_desc.animate_children || eff_desc.hero_id != 0u || is_scroll)
         {
             sm->tainted = true;
