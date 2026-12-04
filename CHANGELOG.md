@@ -26,6 +26,7 @@ only when an explicit release is cut.
 - Preserve focused widget state when the state map prunes under insertion pressure.
 - Keep obsolete generated shader headers from overriding shipped fallbacks when compiler tools change.
 - Prevent stack overflows in the unoptimized Windows media and emoji test.
+- Fit the editor scroll fixture to its formatted input and measure table text growth across native fonts.
 - Apply every Replace All match in one undoable edit when it fits the undo budget. Leave the buffer intact when the batch exceeds the budget.
 
 ### Performance

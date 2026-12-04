@@ -284,7 +284,8 @@ uint32_t tb_start(const TextBuffer* b, uint32_t i) noexcept {
     return i < b->line_gap_start ? b->line_data[i] : tb_len(b) - b->line_data[i + (b->line_gap_end - b->line_gap_start)];
 }
 uint32_t tb_clamp(const TextBuffer* b, uint32_t p) noexcept {
-    p = p < tb_len(b) ? p : tb_len(b);
+    const uint32_t length = tb_len(b);
+    if (p >= length) return length;
     if(p < b->gap_start) return utf8_clamp_boundary(b->data,b->gap_start,p);
     return b->gap_start + utf8_clamp_boundary(b->data+b->gap_end,b->cap-b->gap_end,p-b->gap_start);
 }

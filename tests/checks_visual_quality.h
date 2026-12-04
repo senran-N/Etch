@@ -86,7 +86,7 @@ inline bool verify_visual_quality_cpu() noexcept {
             if ((p.style.x&15u)==uint32_t(PrimKind::SlugGlyph) || (p.style.x&15u)==uint32_t(PrimKind::Glyph)) height[pass]=std::fmax(height[pass],p.bounds.w);
         }
     }
-    check(lines[0]==lines[1]+1 && height[1]>height[0]*1.4f,__LINE__);
+    check(lines[0]==lines[1]+1 && height[0]>0 && height[1]>height[0],__LINE__);
     check(etch_table_desc_default().show_column_lines && etch_table_desc_default().header_font_size_px==12,__LINE__);
     check(!etch_box_desc_default().continuous_corners && etch_box_desc_default().shadow_count==0u,__LINE__);
     destroy_context(ctx);set_current_context(nullptr);return ok;

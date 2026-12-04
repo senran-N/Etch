@@ -1790,11 +1790,13 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
 
                     // CodeEditor smooth drag edge auto-scroll (vertical & horizontal)
                     TextBuffer ceb = {};
-                    char ce_src[2048] = {};
+                    constexpr int row_count = 40;
+                    constexpr char row_format[] = "const int row_%02d = 123456789 + 987654321 + 111111111 + 222222222;\n";
+                    char ce_src[row_count * sizeof(row_format)] = {};
                     size_t ce_pos = 0u;
-                    for (int li = 0; li < 40; ++li) {
+                    for (int li = 0; li < row_count; ++li) {
                         ce_pos += static_cast<size_t>(std::snprintf(ce_src + ce_pos, sizeof(ce_src) - ce_pos,
-                            "const int row_%02d = 123456789 + 987654321 + 111111111 + 222222222;\n", li));
+                            row_format, li));
                     }
                     check(init_text_buffer(&ceb, {ce_src, static_cast<uint32_t>(ce_pos)}), __LINE__);
                     const uint32_t ce_id = id("craft_ce_autoscroll");
