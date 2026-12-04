@@ -60,10 +60,10 @@ void a11y_index_build(Context* ctx, A11yBuild* build) noexcept {
     }
 }
 
-A11yNode a11y_cached_node(const SubtreeMeta& meta, const CachedA11yRecord& record) noexcept {
+A11yNode a11y_cached_node(const char* strings, const CachedA11yRecord& record) noexcept {
     A11yNode node = record.node;
-    node.label = node.label.length ? Str{meta.a11y_strings + record.label_off, node.label.length} : Str{};
-    node.value_text = node.value_text.length ? Str{meta.a11y_strings + record.value_off, node.value_text.length} : Str{};
+    node.label = node.label.length ? Str{strings + record.label_off, node.label.length} : Str{};
+    node.value_text = node.value_text.length ? Str{strings + record.value_off, node.value_text.length} : Str{};
     return node;
 }
 
@@ -75,12 +75,85 @@ void a11y_index_range(Context* ctx, A11yCachedRange& range) noexcept {
         const auto& record = meta.a11y_records[i];
         auto& build = range.edits[i];
         build = {
-            .node = a11y_cached_node(meta, record),
+            .node = a11y_cached_node(meta.a11y_strings, record),
             .parent = record.parent_rel == UINT32_MAX ? range.marker.parent : &range.edits[record.parent_rel],
             .index = range.marker.index + i,
             .elem_id = record.node.id,
         };
         a11y_index_build(ctx, &build);
+    }
+}
+
+Rect a11y_viewport_bounds(const WindowUiState& ui) noexcept {
+    const float dpi = ui.dpi_scale > 0.0f ? ui.dpi_scale : 1.0f;
+    return {0.0f, 0.0f, static_cast<float>(ui.viewport_w) / dpi, static_cast<float>(ui.viewport_h) / dpi};
+}
+
+Rect a11y_live_bounds(WindowUiState& ui, const A11yBuild& build) noexcept {
+    if (!build.has_explicit_bounds) {
+        bool found = false;
+        const Rect box = layout_engine_bounds(ui.layout, build.elem_id, &found);
+        if (found) return box;
+        if (const auto* ws = state_map_find(&ui.states, build.node.id)) return ws->last_box_logical;
+    }
+    return build.node.bounds;
+}
+
+uint32_t a11y_interaction_states(const WindowUiState& ui, uint32_t id) noexcept {
+    uint32_t flags = ui.focus_id == id ? A11yState_Focused : 0u;
+    if (id && ui.active_id == id) flags |= A11yState_Pressed;
+    if ((id == ui.hovered_span_id || pointer_over_id(&ui, id)) && hovered(id)) flags |= A11yState_Hovered;
+    return flags;
+}
+
+bool a11y_same_text(Str a, Str b) noexcept {
+    return a.length == b.length && (!a.length || std::memcmp(a.chars, b.chars, a.length) == 0);
+}
+
+bool a11y_can_reuse_snapshot(const Context& ctx, const WindowUiState& ui) noexcept {
+    // The arena owns all returned strings. A capture serial identifies its bytes
+    // even if the subtree pool later reuses the same entry or heap address.
+    if (!ui.a11y_snapshot_range_count || ui.a11y_node_count != ctx.a11y_count || ctx.a11y_has_patches) return false;
+    uint32_t next_range = 0u;
+    for (auto* b = ctx.a11y_first; b; b = b->next) {
+        const uint32_t parent = b->parent ? b->parent->index : UINT32_MAX;
+        if (b->is_cached_range) {
+            const auto& range = *reinterpret_cast<const A11yCachedRange*>(b);
+            if (range.edits || parent == UINT32_MAX || next_range == ui.a11y_snapshot_range_count) return false;
+            const auto& previous = ui.a11y_snapshot_ranges[next_range++];
+            if (previous.capture_serial != range.meta->a11y_capture_serial || previous.first != b->index ||
+                previous.parent != parent) return false;
+        } else {
+            const A11yNode& previous = ui.a11y_nodes[b->index];
+            if (previous.id != b->node.id || ui.a11y_parent_indices[b->index] != parent ||
+                !a11y_same_text(previous.label, b->node.label) ||
+                !a11y_same_text(previous.value_text, b->node.value_text)) return false;
+        }
+    }
+    return next_range == ui.a11y_snapshot_range_count;
+}
+
+void a11y_refresh_snapshot(const Context& ctx, WindowUiState& ui) noexcept {
+    for (auto* b = ctx.a11y_first; b; b = b->next) {
+        if (b->is_cached_range) {
+            const auto& meta = *reinterpret_cast<const A11yCachedRange*>(b)->meta;
+            for (uint32_t i = 0u; i < meta.a11y_records.size(); ++i) {
+                A11yNode& n = ui.a11y_nodes[b->index + i];
+                const A11yNode& cached = meta.a11y_records[i].node;
+                n.bounds.x = cached.bounds.x + meta.a11y_delta.x;
+                n.bounds.y = cached.bounds.y + meta.a11y_delta.y;
+                n.state_flags = cached.state_flags | a11y_interaction_states(ui, n.id);
+            }
+        } else {
+            A11yNode& n = ui.a11y_nodes[b->index];
+            n.bounds = b->parent ? a11y_live_bounds(ui, *b) : a11y_viewport_bounds(ui);
+            n.state_flags = b->node.state_flags | a11y_interaction_states(ui, n.id);
+            n.role = b->node.role;
+            n.actions_mask = b->node.actions_mask;
+            n.value_num = b->node.value_num;
+            n.min_value = b->node.min_value;
+            n.max_value = b->node.max_value;
+        }
     }
 }
 
@@ -221,14 +294,21 @@ void a11y_finish_actions(Context* ctx,bool snapshot_updated) noexcept {
 
 bool a11y_commit_snapshot(Context* ctx) noexcept {
     auto& ui=*ctx->active_ui;
+    if (a11y_can_reuse_snapshot(*ctx, ui)) {
+        a11y_refresh_snapshot(*ctx, ui);
+        ctx->stats.a11y_node_count = ui.a11y_node_count;
+        return true;
+    }
     auto* tails=ctx->frame_arena.alloc_uninit<uint32_t>(ctx->a11y_count);if(!tails){return false;}
     size_t bytes=size_t(ctx->a11y_count)*(sizeof(A11yNode) + sizeof(uint32_t));
+    uint32_t range_count = 0u;
     const auto string_bytes = [](const A11yNode& n) noexcept {
         return size_t(n.label.length) + n.value_text.length + 2u;
     };
     for (auto* b = ctx->a11y_first; b; b = b->next) {
         if (b->is_cached_range) {
             const auto& range = *reinterpret_cast<const A11yCachedRange*>(b);
+            ++range_count;
             if (range.edits) {
                 for (uint32_t i = 0u; i < range.meta->a11y_records.size(); ++i) {
                     bytes += string_bytes(range.edits[i].node);
@@ -240,32 +320,29 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
             bytes += string_bytes(b->node);
         }
     }
+    if (range_count) bytes += size_t(range_count) * sizeof(A11ySnapshotRange) + alignof(A11ySnapshotRange);
     if(bytes>ui.a11y_arena.capacity) {
         size_t capacity=ui.a11y_arena.capacity?ui.a11y_arena.capacity:8192;while(capacity<bytes)capacity*=2;
         Arena next=arena_create(capacity);if(!next.base){return false;}arena_destroy(&ui.a11y_arena);ui.a11y_arena=next;
     }
     ui.a11y_arena.reset();ui.a11y_nodes=ui.a11y_arena.alloc_uninit<A11yNode>(ctx->a11y_count);ui.a11y_node_count=ctx->a11y_count;
     ui.a11y_parent_indices = ui.a11y_arena.alloc_uninit<uint32_t>(ctx->a11y_count);
+    ui.a11y_snapshot_ranges = ui.a11y_arena.alloc_uninit<A11ySnapshotRange>(range_count);
+    ui.a11y_snapshot_range_count = 0u;
     for(uint32_t i=0;i<ctx->a11y_count;++i)tails[i]=0xFFFFFFFFu;
     const auto publish = [&](uint32_t index, A11yNode node, uint32_t parent) noexcept {
         auto& n = ui.a11y_nodes[index];
         n = node;
         ui.a11y_parent_indices[index] = parent;
-        n.label=ui.a11y_arena.push_str(n.label.chars,n.label.length);n.value_text=ui.a11y_arena.push_str(n.value_text.chars,n.value_text.length);
         if (parent != UINT32_MAX) {
             n.parent_id = ui.a11y_nodes[parent].id;
             if (tails[parent] == UINT32_MAX) ui.a11y_nodes[parent].first_child_idx = index;
             else ui.a11y_nodes[tails[parent]].next_sibling_idx = index;
             tails[parent] = index;
-        }else {
-            const float dpi=(ui.dpi_scale>0.0f)?ui.dpi_scale:1.0f;
-            n.bounds={0.0f,0.0f,static_cast<float>(ui.viewport_w)/dpi,static_cast<float>(ui.viewport_h)/dpi};
+        } else {
+            n.bounds = a11y_viewport_bounds(ui);
         }
-        if(ui.focus_id==n.id)n.state_flags|=A11yState_Focused;
-        if (n.id && ui.active_id == n.id) n.state_flags |= A11yState_Pressed;
-        if ((n.id == ui.hovered_span_id || pointer_over_id(&ui, n.id)) && hovered(n.id)) {
-            n.state_flags |= A11yState_Hovered;
-        }
+        n.state_flags |= a11y_interaction_states(ui, n.id);
         if (ctx->a11y_has_patches) {
             if (const auto* entry = a11y_index(ctx, n.id)) {
                 for (auto* p = entry->patches; p; p = p->next) {
@@ -274,14 +351,30 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
             }
         }
     };
+    const auto copy_text = [&](A11yNode& node) noexcept {
+        node.label = ui.a11y_arena.push_str(node.label.chars, node.label.length);
+        node.value_text = ui.a11y_arena.push_str(node.value_text.chars, node.value_text.length);
+    };
     for (auto* b = ctx->a11y_first; b; b = b->next) {
         const uint32_t parent = b->parent ? b->parent->index : UINT32_MAX;
         if (b->is_cached_range) {
             const auto& range = *reinterpret_cast<const A11yCachedRange*>(b);
             const SubtreeMeta& meta = *range.meta;
+            ui.a11y_snapshot_ranges[ui.a11y_snapshot_range_count++] = {
+                .capture_serial = range.edits ? 0u : meta.a11y_capture_serial,
+                .first = b->index,
+                .parent = parent,
+            };
+            const char* strings = nullptr;
+            if (!range.edits) {
+                void* copied = ui.a11y_arena.alloc_bytes(meta.a11y_string_bytes, alignof(char));
+                std::memcpy(copied, meta.a11y_strings, meta.a11y_string_bytes);
+                strings = static_cast<const char*>(copied);
+            }
             for (uint32_t i = 0u; i < meta.a11y_records.size(); ++i) {
                 const auto& record = meta.a11y_records[i];
-                A11yNode node = range.edits ? range.edits[i].node : a11y_cached_node(meta, record);
+                A11yNode node = range.edits ? range.edits[i].node : a11y_cached_node(strings, record);
+                if (range.edits) copy_text(node);
                 if (!range.edits || !range.edits[i].has_explicit_bounds) {
                     node.bounds.x += meta.a11y_delta.x;
                     node.bounds.y += meta.a11y_delta.y;
@@ -290,12 +383,8 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
             }
         } else {
             A11yNode node = b->node;
-            if (!b->has_explicit_bounds && b->parent) {
-                bool box_found = false;
-                const Rect box = layout_engine_bounds(ui.layout, b->elem_id, &box_found);
-                if (box_found) node.bounds = box;
-                else if (const auto* ws = state_map_find(&ui.states, node.id)) node.bounds = ws->last_box_logical;
-            }
+            if (b->parent) node.bounds = a11y_live_bounds(ui, *b);
+            copy_text(node);
             publish(b->index, node, parent);
         }
     }

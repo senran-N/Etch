@@ -128,10 +128,57 @@ struct LayoutBoundsHit {
     }
 };
 
+static LayoutBoundsReplayKey& layout_replay_index_slot(LayoutBoundsReplayIndex& index, uint32_t id) noexcept {
+    const uint32_t mask = index.slots.count - 1u;
+    uint32_t slot = hash_u32(id) & mask;
+    while (index.slots.data[slot].id && index.slots.data[slot].id != id) slot = (slot + 1u) & mask;
+    return index.slots.data[slot];
+}
+
+static void layout_build_replay_index(LayoutBoundsReplayIndex& index, const PodBuf<LayoutBoundsReplay>& scopes) noexcept {
+    uint32_t entries = 0u;
+    for (const auto& scope : std::span(scopes.data, scopes.count)) entries += scope.source->entries.count;
+    uint32_t slots = 1u;
+    while (slots < entries * 2u) slots *= 2u;
+    if (!index.slots.reserve(slots)) return;
+    index.slots.count = slots;
+    std::fill_n(index.slots.data, slots, LayoutBoundsReplayKey{});
+    for (uint32_t i = 0u; i < scopes.count; ++i) {
+        const auto& source = scopes.data[i].source->entries;
+        for (uint32_t j = 0u; j < source.count; ++j) {
+            const uint32_t id = source.data[j].id;
+            if (id) layout_replay_index_slot(index, id) = {id, i, j};
+        }
+    }
+}
+
 static LayoutBoundsHit layout_bounds_lookup(const LayoutEngine& le, uint32_t id, bool completed) noexcept {
     const auto* ordinary = layout_bounds_map_find(completed ? le.prev_map : le.cur_map,
         completed ? le.prev_map_cap : le.cur_map_cap, id);
     const auto& scopes = completed ? le.prev_retained_bounds : le.cur_retained_bounds;
+    if (!scopes.count || (ordinary && ordinary->node_idx > scopes.data[scopes.count - 1u].node_idx)) {
+        return {.entry = ordinary};
+    }
+    if (scopes.count >= kLayoutBoundsIndexMinScopes) {
+        auto& index = completed ? le.prev_retained_index : le.cur_retained_index;
+        if (index.remaining_scan && !index.slots.count) {
+            if (index.remaining_scan > scopes.count) index.remaining_scan -= scopes.count;
+            else {
+                index.remaining_scan = 0u;
+                layout_build_replay_index(index, scopes);
+            }
+        }
+        if (index.slots.count) {
+            const auto& key = layout_replay_index_slot(index, id);
+            if (key.id) {
+                const auto& replay = scopes.data[key.scope];
+                if (!ordinary || ordinary->node_idx <= replay.node_idx) {
+                    return {&replay.source->entries.data[key.entry], &replay};
+                }
+            }
+            return {.entry = ordinary};
+        }
+    }
     for (uint32_t i = scopes.count; i > 0u; --i) {
         const auto& replay = scopes.data[i - 1u];
         // The last declaration still wins when live and cached IDs overlap.
@@ -197,6 +244,8 @@ void layout_engine_destroy(LayoutEngine* le) noexcept {
     clear_retained_bounds(le->prev_retained_bounds);
     le->cur_retained_bounds.destroy();
     le->prev_retained_bounds.destroy();
+    le->cur_retained_index.slots.destroy();
+    le->prev_retained_index.slots.destroy();
     std::free(le->text_cache);
     le->cached_words.destroy();
     le->frame_words.destroy();
@@ -2712,7 +2761,10 @@ std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept {
     std::swap(le->cur_map, le->prev_map);
     std::swap(le->cur_map_cap, le->prev_map_cap);
     std::swap(le->cur_retained_bounds, le->prev_retained_bounds);
+    std::swap(le->cur_retained_index, le->prev_retained_index);
     clear_retained_bounds(le->cur_retained_bounds);
+    le->cur_retained_index.slots.clear();
+    le->cur_retained_index.remaining_scan = kLayoutBoundsIndexScanBudget;
     return {le->cmds.data, le->cmds.count};
 }
 
@@ -2860,8 +2912,7 @@ bool hitbox_point_reaches_id(
 // Dirty Subtree Cache Helpers
 // ============================================================================
 
-void subtree_cache_entry_destroy(SubtreeCacheEntry* e) noexcept {
-    if (!e) return;
+static void subtree_cache_entry_destroy(SubtreeCacheEntry* e) noexcept {
     std::free(e->prims);
     std::free(e->hitboxes);
     std::free(e->a11y_nodes);
@@ -2889,7 +2940,7 @@ bool subtree_cache_publish_bounds(SubtreeCacheEntry& entry, bool retain_layout) 
     *table = {};
     uint32_t slot_count = 1u;
     while (slot_count < entry.layout_bounds.count * 2u) slot_count *= 2u;
-    if (!table->slots.reserve(slot_count)) {
+    if (!table->slots.reserve(slot_count, slot_count)) {
         std::free(table);
         return false;
     }
@@ -2910,7 +2961,8 @@ static size_t cached_layout_bytes(const SubtreeCacheEntry& e) noexcept {
     const auto* retained = e.retained_bounds;
     const size_t bounds_index_bytes = retained ? sizeof(*retained) +
         size_t(retained->entries.cap) * sizeof(LayoutBoundsEntry) + size_t(retained->slots.cap) * sizeof(uint32_t) : 0u;
-    return bounds_index_bytes + size_t(e.layout_bounds.cap) * sizeof(LayoutBoundsEntry) +
+    return sizeof(e) + sizeof(SubtreeCacheKey) + bounds_index_bytes +
+           size_t(e.layout_bounds.cap) * sizeof(LayoutBoundsEntry) +
            size_t(e.paint.cap) * sizeof(CachedSubtreePaint) +
            size_t(e.paint_blocks.cap) * sizeof(Rect) +
            size_t(e.box_paint.cap) * sizeof(CachedSubtreeBox) +
@@ -2920,65 +2972,92 @@ static size_t cached_layout_bytes(const SubtreeCacheEntry& e) noexcept {
            size_t(e.a11y_cap) * sizeof(CachedA11yRecord) + e.a11y_str_cap;
 }
 
-bool admit_cached_layout(WindowUiState& ui, const SubtreeCacheEntry& target) noexcept {
-    size_t bytes = cached_layout_bytes(target);
+static uint32_t subtree_cache_key(const SubtreeCache& cache, uint32_t id) noexcept {
+    const auto* first = cache.keys.data;
+    if (!cache.keys.count) return 0u;
+    return static_cast<uint32_t>(std::lower_bound(first, first + cache.keys.count, id,
+        [](const SubtreeCacheKey& key, uint32_t value) noexcept { return key.id < value; }) - first);
+}
+
+void subtree_cache_unaccount(SubtreeCache& cache, SubtreeCacheEntry& entry) noexcept {
+    cache.retained_bytes -= entry.retained_bytes;
+    entry.retained_bytes = 0u;
+}
+
+void subtree_cache_evict(SubtreeCache& cache, SubtreeCacheEntry& entry) noexcept {
+    const uint32_t key = subtree_cache_key(cache, entry.id);
+    auto* keys = cache.keys.data;
+    --cache.keys.count;
+    std::memmove(keys + key, keys + key + 1u, size_t(cache.keys.count - key) * sizeof(*keys));
+    subtree_cache_unaccount(cache, entry);
+    subtree_cache_entry_destroy(&entry);
+    entry.next_free = cache.free_entry;
+    cache.free_entry = static_cast<uint32_t>(&entry - cache.entries.data);
+}
+
+bool admit_cached_layout(SubtreeCache& cache, SubtreeCacheEntry& target, uint32_t frame) noexcept {
+    const size_t bytes = cached_layout_bytes(target);
     if (bytes > kCachedLayoutMaxBytes) return false;
-    const std::span<SubtreeCacheEntry> entries{ui.subtree_cache.data, ui.subtree_cache.count};
-    for (const SubtreeCacheEntry& e : entries) {
-        if (&e != &target && e.retain_layout) bytes += cached_layout_bytes(e);
-    }
-    while (bytes > kCachedLayoutMaxBytes) {
+    while (cache.retained_bytes + bytes > kCachedLayoutMaxBytes) {
         SubtreeCacheEntry* oldest = nullptr;
-        for (SubtreeCacheEntry& e : entries) {
-            if (&e != &target && e.retain_layout && e.last_used_frame != ui.frame_index &&
+        for (SubtreeCacheEntry& e : std::span(cache.entries.data, cache.entries.count)) {
+            if (e.retained_bytes && e.last_used_frame != frame &&
                 (!oldest || e.last_used_frame < oldest->last_used_frame)) {
                 oldest = &e;
             }
         }
         if (!oldest) return false;
-        bytes -= cached_layout_bytes(*oldest);
-        subtree_cache_entry_destroy(oldest);
+        subtree_cache_evict(cache, *oldest);
     }
+    target.retained_bytes = bytes;
+    cache.retained_bytes += bytes;
     return true;
 }
 
-SubtreeCacheEntry* subtree_cache_find(SubtreeCacheEntry* entries, uint32_t count, uint32_t id) noexcept {
-    if (!entries || id == 0u) return nullptr;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (entries[i].id == id) return &entries[i];
-    }
-    return nullptr;
+SubtreeCacheEntry* subtree_cache_find(SubtreeCache& cache, uint32_t id) noexcept {
+    const uint32_t key = subtree_cache_key(cache, id);
+    return key < cache.keys.count && cache.keys.data[key].id == id
+        ? &cache.entries.data[cache.keys.data[key].entry] : nullptr;
 }
 
-SubtreeCacheEntry* subtree_cache_get_or_create(PodBuf<SubtreeCacheEntry>* pool, uint32_t id) noexcept {
-    if (!pool || id == 0u) return nullptr;
-    if (SubtreeCacheEntry* e = subtree_cache_find(pool->data, pool->count, id)) return e;
-    for (uint32_t i = 0; i < pool->count; ++i) {
-        if (pool->data[i].id == 0u) {
-            pool->data[i] = SubtreeCacheEntry{.id = id};
-            return &pool->data[i];
+SubtreeCacheEntry* subtree_cache_get_or_create(SubtreeCache& cache, uint32_t id) noexcept {
+    const uint32_t key = subtree_cache_key(cache, id);
+    if (key < cache.keys.count && cache.keys.data[key].id == id) {
+        return &cache.entries.data[cache.keys.data[key].entry];
+    }
+    if (!cache.keys.reserve(cache.keys.count + 1u)) return nullptr;
+    uint32_t index = cache.free_entry;
+    if (index != UINT32_MAX) {
+        cache.free_entry = cache.entries.data[index].next_free;
+    } else {
+        index = cache.entries.count;
+        if (!cache.entries.push_uninit()) return nullptr;
+    }
+    auto* keys = cache.keys.data;
+    std::memmove(keys + key + 1u, keys + key, size_t(cache.keys.count - key) * sizeof(*keys));
+    keys[key] = {id, index};
+    ++cache.keys.count;
+    auto& entry = cache.entries.data[index];
+    entry = {.id = id};
+    return &entry;
+}
+
+void subtree_cache_gc(SubtreeCache& cache, uint32_t current_frame) noexcept {
+    for (SubtreeCacheEntry& entry : std::span(cache.entries.data, cache.entries.count)) {
+        const uint32_t age = entry.valid && entry.retain_layout ? kCachedLayoutInactiveFrames : 2u;
+        if (entry.id && current_frame - entry.last_used_frame > age) {
+            subtree_cache_evict(cache, entry);
         }
     }
-    SubtreeCacheEntry* slot = pool->push_uninit();
-    if (!slot) return nullptr;
-    *slot = SubtreeCacheEntry{.id = id};
-    return slot;
 }
 
-void subtree_cache_gc(PodBuf<SubtreeCacheEntry>* pool, uint32_t current_frame) noexcept {
-    if (!pool) return;
-    for (uint32_t i = 0; i < pool->count; ++i) {
-        SubtreeCacheEntry& e = pool->data[i];
-        if (e.id != 0u && current_frame > e.last_used_frame + 2u) {
-            subtree_cache_entry_destroy(&e);
-        }
+void subtree_cache_destroy_all(SubtreeCache& cache) noexcept {
+    for (SubtreeCacheEntry& entry : std::span(cache.entries.data, cache.entries.count)) {
+        if (entry.id) subtree_cache_entry_destroy(&entry);
     }
-}
-
-void subtree_cache_destroy_all(PodBuf<SubtreeCacheEntry>* pool) noexcept {
-    if (!pool) return;
-    for (uint32_t i = 0; i < pool->count; ++i) subtree_cache_entry_destroy(&pool->data[i]);
-    pool->destroy();
+    cache.keys.destroy();
+    cache.entries.destroy();
+    cache = {};
 }
 
 } // namespace etch

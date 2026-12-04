@@ -2940,7 +2940,7 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
     }
 
     if (cache_eligible && rectangular_ancestors) {
-        SubtreeCacheEntry* entry = subtree_cache_find(ui.subtree_cache.data, ui.subtree_cache.count, subtree_id);
+        SubtreeCacheEntry* entry = subtree_cache_find(ui.subtree_cache, subtree_id);
         if (entry && entry->valid &&
             entry->retain_layout == retain_layout &&
             entry->content_hash == content_hash &&
@@ -2998,6 +2998,7 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
                         .a11y_records = {entry->a11y_nodes, entry->a11y_count},
                         .a11y_strings = entry->a11y_strings,
                         .a11y_string_bytes = entry->a11y_str_len,
+                        .a11y_capture_serial = entry->a11y_capture_serial,
                         .replay_bounds = {entry->layout_bounds.data, entry->layout_bounds.count},
                         .retained_bounds = entry->retained_bounds,
                         .retain_layout = retain_layout,
@@ -3086,9 +3087,11 @@ void invalidate_cached_subtree(uint32_t subtree_id, Context* ctx_arg) noexcept {
     Context* ctx = ctx_arg ? ctx_arg : current_context();
     if (!ctx) return;
     const auto clear_ui = [subtree_id](WindowUiState& ui) noexcept {
-        for (uint32_t i = 0; i < ui.subtree_cache.count; ++i) {
-            SubtreeCacheEntry& e = ui.subtree_cache.data[i];
-            if (subtree_id == 0u || e.id == subtree_id) e.valid = false;
+        if (subtree_id) {
+            if (auto* entry = subtree_cache_find(ui.subtree_cache, subtree_id)) entry->valid = false;
+        } else {
+            const auto& entries = ui.subtree_cache.entries;
+            for (auto& entry : std::span(entries.data, entries.count)) entry.valid = false;
         }
     };
     if (ctx->active_ui) clear_ui(*ctx->active_ui);

@@ -49,9 +49,10 @@ bool capture_subtree_layout(SubtreeCacheEntry& entry, std::span<const LayoutNode
         size_t(texts) * sizeof(CachedSubtreeText) + (size_t(boxes) + texts) * sizeof(CachedSubtreePaint);
     const uint32_t blocks = (boxes + texts + kCachedPaintBlockItems - 1u) / kCachedPaintBlockItems;
     if (bytes > kCachedLayoutMaxBytes ||
-        !entry.paint.reserve(boxes + texts) || !entry.box_paint.reserve(boxes) ||
-        !entry.text_paint.reserve(texts) || !entry.paint_text.reserve(static_cast<uint32_t>(text_bytes)) ||
-        !entry.paint_blocks.reserve(blocks)) {
+        !entry.paint.reserve(boxes + texts, boxes + texts) || !entry.box_paint.reserve(boxes, boxes) ||
+        !entry.text_paint.reserve(texts, texts) ||
+        !entry.paint_text.reserve(static_cast<uint32_t>(text_bytes), static_cast<uint32_t>(text_bytes)) ||
+        !entry.paint_blocks.reserve(blocks, blocks)) {
         return false;
     }
     entry.paint.clear();
@@ -197,8 +198,9 @@ bool index_cached_hitboxes(SubtreeCacheEntry& entry) noexcept {
     auto& ids = entry.hitbox_ids;
     blocks.clear();
     ids.clear();
-    if (!blocks.reserve((entry.hitbox_count + kCachedPaintBlockItems - 1u) / kCachedPaintBlockItems) ||
-        !ids.reserve(entry.hitbox_count)) return false;
+    const uint32_t block_count = (entry.hitbox_count + kCachedPaintBlockItems - 1u) / kCachedPaintBlockItems;
+    if (!blocks.reserve(block_count, block_count) ||
+        !ids.reserve(entry.hitbox_count, entry.hitbox_count)) return false;
     for (uint32_t base = 0u; base < entry.hitbox_count; base += kCachedPaintBlockItems) {
         const uint32_t end = std::min(base + kCachedPaintBlockItems, entry.hitbox_count);
         Rect bounds = entry.hitboxes[base].visual_rect;
@@ -427,6 +429,7 @@ void end_frame(Context* ctx_arg) noexcept {
     };
     ActiveSubtreeCap cap_stack[16] = {};
     uint32_t cap_depth = 0u;
+    auto& subtree_cache = ctx->active_ui->subtree_cache;
 
     for (size_t i = 0; i < cmds.size(); ++i) {
         const LayoutCmd* cmd = &cmds[i];
@@ -564,15 +567,16 @@ void end_frame(Context* ctx_arg) noexcept {
                     }
                 }
                 if (tainted) {
-                    if (SubtreeCacheEntry* existing = subtree_cache_find(ctx->active_ui->subtree_cache.data, ctx->active_ui->subtree_cache.count, cap.id)) {
+                    if (SubtreeCacheEntry* existing = subtree_cache_find(subtree_cache, cap.id)) {
                         existing->valid = false;
                     }
                     break;
                 }
-                SubtreeCacheEntry* entry = subtree_cache_get_or_create(&ctx->active_ui->subtree_cache, cap.id);
+                SubtreeCacheEntry* entry = subtree_cache_get_or_create(subtree_cache, cap.id);
                 if (!entry) break;
                 if (entry->retain_layout && entry->last_used_frame == ctx->active_ui->frame_index) break;
                 entry->valid = false;
+                subtree_cache_unaccount(subtree_cache, *entry);
                 const uint32_t first_node = cmd->node_idx + 1u;
                 const uint32_t hb_end = ctx->active_ui->hitboxes.count;
                 const uint32_t hb_cnt = hb_end - cap.hitbox_start;
@@ -605,7 +609,7 @@ void end_frame(Context* ctx_arg) noexcept {
                         !capture_subtree_layout(*entry,
                         {le->nodes.data + first_node, meta->node_end - first_node},
                         le->wrapped_lines.data, cmd->bounds, metadata_bytes)) {
-                        subtree_cache_entry_destroy(entry);
+                        subtree_cache_evict(subtree_cache, *entry);
                         break;
                     }
                     std::free(entry->prims);
@@ -623,8 +627,9 @@ void end_frame(Context* ctx_arg) noexcept {
                 }
                 auto& bounds = entry->layout_bounds;
                 bounds.clear();
-                if (!bounds.reserve(meta->node_end - first_node)) {
-                    if (retain_layout) subtree_cache_entry_destroy(entry);
+                const uint32_t bounds_count = meta->node_end - first_node;
+                if (!bounds.reserve(bounds_count, bounds_count)) {
+                    subtree_cache_evict(subtree_cache, *entry);
                     break;
                 }
                 for (uint32_t k = first_node; k < meta->node_end; ++k) {
@@ -640,13 +645,13 @@ void end_frame(Context* ctx_arg) noexcept {
                     };
                 }
                 if (!subtree_cache_publish_bounds(*entry, retain_layout)) {
-                    subtree_cache_entry_destroy(entry);
+                    subtree_cache_evict(subtree_cache, *entry);
                     break;
                 }
                 const uint32_t p_cnt = retain_layout ? 0u : p_end - cap.prim_start;
                 if (p_cnt > entry->prim_cap) {
                     auto* fresh = static_cast<CachedPrimRecord*>(std::realloc(entry->prims, size_t(p_cnt) * sizeof(CachedPrimRecord)));
-                    if (!fresh) { entry->valid = false; break; }
+                    if (!fresh) { subtree_cache_evict(subtree_cache, *entry); break; }
                     entry->prims = fresh;
                     entry->prim_cap = p_cnt;
                 }
@@ -682,7 +687,7 @@ void end_frame(Context* ctx_arg) noexcept {
                 if (hb_cnt > entry->hitbox_cap) {
                     auto* fresh = static_cast<HitboxEntry*>(std::realloc(entry->hitboxes, size_t(hb_cnt) * sizeof(HitboxEntry)));
                     if (!fresh) {
-                        if (retain_layout) subtree_cache_entry_destroy(entry);
+                        subtree_cache_evict(subtree_cache, *entry);
                         break;
                     }
                     entry->hitboxes = fresh;
@@ -697,14 +702,14 @@ void end_frame(Context* ctx_arg) noexcept {
                 }
                 entry->hitbox_count = hb_cnt;
                 if (retain_layout && !index_cached_hitboxes(*entry)) {
-                    subtree_cache_entry_destroy(entry);
+                    subtree_cache_evict(subtree_cache, *entry);
                     break;
                 }
 
                 if (a_cnt > entry->a11y_cap) {
                     auto* fresh = static_cast<CachedA11yRecord*>(std::realloc(entry->a11y_nodes, size_t(a_cnt) * sizeof(CachedA11yRecord)));
                     if (!fresh) {
-                        if (retain_layout) subtree_cache_entry_destroy(entry);
+                        subtree_cache_evict(subtree_cache, *entry);
                         break;
                     }
                     entry->a11y_nodes = fresh;
@@ -715,7 +720,7 @@ void end_frame(Context* ctx_arg) noexcept {
                     if (total_str > entry->a11y_str_cap) {
                         auto* fresh = static_cast<char*>(std::realloc(entry->a11y_strings, total_str));
                         if (!fresh) {
-                            if (retain_layout) subtree_cache_entry_destroy(entry);
+                            subtree_cache_evict(subtree_cache, *entry);
                             break;
                         }
                         entry->a11y_strings = fresh;
@@ -766,15 +771,16 @@ void end_frame(Context* ctx_arg) noexcept {
                 entry->text_scale = ctx->auto_sys_text_scale ? ctx->effective_text_scale : 1.0f;
                 entry->layout_direction = ctx->effective_layout_direction;
                 entry->last_used_frame = ctx->active_ui->frame_index;
-                if (retain_layout && !admit_cached_layout(*ctx->active_ui, *entry)) {
-                    subtree_cache_entry_destroy(entry);
+                if (retain_layout && !admit_cached_layout(subtree_cache, *entry, ctx->active_ui->frame_index)) {
+                    subtree_cache_evict(subtree_cache, *entry);
                     break;
                 }
+                if (retain_layout && out_a) entry->a11y_capture_serial = ++ctx->active_ui->a11y_capture_serial;
                 entry->valid = true;
                 break;
             }
             case LayoutCmdKind::SubtreeReplay: {
-                SubtreeCacheEntry* entry = subtree_cache_find(ctx->active_ui->subtree_cache.data, ctx->active_ui->subtree_cache.count, cmd->id);
+                SubtreeCacheEntry* entry = subtree_cache_find(subtree_cache, cmd->id);
                 auto* meta = static_cast<SubtreeMeta*>(cmd->user_data);
                 if (!entry || (!entry->valid && (!entry->retain_layout ||
                     entry->last_used_frame != ctx->active_ui->frame_index || entry->content_hash != meta->content_hash))) {
@@ -1266,7 +1272,7 @@ void end_frame(Context* ctx_arg) noexcept {
     if (ctx->active_ui->hitboxes.count >= kGeometryIndexMinHitboxes) {
         ctx->active_ui->geometry_scan_budget = ctx->active_ui->hitboxes.count;
     }
-    subtree_cache_gc(&ctx->active_ui->subtree_cache, ctx->active_ui->frame_index);
+    subtree_cache_gc(subtree_cache, ctx->active_ui->frame_index);
     ctx->active_ui->frame_text_op_count = 0u;
     ctx->active_ui->frame_text_utf8_len = 0u;
     ctx->active_ui->frame_key_count = 0u;

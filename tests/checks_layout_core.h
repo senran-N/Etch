@@ -651,6 +651,16 @@ inline bool verify_cached_subtree_gpu() noexcept {
               row->label.length == 14u && nodes[row->first_child_idx].label.length == 18u, __LINE__);
         run(bottom, false, 1u, false);
         check(cached_pixels == pixels(), __LINE__);
+        run(bottom, false, 1u, true);
+        const auto* restored = find_a11y_node(target, ctx);
+        check(restored && restored->label.length == 0u && (restored->state_flags & A11yState_Hovered), __LINE__);
+        run(0.0f, false, 1u, true);
+        run(0.0f, false, 1u, true);
+        const auto* away = find_a11y_node(target, ctx);
+        const auto refreshed = frame_a11y_nodes(ctx);
+        check(away && !(away->state_flags & (A11yState_Hovered | A11yState_Pressed)) &&
+              away->bounds.y == bottom + 60.0f && away->label.length == 0u &&
+              away->first_child_idx < refreshed.size() && refreshed[away->first_child_idx].label.length == 18u, __LINE__);
         run(0.0f, false, 2u, true, true);
         run(0.0f, false, 2u, true, true);
         check(declarations == 3u && frame_stats(ctx).cached_subtree_hits == 0u, __LINE__);
@@ -701,7 +711,50 @@ inline bool verify_cached_subtree_gpu() noexcept {
             end_frame(ctx);
             check(element_bounds(shared).is_empty(), __LINE__);
         }
+        run(8.0f, false, 0u);
+        constexpr uint32_t inactive_frames = 256u;
+        for (uint32_t i = 0u; i < inactive_frames; ++i) {
+            begin_frame(ctx, frame);
+            end_frame(ctx);
+        }
         run(8.0f, false, 2u);
+    }
+
+    {
+        constexpr uint32_t rows = 132u;
+        const uint32_t base = id("retained_rows");
+        const uint32_t shared = id("retained_rows_shared");
+        const auto row_id = [&](uint32_t row) noexcept { return id_index(base, row); };
+        const auto run = [&](bool filter, bool reverse, uint32_t expected_builds) noexcept {
+            begin_frame(ctx, {.viewport_w=240u, .viewport_h=180u});
+            begin_box({.axis=Axis::Col,.width=Sizing::fixed(200.0f),.height=Sizing::fixed(140.0f),.scroll_y=true});
+            uint32_t builds = 0u;
+            for (uint32_t i = 0u; i < rows; ++i) {
+                const uint32_t row = reverse ? rows - 1u - i : i;
+                if (filter && (row % 3u) == 0u) continue;
+                if (begin_cached_layout(id_index(row_id(row), 23u), 1u)) {
+                    ++builds;
+                    box({.id=row_id(row),.width=Sizing::fixed(180.0f),.height=Sizing::fixed(12.0f),
+                         .background=Color::white()});
+                    if (row == 1u || row == 2u) {
+                        box({.id=shared,.width=Sizing::fixed(static_cast<float>(row)),.height=Sizing::fixed(0.0f)});
+                    }
+                    end_cached_subtree();
+                }
+            }
+            end_box();
+            end_frame(ctx);
+            const uint32_t present = filter ? rows * 2u / 3u : rows;
+            check(builds == expected_builds && frame_stats(ctx).cached_subtree_hits == present - builds, __LINE__);
+            const uint32_t front = reverse ? rows - 1u : (filter ? 1u : 0u);
+            check(element_bounds(row_id(front)).y == 0.0f && find_a11y_node(row_id(front), ctx), __LINE__);
+            check((find_a11y_node(row_id(0u), ctx) == nullptr) == filter, __LINE__);
+            check(element_bounds(shared).w == (reverse ? 1.0f : 2.0f), __LINE__);
+        };
+        run(false, false, rows);
+        for (uint32_t i = 0u; i < 6u; ++i) run(true, false, 0u);
+        run(false, true, 0u);
+        run(false, true, 0u);
     }
 
     const uint32_t first_id = id("cache_scope_first");

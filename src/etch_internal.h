@@ -195,6 +195,8 @@ inline constexpr float kLayoutEpsilon = 0.01f;
 inline constexpr uint32_t kLayoutTextCacheEntries = 16384u;
 inline constexpr uint32_t kLayoutTextCacheWords = 131072u;
 inline constexpr uint32_t kGeometryIndexMinHitboxes = 64u;
+inline constexpr uint32_t kLayoutBoundsIndexMinScopes = 64u;
+inline constexpr uint32_t kLayoutBoundsIndexScanBudget = 8192u;
 inline constexpr uint32_t kLayoutInlineZBucket = 64u;
 
 template <typename T>
@@ -212,9 +214,9 @@ struct PodBuf {
         cap = 0;
     }
 
-    bool reserve(uint32_t needed) noexcept {
+    bool reserve(uint32_t needed, uint32_t initial = 64u) noexcept {
         if (needed <= cap) return true;
-        uint32_t next = cap ? cap : 64u;
+        uint32_t next = cap ? cap : initial;
         while (next < needed) {
             if (next > UINT32_MAX / 2u) { next = needed; break; }
             next *= 2u;
@@ -444,6 +446,17 @@ struct LayoutBoundsReplay {
     Vec2 origin = {};
 };
 
+struct LayoutBoundsReplayKey {
+    uint32_t id;
+    uint32_t scope;
+    uint32_t entry;
+};
+
+struct LayoutBoundsReplayIndex {
+    PodBuf<LayoutBoundsReplayKey> slots = {};
+    uint32_t remaining_scan = kLayoutBoundsIndexScanBudget;
+};
+
 inline bool layout_node_is_passive_container(const LayoutNode& node) noexcept {
     return node.child_count > 0u && !node.is_floating && !node.is_absolute &&
         node.cfg.z_index == 0 && node.cfg.hitbox_behavior != HitboxBehavior::BlockMouse;
@@ -505,6 +518,8 @@ struct LayoutEngine {
     uint32_t prev_map_cap = 0;
     PodBuf<LayoutBoundsReplay> cur_retained_bounds = {};
     PodBuf<LayoutBoundsReplay> prev_retained_bounds = {};
+    mutable LayoutBoundsReplayIndex cur_retained_index = {};
+    mutable LayoutBoundsReplayIndex prev_retained_index = {};
 
     // Persistent text word measurement cache across frames (reset on font_revision change)
     LayoutTextCacheEntry* text_cache = nullptr;
@@ -559,6 +574,7 @@ struct CachedA11yRecord {
 };
 
 inline constexpr size_t kCachedLayoutMaxBytes = 24u * 1024u * 1024u;
+inline constexpr uint32_t kCachedLayoutInactiveFrames = 240u;
 inline constexpr uint32_t kCachedPaintBlockItems = 64u;
 
 struct CachedSubtreePaint {
@@ -596,6 +612,7 @@ struct SubtreeMeta {
     std::span<const CachedA11yRecord> a11y_records = {};
     const char* a11y_strings = nullptr;
     uint32_t a11y_string_bytes = 0u;
+    uint64_t a11y_capture_serial = 0u;
     Vec2 a11y_delta = {};
     std::span<const LayoutBoundsEntry> replay_bounds = {};
     CachedLayoutBounds* retained_bounds = nullptr;
@@ -639,13 +656,28 @@ struct SubtreeCacheEntry {
     char* a11y_strings = nullptr;
     uint32_t a11y_str_len = 0;
     uint32_t a11y_str_cap = 0;
+    uint64_t a11y_capture_serial = 0u;
     uint32_t last_used_frame = 0;
+    uint32_t next_free = UINT32_MAX;
+    size_t retained_bytes = 0;
     float text_scale = 1.0f;
     LayoutDirection layout_direction = LayoutDirection::Ltr;
     bool retain_layout = false;
     bool has_interactive = false;
     bool viewport_clip_only = false;
     bool valid = false;
+};
+
+struct SubtreeCacheKey {
+    uint32_t id;
+    uint32_t entry;
+};
+
+struct SubtreeCache {
+    PodBuf<SubtreeCacheEntry> entries = {};
+    PodBuf<SubtreeCacheKey> keys = {};
+    size_t retained_bytes = 0;
+    uint32_t free_entry = UINT32_MAX;
 };
 
 struct CachedHitboxRange {
@@ -1620,6 +1652,11 @@ struct PendingA11yAction { uint32_t id = 0; A11yAction action = {}; bool consume
 inline constexpr uint32_t kA11yIndexInitialCapacity = 32u;
 struct A11yBuild { A11yNode node = {}; A11yBuild* next = nullptr; A11yBuild* parent = nullptr; uint32_t index = 0, elem_id = 0; bool has_explicit_bounds = false; bool is_cached_range = false; };
 struct A11yCachedRange { A11yBuild marker = {}; const SubtreeMeta* meta = nullptr; A11yBuild* edits = nullptr; };
+struct A11ySnapshotRange {
+    uint64_t capture_serial = 0u;
+    uint32_t first = 0u;
+    uint32_t parent = UINT32_MAX;
+};
 struct A11yPatch { A11yOverrideDesc desc = {}; A11yPatch* next = nullptr; };
 struct A11yIndexEntry { uint32_t id = 0; A11yBuild* build = nullptr; A11yPatch* patches = nullptr; A11yPatch* tail = nullptr; };
 struct SelectionGroupMember {
@@ -1636,6 +1673,9 @@ struct WindowUiState {
     BoxBuildStack* box_build_stack = nullptr;
     Arena a11y_arena = {}; A11yNode* a11y_nodes = nullptr; uint32_t a11y_node_count = 0;
     uint32_t* a11y_parent_indices = nullptr;
+    A11ySnapshotRange* a11y_snapshot_ranges = nullptr;
+    uint32_t a11y_snapshot_range_count = 0u;
+    uint64_t a11y_capture_serial = 0u;
     PendingA11yAction* a11y_actions = nullptr; uint32_t a11y_action_count = 0;
     PendingA11yAction* frame_a11y_actions = nullptr; uint32_t frame_a11y_action_count = 0;
 
@@ -1671,7 +1711,7 @@ struct WindowUiState {
     uint32_t topmost_hovered_id = 0;
     uint32_t hovered_span_id = 0;
     float last_released_drag_dist_sq = 0.0f;
-    PodBuf<SubtreeCacheEntry> subtree_cache = {};
+    SubtreeCache subtree_cache = {};
     SubtreeMeta* subtree_capture = nullptr;
     uint32_t subtree_depth = 0;
     uint32_t* active_node_to_hitbox = nullptr;
@@ -2771,13 +2811,14 @@ bool hitbox_rounded_contains(Rect r, float radius, Vec2 pt) noexcept;
 bool hitbox_contains_point(const HitboxEntry& h, Vec2 pointer_pos) noexcept;
 void hitbox_run_hit_test( const HitboxEntry* hitboxes, uint32_t count, Vec2 pointer_pos, bool has_pointer, PodBuf<uint32_t>* out_over_ids, uint32_t* out_topmost_id, uint32_t* out_hovered_span_id) noexcept;
 bool hitbox_point_reaches_id( const HitboxEntry* hitboxes, uint32_t count, uint32_t id, Vec2 pos) noexcept;
-SubtreeCacheEntry* subtree_cache_find(SubtreeCacheEntry* entries, uint32_t count, uint32_t id) noexcept;
-void subtree_cache_entry_destroy(SubtreeCacheEntry* entry) noexcept;
+SubtreeCacheEntry* subtree_cache_find(SubtreeCache& cache, uint32_t id) noexcept;
+void subtree_cache_evict(SubtreeCache& cache, SubtreeCacheEntry& entry) noexcept;
+void subtree_cache_unaccount(SubtreeCache& cache, SubtreeCacheEntry& entry) noexcept;
 bool subtree_cache_publish_bounds(SubtreeCacheEntry& entry, bool retain_layout) noexcept;
-SubtreeCacheEntry* subtree_cache_get_or_create(PodBuf<SubtreeCacheEntry>* pool, uint32_t id) noexcept;
-void subtree_cache_gc(PodBuf<SubtreeCacheEntry>* pool, uint32_t current_frame) noexcept;
-bool admit_cached_layout(WindowUiState& ui, const SubtreeCacheEntry& entry) noexcept;
-void subtree_cache_destroy_all(PodBuf<SubtreeCacheEntry>* pool) noexcept;
+SubtreeCacheEntry* subtree_cache_get_or_create(SubtreeCache& cache, uint32_t id) noexcept;
+void subtree_cache_gc(SubtreeCache& cache, uint32_t current_frame) noexcept;
+bool admit_cached_layout(SubtreeCache& cache, SubtreeCacheEntry& entry, uint32_t frame) noexcept;
+void subtree_cache_destroy_all(SubtreeCache& cache) noexcept;
 
 // Cross-TU internals (etch_motion.cpp)
 SpringSpec valid_spring_spec(SpringSpec spec) noexcept;

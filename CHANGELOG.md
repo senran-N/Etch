@@ -32,6 +32,8 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Keep filtered and reordered layout scopes reusable by stable ID, with small captures sized to their contents.
+- Reuse published accessibility links and strings while cached semantic ranges and their order stay the same.
 - Resolve parent relationships directly when Windows UI Automation tracks a large semantic tree.
 - Keep cached geometry in local coordinates and replay visible paint and hitboxes. Publish cached accessibility records in order with the current scroll offset.
 - Reuse individual node-directory rows in Etch Studio after a neighboring row changes.

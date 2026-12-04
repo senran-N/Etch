@@ -244,6 +244,10 @@ Advance the revision when the declarations or their sizing constraints change.
 Give independently changing groups separate scope IDs and revisions. Etch
 Studio uses this pattern for each node's labels while the surrounding row
 handles activation and selection.
+For a filterable list, use each item's stable ID as its scope key and its
+content revision as the cache revision. Iterate the selected IDs in display
+order so items can move or temporarily disappear while the cache retains
+their layout.
 Hover colors update during painting. Editable controls and effects inside
 a scope use ordinary layout. C99 callers can use `etch_begin_cached_layout`
 and `etch_end_cached_subtree`.
