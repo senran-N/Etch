@@ -582,6 +582,73 @@ inline bool verify_cached_subtree_gpu() noexcept {
     run_card_frame(56.0f, 41.0f, 0x2222ull);
     check(body_runs == 3u && frame_stats(ctx).cached_subtree_hits == 0u, __LINE__);
 
+    {
+        const uint32_t scroll = id("layout_cache_scroll");
+        const uint32_t cache = id("layout_cache_rows");
+        const uint32_t first = id("layout_cache_row");
+        const uint32_t sibling = id("layout_cache_sibling");
+        const Color normal = Color::rgb_hex(0x1B2231);
+        const Color highlight = Color::rgb_hex(0x3157FA);
+        constexpr uint32_t row_count = 48u;
+        const uint32_t target = id_index(first, row_count - 1u);
+        uint32_t declarations = 0u;
+        const auto run = [&](float offset, bool down, uint64_t revision, bool cached, bool unsupported = false) noexcept {
+            set_scroll_offset(scroll, {0.0f, offset});
+            begin_frame(ctx, {.viewport_w=140u, .viewport_h=120u, .pointer_pos={4.0f, 62.0f}, .pointer_down=down});
+            begin_box({.id=scroll, .axis=Axis::Col, .width=Sizing::fixed(120.0f), .height=Sizing::fixed(80.0f),
+                .background=Color::black(), .scroll_y=true, .show_scrollbar=false});
+            if (!cached || begin_cached_layout(cache, revision)) {
+                if (cached) ++declarations;
+                for (uint32_t i = 0u; i < row_count; ++i) {
+                    const uint32_t row = id_index(first, i);
+                    begin_box({.id=row, .width=Sizing::fixed(120.0f), .height=Sizing::fixed(20.0f),
+                        .padding={.left=16.0f},
+                        .background=!cached && hovered(row) ? highlight : normal,
+                        .hover_background=cached ? highlight : Color{},
+                        .position_mode=unsupported && i == 0u ? PositionMode::Sticky : PositionMode::Flow});
+                    text(i == row_count - 1u ? "Last visible order" : "Order", {.color=Color::white()});
+                    end_box();
+                }
+                if (cached) end_cached_subtree();
+            }
+            end_box();
+            box({.id=sibling,.width=Sizing::fixed(15.0f),.height=Sizing::fixed(12.0f)});
+            end_frame(ctx);
+        };
+        const auto pixels = [&]() noexcept {
+            uint64_t hash = 14695981039346656037ull;
+            check(render_headless_pixels(ctx, {.frame_width=140u,.frame_height=120u,.width=140u,.height=120u,
+                .receive=[](const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void* data) noexcept {
+                    auto& hash = *static_cast<uint64_t*>(data);
+                    for (uint32_t y = 0u; y < h; ++y) {
+                        for (uint32_t x = 0u; x < w * 4u; ++x) hash = (hash ^ rgba[y * pitch + x]) * 1099511628211ull;
+                    }
+                    return true;
+                },.user_data=&hash}), __LINE__);
+            return hash;
+        };
+        const float bottom = static_cast<float>(row_count) * 20.0f - 80.0f;
+        run(0.0f, false, 1u, true);
+        run(bottom, false, 1u, true);
+        run(bottom, true, 1u, true);
+        run(bottom, false, 1u, true);
+        const uint64_t cached_pixels = pixels();
+        check(declarations == 1u && clicked(target) && hovered(target), __LINE__);
+        ElementGeometry g = {};
+        check(element_geometry(target, &g) && g.bounds.y == 60.0f && g.visible_bounds.h == 20.0f, __LINE__);
+        const auto nodes = frame_a11y_nodes(ctx);
+        const auto* row = find_a11y_node(target, ctx);
+        const auto* tail = find_a11y_node(sibling, ctx);
+        check(row && tail && row < tail && row->bounds.y == 60.0f &&
+              (row->state_flags & A11yState_Hovered) && row->first_child_idx < nodes.size() &&
+              nodes[row->first_child_idx].label.length == 18u, __LINE__);
+        run(bottom, false, 1u, false);
+        check(cached_pixels == pixels(), __LINE__);
+        run(0.0f, false, 2u, true, true);
+        run(0.0f, false, 2u, true, true);
+        check(declarations == 3u && frame_stats(ctx).cached_subtree_hits == 0u, __LINE__);
+    }
+
     const uint32_t first_id = id("cache_scope_first");
     const uint32_t second_id = id("cache_scope_second");
     const uint32_t sibling_id = id("cache_scope_sibling");

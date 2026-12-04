@@ -1801,7 +1801,11 @@ void begin_box(const BoxDesc& desc_in) noexcept {
     resolve_gradient_theme_colors(&eff_desc.gradient, thm);
     eff_desc.radius = resolve_theme_corners(eff_desc.radius, Corners::all(thm.radius_panel_px));
 
-    if(box_ws && (desc.hover_background.a || desc.hover_border_color.a || desc.hover_scale!=1 || desc.press_scale!=1)) {
+    SubtreeMeta* subtree = ctx->active_ui->subtree_capture;
+    const bool retain_hover = subtree && subtree->retain_layout && desc.id &&
+        desc.hover_scale == 1.0f && desc.press_scale == 1.0f &&
+        (desc.hover_background.a || desc.hover_border_color.a);
+    if(box_ws && !retain_hover && (desc.hover_background.a || desc.hover_border_color.a || desc.hover_scale!=1 || desc.press_scale!=1)) {
         advance_motion(ctx,&box_ws->hover_t,&box_ws->hover_vel,hovered(desc.id) ? 1.f : 0.f,desc.transition);
         advance_motion(ctx,&box_ws->press_t,&box_ws->press_vel,pressed(desc.id) ? 1.f : 0.f,desc.transition);
         if(desc.hover_background.a) eff_desc.background=Color::lerp_oklab(eff_desc.background,desc.hover_background,box_ws->hover_t);
@@ -1820,19 +1824,22 @@ void begin_box(const BoxDesc& desc_in) noexcept {
     const bool has_multi_grad = (eff_desc.gradient.kind != GradientKind::None) && (eff_desc.gradient.stop_count >= 2u);
     const bool has_multi_shadow = (eff_desc.shadow_count > 0u) || (eff_desc.elevation != Elevation::None);
     const bool has_visual =
-        eff_desc.background.a > 0u ||
+        eff_desc.background.a > 0u || retain_hover ||
         has_multi_grad ||
         has_multi_shadow ||
         eff_desc.backdrop_blur > 0.0f ||
         has_border || focus_ring;
 
-    if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) {
+    if (SubtreeMeta* sm = subtree) {
         if (desc.id != 0u) sm->has_interactive = true;
         if (eff_desc.attach_to != AttachTo::None || eff_desc.position_mode == PositionMode::Fixed ||
             eff_desc.position_mode == PositionMode::Sticky ||
             eff_desc.backdrop_blur > 0.0f || has_multi_grad ||
             eff_desc.opacity < 1.0f || eff_desc.animate_layout || eff_desc.animate_children || eff_desc.hero_id != 0u || is_scroll)
         {
+            sm->tainted = true;
+        }
+        if (sm->retain_layout && (eff_desc.focusable || eff_desc.hover_scale != 1.0f || eff_desc.press_scale != 1.0f)) {
             sm->tainted = true;
         }
     }
@@ -1845,6 +1852,7 @@ void begin_box(const BoxDesc& desc_in) noexcept {
         extra = ctx->frame_arena.alloc<BoxExtra>();
         if (extra) {
             extra->desc = eff_desc;
+            extra->retain_hover = retain_hover;
             extra->world_scale = wscale;
             if(eff_desc.opacity<1 || eff_desc.animate_layout || eff_desc.hero_id || eff_desc.hover_scale!=1 || eff_desc.press_scale!=1) {
                 push_layer({.opacity=eff_desc.opacity});
@@ -2890,7 +2898,30 @@ Rect element_bounds(uint32_t element_id) noexcept {
     return found ? b : Rect{};
 }
 
-bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
+static void replay_cached_layout_a11y(Context* ctx, SubtreeMeta* meta, const SubtreeCacheEntry& entry,
+                                     A11yBuild** replayed) noexcept {
+    auto* parent = ctx->a11y_parent;
+    for (uint32_t i = 0u; i < entry.a11y_count; ++i) {
+        const auto& record = entry.a11y_nodes[i];
+        const A11yNode& n = record.node;
+        const Str label = {entry.a11y_strings + record.label_off, n.label.length};
+        const Str value = {entry.a11y_strings + record.value_off, n.value_text.length};
+        ctx->a11y_parent = record.parent_rel == UINT32_MAX ? parent : replayed[record.parent_rel];
+        auto* build = a11y_emit(ctx, n.id, n.role, label, value, n.state_flags, n.actions_mask);
+        replayed[i] = build;
+        if (build) {
+            build->node.bounds = n.bounds;
+            build->node.value_num = n.value_num;
+            build->node.min_value = n.min_value;
+            build->node.max_value = n.max_value;
+            build->has_explicit_bounds = true;
+        }
+    }
+    ctx->a11y_parent = parent;
+    meta->a11y_end = ctx->a11y_count;
+}
+
+static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool retain_layout) noexcept {
     Context* ctx = current_context();
     if (!ctx || !ctx->in_frame || !ctx->active_ui || !ctx->active_ui->layout) {
         return true;
@@ -2901,7 +2932,8 @@ bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
         ctx->theme_depth == 0u &&
         ui.current_layer == nullptr &&
         ui.canvas_depth == 0u &&
-        ui.subtree_depth == 0u;
+        ui.subtree_depth == 0u &&
+        (!retain_layout || (!ui.popup_depth && !ui.focus_scope && !ui.modal_scope && !ui.chrome_desc.enabled));
 
     bool rectangular_ancestors = true;
     if (cache_eligible) {
@@ -2916,16 +2948,19 @@ bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
     if (cache_eligible && rectangular_ancestors) {
         SubtreeCacheEntry* entry = subtree_cache_find(ui.subtree_cache.data, ui.subtree_cache.count, subtree_id);
         if (entry && entry->valid &&
+            entry->retain_layout == retain_layout &&
             entry->content_hash == content_hash &&
             entry->theme_epoch == ctx->theme_epoch &&
             entry->font_revision == ctx->atlas.font_revision &&
-            entry->atlas_uv_epoch == ctx->atlas.uv_epoch &&
+            (retain_layout ? (entry->text_scale == (ctx->auto_sys_text_scale ? ctx->effective_text_scale : 1.0f) &&
+                              entry->layout_direction == ctx->effective_layout_direction)
+                           : entry->atlas_uv_epoch == ctx->atlas.uv_epoch) &&
             entry->dpi_scale == ui.dpi_scale &&
             entry->viewport_w == ui.viewport_w &&
             entry->viewport_h == ui.viewport_h)
         {
             bool interactive_hot = false;
-            if (entry->has_interactive) {
+            if (entry->has_interactive && !retain_layout) {
                 const Rect expanded = {
                     entry->logical_bounds.x - 2.0f,
                     entry->logical_bounds.y - 2.0f,
@@ -2957,13 +2992,17 @@ bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
                     }
                 }
             }
-            if (!interactive_hot) {
+            if (!interactive_hot && (!retain_layout || a11y_reserve_cached_layout(ctx, *entry))) {
                 if (auto* meta = ctx->frame_arena.alloc<SubtreeMeta>()) {
                     *meta = SubtreeMeta{
                         .id = subtree_id,
                         .content_hash = content_hash,
+                        .a11y_start = ctx->a11y_count,
+                        .a11y_end = ctx->a11y_count,
                         .parent_a11y = ctx->a11y_parent,
+                        .a11y_before = ctx->a11y_last,
                         .replay_bounds = {entry->layout_bounds.data, entry->layout_bounds.count},
+                        .retain_layout = retain_layout,
                     };
                     const uint32_t node_idx = layout_open(ui.layout, id_index(subtree_id, 0xCA7Eu));
                     if (node_idx != kLayoutInvalidNode) {
@@ -2976,6 +3015,16 @@ bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
                         decl.user_data = meta;
                         layout_configure_open(ui.layout, decl);
                         layout_close(ui.layout);
+                        if (retain_layout) {
+                            if (entry->a11y_count) {
+                                auto** records = ctx->frame_arena.alloc_uninit<A11yBuild*>(entry->a11y_count);
+                                if (records) replay_cached_layout_a11y(ctx, meta, *entry, records);
+                            }
+                            for (uint32_t i = 0u; i < entry->hitbox_count; ++i) {
+                                const uint32_t id = entry->hitboxes[i].id;
+                                if (id) state_map_get_or_insert(ui, id);
+                            }
+                        }
                         return false;
                     }
                 }
@@ -2996,8 +3045,8 @@ bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
         .a11y_end = ctx->a11y_count,
         .anim_count_start = ui.active_anim_count,
         .parent_a11y = ctx->a11y_parent,
-        .tainted = false,
-        .has_interactive = false,
+        .a11y_before = ctx->a11y_last,
+        .retain_layout = retain_layout,
     };
     const uint32_t node_idx = layout_open(ui.layout, id_index(subtree_id, 0xCA7Eu));
     if (node_idx == kLayoutInvalidNode) return true;
@@ -3011,6 +3060,14 @@ bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
     layout_configure_open(ui.layout, decl);
     ui.subtree_capture = meta;
     return true;
+}
+
+bool begin_cached_subtree(uint32_t id, uint64_t content_hash) noexcept {
+    return begin_subtree_cache(id, content_hash, false);
+}
+
+bool begin_cached_layout(uint32_t id, uint64_t revision) noexcept {
+    return begin_subtree_cache(id, revision, true);
 }
 
 void end_cached_subtree() noexcept {

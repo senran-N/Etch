@@ -73,6 +73,15 @@ A11yIndexEntry* a11y_index(Context* ctx, uint32_t id, bool insert) noexcept {
     return entry.id ? &entry : nullptr;
 }
 
+bool a11y_reserve_cached_layout(Context* ctx, const SubtreeCacheEntry& entry) noexcept {
+    if (ctx->a11y_index_cap && !a11y_index_reserve(ctx, ctx->a11y_index_count + entry.a11y_count)) {
+        return false;
+    }
+    const size_t bytes = size_t(entry.a11y_count) * (sizeof(A11yBuild) + sizeof(A11yBuild*) + alignof(A11yBuild)) +
+        entry.a11y_str_len + sizeof(SubtreeMeta) + alignof(SubtreeMeta);
+    return bytes <= ctx->frame_arena.remaining();
+}
+
 A11yBuild* a11y_emit(Context* ctx,uint32_t id,A11yRole role,Str label,Str value,uint32_t states,uint32_t actions) noexcept {
     if ((role == A11yRole::ScrollArea || role == A11yRole::List || role == A11yRole::Table) &&
         (actions & 12u) == 12u)

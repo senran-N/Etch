@@ -5,6 +5,155 @@
 namespace etch {
 
 namespace {
+void emit_frame_box_background(Context* ctx, const BoxExtra* extra, Rect box, const ClipEntry& clip, float dpi, bool use_hover) noexcept {
+    if (use_hover) {
+        BoxExtra painted = *extra;
+        if (painted.desc.hover_background.a) painted.desc.background = painted.desc.hover_background;
+        if (painted.desc.hover_border_color.a) painted.desc.border_color = painted.desc.hover_border_color;
+        emit_box_background_and_shadow(ctx, &painted, box, clip, dpi);
+    } else {
+        emit_box_background_and_shadow(ctx, extra, box, clip, dpi);
+    }
+}
+
+bool capture_subtree_layout(SubtreeCacheEntry& entry, std::span<const LayoutNode> nodes,
+    const LayoutWrappedLine* lines, Rect origin, size_t metadata_bytes) noexcept
+{
+    uint32_t boxes = 0u, texts = 0u;
+    size_t text_bytes = 0u;
+    for (const LayoutNode& node : nodes) {
+        const auto& cfg = node.cfg;
+        if (node.is_floating || node.is_absolute || cfg.position_mode != PositionMode::Flow ||
+            cfg.clip_x || cfg.clip_y || cfg.cached_subtree_id || cfg.emit_border || cfg.emit_image) {
+            return false;
+        }
+        if (node.is_text) {
+            if (node.text_cfg.user_data || node.text_cfg.is_rich || node.text_cfg.font_feature_count) return false;
+            texts += node.wrapped_count;
+            for (uint32_t i = 0u; i < node.wrapped_count; ++i) {
+                text_bytes += lines[node.wrapped_start + i].line.length;
+            }
+        } else if (cfg.emit_custom) {
+            const auto* extra = static_cast<const BoxExtra*>(cfg.custom_data);
+            if (extra->kind != CustomCmdKind::Box || extra->layer || extra->code_editor || extra->text_input ||
+                extra->is_canvas || extra->is_virtual_list || extra->draw_head || extra->fg_draw_head ||
+                extra->keyboard_focus_ring || extra->desc.focusable || extra->desc.shadow_count ||
+                extra->desc.elevation != Elevation::None || extra->desc.gradient.kind != GradientKind::None ||
+                extra->desc.backdrop_blur > 0.0f || has_segmented_border(extra->desc)) {
+                return false;
+            }
+            ++boxes;
+        }
+    }
+    const size_t bytes = metadata_bytes + text_bytes + size_t(boxes) * sizeof(CachedSubtreeBox) +
+        size_t(texts) * sizeof(CachedSubtreeText) + (size_t(boxes) + texts) * sizeof(CachedSubtreePaint);
+    if (bytes > kCachedLayoutMaxBytes ||
+        !entry.paint.reserve(boxes + texts) || !entry.box_paint.reserve(boxes) ||
+        !entry.text_paint.reserve(texts) || !entry.paint_text.reserve(static_cast<uint32_t>(text_bytes))) {
+        return false;
+    }
+    entry.paint.clear();
+    entry.box_paint.clear();
+    entry.text_paint.clear();
+    entry.paint_text.clear();
+    // Flow nodes are appended in paint order. Capture the solved lines before viewport text culling.
+    for (const LayoutNode& node : nodes) {
+        const Rect local{node.bounds.x - origin.x, node.bounds.y - origin.y, node.bounds.w, node.bounds.h};
+        if (node.is_text) {
+            LayoutTextConfig text_config = node.text_cfg;
+            text_config.font_features = nullptr;
+            for (uint32_t i = 0u; i < node.wrapped_count; ++i) {
+                const auto& line = lines[node.wrapped_start + i];
+                if (!line.line.length) continue;
+                Rect bounds = layout_wrapped_line_bounds(node, line, i);
+                bounds.x -= origin.x;
+                bounds.y -= origin.y;
+                entry.paint.data[entry.paint.count++] = {
+                    .bounds = bounds,
+                    .payload_index = entry.text_paint.count,
+                    .is_text = true,
+                };
+                entry.text_paint.data[entry.text_paint.count++] = {
+                    .config = text_config,
+                    .id = node.id,
+                    .offset = entry.paint_text.count,
+                    .length = line.line.length,
+                    .max_width = line.max_width,
+                    .truncated = line.truncated,
+                };
+                std::memcpy(entry.paint_text.data + entry.paint_text.count, line.line.chars, line.line.length);
+                entry.paint_text.count += line.line.length;
+            }
+        } else if (node.cfg.emit_custom) {
+            const auto& extra = *static_cast<const BoxExtra*>(node.cfg.custom_data);
+            const auto& d = extra.desc;
+            entry.paint.data[entry.paint.count++] = {.bounds = local, .payload_index = entry.box_paint.count};
+            entry.box_paint.data[entry.box_paint.count++] = {
+                .id = d.id,
+                .background = d.background,
+                .border_color = d.border_color,
+                .hover_background = extra.retain_hover ? d.hover_background : Color{},
+                .hover_border_color = extra.retain_hover ? d.hover_border_color : Color{},
+                .radius = d.radius,
+                .border_width = d.border_width,
+                .border_align = d.border_align,
+                .blend_mode = d.blend_mode,
+                .continuous_corners = d.continuous_corners,
+            };
+        }
+    }
+    return true;
+}
+
+void replay_subtree_layout(Context* ctx, const SubtreeCacheEntry& entry, Rect origin,
+    const ClipEntry& clip, float dpi, const SubtreeMeta& meta) noexcept
+{
+    if (clip.rect.is_empty()) return;
+    for (const auto& paint : std::span(entry.paint.data, entry.paint.count)) {
+        const Rect bounds{paint.bounds.x + origin.x, paint.bounds.y + origin.y, paint.bounds.w, paint.bounds.h};
+        if (paint.is_text) {
+            if (meta.replay_clipped_parent && !layout_rects_overlap(bounds, meta.replay_clip)) {
+                continue;
+            }
+            const auto& typed = entry.text_paint.data[paint.payload_index];
+            const LayoutCmd text_cmd{
+                .kind = LayoutCmdKind::Text,
+                .id = typed.id,
+                .bounds = bounds,
+                .text = {entry.paint_text.data + typed.offset, typed.length, false},
+                .text_cfg = typed.config,
+                .text_max_width = typed.max_width,
+                .text_truncated = typed.truncated,
+            };
+            emit_text_command(ctx, &text_cmd, clip, dpi);
+        } else {
+            const auto& typed = entry.box_paint.data[paint.payload_index];
+            Rect box{bounds.x * dpi, bounds.y * dpi, bounds.w * dpi, bounds.h * dpi};
+            if (ctx->active_ui->pixel_snap) box = snap_pixel_rect(box);
+            const float pad = 2.0f + (typed.border_align == BorderAlign::Inside ? 0.0f :
+                std::max(0.0f, typed.border_width * dpi));
+            const Rect extent{box.x - pad, box.y - pad, box.w + 2.0f * pad, box.h + 2.0f * pad};
+            if (!extent.intersects(clip.rect)) continue;
+            const BoxExtra extra{
+                .retain_hover = typed.hover_background.a || typed.hover_border_color.a,
+                .desc = {
+                    .id = typed.id,
+                    .background = typed.background,
+                    .border_color = typed.border_color,
+                    .border_width = typed.border_width,
+                    .radius = typed.radius,
+                    .continuous_corners = typed.continuous_corners,
+                    .border_align = typed.border_align,
+                    .hover_background = typed.hover_background,
+                    .hover_border_color = typed.hover_border_color,
+                    .blend_mode = typed.blend_mode,
+                },
+            };
+            emit_frame_box_background(ctx, &extra, box, clip, dpi, extra.retain_hover && hovered(typed.id));
+        }
+    }
+}
+
 bool locale_is_rtl(const char* locale) noexcept {
     if (!locale || locale[0] == '\0') return false;
     char lang[8] = {};
@@ -229,15 +378,19 @@ void end_frame(Context* ctx_arg) noexcept {
                         .viewport_clip_only = clip_stack.depth == 1u,
                         .render_capture = {.outer_clip = cur_clip.rect},
                     };
-                    ctx->subtree_render_capture = &cap_stack[cap_depth - 1u].render_capture;
+                    if (!cap_stack[cap_depth - 1u].meta->retain_layout) {
+                        ctx->subtree_render_capture = &cap_stack[cap_depth - 1u].render_capture;
+                    }
                 }
                 break;
             }
             case LayoutCmdKind::SubtreeEnd: {
                 if (cap_depth == 0u) break;
                 ActiveSubtreeCap cap = cap_stack[--cap_depth];
-                ctx->subtree_render_capture = cap_depth ? &cap_stack[cap_depth - 1u].render_capture : nullptr;
+                ctx->subtree_render_capture = cap_depth && !cap_stack[cap_depth - 1u].meta->retain_layout
+                    ? &cap_stack[cap_depth - 1u].render_capture : nullptr;
                 SubtreeMeta* meta = cap.meta;
+                const bool retain_layout = meta && meta->retain_layout;
                 bool tainted = !meta || meta->tainted ||
                     ctx->blur_split_count != cap.blur_start ||
                     ctx->clip_shape_count != cap.clip_shape_start ||
@@ -248,7 +401,7 @@ void end_frame(Context* ctx_arg) noexcept {
                     cur_clip.shape != 0u;
                 const Rect outer_clip = cap.render_capture.outer_clip;
                 const uint32_t p_end = ctx->prim_count;
-                if (!tainted && p_end >= cap.prim_start) {
+                if (!tainted && !retain_layout && p_end >= cap.prim_start) {
                     uint32_t bi = cap.batch_start;
                     for (uint32_t pi = cap.prim_start; pi < p_end; ++pi) {
                         const Prim& p = ctx->prims[pi];
@@ -275,7 +428,7 @@ void end_frame(Context* ctx_arg) noexcept {
                         }
                     }
                 }
-                if (!tainted && !cap.viewport_clip_only) {
+                if (!tainted && !retain_layout && !cap.viewport_clip_only) {
                     tainted = cap.render_capture.clipped;
                     for (uint32_t k = cmd->node_idx + 1u; !tainted && k < meta->node_end; ++k) {
                         const Rect box = le->nodes.data[k].bounds;
@@ -292,13 +445,58 @@ void end_frame(Context* ctx_arg) noexcept {
                 }
                 SubtreeCacheEntry* entry = subtree_cache_get_or_create(&ctx->active_ui->subtree_cache, cap.id);
                 if (!entry) break;
+                entry->valid = false;
+                const uint32_t first_node = cmd->node_idx + 1u;
+                const uint32_t hb_end = ctx->active_ui->hitboxes.count;
+                const uint32_t hb_cnt = hb_end - cap.hitbox_start;
+                const uint32_t a_start = meta->a11y_start;
+                const uint32_t a_end = meta->a11y_end;
+                const uint32_t a_cnt = a_end - a_start;
+                auto* before = static_cast<A11yBuild*>(meta->a11y_before);
+                const A11yBuild* a_first = before ? before->next : ctx->a11y_first;
+                size_t total_str = 0u;
+                bool unsupported_semantics = false;
+                for (auto* b = a_first; b && b->index < a_end; b = b->next) {
+                    if (b->index < a_start) continue;
+                    total_str += size_t(b->node.label.length) + size_t(b->node.value_text.length) + 2u;
+                    unsupported_semantics |= b->has_explicit_bounds ||
+                        (b->node.role != A11yRole::Group && b->node.role != A11yRole::StaticText);
+                    if (retain_layout && ctx->a11y_has_patches) {
+                        const auto* indexed = a11y_index(ctx, b->node.id);
+                        unsupported_semantics |= indexed && indexed->patches;
+                    }
+                }
+                if (retain_layout) {
+                    entry->retain_layout = true;
+                    entry->last_used_frame = ctx->active_ui->frame_index;
+                    const auto& wrapper = le->nodes.data[cmd->node_idx].cfg;
+                    const size_t metadata_bytes = size_t(meta->node_end - first_node) * sizeof(LayoutBoundsEntry) +
+                        size_t(hb_cnt) * sizeof(HitboxEntry) + size_t(a_cnt) * sizeof(CachedA11yRecord) + total_str;
+                    if (wrapper.emit_custom || wrapper.emit_border || wrapper.emit_image || wrapper.clip_x || wrapper.clip_y ||
+                        unsupported_semantics || ctx->frame_arena.peak_offset == ctx->frame_arena.capacity ||
+                        !capture_subtree_layout(*entry,
+                        {le->nodes.data + first_node, meta->node_end - first_node},
+                        le->wrapped_lines.data, cmd->bounds, metadata_bytes)) {
+                        subtree_cache_entry_destroy(entry);
+                        break;
+                    }
+                    std::free(entry->prims);
+                    entry->prims = nullptr;
+                    entry->prim_cap = 0u;
+                } else if (entry->retain_layout) {
+                    entry->paint.destroy();
+                    entry->box_paint.destroy();
+                    entry->text_paint.destroy();
+                    entry->paint_text.destroy();
+                    entry->retain_layout = false;
+                }
                 auto& bounds = entry->layout_bounds;
                 bounds.clear();
-                if (!bounds.reserve(meta->node_end - cmd->node_idx - 1u)) {
-                    entry->valid = false;
+                if (!bounds.reserve(meta->node_end - first_node)) {
+                    if (retain_layout) subtree_cache_entry_destroy(entry);
                     break;
                 }
-                for (uint32_t k = cmd->node_idx + 1u; k < meta->node_end; ++k) {
+                for (uint32_t k = first_node; k < meta->node_end; ++k) {
                     const LayoutNode& child = le->nodes.data[k];
                     bounds.data[bounds.count++] = LayoutBoundsEntry{
                         .id = child.id,
@@ -309,7 +507,7 @@ void end_frame(Context* ctx_arg) noexcept {
                         .is_replayed = true,
                     };
                 }
-                const uint32_t p_cnt = p_end - cap.prim_start;
+                const uint32_t p_cnt = retain_layout ? 0u : p_end - cap.prim_start;
                 if (p_cnt > entry->prim_cap) {
                     auto* fresh = static_cast<CachedPrimRecord*>(std::realloc(entry->prims, size_t(p_cnt) * sizeof(CachedPrimRecord)));
                     if (!fresh) { entry->valid = false; break; }
@@ -345,11 +543,12 @@ void end_frame(Context* ctx_arg) noexcept {
                 }
                 entry->prim_count = p_cnt;
 
-                const uint32_t hb_end = ctx->active_ui->hitboxes.count;
-                const uint32_t hb_cnt = hb_end >= cap.hitbox_start ? (hb_end - cap.hitbox_start) : 0u;
                 if (hb_cnt > entry->hitbox_cap) {
                     auto* fresh = static_cast<HitboxEntry*>(std::realloc(entry->hitboxes, size_t(hb_cnt) * sizeof(HitboxEntry)));
-                    if (!fresh) { entry->valid = false; break; }
+                    if (!fresh) {
+                        if (retain_layout) subtree_cache_entry_destroy(entry);
+                        break;
+                    }
                     entry->hitboxes = fresh;
                     entry->hitbox_cap = hb_cnt;
                 }
@@ -362,31 +561,29 @@ void end_frame(Context* ctx_arg) noexcept {
                 }
                 entry->hitbox_count = hb_cnt;
 
-                const uint32_t a_start = meta->a11y_start;
-                const uint32_t a_end = meta->a11y_end;
-                const uint32_t a_cnt = a_end >= a_start ? (a_end - a_start) : 0u;
                 if (a_cnt > entry->a11y_cap) {
                     auto* fresh = static_cast<CachedA11yRecord*>(std::realloc(entry->a11y_nodes, size_t(a_cnt) * sizeof(CachedA11yRecord)));
-                    if (!fresh) { entry->valid = false; break; }
+                    if (!fresh) {
+                        if (retain_layout) subtree_cache_entry_destroy(entry);
+                        break;
+                    }
                     entry->a11y_nodes = fresh;
                     entry->a11y_cap = a_cnt;
                 }
-                uint32_t total_str = 0u;
                 uint32_t out_a = 0u;
                 if (a_cnt > 0u) {
-                    for (A11yBuild* b = ctx->a11y_first; b; b = b->next) {
-                        if (b->index < a_start || b->index >= a_end) continue;
-                        total_str += b->node.label.length + 1u + b->node.value_text.length + 1u;
-                    }
                     if (total_str > entry->a11y_str_cap) {
-                        auto* fresh = static_cast<char*>(std::realloc(entry->a11y_strings, size_t(total_str)));
-                        if (!fresh) { entry->valid = false; break; }
+                        auto* fresh = static_cast<char*>(std::realloc(entry->a11y_strings, total_str));
+                        if (!fresh) {
+                            if (retain_layout) subtree_cache_entry_destroy(entry);
+                            break;
+                        }
                         entry->a11y_strings = fresh;
-                        entry->a11y_str_cap = total_str;
+                        entry->a11y_str_cap = static_cast<uint32_t>(total_str);
                     }
                     uint32_t str_off = 0u;
-                    for (A11yBuild* b = ctx->a11y_first; b && out_a < a_cnt; b = b->next) {
-                        if (b->index < a_start || b->index >= a_end) continue;
+                    for (auto* b = a_first; b && b->index < a_end; b = b->next) {
+                        if (b->index < a_start) continue;
                         CachedA11yRecord rec = {};
                         rec.node = b->node;
                         bool found = false;
@@ -407,6 +604,8 @@ void end_frame(Context* ctx_arg) noexcept {
                             str_off += b->node.value_text.length;
                         }
                         entry->a11y_strings[str_off++] = '\0';
+                        rec.node.label.chars = nullptr;
+                        rec.node.value_text.chars = nullptr;
                         entry->a11y_nodes[out_a++] = rec;
                     }
                     entry->a11y_str_len = str_off;
@@ -423,14 +622,24 @@ void end_frame(Context* ctx_arg) noexcept {
                 entry->logical_bounds = cmd->bounds;
                 entry->origin_px = {cmd->bounds.x * dpi, cmd->bounds.y * dpi};
                 entry->has_interactive = meta->has_interactive;
-                entry->viewport_clip_only = cap.viewport_clip_only;
+                entry->viewport_clip_only = retain_layout || cap.viewport_clip_only;
+                entry->text_scale = ctx->auto_sys_text_scale ? ctx->effective_text_scale : 1.0f;
+                entry->layout_direction = ctx->effective_layout_direction;
                 entry->last_used_frame = ctx->active_ui->frame_index;
+                if (retain_layout && !admit_cached_layout(*ctx->active_ui, *entry)) {
+                    subtree_cache_entry_destroy(entry);
+                    break;
+                }
                 entry->valid = true;
                 break;
             }
             case LayoutCmdKind::SubtreeReplay: {
                 SubtreeCacheEntry* entry = subtree_cache_find(ctx->active_ui->subtree_cache.data, ctx->active_ui->subtree_cache.count, cmd->id);
-                if (!entry || !entry->valid) break;
+                const auto* meta = static_cast<const SubtreeMeta*>(cmd->user_data);
+                if (!entry || (!entry->valid && (!entry->retain_layout ||
+                    entry->last_used_frame != ctx->active_ui->frame_index || entry->content_hash != meta->content_hash))) {
+                    break;
+                }
                 const float dx_logical = cmd->bounds.x - entry->logical_bounds.x;
                 const float dy_logical = cmd->bounds.y - entry->logical_bounds.y;
                 const float dx_px = cmd->bounds.x * dpi - entry->origin_px.x;
@@ -439,6 +648,9 @@ void end_frame(Context* ctx_arg) noexcept {
                 const float c_y0 = cur_clip.rect.y;
                 const float c_x1 = cur_clip.rect.x + cur_clip.rect.w;
                 const float c_y1 = cur_clip.rect.y + cur_clip.rect.h;
+                if (entry->retain_layout) {
+                    replay_subtree_layout(ctx, *entry, cmd->bounds, cur_clip, dpi, *meta);
+                }
                 for (uint32_t k = 0; k < entry->prim_count; ++k) {
                     const CachedPrimRecord& rec = entry->prims[k];
                     Prim p = rec.prim;
@@ -482,10 +694,17 @@ void end_frame(Context* ctx_arg) noexcept {
                     }
                     h.parent_idx = (h.parent_idx == UINT32_MAX) ? outer_parent_hb : (hb_base + h.parent_idx);
                     h.paint_order = ctx->active_ui->hitboxes.count;
+                    if (entry->retain_layout) h.z_index = cmd->z_index;
                     ctx->active_ui->hitboxes.push(h);
                 }
-                if (entry->a11y_count > 0u) {
-                    const SubtreeMeta* meta = static_cast<const SubtreeMeta*>(cmd->user_data);
+                if (entry->retain_layout) {
+                    auto* before = static_cast<A11yBuild*>(meta->a11y_before);
+                    auto* build = before ? before->next : ctx->a11y_first;
+                    for (uint32_t k = 0u; build && build->index < meta->a11y_end; ++k, build = build->next) {
+                        const auto& bounds = entry->a11y_nodes[k].node.bounds;
+                        build->node.bounds = {bounds.x + dx_logical, bounds.y + dy_logical, bounds.w, bounds.h};
+                    }
+                } else if (entry->a11y_count > 0u) {
                     A11yBuild* outer_parent = meta ? static_cast<A11yBuild*>(meta->parent_a11y) : ctx->a11y_first;
                     A11yBuild* saved_parent = ctx->a11y_parent;
                     A11yBuild** replayed = ctx->frame_arena.alloc<A11yBuild*>(entry->a11y_count);
@@ -522,6 +741,7 @@ void end_frame(Context* ctx_arg) noexcept {
             case LayoutCmdKind::Custom: {
                 BoxExtra* extra = static_cast<BoxExtra*>(cmd->custom_data);
                 if (extra) {
+                    const bool use_hover = extra->retain_hover && hovered(extra->desc.id);
                     const Rect visual = layer_rect(ctx, raw_box_px);
                     const Rect visible = rect_intersect(visual, cur_clip.rect);
                     const auto* layer = ctx->active_render_layer;
@@ -529,7 +749,7 @@ void end_frame(Context* ctx_arg) noexcept {
                         const LayoutNode& node = le->nodes.data[cmd->node_idx];
                         const bool is_wire = (extra->kind == CustomCmdKind::CanvasWire);
                         const bool opaque_surface = !is_wire && (
-                            extra->desc.background.a > 0u ||
+                            (use_hover && extra->desc.hover_background.a ? extra->desc.hover_background.a : extra->desc.background.a) > 0u ||
                             (extra->desc.gradient.kind != GradientKind::None && extra->desc.gradient.stop_count >= 2u) ||
                             extra->desc.backdrop_blur > 0.0f ||
                             extra->code_editor != nullptr || extra->text_input != nullptr ||
@@ -598,7 +818,7 @@ void end_frame(Context* ctx_arg) noexcept {
                                 idesc.secondary_color, op, !scaled, idesc.tertiary_color, idesc.quaternary_color);
                         }
                     } else {
-                        emit_box_background_and_shadow(ctx, extra, box_px, cur_clip, dpi);
+                        emit_frame_box_background(ctx, extra, box_px, cur_clip, dpi, use_hover);
                         if (extra->keyboard_focus_ring) {
                             push_prim(
                                 ctx,
@@ -710,6 +930,8 @@ void end_frame(Context* ctx_arg) noexcept {
                     emit_draw_list_command(ctx, extra->fg_draw_head, raw_box_px, cur_clip, dpi);
                 }
                 const BoxDesc& d = extra->desc;
+                const Color border_color = extra->retain_hover && d.hover_border_color.a && hovered(d.id)
+                    ? d.hover_border_color : d.border_color;
                 const bool is_scroll = d.scroll_x || d.scroll_y || extra->is_virtual_list;
                 const bool any_clip = d.clip_children || is_scroll || d.shrink_width || d.shrink_height;
 
@@ -739,12 +961,14 @@ void end_frame(Context* ctx_arg) noexcept {
                     ctx->render_clip_shape=cur_clip.shape;
                     emit_border_beam(ctx,box_px,cur_clip,scale_corners(d.radius,dpi),d.border_beam,d.top_rim_alpha,d.continuous_corners,dpi);
                 }
-                if (has_segmented_border(d) && d.border_color.a > 0u &&
+                if (has_segmented_border(d) && border_color.a > 0u &&
                     (d.border_width > 0.0f || has_border_sides(d))) {
                     ctx->render_clip_index = cur_clip.indexed ? cur_clip.shape : 0;
                     ctx->render_clip_shape = cur_clip.shape;
-                    emit_segmented_border(ctx, d, box_px, cur_clip, dpi);
-                } else if (any_clip && d.border_width > 0.0f && d.border_color.a > 0u) {
+                    BoxDesc painted = d;
+                    painted.border_color = border_color;
+                    emit_segmented_border(ctx, painted, box_px, cur_clip, dpi);
+                } else if (any_clip && d.border_width > 0.0f && border_color.a > 0u) {
                     // ScissorEnd already popped our own clip; clip border against parent (cur_clip) so AA edge isn't halved.
                     ctx->render_clip_index=cur_clip.indexed ? cur_clip.shape : 0;
                     ctx->render_clip_shape=cur_clip.shape;
@@ -757,7 +981,7 @@ void end_frame(Context* ctx_arg) noexcept {
                             cur_clip.rect,
                             Color::transparent(),
                             border_corners,
-                            d.border_color,
+                            border_color,
                             d.border_width * dpi,
                             1.0f,
                             cur_clip.radius), d.continuous_corners),

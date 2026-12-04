@@ -217,7 +217,35 @@ int main(void) {
 
 ---
 
-## 4. Where to Go Next
+## 4. Reuse an Unchanged Layout
+
+Use `begin_cached_layout` inside a rectangular scroll box for a section
+whose content changes infrequently. Etch keeps geometry, hitboxes, and
+accessibility for the entire section and paints the visible boxes and text.
+Use regular frame code around the scope for event handling and editable controls.
+
+```cpp
+if (etch::begin_cached_layout(etch::id("order-rows"), orders_revision)) {
+    for (const Order& order : orders) {
+        etch::begin_box({
+            .id = order.id,
+            .width = etch::Sizing::fixed(480),
+            .height = etch::Sizing::fixed(28),
+            .hover_background = hover_fill,
+        });
+        etch::text(etch::str_cstr(order.label));
+        etch::end_box();
+    }
+    etch::end_cached_subtree();
+}
+```
+
+Advance the revision when the declarations or their sizing constraints change.
+Hover colors update during painting. Editable controls, effects, rounded
+ancestor clips, and custom window chrome use ordinary layout. C99 callers
+can use `etch_begin_cached_layout` and `etch_end_cached_subtree`.
+
+## 5. Where to Go Next
 
 - **Want declarative TypeScript/TSX with `< 2 ms` hot reload?** Use `inlay-dev init my-app && inlay-dev my-app` from the sibling [**Inlay**](../../Inlay/docs/QUICKSTART.md) repository.
 - **Browse real production patterns**:

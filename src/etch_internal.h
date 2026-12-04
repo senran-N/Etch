@@ -333,6 +333,10 @@ struct LayoutWrappedLine {
     bool truncated = false;
 };
 
+inline bool layout_rects_overlap(Rect a, Rect b) noexcept {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
 struct LayoutNode {
     uint32_t id = 0;
     uint32_t parent_idx = kLayoutInvalidNode;
@@ -376,6 +380,14 @@ struct LayoutNode {
     LayoutTextConfig text_cfg = {};
     LayoutNodeConfig cfg = {};
 };
+
+inline Rect layout_wrapped_line_bounds(const LayoutNode& node, const LayoutWrappedLine& line,
+                                      uint32_t line_index) noexcept {
+    const float extra = std::max(0.0f, node.bounds.w - line.width);
+    const float dx = node.text_cfg.align_x == AlignX::Center ? 0.5f * extra :
+        (node.text_cfg.align_x == AlignX::Right ? extra : 0.0f);
+    return {node.bounds.x + dx, node.bounds.y + float(line_index) * line.height, line.width, line.height};
+}
 
 struct LayoutRoot {
     uint32_t node_idx = 0;
@@ -526,6 +538,31 @@ struct CachedA11yRecord {
     uint32_t value_off = 0;
 };
 
+inline constexpr size_t kCachedLayoutMaxBytes = 24u * 1024u * 1024u;
+
+struct CachedSubtreePaint {
+    Rect bounds = {};
+    uint32_t payload_index = 0;
+    bool is_text = false;
+};
+
+struct CachedSubtreeBox {
+    uint32_t id = 0;
+    Color background = {}, border_color = {}, hover_background = {}, hover_border_color = {};
+    Corners radius = {};
+    float border_width = 0;
+    BorderAlign border_align = BorderAlign::Inside;
+    BlendMode blend_mode = BlendMode::Normal;
+    bool continuous_corners = false;
+};
+
+struct CachedSubtreeText {
+    LayoutTextConfig config = {};
+    uint32_t id = 0, offset = 0, length = 0;
+    float max_width = 0;
+    bool truncated = false;
+};
+
 struct SubtreeMeta {
     uint32_t id = 0;
     uint64_t content_hash = 0;
@@ -534,9 +571,13 @@ struct SubtreeMeta {
     uint32_t anim_count_start = 0;
     uint32_t node_end = 0;
     void* parent_a11y = nullptr;
+    void* a11y_before = nullptr;
     std::span<const LayoutBoundsEntry> replay_bounds = {};
+    Rect replay_clip = {};
     bool tainted = false;
     bool has_interactive = false;
+    bool retain_layout = false;
+    bool replay_clipped_parent = false;
 };
 
 struct SubtreeCacheEntry {
@@ -551,6 +592,10 @@ struct SubtreeCacheEntry {
     Rect logical_bounds = {};
     Vec2 origin_px = {};
     PodBuf<LayoutBoundsEntry> layout_bounds = {};
+    PodBuf<CachedSubtreePaint> paint = {};
+    PodBuf<CachedSubtreeBox> box_paint = {};
+    PodBuf<CachedSubtreeText> text_paint = {};
+    PodBuf<char> paint_text = {};
     CachedPrimRecord* prims = nullptr;
     uint32_t prim_count = 0;
     uint32_t prim_cap = 0;
@@ -564,6 +609,9 @@ struct SubtreeCacheEntry {
     uint32_t a11y_str_len = 0;
     uint32_t a11y_str_cap = 0;
     uint32_t last_used_frame = 0;
+    float text_scale = 1.0f;
+    LayoutDirection layout_direction = LayoutDirection::Ltr;
+    bool retain_layout = false;
     bool has_interactive = false;
     bool viewport_clip_only = false;
     bool valid = false;
@@ -1171,6 +1219,7 @@ struct CodeEditorExtra;
 struct BoxExtra {
     float world_scale = 1;
     bool geometry_recorded = false;
+    bool retain_hover = false;
     const VisualLayerNode* layer = nullptr;
     Rect layout_rect_logical = {};
     CodeEditorExtra* code_editor = nullptr;
@@ -2587,6 +2636,7 @@ void linux_atspi_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 // Cross-TU internals (etch_a11y.cpp)
 A11yIndexEntry* a11y_index(Context* ctx, uint32_t id, bool insert = false) noexcept;
 A11yBuild* a11y_emit(Context* ctx, uint32_t id, A11yRole role, Str label = {}, Str value = {}, uint32_t states = 0, uint32_t actions = 0) noexcept;
+bool a11y_reserve_cached_layout(Context* ctx, const SubtreeCacheEntry& entry) noexcept;
 void a11y_begin(Context* ctx) noexcept;
 void a11y_finish_actions(Context* ctx, bool snapshot_updated) noexcept;
 bool a11y_commit_snapshot(Context* ctx) noexcept;
@@ -2665,8 +2715,10 @@ bool hitbox_contains_point(const HitboxEntry& h, Vec2 pointer_pos) noexcept;
 void hitbox_run_hit_test( const HitboxEntry* hitboxes, uint32_t count, Vec2 pointer_pos, bool has_pointer, PodBuf<uint32_t>* out_over_ids, uint32_t* out_topmost_id, uint32_t* out_hovered_span_id) noexcept;
 bool hitbox_point_reaches_id( const HitboxEntry* hitboxes, uint32_t count, uint32_t id, Vec2 pos) noexcept;
 SubtreeCacheEntry* subtree_cache_find(SubtreeCacheEntry* entries, uint32_t count, uint32_t id) noexcept;
+void subtree_cache_entry_destroy(SubtreeCacheEntry* entry) noexcept;
 SubtreeCacheEntry* subtree_cache_get_or_create(PodBuf<SubtreeCacheEntry>* pool, uint32_t id) noexcept;
 void subtree_cache_gc(PodBuf<SubtreeCacheEntry>* pool, uint32_t current_frame) noexcept;
+bool admit_cached_layout(WindowUiState& ui, const SubtreeCacheEntry& entry) noexcept;
 void subtree_cache_destroy_all(PodBuf<SubtreeCacheEntry>* pool) noexcept;
 
 // Cross-TU internals (etch_motion.cpp)

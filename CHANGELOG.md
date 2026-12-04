@@ -32,6 +32,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Cache solved layout for revisioned flow boxes and text. Scrolling and hover reuse the full subtree while painting its visible contents.
 - Resolve bottom-up layout directly in reverse declaration order and skip unrelated accessibility state lookups.
 - Publish completed layout bounds by swapping buffers.
 - Sort large absolute-position sibling groups without repeated full scans.

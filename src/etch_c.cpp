@@ -2583,6 +2583,7 @@ ETCH_API bool etch_dragging(uint32_t element_id, float threshold_px) { return et
 ETCH_API bool etch_clicked_without_drag(uint32_t element_id, float max_drag_px) { return etch::clicked_without_drag(element_id, max_drag_px); }
 ETCH_API uint32_t etch_topmost_hovered_id(void) { return etch::topmost_hovered_id(); }
 ETCH_API bool etch_begin_cached_subtree(uint32_t id, uint64_t content_hash) { return etch::begin_cached_subtree(id, content_hash); }
+ETCH_API bool etch_begin_cached_layout(uint32_t id, uint64_t revision) { return etch::begin_cached_layout(id, revision); }
 ETCH_API void etch_end_cached_subtree(void) { etch::end_cached_subtree(); }
 ETCH_API void etch_invalidate_cached_subtree(uint32_t id, EtchContext* ctx) { etch::invalidate_cached_subtree(id, to_ctx(ctx)); }
 ETCH_API bool etch_should_close_popover(uint32_t popover_id, uint32_t trigger_id) { return etch::should_close_popover(popover_id, trigger_id); }

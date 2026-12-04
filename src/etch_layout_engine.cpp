@@ -2177,10 +2177,6 @@ inline void layout_sort_roots(LayoutEngine* le) noexcept {
 // Pass 7: Command Emission with Per-Layer Clip Culling
 // ============================================================================
 
-inline bool layout_rects_overlap(Rect a, Rect b) noexcept {
-    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
-}
-
 inline Rect layout_rect_intersect(Rect a, Rect b) noexcept {
     const float x0 = layout_maxf(a.x, b.x);
     const float y0 = layout_maxf(a.y, b.y);
@@ -2201,6 +2197,9 @@ inline void layout_emit_subtree_cmds(
 
     // Cached subtree hit replays in one single command without walking descendants.
     if (c.cached_subtree_id != 0u && c.cached_subtree_hit) {
+        auto* meta = static_cast<SubtreeMeta*>(c.user_data);
+        meta->replay_clip = active_clip;
+        meta->replay_clipped_parent = clipped_parent;
         le->cmds.push(LayoutCmd{
             .kind = LayoutCmdKind::SubtreeReplay,
             .id = c.cached_subtree_id,
@@ -2235,15 +2234,7 @@ inline void layout_emit_subtree_cmds(
     if (n.is_text) {
         for (uint32_t li = 0; li < n.wrapped_count; ++li) {
             const LayoutWrappedLine& wl = le->wrapped_lines.data[n.wrapped_start + li];
-            const float dx = n.text_cfg.align_x == AlignX::Center
-                ? 0.5f * layout_maxf(0.0f, n.bounds.w - wl.width)
-                : (n.text_cfg.align_x == AlignX::Right ? layout_maxf(0.0f, n.bounds.w - wl.width) : 0.0f);
-            const Rect line_box = {
-                n.bounds.x + dx,
-                n.bounds.y + float(li) * wl.height,
-                wl.width,
-                wl.height,
-            };
+            const Rect line_box = layout_wrapped_line_bounds(n, wl, li);
             if (le->culling_enabled && clipped_parent && n.text_cfg.user_data == nullptr && !layout_rects_overlap(line_box, active_clip)) {
                 continue;
             }
@@ -2803,7 +2794,42 @@ void subtree_cache_entry_destroy(SubtreeCacheEntry* e) noexcept {
     std::free(e->a11y_nodes);
     std::free(e->a11y_strings);
     e->layout_bounds.destroy();
+    e->paint.destroy();
+    e->box_paint.destroy();
+    e->text_paint.destroy();
+    e->paint_text.destroy();
     *e = SubtreeCacheEntry{};
+}
+
+static size_t cached_layout_bytes(const SubtreeCacheEntry& e) noexcept {
+    return size_t(e.layout_bounds.cap) * sizeof(LayoutBoundsEntry) +
+           size_t(e.paint.cap) * sizeof(CachedSubtreePaint) +
+           size_t(e.box_paint.cap) * sizeof(CachedSubtreeBox) +
+           size_t(e.text_paint.cap) * sizeof(CachedSubtreeText) + e.paint_text.cap +
+           size_t(e.hitbox_cap) * sizeof(HitboxEntry) +
+           size_t(e.a11y_cap) * sizeof(CachedA11yRecord) + e.a11y_str_cap;
+}
+
+bool admit_cached_layout(WindowUiState& ui, const SubtreeCacheEntry& target) noexcept {
+    size_t bytes = cached_layout_bytes(target);
+    if (bytes > kCachedLayoutMaxBytes) return false;
+    const std::span<SubtreeCacheEntry> entries{ui.subtree_cache.data, ui.subtree_cache.count};
+    for (const SubtreeCacheEntry& e : entries) {
+        if (&e != &target && e.retain_layout) bytes += cached_layout_bytes(e);
+    }
+    while (bytes > kCachedLayoutMaxBytes) {
+        SubtreeCacheEntry* oldest = nullptr;
+        for (SubtreeCacheEntry& e : entries) {
+            if (&e != &target && e.retain_layout && e.last_used_frame != ui.frame_index &&
+                (!oldest || e.last_used_frame < oldest->last_used_frame)) {
+                oldest = &e;
+            }
+        }
+        if (!oldest) return false;
+        bytes -= cached_layout_bytes(*oldest);
+        subtree_cache_entry_destroy(oldest);
+    }
+    return true;
 }
 
 SubtreeCacheEntry* subtree_cache_find(SubtreeCacheEntry* entries, uint32_t count, uint32_t id) noexcept {

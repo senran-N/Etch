@@ -3280,6 +3280,12 @@ bool clicked_without_drag(uint32_t element_id, float max_drag_px = 6.0f) noexcep
 // Dirty subtree caching: returns true on miss (caller builds subtree and calls end_cached_subtree()),
 // returns false on O(1) cache hit (replays cached bounds, prims, hitboxes & A11y without rebuilding).
 bool begin_cached_subtree(uint32_t id, uint64_t content_hash) noexcept;
+// Reuse solved layout for a revisioned subtree of flow boxes and plain text.
+// Returns true to declare its contents and call end_cached_subtree(). A cache hit
+// returns false. Update revision when declarations or parent sizing change.
+// Handle input and app state outside the scope. Box hover colors switch at paint
+// time. Unsupported contents fall back to ordinary declaration each frame.
+bool begin_cached_layout(uint32_t id, uint64_t revision) noexcept;
 void end_cached_subtree() noexcept;
 void invalidate_cached_subtree(uint32_t id, Context* ctx = nullptr) noexcept;
 bool active(uint32_t element_id) noexcept;

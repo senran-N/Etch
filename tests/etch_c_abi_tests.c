@@ -1958,25 +1958,27 @@ int main(void) {
         EtchFrameDesc p2f = etch_frame_desc_default();
         p2f.viewport_w = 160; p2f.viewport_h = 80;
         const uint32_t sub = etch_id("c_p2_sub");
-        int builds = 0;
-        for (int pass = 0; pass < 2; ++pass) {
-            etch_begin_frame(ctx, &p2f);
-            if (etch_begin_cached_subtree(sub, 0xCAFEu)) {
-                ++builds;
-                EtchBoxDesc cb = etch_box_desc_default();
-                cb.width = etch_sizing_fixed(64.0f); cb.height = etch_sizing_fixed(32.0f);
-                cb.background = (EtchColor){40, 80, 120, 255};
-                etch_box(&cb);
-                etch_end_cached_subtree();
+        for (int retain_layout = 0; retain_layout < 2; ++retain_layout) {
+            int builds = 0;
+            for (int pass = 0; pass < 2; ++pass) {
+                etch_begin_frame(ctx, &p2f);
+                if (retain_layout ? etch_begin_cached_layout(sub, 0xCAFEu) : etch_begin_cached_subtree(sub, 0xCAFEu)) {
+                    ++builds;
+                    EtchBoxDesc cb = etch_box_desc_default();
+                    cb.width = etch_sizing_fixed(64.0f); cb.height = etch_sizing_fixed(32.0f);
+                    cb.background = (EtchColor){40, 80, 120, 255};
+                    etch_box(&cb);
+                    etch_end_cached_subtree();
+                }
+                etch_end_frame(ctx);
             }
-            etch_end_frame(ctx);
-        }
-        etch_invalidate_cached_subtree(sub, ctx);
-        if (builds != 1 || etch_frame_stats(ctx).cached_subtree_hits != 1u) {
-            fprintf(stderr, "c99_abi_smoke: cached subtree failed (builds=%d hits=%u)\n",
-                builds, etch_frame_stats(ctx).cached_subtree_hits);
-            etch_destroy_context(ctx);
-            return 1;
+            etch_invalidate_cached_subtree(sub, ctx);
+            if (builds != 1 || etch_frame_stats(ctx).cached_subtree_hits != 1u) {
+                fprintf(stderr, "c99_abi_smoke: cache failed (retain_layout=%d builds=%d hits=%u)\n",
+                    retain_layout, builds, etch_frame_stats(ctx).cached_subtree_hits);
+                etch_destroy_context(ctx);
+                return 1;
+            }
         }
     }
     const EtchContextDesc def_ctx = etch_context_desc_default();

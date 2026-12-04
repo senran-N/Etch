@@ -3085,6 +3085,7 @@ ETCH_API bool etch_dragging(uint32_t element_id, float threshold_px);
 ETCH_API bool etch_clicked_without_drag(uint32_t element_id, float max_drag_px);
 ETCH_API uint32_t etch_topmost_hovered_id(void);
 ETCH_API bool etch_begin_cached_subtree(uint32_t id, uint64_t content_hash);
+ETCH_API bool etch_begin_cached_layout(uint32_t id, uint64_t revision);
 ETCH_API void etch_end_cached_subtree(void);
 ETCH_API void etch_invalidate_cached_subtree(uint32_t id, EtchContext* ctx);
 ETCH_API bool etch_should_close_popover(uint32_t popover_id, uint32_t trigger_id);
