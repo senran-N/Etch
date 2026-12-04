@@ -47,8 +47,8 @@ else ()
 endif ()
 
 set(ETCH_SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders_gen")
-file(MAKE_DIRECTORY "${ETCH_SHADER_OUT_DIR}")
 set(ETCH_GENERATED_SHADER_HEADERS "")
+file(GLOB _etch_shader_src_deps CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders_gen/*.h")
 
 # Auto-discover DXC (vendored SPIR-V-capable DXC first, then Windows SDK / PATH)
 # to compile Etch HLSL micro-shaders offline into DXIL, SPIR-V & MSL C headers.
@@ -88,6 +88,16 @@ if (ETCH_COMPILE_SHADERS AND ETCH_DXC_EXE)
         RESULT_VARIABLE _etch_spv_probe_res
         OUTPUT_QUIET ERROR_QUIET)
     file(REMOVE "${CMAKE_CURRENT_BINARY_DIR}/_etch_spv_probe.spv")
+    set(_etch_shader_formats dxil)
+    if (_etch_spv_probe_res EQUAL 0)
+        string(APPEND _etch_shader_formats "-spv")
+        if (ETCH_SHADERCROSS_EXE)
+            string(APPEND _etch_shader_formats "-msl")
+        endif ()
+    endif ()
+    # A previous tool configuration must not shadow the shipped fallback headers.
+    string(APPEND ETCH_SHADER_OUT_DIR "/${_etch_shader_formats}")
+    file(MAKE_DIRECTORY "${ETCH_SHADER_OUT_DIR}")
     set(_etch_common_hlsli "${CMAKE_CURRENT_SOURCE_DIR}/shaders/etch_common.hlsli")
     foreach(shader etch_quad etch_subpixel etch_slug etch_image etch_fx etch_kawase)
         set(_etch_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${shader}.hlsl")
@@ -215,13 +225,11 @@ file(WRITE "${OUT_FILE}" "${_lines}")
                 "-DSRC_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src/shaders_gen"
                 "-DOUT_FILE=${ETCH_SHADER_OUT_DIR}/etch_shaders_extern.h"
                 -P "${_etch_gen_extern_script}"
-        DEPENDS ${ETCH_GENERATED_SHADER_HEADERS} "${_etch_gen_extern_script}"
+        DEPENDS ${ETCH_GENERATED_SHADER_HEADERS} ${_etch_shader_src_deps} "${_etch_gen_extern_script}"
         COMMENT "Generating etch_shaders_extern.h"
         VERBATIM)
     list(APPEND ETCH_GENERATED_SHADER_HEADERS "${ETCH_SHADER_OUT_DIR}/etch_shaders_extern.h")
     add_custom_target(etch_shaders DEPENDS ${ETCH_GENERATED_SHADER_HEADERS})
-else ()
-    file(REMOVE "${ETCH_SHADER_OUT_DIR}/etch_shaders_extern.h")
 endif ()
 
 # Archive dependencies use build paths locally and relocatable installed paths.
@@ -454,7 +462,6 @@ endif ()
 # Explicit dependencies also cover localized MSVC/Ninja include scanning.
 file(GLOB _etch_src_headers CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h")
 file(GLOB _etch_tp_headers CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/*.h")
-file(GLOB _etch_shader_src_deps CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders_gen/*.h")
 file(GLOB _etch_engine_cpp_deps CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 file(GLOB _etch_check_dependencies CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/checks_*.h")
 set(_etch_header_dependencies

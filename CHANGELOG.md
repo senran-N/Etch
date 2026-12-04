@@ -21,6 +21,7 @@ only when an explicit release is cut.
 - Keep cached subtree geometry and interaction metadata intact when scopes are nested, including disabled scopes.
 - Preserve pointer hover and OS drag-and-drop reachability through deep hitbox trees.
 - Preserve focused widget state when the state map prunes under insertion pressure.
+- Keep obsolete generated shader headers from overriding shipped fallbacks when compiler tools change.
 - Apply every Replace All match in one undoable edit when it fits the undo budget. Leave the buffer intact when the batch exceeds the budget.
 
 ### Performance
