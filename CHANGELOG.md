@@ -33,6 +33,7 @@ only when an explicit release is cut.
 
 ### Documentation
 
+- Reduce the architecture brief to design boundaries and link to the engineering contract for verification.
 - Streamline `README.md` with an inline C++20 example, Mermaid pipeline diagram, and documentation map, add the `docs/QUICKSTART.md` 5-minute guide, and remove brittle hardcoded capacity numbers from `AGENTS.md`, `CLAUDE.md`, and `docs/CONSUMER_UI_SPEC.md` in favor of source constants and automated tests.
 
 ## [0.1.0] - 2026-12-03
