@@ -3,28 +3,44 @@
 
 namespace etch {
 
-A11yIndexEntry* a11y_index(Context* ctx, uint32_t id, bool insert) noexcept {
-    if (insert && (ctx->a11y_index_count + 1) * 2 >= ctx->a11y_index_cap) {
-        const uint32_t cap = ctx->a11y_index_cap ? ctx->a11y_index_cap * 2 : 256;
-        auto* entries = ctx->frame_arena.alloc<A11yIndexEntry>(cap);
-        if (!entries) return nullptr;
-        for (uint32_t i=0;i<cap;++i) entries[i]={};
-        for (uint32_t i=0;i<ctx->a11y_index_cap;++i) if (ctx->a11y_index[i].id) {
-            uint32_t slot = (ctx->a11y_index[i].id * 2654435761u) & (cap-1);
-            while (entries[slot].id) slot=(slot+1)&(cap-1);
-            entries[slot]=ctx->a11y_index[i];
-        }
-        ctx->a11y_index=entries;ctx->a11y_index_cap=cap;
+namespace {
+
+A11yIndexEntry& a11y_index_slot(A11yIndexEntry* entries, uint32_t cap, uint32_t id) noexcept {
+    const uint32_t mask = cap - 1u;
+    uint32_t slot = hash_u32(id) & mask;
+    while (entries[slot].id && entries[slot].id != id) slot = (slot + 1u) & mask;
+    return entries[slot];
+}
+
+bool a11y_index_reserve(Context* ctx, uint32_t needed) noexcept {
+    if (needed * 2u < ctx->a11y_index_cap) return true;
+    uint32_t cap = ctx->a11y_index_cap ? ctx->a11y_index_cap * 2u : kA11yIndexInitialCapacity;
+    while (needed * 2u >= cap) cap *= 2u;
+    auto* entries = ctx->frame_arena.alloc<A11yIndexEntry>(cap);
+    if (!entries) return false;
+    for (uint32_t i = 0u; i < ctx->a11y_index_cap; ++i) {
+        const auto& entry = ctx->a11y_index[i];
+        if (entry.id) a11y_index_slot(entries, cap, entry.id) = entry;
     }
-    if (!ctx->a11y_index_cap) return nullptr;
-    uint32_t slot=(id*2654435761u)&(ctx->a11y_index_cap-1);
-    while (ctx->a11y_index[slot].id && ctx->a11y_index[slot].id!=id) slot=(slot+1)&(ctx->a11y_index_cap-1);
-    auto* entry=&ctx->a11y_index[slot];
-    if (!entry->id) { if (!insert) return nullptr; entry->id=id;++ctx->a11y_index_count; }
+    ctx->a11y_index = entries;
+    ctx->a11y_index_cap = cap;
+    return true;
+}
+
+A11yIndexEntry* a11y_index_record(Context* ctx, uint32_t id) noexcept {
+    auto* entry = &a11y_index_slot(ctx->a11y_index, ctx->a11y_index_cap, id);
+    if (!entry->id) {
+        const uint32_t needed = ctx->a11y_index_count + 1u;
+        if (needed * 2u >= ctx->a11y_index_cap) {
+            if (!a11y_index_reserve(ctx, needed)) return nullptr;
+            entry = &a11y_index_slot(ctx->a11y_index, ctx->a11y_index_cap, id);
+        }
+        entry->id = id;
+        ctx->a11y_index_count = needed;
+    }
     return entry;
 }
 
-namespace {
 void a11y_patch(A11yNode& n,const A11yOverrideDesc& d) noexcept {
     if(d.has_role)n.role=d.role;
     if(d.has_label)n.label=d.label;
@@ -37,20 +53,42 @@ constexpr uint32_t kA11yScrollActionBits =
 
 } // namespace
 
+A11yIndexEntry* a11y_index(Context* ctx, uint32_t id, bool insert) noexcept {
+    if (!id) return nullptr;
+    // Sequential snapshot builds need the ID index only after the first keyed lookup.
+    if (!ctx->a11y_index_cap) {
+        if (!a11y_index_reserve(ctx, ctx->a11y_count + 1u)) return nullptr;
+        for (auto* b = ctx->a11y_first; b; b = b->next) {
+            if (!b->node.id) continue;
+            auto& entry = a11y_index_slot(ctx->a11y_index, ctx->a11y_index_cap, b->node.id);
+            if (!entry.id) {
+                entry.id = b->node.id;
+                ++ctx->a11y_index_count;
+            }
+            entry.build = b;
+        }
+    }
+    if (insert) return a11y_index_record(ctx, id);
+    auto& entry = a11y_index_slot(ctx->a11y_index, ctx->a11y_index_cap, id);
+    return entry.id ? &entry : nullptr;
+}
+
 A11yBuild* a11y_emit(Context* ctx,uint32_t id,A11yRole role,Str label,Str value,uint32_t states,uint32_t actions) noexcept {
     if ((role == A11yRole::ScrollArea || role == A11yRole::List || role == A11yRole::Table) &&
         (actions & 12u) == 12u)
     {
         actions |= kA11yScrollActionBits;
     }
-    auto* b=ctx->frame_arena.alloc<A11yBuild>();if(!b)return nullptr;
+    auto* b=ctx->frame_arena.alloc_uninit<A11yBuild>();if(!b)return nullptr;
     *b={};b->node.id=id;b->node.role=role;b->node.state_flags=states;b->node.actions_mask=actions;
     b->node.label=ctx->frame_arena.push_str(label.chars,label.length);b->node.value_text=ctx->frame_arena.push_str(value.chars,value.length);
     b->parent=ctx->a11y_parent;b->index=ctx->a11y_count++;b->elem_id=id;
     if(ctx->a11y_last)ctx->a11y_last->next=b;else ctx->a11y_first=b;ctx->a11y_last=b;
-    if (auto* entry=a11y_index(ctx,id,true)) {
-        entry->build=b;
-        for(auto* p=entry->patches;p;p=p->next) a11y_patch(b->node,p->desc);
+    if (id && ctx->a11y_index_cap) {
+        if (auto* entry = a11y_index_record(ctx, id)) {
+            entry->build = b;
+            for (auto* p = entry->patches; p; p = p->next) a11y_patch(b->node, p->desc);
+        }
     }
     return b;
 }
@@ -93,7 +131,7 @@ void a11y_begin(Context* ctx) noexcept {
         }
     }
     ctx->a11y_index=nullptr;ctx->a11y_index_cap=ctx->a11y_index_count=0;
-    ctx->a11y_first=ctx->a11y_last=ctx->a11y_parent=nullptr;ctx->a11y_patches=nullptr;ctx->a11y_count=0;
+    ctx->a11y_first=ctx->a11y_last=ctx->a11y_parent=nullptr;ctx->a11y_has_patches=false;ctx->a11y_count=0;
     const uint32_t root=id_index(id("etch_a11y_window"),ctx->active_window?SDL_GetWindowID(ctx->active_window):0u);
     const char* title=ctx->active_window?SDL_GetWindowTitle(ctx->active_window):nullptr;
     ctx->a11y_parent=a11y_emit(ctx,root,A11yRole::Window,str_cstr(title));
@@ -135,14 +173,14 @@ void a11y_finish_actions(Context* ctx,bool snapshot_updated) noexcept {
 
 bool a11y_commit_snapshot(Context* ctx) noexcept {
     auto& ui=*ctx->active_ui;
-    auto* tails=ctx->frame_arena.alloc<uint32_t>(ctx->a11y_count);if(!tails){return false;}
+    auto* tails=ctx->frame_arena.alloc_uninit<uint32_t>(ctx->a11y_count);if(!tails){return false;}
     size_t bytes=size_t(ctx->a11y_count)*sizeof(A11yNode);
     for(auto* b=ctx->a11y_first;b;b=b->next)bytes+=size_t(b->node.label.length)+b->node.value_text.length+2;
     if(bytes>ui.a11y_arena.capacity) {
         size_t capacity=ui.a11y_arena.capacity?ui.a11y_arena.capacity:8192;while(capacity<bytes)capacity*=2;
         Arena next=arena_create(capacity);if(!next.base){return false;}arena_destroy(&ui.a11y_arena);ui.a11y_arena=next;
     }
-    ui.a11y_arena.reset();ui.a11y_nodes=ui.a11y_arena.alloc<A11yNode>(ctx->a11y_count);ui.a11y_node_count=ctx->a11y_count;
+    ui.a11y_arena.reset();ui.a11y_nodes=ui.a11y_arena.alloc_uninit<A11yNode>(ctx->a11y_count);ui.a11y_node_count=ctx->a11y_count;
     for(uint32_t i=0;i<ctx->a11y_count;++i)tails[i]=0xFFFFFFFFu;
     for(auto* b=ctx->a11y_first;b;b=b->next) {
         auto& n=ui.a11y_nodes[b->index];n=b->node;
@@ -162,10 +200,17 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
             n.bounds={0.0f,0.0f,static_cast<float>(ui.viewport_w)/dpi,static_cast<float>(ui.viewport_h)/dpi};
         }
         if(ui.focus_id==n.id)n.state_flags|=A11yState_Focused;
-        if(hovered(n.id))n.state_flags|=A11yState_Hovered;
-        if(active(n.id))n.state_flags|=A11yState_Pressed;
-        if (auto* entry=a11y_index(ctx,n.id)) for(auto* p=entry->patches;p;p=p->next)
-            n.state_flags=(n.state_flags|p->desc.add_states)&~(p->desc.clear_states&~A11yState_Password);
+        if (n.id && ui.active_id == n.id) n.state_flags |= A11yState_Pressed;
+        if ((n.id == ui.hovered_span_id || pointer_over_id(&ui, n.id)) && hovered(n.id)) {
+            n.state_flags |= A11yState_Hovered;
+        }
+        if (ctx->a11y_has_patches) {
+            if (const auto* entry = a11y_index(ctx, n.id)) {
+                for (auto* p = entry->patches; p; p = p->next) {
+                    n.state_flags = (n.state_flags | p->desc.add_states) & ~(p->desc.clear_states & ~A11yState_Password);
+                }
+            }
+        }
     }
     ctx->stats.a11y_node_count=ui.a11y_node_count;
     return true;
@@ -218,6 +263,7 @@ void set_a11y_override(const A11yOverrideDesc& desc) noexcept {
     auto* p=ctx->frame_arena.alloc<A11yPatch>();if(!p)return;p->desc=desc;p->next=nullptr;
     p->desc.label=ctx->frame_arena.push_str(desc.label.chars,desc.label.length);p->desc.value_text=ctx->frame_arena.push_str(desc.value_text.chars,desc.value_text.length);
     auto* entry=a11y_index(ctx,desc.element_id,true);if(!entry)return;
+    ctx->a11y_has_patches = true;
     if(entry->tail)entry->tail->next=p;else entry->patches=p;entry->tail=p;
     if(entry->build)a11y_patch(entry->build->node,p->desc);
 }

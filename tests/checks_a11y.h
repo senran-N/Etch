@@ -126,6 +126,29 @@ static bool verify_a11y_checks(etch::Context* restore) noexcept {
     }else check(false,__LINE__);
     if(w)SDL_DestroyWindow(w);
 
+    // The first keyed override can arrive after a large sequential build.
+    {
+        const uint32_t first = id("a11y_late_override");
+        const uint32_t future = id("a11y_future_override");
+        constexpr uint32_t filler_count = 400u;
+        begin_frame(ctx, {.viewport_w=640,.viewport_h=480});
+        box({.id=first,.width=Sizing::fixed(40),.height=Sizing::fixed(20)});
+        for (uint32_t i = 0u; i < filler_count; ++i) text("filler");
+        set_a11y_override({.element_id=first,.label=str_lit("late"),.has_label=true});
+        set_a11y_override({.element_id=future,.add_states=A11yState_Busy});
+        for (uint32_t i = 0u; i < filler_count; ++i) text("more");
+        box({.id=future,.width=Sizing::fixed(40),.height=Sizing::fixed(20)});
+        emit_a11y_node(first, A11yRole::Heading, str_lit("heading"));
+        end_frame(ctx);
+
+        const auto* heading = find_a11y_node(first, ctx);
+        const auto* pending = find_a11y_node(future, ctx);
+        check(frame_a11y_nodes(ctx).size() == 2u * filler_count + 3u, __LINE__);
+        check(heading && heading->role == A11yRole::Heading && heading->bounds.w == 40.0f &&
+              heading->label.length == 4u && std::memcmp(heading->label.chars, "late", 4u) == 0, __LINE__);
+        check(pending && (pending->state_flags & A11yState_Busy) != 0u, __LINE__);
+    }
+
     // Extended semantic roles, emit_a11y_node, live announcements, and coalescing.
     {
         check(std::strcmp(a11y_role_name(A11yRole::Heading),"heading")==0,__LINE__);

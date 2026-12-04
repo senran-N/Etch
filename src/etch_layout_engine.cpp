@@ -129,7 +129,6 @@ void layout_engine_destroy(LayoutEngine* le) noexcept {
     le->text_nodes.destroy();
     le->aspect_nodes.destroy();
     le->bfs_queue.destroy();
-    le->post_order.destroy();
     le->scratch_children.destroy();
     le->scratch_f.destroy();
     le->scratch_u8.destroy();
@@ -1709,31 +1708,12 @@ inline void layout_wrap_all_text(LayoutEngine* le) noexcept {
 // Pass 4: Bottom-Up Y Height Propagation After Text Wrapping
 // ============================================================================
 
-inline void layout_propagate_y_up(LayoutEngine* le, uint32_t root_idx) noexcept {
-    // Iterative post-order traversal using bfs_queue + post_order.
-    le->bfs_queue.clear();
-    le->post_order.clear();
-    le->bfs_queue.push(root_idx);
-    while (le->bfs_queue.count > 0u) {
-        const uint32_t idx = le->bfs_queue.data[--le->bfs_queue.count];
-        le->post_order.push(idx);
-        const LayoutNode& n = le->nodes.data[idx];
-        for (uint32_t ci = n.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-            le->bfs_queue.push(ci);
-        }
-        for (uint32_t ci = n.first_abs_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-            le->bfs_queue.push(ci);
-        }
-    }
-    for (uint32_t k = le->post_order.count; k > 0u; --k) {
-        const uint32_t idx = le->post_order.data[k - 1u];
-        LayoutNode& n = le->nodes.data[idx];
-        if (n.is_text) {
-            layout_update_node_baseline(le, n);
-            continue;
-        }
+inline void layout_propagate_y_up(LayoutEngine* le) noexcept {
+    // Nodes are appended after their parents, including absolute and floating nodes.
+    for (uint32_t i = le->nodes.count; i > 0u; --i) {
+        LayoutNode& n = le->nodes.data[i - 1u];
         const LayoutNodeConfig& c = n.cfg;
-        if (c.height.kind == SizingKind::Fixed || c.height.kind == SizingKind::Percent) {
+        if (n.is_text || c.height.kind == SizingKind::Fixed || c.height.kind == SizingKind::Percent) {
             layout_update_node_baseline(le, n);
             continue;
         }
@@ -1792,23 +1772,9 @@ inline void layout_propagate_y_up(LayoutEngine* le, uint32_t root_idx) noexcept 
     }
 }
 
-inline void layout_refresh_baselines_up(LayoutEngine* le, uint32_t root_idx) noexcept {
-    le->bfs_queue.clear();
-    le->post_order.clear();
-    le->bfs_queue.push(root_idx);
-    while (le->bfs_queue.count > 0u) {
-        const uint32_t idx = le->bfs_queue.data[--le->bfs_queue.count];
-        le->post_order.push(idx);
-        const LayoutNode& n = le->nodes.data[idx];
-        for (uint32_t ci = n.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-            le->bfs_queue.push(ci);
-        }
-        for (uint32_t ci = n.first_abs_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-            le->bfs_queue.push(ci);
-        }
-    }
-    for (uint32_t k = le->post_order.count; k > 0u; --k) {
-        layout_update_node_baseline(le, le->nodes.data[le->post_order.data[k - 1u]]);
+inline void layout_refresh_baselines_up(LayoutEngine* le) noexcept {
+    for (uint32_t i = le->nodes.count; i > 0u; --i) {
+        layout_update_node_baseline(le, le->nodes.data[i - 1u]);
     }
 }
 
@@ -2542,9 +2508,7 @@ std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept {
         an.height = an.width / an.cfg.aspect_ratio;
         an.cfg.height.max = an.height;
     }
-    for (uint32_t ri = 0; ri < le->roots.count; ++ri) {
-        layout_propagate_y_up(le, le->roots.data[ri].node_idx);
-    }
+    layout_propagate_y_up(le);
 
     // Pass 5: Top-down Y sizing.
     layout_size_axis_tree(le, 0u, false);
@@ -2581,9 +2545,7 @@ std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept {
     }
 
     // Pass 5b: Refresh container baselines after final Pass 5 heights settle.
-    for (uint32_t ri = 0; ri < le->roots.count; ++ri) {
-        layout_refresh_baselines_up(le, le->roots.data[ri].node_idx);
-    }
+    layout_refresh_baselines_up(le);
 
     // Pass 6a: Position main tree (root 0) first -> ALL flow nodes have exact current-frame bounds!
     layout_position_subtree(le, 0u, {0.0f, 0.0f});

@@ -1636,7 +1636,7 @@ void begin_box(const BoxDesc& desc_in) noexcept {
     }
 
     const BoxBuildStack* parent_build = ctx->active_ui->box_build_stack;
-    auto* build=ctx->frame_arena.alloc<BoxBuildStack>();
+    auto* build=ctx->frame_arena.alloc_uninit<BoxBuildStack>();
     const float wscale = current_world_scale(ctx);
     BoxDesc desc = desc_in;
     desc.transition=valid_spring_spec(desc.transition);
@@ -1653,20 +1653,25 @@ void begin_box(const BoxDesc& desc_in) noexcept {
         ctx->active_ui->box_build_stack=build;
     }
     const auto positive_px = [](float px) noexcept {
-        return std::isfinite(px) && px > 0.0f ? std::fmin(px, 65504.0f) : 0.0f;
+        return std::isfinite(px) && px > 0.0f ? (px < 65504.0f ? px : 65504.0f) : 0.0f;
     };
     desc.border_sides = {positive_px(desc.border_sides.left), positive_px(desc.border_sides.right),
                          positive_px(desc.border_sides.top), positive_px(desc.border_sides.bottom)};
     desc.border_dash_px = positive_px(desc.border_dash_px);
     desc.border_gap_px = positive_px(desc.border_gap_px);
-    desc.border_beam=valid_border_beam(desc.border_beam);
     desc.scroll_fade_px=std::isfinite(desc.scroll_fade_px) && desc.scroll_fade_px>0 ? desc.scroll_fade_px : 0;
     desc.edge_fade = {positive_px(desc.edge_fade.left), positive_px(desc.edge_fade.right),
                       positive_px(desc.edge_fade.top), positive_px(desc.edge_fade.bottom)};
     desc.top_rim_alpha=std::isfinite(desc.top_rim_alpha) ? clamp_range(desc.top_rim_alpha,0,1) : 0;
-    if(desc.border_beam.color.a && desc.border_beam.beam_active && desc.border_beam.speed!=0 && !ctx->reduced_motion && ctx->time_scale>0) ++ctx->active_ui->active_anim_count;
-    if(!std::isfinite(desc.opacity)) desc.opacity=1;
-    desc.opacity=std::fmin(1.f,std::fmax(0.f,desc.opacity));
+    const bool has_beam = desc.border_beam.color.a || desc.border_beam.base_color.a || desc.top_rim_alpha > 0.0f;
+    if (has_beam) {
+        desc.border_beam = valid_border_beam(desc.border_beam);
+        if (desc.border_beam.color.a && desc.border_beam.beam_active && desc.border_beam.speed != 0.0f &&
+            !ctx->reduced_motion && ctx->time_scale > 0.0f) {
+            ++ctx->active_ui->active_anim_count;
+        }
+    }
+    desc.opacity = std::isfinite(desc.opacity) ? clamp_range(desc.opacity, 0.0f, 1.0f) : 1.0f;
     if(!std::isfinite(desc.hover_scale) || desc.hover_scale<=0) desc.hover_scale=1;
     if(!std::isfinite(desc.press_scale) || desc.press_scale<=0) desc.press_scale=1;
     desc.backdrop_saturation = std::isfinite(desc.backdrop_saturation) ? clamp_range(desc.backdrop_saturation, 0.0f, 2.5f) : 1.0f;
@@ -1809,7 +1814,6 @@ void begin_box(const BoxDesc& desc_in) noexcept {
     const bool is_floating_blocker =
         (eff_desc.attach_to != AttachTo::None || eff_desc.position_mode == PositionMode::Fixed) &&
         eff_hitbox != HitboxBehavior::Passthrough;
-    const bool has_beam=eff_desc.border_beam.color.a>0 || eff_desc.border_beam.base_color.a>0 || eff_desc.top_rim_alpha>0;
     const bool has_border = (eff_desc.border_color.a > 0u &&
         (eff_desc.border_width > 0.0f || has_border_sides(eff_desc))) || has_beam;
     const bool has_scrollbar = is_scroll && eff_desc.show_scrollbar;

@@ -459,7 +459,6 @@ struct LayoutEngine {
     PodBuf<uint32_t> text_nodes = {};
     PodBuf<uint32_t> aspect_nodes = {};
     PodBuf<uint32_t> bfs_queue = {};
-    PodBuf<uint32_t> post_order = {};
     PodBuf<uint32_t> scratch_children = {};
     PodBuf<float> scratch_f = {};
     PodBuf<uint8_t> scratch_u8 = {};
@@ -1517,6 +1516,7 @@ void free_vlist(VarVirtualListCache* c) noexcept;
 struct DesktopPopup { uint32_t id = 0; Vec2 anchor = {}; uint32_t opened_frame = 0; int selection = 0; uint32_t parent_id = 0; };
 struct DropRecord { uint32_t offset, length; };
 struct PendingA11yAction { uint32_t id = 0; A11yAction action = {}; bool consumed = false; uint8_t age = 0; float number = 0; uint32_t length = 0; char text[1024] = {}; };
+inline constexpr uint32_t kA11yIndexInitialCapacity = 32u;
 struct A11yBuild { A11yNode node = {}; A11yBuild* next = nullptr; A11yBuild* parent = nullptr; uint32_t index = 0, elem_id = 0; bool has_explicit_bounds = false; };
 struct A11yPatch { A11yOverrideDesc desc = {}; A11yPatch* next = nullptr; };
 struct A11yIndexEntry { uint32_t id = 0; A11yBuild* build = nullptr; A11yPatch* patches = nullptr; A11yPatch* tail = nullptr; };
@@ -1868,7 +1868,8 @@ struct Context {
     bool reduced_motion = false;
     A11yIndexEntry* a11y_index = nullptr; uint32_t a11y_index_cap = 0, a11y_index_count = 0;
     A11yBuild* a11y_first = nullptr; A11yBuild* a11y_last = nullptr; A11yBuild* a11y_parent = nullptr;
-    A11yPatch* a11y_patches = nullptr; uint32_t a11y_count = 0;
+    uint32_t a11y_count = 0;
+    bool a11y_has_patches = false;
 
     WindowUiState* headless_ui = nullptr;
     WindowUiState* active_ui = nullptr;

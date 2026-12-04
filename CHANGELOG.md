@@ -32,6 +32,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Resolve bottom-up layout directly in reverse declaration order and skip unrelated accessibility state lookups.
 - Publish completed layout bounds by swapping buffers.
 - Sort large absolute-position sibling groups without repeated full scans.
 - Index completed hitboxes on demand for bulk geometry and screen-to-local queries.
