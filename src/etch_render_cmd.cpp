@@ -1048,14 +1048,18 @@ void push_prim(
         prim.style.x=(prim.style.x & 0x3FFFu) | (1u<<18) | ((effective_clip_idx&0xFFFu)<<20) | ((effective_clip_idx>>12)<<14);
     }
     // CPU-side offscreen clip culling: drop primitives completely outside their active clip rect.
-    if (prim.clip.z <= prim.clip.x || prim.clip.w <= prim.clip.y ||
-        prim.bounds.z <= 0.0f || prim.bounds.w <= 0.0f)
-    {
+    auto* capture = ctx->subtree_render_capture;
+    if (prim.bounds.z <= 0.0f || prim.bounds.w <= 0.0f) {
         return;
     }
+    const bool empty_clip = prim.clip.z <= prim.clip.x || prim.clip.w <= prim.clip.y;
+    if (empty_clip && !capture) return;
     float min_x = prim.bounds.x, min_y = prim.bounds.y;
     float max_x = min_x + prim.bounds.z, max_y = min_y + prim.bounds.w;
     const PrimKind kind = static_cast<PrimKind>(prim.style.x & 15u);
+    if (kind == PrimKind::Shadow && (prim.style.x & (uint32_t(PrimFlag_LinearGrad) << 4)) == 0u) {
+        cull_pad_px = std::fmax(unpack_f16_cpu(uint16_t(prim.style.w >> 16)), 0.5f) * 2.0f + 2.0f;
+    }
     if(kind==PrimKind::BorderBeam) cull_pad_px=std::fmax(std::fmax(unpack_f16_cpu(uint16_t(prim.payload.y>>16)),1.f)+2,
         unpack_f16_cpu(uint16_t(prim.style.w>>16))*.5f+1);
     if(kind==PrimKind::PunchHole) cull_pad_px=std::fmax(cull_pad_px,unpack_f16_cpu(uint16_t(prim.style.w>>16))*.5f+1);
@@ -1070,23 +1074,24 @@ void push_prim(
         min_x = aabb.x; min_y = aabb.y;
         max_x = aabb.x + aabb.w; max_y = aabb.y + aabb.h;
     }
-    if (auto* capture = ctx->subtree_render_capture; capture && !capture->clipped) {
+    const bool culled = empty_clip || max_x + cull_pad_px <= prim.clip.x || min_x - cull_pad_px >= prim.clip.z ||
+        max_y + cull_pad_px <= prim.clip.y || min_y - cull_pad_px >= prim.clip.w;
+    if (capture && (!capture->clipped || culled)) {
         const Rect outer = capture->outer_clip;
         const bool extends_bounds = kind == PrimKind::Shadow || kind == PrimKind::BorderBeam ||
             kind == PrimKind::RotatedRect || kind == PrimKind::RingArc;
         const float extension = extends_bounds ? cull_pad_px : 0.0f;
-        capture->clipped = min_x - extension < outer.x || min_y - extension < outer.y ||
+        const bool clipped = min_x - extension < outer.x || min_y - extension < outer.y ||
             max_x + extension > outer.x + outer.w || max_y + extension > outer.y + outer.h;
+        capture->clipped |= clipped;
+        capture->incomplete |= clipped && culled;
     }
-    if ((max_x + cull_pad_px <= prim.clip.x) ||
-        (min_x - cull_pad_px >= prim.clip.z) ||
-        (max_y + cull_pad_px <= prim.clip.y) ||
-        (min_y - cull_pad_px >= prim.clip.w))
-    {
+    if (culled) {
         return;
     }
 
     if (ctx->prim_count + ctx->filter_prim_count >= kMaxPrimHardCap) {
+        if (capture) capture->incomplete = true;
         return;
     }
 
@@ -1150,6 +1155,7 @@ void push_prim(
             &ctx->batches, &ctx->batch_count, &ctx->batch_cap,
             prim, ext_tex, ext_tex2, mask_tex, hole, bm_u8, aux_flags, false))
     {
+        if (capture) capture->incomplete = true;
         return;
     }
 
@@ -1525,6 +1531,9 @@ void emit_segmented_border(Context* ctx, const BoxDesc& d, Rect box, const ClipE
             emit(0.0f, length);
             return;
         }
+        if (auto* capture = ctx->subtree_render_capture; capture && (first > 0.0f || last < length)) {
+            capture->incomplete = true;
+        }
         if (last > first && std::isfinite(length)) {
             float start = first - std::fmod(std::fmod(first, period) + phase, period);
             while (start < last) {
@@ -1688,9 +1697,7 @@ void emit_box_background_and_shadow(
             ctx,
             continuous_prim(
                 Prim::make_shadow(base_box_px, clip.rect, col, base_rad_px, br, clip.radius, {ox, oy}, sp, inset),
-                d.continuous_corners),
-            nullptr,
-            inset ? 2.0f : (2.0f * std::fmax(br, 0.5f) + 2.0f));
+                d.continuous_corners));
     };
 
     const uint8_t sc = d.shadow_count < 4u ? d.shadow_count : 4u;
@@ -2293,13 +2300,6 @@ void emit_rich_text_command(
     };
 
     const bool can_shape = ctx->atlas.font_valid;
-    const Rect clip_logical = {
-        effective_clip.rect.x / dpi,
-        effective_clip.rect.y / dpi,
-        effective_clip.rect.w / dpi,
-        effective_clip.rect.h / dpi,
-    };
-
     float pen_logical = cmd->bounds.x;
     for (uint32_t si = 0u; si < rich->span_count; ++si) {
         const RichSpanInternal& sp = rich->spans[si];

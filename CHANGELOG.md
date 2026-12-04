@@ -15,6 +15,9 @@ only when an explicit release is cut.
 
 - Preserve layout bounds and floating anchors through cached subtree replay.
 - Preserve scroll reveal and sticky positioning for cached content.
+- Preserve viewport-edge pixels and hit bounds when cached content moves on screen.
+- Build white-box tests with system HarfBuzz on Linux and macOS.
+- Start cached subtree capture at its first possible draw batch.
 - Paint a lone negative-z floating root behind normal flow.
 - Keep fixed-position descendants visible when their enclosing subtree uses caching.
 - Preserve line wrapping when a frame grows or fills the layout text cache.

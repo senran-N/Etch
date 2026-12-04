@@ -589,9 +589,7 @@ void emit_draw_list_command(
                         ctx,
                         continuous_prim(
                             Prim::make_shadow(r_px, clip.rect, sd.color, scale_corners(sd.radius, scale), blur_px, clip.radius, sd.offset * scale),
-                            sd.continuous_corners),
-                        nullptr,
-                        2.0f * blur_px + 2.0f);
+                            sd.continuous_corners));
                 }
                 break;
             }

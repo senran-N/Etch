@@ -543,7 +543,7 @@ if (ETCH_BUILD_TESTS)
         etch_compile_hlsl_surface(TARGET etch_tests SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/etch_surface_sampler_test.hlsl" NAME etch_surface_sampler_test)
     endif ()
     etch_configure_orthodox_cpp(etch_tests)
-    target_link_libraries(etch_tests PRIVATE etch)
+    target_link_libraries(etch_tests PRIVATE etch ${ETCH_HB_LIB_TARGET})
     target_include_directories(etch_tests PRIVATE ${_etch_shader_inc_dirs} src tests
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lunasvg"

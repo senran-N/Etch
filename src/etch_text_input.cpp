@@ -1660,9 +1660,7 @@ void emit_text_input_command(
         const float glow_blur_px = desc.focus_glow_blur * dpi;
         push_prim(
             ctx,
-            continuous_prim(Prim::make_shadow(box_px, outer_clip.rect, glow_col, rad_px, glow_blur_px, outer_clip.radius), desc.continuous_corners),
-            nullptr,
-            2.0f * glow_blur_px + 2.0f);
+            continuous_prim(Prim::make_shadow(box_px, outer_clip.rect, glow_col, rad_px, glow_blur_px, outer_clip.radius), desc.continuous_corners));
     }
 
     const Color resting_border = (ti->hover_t > 0.001f && desc.hover_border_color.a > 0u)

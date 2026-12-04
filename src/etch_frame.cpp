@@ -140,13 +140,14 @@ void end_frame(Context* ctx_arg) noexcept {
         uint32_t id = 0;
         SubtreeMeta* meta = nullptr;
         uint32_t prim_start = 0;
+        uint32_t batch_start = 0;
         uint32_t hitbox_start = 0;
         uint32_t blur_start = 0;
         uint32_t clip_shape_start = 0;
         uint32_t grad_stop_start = 0;
         uint32_t filter_group_start = 0;
         bool had_layer = false;
-        bool has_ancestor_scissor = false;
+        bool viewport_clip_only = false;
         SubtreeRenderCapture render_capture = {};
     };
     ActiveSubtreeCap cap_stack[16] = {};
@@ -219,25 +220,23 @@ void end_frame(Context* ctx_arg) noexcept {
                         .id = cmd->id,
                         .meta = static_cast<SubtreeMeta*>(cmd->user_data),
                         .prim_start = ctx->prim_count,
+                        .batch_start = ctx->batch_count ? ctx->batch_count - 1u : 0u,
                         .hitbox_start = ctx->active_ui->hitboxes.count,
                         .blur_start = ctx->blur_split_count,
                         .clip_shape_start = ctx->clip_shape_count,
                         .grad_stop_start = ctx->grad_stop_count,
                         .filter_group_start = ctx->filter_group_count,
-                        .has_ancestor_scissor = clip_stack.depth > 1u,
+                        .viewport_clip_only = clip_stack.depth == 1u,
                         .render_capture = {.outer_clip = cur_clip.rect},
                     };
-                    if (cap_stack[cap_depth - 1u].has_ancestor_scissor) {
-                        ctx->subtree_render_capture = &cap_stack[cap_depth - 1u].render_capture;
-                    }
+                    ctx->subtree_render_capture = &cap_stack[cap_depth - 1u].render_capture;
                 }
                 break;
             }
             case LayoutCmdKind::SubtreeEnd: {
                 if (cap_depth == 0u) break;
-                const ActiveSubtreeCap cap = cap_stack[--cap_depth];
-                ctx->subtree_render_capture = cap_depth && cap_stack[cap_depth - 1u].has_ancestor_scissor
-                    ? &cap_stack[cap_depth - 1u].render_capture : nullptr;
+                ActiveSubtreeCap cap = cap_stack[--cap_depth];
+                ctx->subtree_render_capture = cap_depth ? &cap_stack[cap_depth - 1u].render_capture : nullptr;
                 SubtreeMeta* meta = cap.meta;
                 bool tainted = !meta || meta->tainted ||
                     ctx->blur_split_count != cap.blur_start ||
@@ -245,25 +244,20 @@ void end_frame(Context* ctx_arg) noexcept {
                     ctx->grad_stop_count != cap.grad_stop_start ||
                     ctx->filter_group_count != cap.filter_group_start ||
                     ctx->active_filter_group != nullptr ||
-                    cap.had_layer || cap.render_capture.clipped ||
+                    cap.had_layer || cap.render_capture.incomplete ||
                     cur_clip.shape != 0u;
-                if (!tainted && cap.has_ancestor_scissor) {
-                    const Rect clip = cap.render_capture.outer_clip;
-                    for (uint32_t k = cmd->node_idx + 1u; k < meta->node_end; ++k) {
-                        const Rect box = le->nodes.data[k].bounds;
-                        if (!box.is_empty() && (box.x * dpi < clip.x || box.y * dpi < clip.y ||
-                            (box.x + box.w) * dpi > clip.x + clip.w || (box.y + box.h) * dpi > clip.y + clip.h)) {
-                            tainted = true;
-                            break;
-                        }
-                    }
-                }
+                const Rect outer_clip = cap.render_capture.outer_clip;
                 const uint32_t p_end = ctx->prim_count;
                 if (!tainted && p_end >= cap.prim_start) {
-                    uint32_t bi = 0u;
+                    uint32_t bi = cap.batch_start;
                     for (uint32_t pi = cap.prim_start; pi < p_end; ++pi) {
                         const Prim& p = ctx->prims[pi];
                         const PrimKind pk = static_cast<PrimKind>(p.style.x & 0xFu);
+                        cap.viewport_clip_only = cap.viewport_clip_only &&
+                            p.clip.x == outer_clip.x && p.clip.y == outer_clip.y &&
+                            p.clip.z == outer_clip.x + outer_clip.w && p.clip.w == outer_clip.y + outer_clip.h &&
+                            ((pk != PrimKind::Glyph && pk != PrimKind::SlugGlyph && pk != PrimKind::Texture) ||
+                             (p.style.x & (uint32_t(PrimFlag_TextClip) << 4)) == 0u);
                         if (pk == PrimKind::BlurGlass || pk == PrimKind::LayerBlur ||
                             pk == PrimKind::PunchHole || pk == PrimKind::SlugFill ||
                             pk == PrimKind::BezierWire || pk == PrimKind::CanvasGrid ||
@@ -279,6 +273,15 @@ void end_frame(Context* ctx_arg) noexcept {
                             tainted = true;
                             break;
                         }
+                    }
+                }
+                if (!tainted && !cap.viewport_clip_only) {
+                    tainted = cap.render_capture.clipped;
+                    for (uint32_t k = cmd->node_idx + 1u; !tainted && k < meta->node_end; ++k) {
+                        const Rect box = le->nodes.data[k].bounds;
+                        tainted = !box.is_empty() && (box.x * dpi < outer_clip.x || box.y * dpi < outer_clip.y ||
+                            (box.x + box.w) * dpi > outer_clip.x + outer_clip.w ||
+                            (box.y + box.h) * dpi > outer_clip.y + outer_clip.h);
                     }
                 }
                 if (tainted) {
@@ -313,7 +316,7 @@ void end_frame(Context* ctx_arg) noexcept {
                     entry->prims = fresh;
                     entry->prim_cap = p_cnt;
                 }
-                uint32_t bi = 0u;
+                uint32_t bi = cap.batch_start;
                 for (uint32_t k = 0; k < p_cnt; ++k) {
                     const uint32_t pi = cap.prim_start + k;
                     while (bi < ctx->batch_count && pi >= ctx->batches[bi].first_prim + ctx->batches[bi].prim_count) {
@@ -420,6 +423,7 @@ void end_frame(Context* ctx_arg) noexcept {
                 entry->logical_bounds = cmd->bounds;
                 entry->origin_px = {cmd->bounds.x * dpi, cmd->bounds.y * dpi};
                 entry->has_interactive = meta->has_interactive;
+                entry->viewport_clip_only = cap.viewport_clip_only;
                 entry->last_used_frame = ctx->active_ui->frame_index;
                 entry->valid = true;
                 break;
@@ -440,10 +444,9 @@ void end_frame(Context* ctx_arg) noexcept {
                     Prim p = rec.prim;
                     p.bounds.x += dx_px;
                     p.bounds.y += dy_px;
-                    p.clip.x = std::fmax(p.clip.x + dx_px, c_x0);
-                    p.clip.y = std::fmax(p.clip.y + dy_px, c_y0);
-                    p.clip.z = std::fmin(p.clip.z + dx_px, c_x1);
-                    p.clip.w = std::fmin(p.clip.w + dy_px, c_y1);
+                    p.clip = entry->viewport_clip_only ? Vec4{c_x0, c_y0, c_x1, c_y1} : Vec4{
+                        std::fmax(p.clip.x + dx_px, c_x0), std::fmax(p.clip.y + dy_px, c_y0),
+                        std::fmin(p.clip.z + dx_px, c_x1), std::fmin(p.clip.w + dy_px, c_y1)};
                     const PrimKind pk = static_cast<PrimKind>(p.style.x & 0xFu);
                     if ((pk == PrimKind::Glyph || pk == PrimKind::SlugGlyph || pk == PrimKind::Texture) &&
                         (p.style.x & (uint32_t(PrimFlag_TextClip) << 4)) != 0u)
@@ -469,9 +472,8 @@ void end_frame(Context* ctx_arg) noexcept {
                     h.layout_rect.y += dy_logical;
                     h.visual_rect.x += dx_logical;
                     h.visual_rect.y += dy_logical;
-                    h.clip_rect.x += dx_logical;
-                    h.clip_rect.y += dy_logical;
-                    h.clip_rect = rect_intersect(h.clip_rect, cur_clip_logical);
+                    h.clip_rect = entry->viewport_clip_only ? cur_clip_logical : rect_intersect({
+                        h.clip_rect.x + dx_logical, h.clip_rect.y + dy_logical, h.clip_rect.w, h.clip_rect.h}, cur_clip_logical);
                     h.visible_rect = rect_intersect(h.visual_rect, h.clip_rect);
                     if (h.has_affine) {
                         const float* m = h.affine_m;
@@ -628,6 +630,7 @@ void end_frame(Context* ctx_arg) noexcept {
                 break;
             }
             case LayoutCmdKind::ScissorStart: {
+                if (cap_depth) cap_stack[cap_depth - 1u].viewport_clip_only = false;
                 const BoxExtra* extra = static_cast<const BoxExtra*>(cmd->user_data);
                 if (extra && extra->desc.id != 0u) {
                     if (extra->is_virtual_list) {
@@ -767,6 +770,7 @@ void end_frame(Context* ctx_arg) noexcept {
                 break;
             }
             case LayoutCmdKind::Text: {
+                if (cap_depth && cmd->text_truncated) cap_stack[cap_depth - 1u].viewport_clip_only = false;
                 emit_text_command(ctx, cmd, cur_clip, dpi);
                 break;
             }

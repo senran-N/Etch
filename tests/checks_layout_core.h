@@ -426,6 +426,88 @@ inline bool verify_cached_subtree_gpu() noexcept {
     check(found_a11y_shift && std::fabs(shift_a11y_bounds.x - 66.0f) < 1.0f && std::fabs(shift_a11y_bounds.y - 51.0f) < 1.0f, __LINE__);
 
     {
+        const uint32_t cache = id("cached_viewport_scope");
+        const uint32_t card = id("cached_viewport_box");
+        const Color orange = Color::rgba8(255u, 32u, 0u);
+        uint32_t builds = 0u;
+        enum class EdgeCase { Fill, Scissor, Shadow, Dashes };
+        const auto run_viewport = [&](float offset, uint64_t hash, EdgeCase mode = EdgeCase::Fill) noexcept {
+            begin_frame(ctx, {.viewport_w = 120u, .viewport_h = 110u});
+            begin_box({.width = Sizing::fixed(160.0f), .height = Sizing::fixed(110.0f),
+                       .padding = {.left = offset}, .background = Color::black()});
+            if (begin_cached_subtree(cache, hash)) {
+                ++builds;
+                if (mode == EdgeCase::Scissor) {
+                    begin_box({.width = Sizing::fixed(30.0f), .height = Sizing::fixed(60.0f),
+                               .clip_children = true});
+                }
+                box({.id = card, .width = Sizing::fixed(60.0f), .height = Sizing::fixed(60.0f),
+                     .background = orange, .border_color = Color::white(),
+                     .border_width = mode == EdgeCase::Dashes ? 2.0f : 0.0f,
+                     .border_dash_px = mode == EdgeCase::Dashes ? 4.0f : 0.0f,
+                     .shadows = {{{}, 16.0f, 0.0f, Color::rgba8(0u, 255u, 0u)}}, .shadow_count = uint8_t(mode == EdgeCase::Shadow)});
+                if (mode == EdgeCase::Scissor) end_box();
+                end_cached_subtree();
+            }
+            end_box();
+            end_frame(ctx);
+        };
+        const char* viewport_png = "p2_cache_viewport_reveal.png";
+        const auto viewport_pixel = [&](int x, int y) noexcept {
+            uint32_t rgba = 0u;
+            check(render_headless_png(ctx, 120u, 110u, viewport_png), __LINE__);
+            if (SDL_Surface* pixels = SDL_LoadPNG(viewport_png)) {
+                Uint8 r = 0, g = 0, b = 0, a = 0;
+                check(SDL_ReadSurfacePixel(pixels, x, y, &r, &g, &b, &a), __LINE__);
+                rgba = Color::rgba8(r, g, b, a).pack_rgba8();
+                SDL_DestroySurface(pixels);
+            } else {
+                check(false, __LINE__);
+            }
+            return rgba;
+        };
+        ElementGeometry geometry = {};
+        run_viewport(96.0f, 1u);
+        check(element_geometry(card, &geometry) && geometry.bounds.x == 96.0f &&
+              geometry.visible_bounds.w == 24.0f && builds == 1u, __LINE__);
+        run_viewport(24.0f, 1u);
+        check(element_geometry(card, &geometry) && geometry.bounds.x == 24.0f &&
+              geometry.visible_bounds.w == 60.0f && builds == 1u &&
+              frame_stats(ctx).cached_subtree_hits == 1u, __LINE__);
+        const uint32_t revealed = viewport_pixel(70, 30);
+        check((revealed & 255u) >= 250u && ((revealed >> 8u) & 255u) <= 35u &&
+              ((revealed >> 16u) & 255u) <= 3u && (revealed >> 24u) == 255u, __LINE__);
+
+        run_viewport(130.0f, 2u);
+        run_viewport(24.0f, 2u);
+        check(element_geometry(card, &geometry) && geometry.visible_bounds.w == 60.0f &&
+              builds == 3u && frame_stats(ctx).cached_subtree_hits == 0u, __LINE__);
+
+        run_viewport(96.0f, 3u, EdgeCase::Scissor);
+        run_viewport(24.0f, 3u, EdgeCase::Scissor);
+        check(element_geometry(card, &geometry) && geometry.visible_bounds.w == 30.0f &&
+              builds == 5u && frame_stats(ctx).cached_subtree_hits == 0u, __LINE__);
+        run_viewport(36.0f, 3u, EdgeCase::Scissor);
+        check(element_geometry(card, &geometry) && geometry.visible_bounds.x == 36.0f &&
+              geometry.visible_bounds.w == 30.0f && builds == 5u &&
+              frame_stats(ctx).cached_subtree_hits == 1u, __LINE__);
+
+        run_viewport(24.0f, 4u, EdgeCase::Shadow);
+        run_viewport(127.0f, 4u, EdgeCase::Shadow);
+        check(frame_stats(ctx).cached_subtree_hits == 1u, __LINE__);
+        const uint32_t replayed_shadow = viewport_pixel(117, 30);
+        run_viewport(127.0f, 5u, EdgeCase::Shadow);
+        const uint32_t fresh_shadow = viewport_pixel(117, 30);
+        check(replayed_shadow == fresh_shadow && ((fresh_shadow >> 8u) & 255u) > 20u, __LINE__);
+
+        run_viewport(96.0f, 6u, EdgeCase::Dashes);
+        run_viewport(24.0f, 6u, EdgeCase::Dashes);
+        check(frame_stats(ctx).cached_subtree_hits == 0u && viewport_pixel(57, 0) == 0xffffffffu, __LINE__);
+        run_viewport(32.0f, 6u, EdgeCase::Dashes);
+        check(frame_stats(ctx).cached_subtree_hits == 1u && viewport_pixel(65, 0) == 0xffffffffu, __LINE__);
+    }
+
+    {
         const uint32_t scroll = id("cached_outer_scroll");
         const uint32_t cache = id("cached_scrolled_scope");
         const uint32_t card = id("cached_scrolled_box");

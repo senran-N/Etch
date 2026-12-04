@@ -490,12 +490,14 @@ struct SubtreeCacheEntry {
     uint32_t a11y_str_cap = 0;
     uint32_t last_used_frame = 0;
     bool has_interactive = false;
+    bool viewport_clip_only = false;
     bool valid = false;
 };
 
 struct SubtreeRenderCapture {
     Rect outer_clip = {};
     bool clipped = false;
+    bool incomplete = false;
 };
 
 // ============================================================================
