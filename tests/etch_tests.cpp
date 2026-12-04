@@ -296,8 +296,43 @@ static bool input_focus_ime_regression() noexcept {
     return ok;
 }
 
+static bool geometry_lookup_regression() noexcept {
+    Context* ctx = create_context({.headless = true});
+    if (!ctx) return false;
+    constexpr uint32_t first = 401000u;
+    constexpr uint32_t rows = 128u;
+    bool ok = true;
+    for (uint32_t frame = 0u; frame < 2u; ++frame) {
+        begin_frame(ctx, {.viewport_w = 120u, .viewport_h = 300u});
+        begin_box({.axis = Axis::Col, .width = Sizing::grow(), .height = Sizing::grow()});
+        for (uint32_t i = 0u; i < rows; ++i) {
+            box({.id = first + frame + i, .width = Sizing::fixed(50.0f), .height = Sizing::fixed(2.0f)});
+        }
+        end_box();
+        end_frame(ctx);
+
+        ElementGeometry missing = {};
+        ok &= !element_geometry(first + rows + 1u, &missing);
+        for (uint32_t i = 0u; i < rows; ++i) {
+            ElementGeometry geo = {};
+            Vec2 point = {};
+            const uint32_t element = first + frame + i;
+            ok &= element_geometry(element, &geo) && geo.bounds.y == static_cast<float>(i * 2u) &&
+                  geo.bounds.h == 2.0f &&
+                  screen_to_element_local(element, {8.0f, geo.bounds.y + 1.0f}, &point) &&
+                  point.x == 8.0f && point.y == 1.0f;
+        }
+        if (frame) ok &= !element_geometry(first, &missing);
+    }
+    if (!ok) std::fprintf(stderr, "Geometry lookup returned stale or incorrect hitbox coordinates\n");
+    destroy_context(ctx);
+    set_current_context(nullptr);
+    return ok;
+}
+
 static bool layout_suite() noexcept {
-    if(!verify_snap_sheet() || !verify_caret_deadline() || !input_focus_ime_regression())return false;
+    if(!verify_snap_sheet() || !verify_caret_deadline() || !input_focus_ime_regression() ||
+       !geometry_lookup_regression())return false;
     Context* c=create_context({.headless=true});if(!c)return false;
     begin_frame(c,{.viewport_w=400,.viewport_h=200});begin_box({.id=id("grid"),.width=Sizing::fixed(400),.height=Sizing::fixed(200),.gap=10,.grid_columns=2});
     box({.id=id("left"),.width=Sizing::grow(),.height=Sizing::fixed(40)});box({.id=id("right"),.width=Sizing::grow(),.height=Sizing::fixed(40)});end_box();end_frame(c);

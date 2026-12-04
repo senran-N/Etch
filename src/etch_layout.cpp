@@ -1,6 +1,7 @@
 // Layout element tree, immediate vector drawing, input handling, and widgets.
 
 #include "etch_internal.h"
+#include <bit>
 
 namespace etch {
 
@@ -2752,51 +2753,98 @@ void draw_image(const ImageDrawDesc& desc) noexcept {
     }
 }
 
-bool element_geometry(uint32_t element_id, ElementGeometry* out_geometry) noexcept {
-    const Context* ctx = current_context();
-    if (!ctx || !element_id || !out_geometry) return false;
-    const auto& ui = *ctx->active_ui;
+namespace {
+void build_geometry_index(WindowUiState& ui) noexcept {
+    // Keep at least one empty slot and leave the linear lookup available on allocation failure.
+    ui.geometry_scan_budget = UINT32_MAX;
+    if (ui.hitboxes.count > (1u << 30u)) return;
+    const uint32_t slots = std::bit_ceil(ui.hitboxes.count * 2u);
+    auto& index = ui.geometry_index;
+    if (!index.reserve(slots)) return;
+    std::fill_n(index.data, slots, 0u);
+    const uint32_t mask = slots - 1u;
+    for (uint32_t i = 0u; i < ui.hitboxes.count; ++i) {
+        const auto& h = ui.hitboxes.data[i];
+        if (h.is_text_span || !h.id) continue;
+        uint32_t slot = hash_u32(h.id) & mask;
+        while (index.data[slot] && ui.hitboxes.data[index.data[slot] - 1u].id != h.id) {
+            slot = (slot + 1u) & mask;
+        }
+        index.data[slot] = i + 1u;
+    }
+    index.count = slots;
+}
+
+const HitboxEntry* element_geometry_hitbox(WindowUiState& ui, uint32_t id) noexcept {
+    // A caller making an isolated query only pays for its scan. Index once repeated
+    // queries have inspected as many entries as building the index would visit.
+    if (!ui.geometry_scan_budget) build_geometry_index(ui);
+    const auto& index = ui.geometry_index;
+    if (index.count) {
+        const uint32_t mask = index.count - 1u;
+        uint32_t slot = hash_u32(id) & mask;
+        while (const uint32_t entry = index.data[slot]) {
+            const auto& h = ui.hitboxes.data[entry - 1u];
+            if (h.id == id) return &h;
+            slot = (slot + 1u) & mask;
+        }
+        return nullptr;
+    }
+
+    uint32_t visited = 0u;
+    const HitboxEntry* found = nullptr;
     for (uint32_t i = ui.hitboxes.count; i > 0u; --i) {
-        const HitboxEntry& h = ui.hitboxes.data[i - 1u];
-        if (!h.is_text_span && h.id == element_id) {
-            *out_geometry = {h.visual_rect, h.visible_rect, h.local_scale, h.visual_opacity};
-            return true;
+        ++visited;
+        const auto& h = ui.hitboxes.data[i - 1u];
+        if (!h.is_text_span && h.id == id) {
+            found = &h;
+            break;
         }
     }
-    return false;
+    if (ui.geometry_scan_budget != UINT32_MAX) {
+        ui.geometry_scan_budget -= std::min(ui.geometry_scan_budget, visited);
+    }
+    return found;
+}
+}
+
+bool element_geometry(uint32_t element_id, ElementGeometry* out_geometry) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || !element_id || !out_geometry) return false;
+    const auto* h = element_geometry_hitbox(*ctx->active_ui, element_id);
+    if (!h) return false;
+    *out_geometry = {h->visual_rect, h->visible_rect, h->local_scale, h->visual_opacity};
+    return true;
 }
 bool screen_to_element_local(uint32_t element_id, Vec2 screen_pos, Vec2* out_local) noexcept {
-    const Context* ctx = current_context();
+    Context* ctx = current_context();
     if (!ctx || !element_id || !out_local || !std::isfinite(screen_pos.x) || !std::isfinite(screen_pos.y)) return false;
-    const auto& ui = *ctx->active_ui;
-    for (uint32_t i = ui.hitboxes.count; i > 0u; --i) {
-        const HitboxEntry& h = ui.hitboxes.data[i - 1u];
-        if (h.is_text_span || h.id != element_id) continue;
-        if (h.local_scale.x <= 0.0f || h.local_scale.y <= 0.0f || h.world_scale <= 0.0f) return false;
-        if (h.has_affine) {
-            const float* m = h.affine_m;
-            const float det = m[0] * m[4] - m[1] * m[3];
-            if (std::fabs(det) <= 1e-8f) return false;
-            const float inv_det = 1.0f / det;
-            const float rx = screen_pos.x - m[2];
-            const float ry = screen_pos.y - m[5];
-            const Vec2 layout_pt = {
-                ( m[4] * rx - m[1] * ry) * inv_det,
-                (-m[3] * rx + m[0] * ry) * inv_det,
-            };
-            *out_local = {
-                (layout_pt.x - h.layout_rect.x) / h.world_scale,
-                (layout_pt.y - h.layout_rect.y) / h.world_scale,
-            };
-            return true;
-        }
+    const auto* hitbox = element_geometry_hitbox(*ctx->active_ui, element_id);
+    if (!hitbox) return false;
+    const auto& h = *hitbox;
+    if (h.local_scale.x <= 0.0f || h.local_scale.y <= 0.0f || h.world_scale <= 0.0f) return false;
+    if (h.has_affine) {
+        const float* m = h.affine_m;
+        const float det = m[0] * m[4] - m[1] * m[3];
+        if (std::fabs(det) <= 1e-8f) return false;
+        const float inv_det = 1.0f / det;
+        const float rx = screen_pos.x - m[2];
+        const float ry = screen_pos.y - m[5];
+        const Vec2 layout_pt = {
+            ( m[4] * rx - m[1] * ry) * inv_det,
+            (-m[3] * rx + m[0] * ry) * inv_det,
+        };
         *out_local = {
-            (screen_pos.x - h.visual_rect.x) / h.local_scale.x,
-            (screen_pos.y - h.visual_rect.y) / h.local_scale.y,
+            (layout_pt.x - h.layout_rect.x) / h.world_scale,
+            (layout_pt.y - h.layout_rect.y) / h.world_scale,
         };
         return true;
     }
-    return false;
+    *out_local = {
+        (screen_pos.x - h.visual_rect.x) / h.local_scale.x,
+        (screen_pos.y - h.visual_rect.y) / h.local_scale.y,
+    };
+    return true;
 }
 
 Rect element_bounds(uint32_t element_id) noexcept {

@@ -21,6 +21,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Index completed hitboxes on demand for bulk geometry and screen-to-local queries.
 - Scan contiguous spans of the editor's gap buffer during case-sensitive text search, including matches that cross the gap.
 
 ### Documentation

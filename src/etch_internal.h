@@ -116,6 +116,7 @@ namespace etch {
 inline constexpr uint32_t kLayoutInvalidNode = UINT32_MAX;
 inline constexpr float kLayoutMaxFloat = 1.0e20f;
 inline constexpr float kLayoutEpsilon = 0.01f;
+inline constexpr uint32_t kGeometryIndexMinHitboxes = 64u;
 
 template <typename T>
 struct PodBuf {
@@ -1464,6 +1465,8 @@ struct WindowUiState {
     uint32_t modal_count = 0;
     LayoutEngine* layout = nullptr;
     PodBuf<HitboxEntry> hitboxes = {};
+    PodBuf<uint32_t> geometry_index = {};
+    uint32_t geometry_scan_budget = UINT32_MAX;
     PodBuf<uint32_t> pointer_over_ids = {};
     uint32_t topmost_hovered_id = 0;
     uint32_t hovered_span_id = 0;

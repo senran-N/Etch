@@ -127,6 +127,8 @@ void end_frame(Context* ctx_arg) noexcept {
     handle_selection_group_keys(ctx);
 
     ctx->active_ui->hitboxes.clear();
+    ctx->active_ui->geometry_index.clear();
+    ctx->active_ui->geometry_scan_budget = UINT32_MAX;
     const uint32_t node_count = le->nodes.count;
     ctx->active_ui->active_node_to_hitbox = node_count ? ctx->frame_arena.alloc_uninit<uint32_t>(node_count) : nullptr;
     ctx->active_ui->active_node_to_hitbox_count = ctx->active_ui->active_node_to_hitbox ? node_count : 0u;
@@ -849,6 +851,9 @@ void end_frame(Context* ctx_arg) noexcept {
     ctx->active_render_layer = nullptr;
     ctx->active_ui->active_node_to_hitbox = nullptr;
     ctx->active_ui->active_node_to_hitbox_count = 0u;
+    if (ctx->active_ui->hitboxes.count >= kGeometryIndexMinHitboxes) {
+        ctx->active_ui->geometry_scan_budget = ctx->active_ui->hitboxes.count;
+    }
     subtree_cache_gc(&ctx->active_ui->subtree_cache, ctx->active_ui->frame_index);
     ctx->active_ui->frame_text_op_count = 0u;
     ctx->active_ui->frame_text_utf8_len = 0u;
