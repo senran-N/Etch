@@ -109,17 +109,9 @@ void push_layer(const LayerDesc& desc) noexcept {
     if(local.translate.x!=0.0f || local.translate.y!=0.0f || local.scale.x!=1.0f || local.scale.y!=1.0f || local.rotation_rad!=0.0f) {
         // Disable layout-space culling when a visual layer can move, scale, or rotate content into view.
         if (ctx->active_ui->layout) ctx->active_ui->layout->culling_enabled = false;
-        if (ctx->active_ui->subtree_depth > 0u) {
-            if (SubtreeMeta* sm = ctx->active_ui->subtree_stack[ctx->active_ui->subtree_depth - 1u].meta) {
-                sm->tainted = true;
-            }
-        }
+        if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) sm->tainted = true;
     } else if(local.blend_mode!=BlendMode::Normal || local.alpha_mask.kind!=AlphaMaskKind::None) {
-        if (ctx->active_ui->subtree_depth > 0u) {
-            if (SubtreeMeta* sm = ctx->active_ui->subtree_stack[ctx->active_ui->subtree_depth - 1u].meta) {
-                sm->tainted = true;
-            }
-        }
+        if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) sm->tainted = true;
     }
     auto* node=ctx->frame_arena.alloc<VisualLayerNode>();
     if(!node) return;
@@ -163,7 +155,7 @@ void resolve_layer_chain(Context* ctx, const VisualLayerNode* node, float dpi) n
         }
         const uint32_t key=box.desc.hero_id ? box.desc.hero_id : box.desc.id;
         if(key) {
-            auto* ws=state_map_get_or_insert(&ctx->active_ui->states,key,ctx->active_ui->frame_index);
+            auto* ws=state_map_get_or_insert(*ctx->active_ui, key);
             if(ws) {
                 const auto spec=box.desc.transition;
                 const Rect r=box.layout_rect_logical;
@@ -442,7 +434,7 @@ float tween(uint32_t id, float target, float duration_sec, EasingSpec spec, floa
     const float dur = (std::isfinite(duration_sec) && duration_sec > 0.0f) ? duration_sec : 0.0f;
     const float del = (std::isfinite(delay_sec) && delay_sec > 0.0f) ? delay_sec : 0.0f;
     const uint32_t frame = ctx->active_ui->frame_index;
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, id, frame);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, id);
     WidgetCold* c = ensure_widget_cold(ws);
     if (!c) return target;
 
@@ -509,7 +501,7 @@ PresenceResult presence(uint32_t id, bool mounted, SpringSpec spec) noexcept {
     Context* ctx=current_context();
     if(!ctx || !ctx->in_frame || !id) return {};
     spec=valid_spring_spec(spec);
-    auto* ws=state_map_get_or_insert(&ctx->active_ui->states,id,ctx->active_ui->frame_index);
+    auto* ws=state_map_get_or_insert(*ctx->active_ui, id);
     WidgetCold* c=ensure_widget_cold(ws);
     if(!c) return {};
     if(!c->presence_initialized) {
@@ -530,7 +522,7 @@ void spring_impulse(uint32_t anim_id, float velocity) noexcept {
     if (!ctx || !ctx->active_ui || anim_id == 0u || !std::isfinite(velocity) || ctx->reduced_motion) {
         return;
     }
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, anim_id, ctx->active_ui->frame_index);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, anim_id);
     if (!ws) return;
     ws->spring_vel += velocity;
     if (velocity != 0.0f && ctx->time_scale > 0.0f) {
@@ -550,7 +542,7 @@ void spring_handoff(uint32_t anim_id, float current_value, float velocity) noexc
     if (!ctx || !ctx->active_ui || anim_id == 0u || !std::isfinite(current_value) || !std::isfinite(velocity)) {
         return;
     }
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, anim_id, ctx->active_ui->frame_index);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, anim_id);
     if (!ws) return;
     const float next_vel = ctx->reduced_motion ? 0.0f : velocity;
     const bool changed = !ws->spring_initialized || ws->spring_pos != current_value || ws->spring_vel != next_vel;
@@ -580,7 +572,7 @@ void layout_handoff_offset(uint32_t element_id, Vec2 visual_offset, Vec2 velocit
         !std::isfinite(velocity.x) || !std::isfinite(velocity.y)) {
         return;
     }
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, element_id, ctx->active_ui->frame_index);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, element_id);
     WidgetCold* cold = ensure_widget_cold(ws);
     if (!cold) return;
     cold->anim_handoff_offset = visual_offset;
@@ -603,7 +595,7 @@ float spring(uint32_t anim_id, float target, float initial_value, SpringSpec spe
         return target;
     }
     spec=valid_spring_spec(spec);
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, anim_id, ctx->active_ui->frame_index);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, anim_id);
     if (!ws) {
         return target;
     }
@@ -658,7 +650,7 @@ float spring_angle(uint32_t anim_id, float target_rad, SpringSpec spec) noexcept
         return target_rad;
     }
     spec = valid_spring_spec(spec);
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, anim_id, ctx->active_ui->frame_index);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, anim_id);
     if (!ws) {
         return target_rad;
     }

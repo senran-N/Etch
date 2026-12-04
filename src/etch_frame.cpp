@@ -1363,14 +1363,7 @@ void end_frame(Context* ctx_arg) noexcept {
         (ctx->active_ui->states.count * 4u >= ctx->active_ui->states.capacity * 3u ||
          (ctx->active_ui->frame_index & 127u) == 0u))
     {
-        state_map_prune(
-            &ctx->active_ui->states,
-            ctx->active_ui->frame_index,
-            ctx->active_ui->focus_id,
-            ctx->active_ui->active_id,
-            ctx->active_ui->right_active_id,
-            ctx->active_ui->ime_focused_id,
-            true);
+        state_map_prune(*ctx->active_ui, true);
     }
     if (ctx->active_ui->tooltip_frame_winner != ctx->active_ui->tooltip_prev_winner &&
         ctx->active_ui->tooltip_frame_winner != 0u &&

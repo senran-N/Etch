@@ -2556,7 +2556,7 @@ void set_text_selection(uint32_t element_id, uint32_t anchor_byte, uint32_t curs
     if (!ctx || element_id == 0u) {
         return;
     }
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, element_id, ctx->active_ui->frame_index);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, element_id);
     WidgetCold* c = ensure_widget_cold(ws);
     if (!c) {
         return;
@@ -2685,7 +2685,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
     WidgetState* ws = nullptr;
     WidgetCold* cold = nullptr;
     if (desc.id != 0u) {
-        ws = state_map_get_or_insert(&ctx->active_ui->states, desc.id, ctx->active_ui->frame_index);
+        ws = state_map_get_or_insert(*ctx->active_ui, desc.id);
         cold = ensure_widget_cold(ws);
         if (ws) {
             ws->is_user_element = true;
@@ -3462,9 +3462,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
             decl.user_data = extra;
         }
         layout_configure_open(ctx->active_ui->layout, decl);
-        if (ctx->active_ui->subtree_depth > 0u && ctx->active_ui->subtree_stack[ctx->active_ui->subtree_depth - 1u].meta) {
-            ctx->active_ui->subtree_stack[ctx->active_ui->subtree_depth - 1u].meta->tainted = true;
-        }
+        if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) sm->tainted = true;
         if (show_clear) {
             const bool ch = hovered(clear_id);
             const bool cp = pressed(clear_id);

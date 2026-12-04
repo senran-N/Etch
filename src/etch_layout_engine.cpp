@@ -2750,25 +2750,24 @@ void hitbox_run_hit_test(
 
     // Collect winner + its true ancestor chain (within its floating layer) so ancestor buttons/scrollbars/canvases stay hovered
     // while overlapping non-ancestor siblings & lower overlays are strictly occluded!
-    uint32_t chain[128];
-    uint32_t chain_len = 0;
     uint32_t cur = winner_idx;
-    uint32_t guard = 0;
-    while (cur < count && chain_len < 128u && guard++ < 256u) {
+    for (;;) {
         const HitboxEntry& h = hitboxes[cur];
         if (h.behavior != HitboxBehavior::Passthrough) {
             if (h.id != 0u && !h.is_text_span) {
-                chain[chain_len++] = h.id;
                 if (*out_topmost_id == 0u) *out_topmost_id = h.id;
+                if (!out_over_ids->push(h.id)) break;
             }
             if (h.is_floating_root) break;
         }
+        // A parent was emitted before its child, or is absent.
+        if (h.parent_idx >= cur) break;
         cur = h.parent_idx;
     }
 
-    // Push bottom-to-top (ancestors first, topmost child last) so existing reverse loops see topmost first.
-    for (uint32_t i = chain_len; i > 0u; --i) {
-        out_over_ids->push(chain[i - 1u]);
+    // Keep ancestors first so reverse traversal handles the topmost child first.
+    if (out_over_ids->count > 1u) {
+        std::reverse(out_over_ids->data, out_over_ids->data + out_over_ids->count);
     }
 }
 
@@ -2795,13 +2794,13 @@ bool hitbox_point_reaches_id(
     }
     if (winner_idx == UINT32_MAX) return false;
     uint32_t cur = winner_idx;
-    uint32_t guard = 0u;
-    while (cur < count && guard++ < 256u) {
+    for (;;) {
         const HitboxEntry& h = hitboxes[cur];
         if (h.behavior != HitboxBehavior::Passthrough) {
             if (h.id == id && !h.is_text_span) return true;
             if (h.is_floating_root) break;
         }
+        if (h.parent_idx >= cur) break;
         cur = h.parent_idx;
     }
     return false;

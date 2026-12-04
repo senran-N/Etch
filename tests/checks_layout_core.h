@@ -230,6 +230,39 @@ inline bool verify_layout_core_cpu() noexcept {
         check(clicked(back_id) && !clicked_without_drag(back_id, 4.0f), __LINE__);
     }
 
+    // Pointer and OS drag hover follow the same ancestry through a deep layout.
+    {
+        const uint32_t base_id = id("deep_hitbox_ancestor");
+        constexpr uint32_t depth = 320u;
+        const uint32_t outer_id = id_index(base_id, 0u);
+        const uint32_t middle_id = id_index(base_id, depth / 2u);
+        const uint32_t leaf_id = id_index(base_id, depth);
+        const auto run_deep_frame = [&](Vec2 ptr) noexcept {
+            begin_frame(ctx, {.viewport_w = 200, .viewport_h = 120, .pointer_pos = ptr});
+            for (uint32_t i = 0u; i < depth; ++i) {
+                begin_box({.id = id_index(base_id, i), .width = Sizing::fixed(40.0f), .height = Sizing::fixed(40.0f)});
+            }
+            box({.id = leaf_id, .width = Sizing::fixed(40.0f), .height = Sizing::fixed(40.0f),
+                 .background = Color::rgb_hex(0x334155)});
+            for (uint32_t i = 0u; i < depth; ++i) end_box();
+            end_frame(ctx);
+        };
+        run_deep_frame({-1.0f, -1.0f});
+        run_deep_frame({10.0f, 10.0f});
+        check(hovered(outer_id) && hovered(middle_id) && topmost_hovered_id() == leaf_id, __LINE__);
+
+        SDL_Event drop = {};
+        drop.type = SDL_EVENT_DROP_BEGIN;
+        drop.drop.x = 10.0f;
+        drop.drop.y = 10.0f;
+        process_event(ctx, drop);
+        check(os_drag_hovering(outer_id) && os_drag_hovering(middle_id) && os_drag_hovering(leaf_id), __LINE__);
+        drop.type = SDL_EVENT_DROP_POSITION;
+        drop.drop.x = 50.0f;
+        process_event(ctx, drop);
+        check(!os_drag_hovering(outer_id) && !os_drag_hovering(leaf_id), __LINE__);
+    }
+
     destroy_context(ctx);
     set_current_context(nullptr);
     return ok;
@@ -344,6 +377,48 @@ inline bool verify_cached_subtree_gpu() noexcept {
     invalidate_cached_subtree(sub_id, ctx);
     run_card_frame(56.0f, 41.0f, 0x2222ull);
     check(body_runs == 3u && frame_stats(ctx).cached_subtree_hits == 0u, __LINE__);
+
+    const uint32_t first_id = id("cache_scope_first");
+    const uint32_t second_id = id("cache_scope_second");
+    const uint32_t sibling_id = id("cache_scope_sibling");
+    const auto check_geometry = [&](uint32_t id, float x, float y) noexcept {
+        ElementGeometry g = {};
+        check(element_geometry(id, &g) && g.bounds.x == x && g.bounds.y == y &&
+              g.bounds.w == 20.0f && g.bounds.h == 10.0f, __LINE__);
+    };
+    const auto check_nested_scope = [&](uint32_t outer_id, uint32_t nested_id, uint32_t depth) noexcept {
+        uint32_t builds = 0u;
+        for (uint32_t frame = 0; frame < 2; ++frame) {
+            begin_frame(ctx, {.viewport_w = 240, .viewport_h = 160, .pointer_pos = {-100.0f, -100.0f}});
+            begin_box({.axis = Axis::Row, .width = Sizing::fixed(240.0f), .height = Sizing::fixed(160.0f)});
+            check(begin_cached_subtree(0u, 0u), __LINE__);
+            if (begin_cached_subtree(outer_id, 0x1234ull)) {
+                ++builds;
+                uint32_t opened = 0u;
+                for (; opened < depth; ++opened) {
+                    if (!begin_cached_subtree(nested_id, 0x1234ull)) break;
+                }
+                check(opened == depth, __LINE__);
+                box({.id = first_id, .width = Sizing::fixed(20.0f), .height = Sizing::fixed(10.0f),
+                     .background = Color::rgb_hex(0x334155)});
+                for (; opened > 0u; --opened) end_cached_subtree();
+                box({.id = second_id, .width = Sizing::fixed(20.0f), .height = Sizing::fixed(10.0f),
+                     .background = Color::rgb_hex(0x64748B)});
+                end_cached_subtree();
+            }
+            end_cached_subtree();
+            box({.id = sibling_id, .width = Sizing::fixed(20.0f), .height = Sizing::fixed(10.0f),
+                 .background = Color::rgb_hex(0x0F172A)});
+            end_box();
+            end_frame(ctx);
+            check(builds == 1u && frame_stats(ctx).cached_subtree_hits == frame, __LINE__);
+            check_geometry(first_id, 0.0f, 0.0f);
+            check_geometry(second_id, 0.0f, 10.0f);
+            check_geometry(sibling_id, 20.0f, 0.0f);
+        }
+    };
+    check_nested_scope(id("cache_with_disabled_scope"), 0u, 1u);
+    check_nested_scope(id("cache_with_deep_scopes"), id("cache_nested_scope"), 32u);
 
     std::remove(file_miss);
     std::remove(file_hit);

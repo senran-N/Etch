@@ -837,6 +837,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->draw_list_window = ctx->active_window;
     ctx->active_ui->current_layer=nullptr;
     ctx->active_ui->layout->culling_enabled = true;
+    ctx->active_ui->subtree_capture = nullptr;
     ctx->active_ui->subtree_depth = 0u;
     ctx->active_ui->cached_subtree_hits = 0u;
     ctx->active_ui->last_released_drag_dist_sq = 0.0f;
@@ -1713,7 +1714,7 @@ void begin_box(const BoxDesc& desc_in) noexcept {
 
     WidgetState* box_ws = nullptr;
     if (desc.id != 0u) {
-        box_ws = state_map_get_or_insert(&ctx->active_ui->states, desc.id, ctx->active_ui->frame_index);
+        box_ws = state_map_get_or_insert(*ctx->active_ui, desc.id);
         if (box_ws) {
             box_ws->is_user_element = !desc.pointer_passthrough;
             box_ws->window_drag_passthrough = desc.window_drag_passthrough;
@@ -1822,15 +1823,12 @@ void begin_box(const BoxDesc& desc_in) noexcept {
         eff_desc.backdrop_blur > 0.0f ||
         has_border || focus_ring;
 
-    if (ctx->active_ui->subtree_depth > 0u) {
-        SubtreeMeta* sm = ctx->active_ui->subtree_stack[ctx->active_ui->subtree_depth - 1u].meta;
-        if (sm) {
-            if (desc.id != 0u) sm->has_interactive = true;
-            if (eff_desc.attach_to != AttachTo::None || eff_desc.backdrop_blur > 0.0f || has_multi_grad ||
-                eff_desc.opacity < 1.0f || eff_desc.animate_layout || eff_desc.animate_children || eff_desc.hero_id != 0u || is_scroll)
-            {
-                sm->tainted = true;
-            }
+    if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) {
+        if (desc.id != 0u) sm->has_interactive = true;
+        if (eff_desc.attach_to != AttachTo::None || eff_desc.backdrop_blur > 0.0f || has_multi_grad ||
+            eff_desc.opacity < 1.0f || eff_desc.animate_layout || eff_desc.animate_children || eff_desc.hero_id != 0u || is_scroll)
+        {
+            sm->tainted = true;
         }
     }
 
@@ -1977,7 +1975,7 @@ void box(const BoxDesc& desc) noexcept {
 static void register_selectable_text(Context* ctx, uint32_t element_id, const char* full_utf8, uint32_t total_bytes, bool is_static_backing) noexcept {
     auto& ui = *ctx->active_ui;
     const uint32_t active_gid = (ui.sel_group_depth > 0u) ? ui.sel_group_stack[ui.sel_group_depth - 1u] : 0u;
-    WidgetState* ws = state_map_get_or_insert(&ui.states, element_id, ui.frame_index);
+    WidgetState* ws = state_map_get_or_insert(ui, element_id);
     WidgetCold* c = ensure_widget_cold(ws);
     if (!c) return;
     ws->is_user_element = true; ws->is_text_span = true; ws->is_selectable_text = true; ws->is_focusable = true;
@@ -2113,9 +2111,7 @@ void text(Str content, const TextDesc& desc) noexcept {
         cfg.user_data = extra;
         if (eff_sel_id != 0u) {
             register_selectable_text(ctx, eff_sel_id, text_str.chars, content.length, content.is_static);
-            if (ctx->active_ui->subtree_depth > 0u && ctx->active_ui->subtree_stack[ctx->active_ui->subtree_depth - 1u].meta) {
-                ctx->active_ui->subtree_stack[ctx->active_ui->subtree_depth - 1u].meta->has_interactive = true;
-            }
+            if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) sm->has_interactive = true;
         }
     }
     const uint32_t cid = layout_open_text(ctx->active_ui->layout, text_str, cfg);
@@ -2217,7 +2213,7 @@ void text_spans(std::span<const TextSpan> spans, const RichTextDesc& desc) noexc
         const Color tint = resolve_theme_color(sp.color, base_color);
 
         if (sp.id != 0u) {
-            if (WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, sp.id, ctx->active_ui->frame_index)) {
+            if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, sp.id)) {
                 ws->is_user_element = true;
                 ws->is_text_span = true;
             }
@@ -2327,12 +2323,12 @@ void text_spans(std::span<const TextSpan> spans, const RichTextDesc& desc) noexc
     }
     cfg.user_data = rich;
 
-    if (ctx->active_ui->subtree_depth > 0u && ctx->active_ui->subtree_stack[ctx->active_ui->subtree_depth - 1u].meta) {
+    if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) {
         bool any_interactive = (desc.selectable && desc.id != 0u);
         for (uint32_t i = 0; i < out_idx && !any_interactive; ++i) {
             if (int_spans[i].id != 0u) any_interactive = true;
         }
-        if (any_interactive) ctx->active_ui->subtree_stack[ctx->active_ui->subtree_depth - 1u].meta->has_interactive = true;
+        if (any_interactive) sm->has_interactive = true;
     }
 
     const uint32_t cid = layout_open_text(ctx->active_ui->layout, Str{full_utf8, total_bytes, false}, cfg);
@@ -2365,7 +2361,7 @@ void image(const ImageDesc& desc_in) noexcept {
     }
 
     if (desc.id != 0u && ctx->active_ui->canvas_depth > 0u) {
-        if (WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, desc.id, ctx->active_ui->frame_index)) {
+        if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, desc.id)) {
             ws->is_user_element = true;
             if (WidgetCold* c = ensure_widget_cold(ws)) {
                 c->owner_canvas_id = ctx->active_ui->canvas_stack[ctx->active_ui->canvas_depth - 1u].id;
@@ -2412,7 +2408,7 @@ void icon(const IconDesc& desc_in) noexcept {
     const float layout_sz = ((desc.size_px > 0.0f) ? desc.size_px : 16.0f) * wscale;
 
     if (desc.id != 0u) {
-        if (WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, desc.id, ctx->active_ui->frame_index)) {
+        if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, desc.id)) {
             ws->is_user_element = true;
             ws->is_text_input_writable = false;
             if (ctx->active_ui->canvas_depth > 0u) {
@@ -2457,12 +2453,8 @@ void draw_rect(const RectDrawDesc& desc) noexcept {
         eff.border_color = resolve_theme_color(eff.border_color, thm.border_subtle);
         eff.radius = resolve_theme_corners(eff.radius, Corners::all(thm.radius_panel_px));
         resolve_gradient_theme_colors(&eff.gradient, thm);
-        if (eff.gradient.kind != GradientKind::None && eff.gradient.stop_count >= 2u &&
-            ctx->active_ui->subtree_depth > 0u)
-        {
-            if (SubtreeMeta* sm = ctx->active_ui->subtree_stack[ctx->active_ui->subtree_depth - 1u].meta) {
-                sm->tainted = true;
-            }
+        if (eff.gradient.kind != GradientKind::None && eff.gradient.stop_count >= 2u) {
+            if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) sm->tainted = true;
         }
         node->kind = DrawCmdKind::Rect;
         node->rect = eff;
@@ -2847,10 +2839,11 @@ Rect element_bounds(uint32_t element_id) noexcept {
 
 bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
     Context* ctx = current_context();
-    if (!ctx || !ctx->in_frame || !ctx->active_ui || !ctx->active_ui->layout || subtree_id == 0u) {
+    if (!ctx || !ctx->in_frame || !ctx->active_ui || !ctx->active_ui->layout) {
         return true;
     }
     auto& ui = *ctx->active_ui;
+    if (subtree_id == 0u && ui.subtree_depth == 0u) return true;
     const bool cache_eligible =
         ctx->theme_depth == 0u &&
         ui.current_layer == nullptr &&
@@ -2925,18 +2918,12 @@ bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
         }
     }
 
-    if (!cache_eligible || ui.subtree_depth >= 16u) {
-        if (ui.subtree_depth < 16u) {
-            ui.subtree_stack[ui.subtree_depth++] = SubtreeCaptureFrame{.id = 0u, .meta = nullptr};
-        }
-        return true;
-    }
+    // Track nested scopes so their ends cannot close the outer capture.
+    ++ui.subtree_depth;
+    if (!cache_eligible) return true;
 
     SubtreeMeta* meta = ctx->frame_arena.alloc<SubtreeMeta>();
-    if (!meta) {
-        ui.subtree_stack[ui.subtree_depth++] = SubtreeCaptureFrame{.id = 0u, .meta = nullptr};
-        return true;
-    }
+    if (!meta) return true;
     *meta = SubtreeMeta{
         .id = subtree_id,
         .content_hash = content_hash,
@@ -2948,10 +2935,7 @@ bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
         .has_interactive = false,
     };
     const uint32_t node_idx = layout_open(ui.layout, id_index(subtree_id, 0xCA7Eu));
-    if (node_idx == kLayoutInvalidNode) {
-        ui.subtree_stack[ui.subtree_depth++] = SubtreeCaptureFrame{.id = 0u, .meta = nullptr};
-        return true;
-    }
+    if (node_idx == kLayoutInvalidNode) return true;
     LayoutNodeConfig decl = {};
     decl.width = Sizing::fit();
     decl.height = Sizing::fit();
@@ -2960,7 +2944,7 @@ bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
     decl.cached_subtree_hit = false;
     decl.user_data = meta;
     layout_configure_open(ui.layout, decl);
-    ui.subtree_stack[ui.subtree_depth++] = SubtreeCaptureFrame{.id = subtree_id, .meta = meta};
+    ui.subtree_capture = meta;
     return true;
 }
 
@@ -2970,13 +2954,12 @@ void end_cached_subtree() noexcept {
         return;
     }
     auto& ui = *ctx->active_ui;
-    const SubtreeCaptureFrame frame = ui.subtree_stack[--ui.subtree_depth];
-    if (frame.id == 0u || !frame.meta) {
-        return;
-    }
-    frame.meta->a11y_end = ctx->a11y_count;
-    if (ui.active_anim_count > frame.meta->anim_count_start) {
-        frame.meta->tainted = true;
+    if (--ui.subtree_depth != 0u || !ui.subtree_capture) return;
+    SubtreeMeta* meta = ui.subtree_capture;
+    ui.subtree_capture = nullptr;
+    meta->a11y_end = ctx->a11y_count;
+    if (ui.active_anim_count > meta->anim_count_start) {
+        meta->tainted = true;
     }
     layout_close(ui.layout);
 }
@@ -3093,7 +3076,7 @@ void set_scroll_offset(uint32_t element_id, Vec2 offset, bool stop_momentum) noe
     if (!ctx || element_id == 0u) {
         return;
     }
-    if (WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, element_id, ctx->active_ui->frame_index)) {
+    if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, element_id)) {
         ws->is_user_element = true;
         ws->scroll_pos = Vec2{
             (ws->scroll_max.x > 0.0f) ? clamp_range(offset.x, 0.0f, ws->scroll_max.x) : ((offset.x > 0.0f) ? offset.x : 0.0f),
@@ -3174,7 +3157,7 @@ void set_scroll_stuck_to_bottom(uint32_t element_id, bool stuck) noexcept {
     if (!ctx || element_id == 0u) {
         return;
     }
-    if (WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, element_id, ctx->active_ui->frame_index)) {
+    if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, element_id)) {
         ws->is_user_element = true;
         ws->scroll_stick_initialized = true;
         ws->scroll_stuck_bottom = stuck;

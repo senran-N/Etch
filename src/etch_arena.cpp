@@ -205,22 +205,21 @@ bool state_map_rehash(StateMap* map, uint32_t new_cap) noexcept {
     return true;
 }
 
+static WidgetState* state_map_slot(StateMap& map, uint32_t key) noexcept {
+    const uint32_t mask = map.capacity - 1u;
+    uint32_t idx = hash_u32(key) & mask;
+    while (map.entries[idx].key != key && map.entries[idx].key != 0u) {
+        idx = (idx + 1u) & mask;
+    }
+    return &map.entries[idx];
+}
+
 WidgetState* state_map_find(StateMap* map, uint32_t key) noexcept {
     if (!map || !map->entries || key == 0u || map->capacity == 0u) {
         return nullptr;
     }
-    const uint32_t mask = map->capacity - 1u;
-    uint32_t idx = hash_u32(key) & mask;
-    for (;;) {
-        WidgetState& slot = map->entries[idx];
-        if (slot.key == key) {
-            return &slot;
-        }
-        if (slot.key == 0u) {
-            return nullptr;
-        }
-        idx = (idx + 1u) & mask;
-    }
+    WidgetState* slot = state_map_slot(*map, key);
+    return slot->key == key ? slot : nullptr;
 }
 
 inline constexpr uint32_t kStateTransientUnseenFrames = 600u;
@@ -247,22 +246,17 @@ bool state_is_persistent(const WidgetState& ws) noexcept {
     return false;
 }
 
-bool state_map_prune(
-    StateMap* map,
-    uint32_t frame_index,
-    uint32_t keep_a,
-    uint32_t keep_b,
-    uint32_t keep_c,
-    uint32_t keep_d,
-    bool allow_shrink) noexcept
-{
-    if (!map || !map->entries || map->capacity == 0u) {
+bool state_map_prune(WindowUiState& ui, bool allow_shrink) noexcept {
+    StateMap* map = &ui.states;
+    if (!map->entries || map->capacity == 0u) {
         return false;
     }
+    const uint32_t frame_index = ui.frame_index;
     const bool check_transient = frame_index > kStateTransientUnseenFrames;
     const uint32_t cutoff = check_transient ? (frame_index - kStateTransientUnseenFrames) : 0u;
     const auto is_pinned = [&](const WidgetState& ws) noexcept -> bool {
-        return ws.pressed_down || ws.key == keep_a || ws.key == keep_b || ws.key == keep_c || ws.key == keep_d;
+        return ws.pressed_down || ws.key == ui.focus_id || ws.key == ui.active_id ||
+            ws.key == ui.right_active_id || ws.key == ui.ime_focused_id;
     };
     const auto keep_after_transient = [&](const WidgetState& ws) noexcept -> bool {
         if (!check_transient || ws.last_seen_frame >= cutoff) return true;
@@ -378,51 +372,33 @@ bool state_map_prune(
     return true;
 }
 
-WidgetState* state_map_get_or_insert(StateMap* map, uint32_t key, uint32_t frame_index) noexcept {
-    if (!map || key == 0u) {
+WidgetState* state_map_get_or_insert(WindowUiState& ui, uint32_t key) noexcept {
+    StateMap& map = ui.states;
+    if (key == 0u || (!map.entries && !state_map_init(&map, kDefaultStateCapacity))) {
         return nullptr;
     }
-    if (!map->entries && !state_map_init(map, kDefaultStateCapacity)) {
-        return nullptr;
-    }
-    if ((map->count + 1u) * 4u >= map->capacity * 3u) {
-        if (!state_map_prune(map, frame_index, 0u, 0u, 0u, 0u, false) ||
-            (map->count + 1u) * 4u >= map->capacity * 3u)
-        {
-            if (!state_map_rehash(map, map->capacity * 2u)) {
-                return nullptr;
-            }
+    WidgetState* slot = state_map_slot(map, key);
+    const uint32_t frame_index = ui.frame_index;
+    if (slot->key == 0u) {
+        if ((map.count + 1u) * 4u >= map.capacity * 3u) {
+            state_map_prune(ui, false);
+            if ((map.count + 1u) * 4u >= map.capacity * 3u && !state_map_rehash(&map, map.capacity * 2u)) return nullptr;
+            slot = state_map_slot(map, key);
         }
-    }
-    const uint32_t mask = map->capacity - 1u;
-    uint32_t idx = hash_u32(key) & mask;
-    for (;;) {
-        WidgetState& slot = map->entries[idx];
-        if (slot.key == key) {
-            if (slot.last_seen_frame != frame_index) {
-                if (slot.last_seen_frame != 0u && slot.last_seen_frame + 1u < frame_index) {
-                    slot.hover_t = 0.0f;
-                    slot.hover_vel = 0.0f;
-                    slot.press_t = 0.0f;
-                    slot.press_vel = 0.0f;
-                    slot.pressed_down = false;
-                }
-                slot.prev_seen_frame = slot.last_seen_frame;
-                slot.last_seen_frame = frame_index;
-            }
-            return &slot;
+        *slot = WidgetState{.key = key, .last_seen_frame = frame_index};
+        ++map.count;
+    } else if (slot->last_seen_frame != frame_index) {
+        if (slot->last_seen_frame != 0u && slot->last_seen_frame + 1u < frame_index) {
+            slot->hover_t = 0.0f;
+            slot->hover_vel = 0.0f;
+            slot->press_t = 0.0f;
+            slot->press_vel = 0.0f;
+            slot->pressed_down = false;
         }
-        if (slot.key == 0u) {
-            slot = WidgetState{
-                .key = key,
-                .last_seen_frame = frame_index,
-                .prev_seen_frame = 0u,
-            };
-            ++map->count;
-            return &slot;
-        }
-        idx = (idx + 1u) & mask;
+        slot->prev_seen_frame = slot->last_seen_frame;
+        slot->last_seen_frame = frame_index;
     }
+    return slot;
 }
 
 void state_map_clear_flags(StateMap* map, bool clear_frame_edges, bool clear_pressed) noexcept {

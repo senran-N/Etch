@@ -17,7 +17,7 @@ Color desktop_bg(uint32_t id, Color bg, bool disabled) noexcept {
     if (disabled) return bg.a > 0u ? thm.surface_disabled : Color{};
     if (hovered(id)) set_cursor(Cursor::Hand);
     Context* ctx=current_context();
-    auto* ws=state_map_get_or_insert(&ctx->active_ui->states,id,ctx->active_ui->frame_index);
+    auto* ws=state_map_get_or_insert(*ctx->active_ui, id);
     float hover=hovered(id) ? 1.f : 0.f, press=pressed(id) ? 1.f : 0.f;
     if(ws) {
         advance_motion(ctx,&ws->hover_t,&ws->hover_vel,hover,SpringSpec::snappy());
@@ -149,7 +149,7 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
         if (hov || prs) set_cursor(Cursor::Hand);
 
         float ht = 0.0f, pt = 0.0f;
-        if (WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, id, ctx->active_ui->frame_index)) {
+        if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, id)) {
             if (disabled) {
                 ws->hover_t = 0.0f; ws->hover_vel = 0.0f;
                 ws->press_t = 0.0f; ws->press_vel = 0.0f;
@@ -641,7 +641,7 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
         for(uint32_t i=0;i<ui.popup_count;++i) if(ui.popups[i].id==pop) opened=ui.popups[i].opened_frame==ui.frame_index;
         if(begin_popup({.id=pop,.trigger_id=d.id,.height=Sizing::fixed(height),.attach_to_trigger=true,.match_trigger_width=true,.scroll_y=false})) {
             if((opened || reveal) && index>=0) {
-                if(auto* ws=state_map_get_or_insert(&current_context()->active_ui->states,list,ui.frame_index)) {
+                if(auto* ws=state_map_get_or_insert(ui, list)) {
                     ws->viewport_dim.y=height-12;
                     if (WidgetCold* c = ensure_widget_cold(ws)) {
                         c->vlist_stride=28;
@@ -828,7 +828,7 @@ WindowCaptionButtonsResult window_caption_buttons(const WindowCaptionButtonsDesc
         const bool prs = pressed(btn_id);
         float ht = hov ? 1.0f : 0.0f;
         float pt = prs ? 1.0f : 0.0f;
-        if (WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, btn_id, ctx->active_ui->frame_index)) {
+        if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, btn_id)) {
             advance_motion(ctx, &ws->hover_t, &ws->hover_vel, ht, SpringSpec::snappy());
             advance_motion(ctx, &ws->press_t, &ws->press_vel, pt, SpringSpec::snappy());
             ht = clamp_range(ws->hover_t, 0.0f, 1.0f);

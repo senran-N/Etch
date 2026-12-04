@@ -11,6 +11,17 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep cached subtree geometry and interaction metadata intact when scopes are nested, including disabled scopes.
+- Preserve pointer hover and OS drag-and-drop reachability through deep hitbox trees.
+- Preserve focused widget state when the state map prunes under insertion pressure.
+- Apply every Replace All match in one undoable edit when it fits the undo budget. Leave the buffer intact when the batch exceeds the budget.
+
+### Performance
+
+- Scan contiguous spans of the editor's gap buffer during case-sensitive text search, including matches that cross the gap.
+
 ### Documentation
 
 - Streamline `README.md` with an inline C++20 example, Mermaid pipeline diagram, and documentation map, add the `docs/QUICKSTART.md` 5-minute guide, and remove brittle hardcoded capacity numbers from `AGENTS.md`, `CLAUDE.md`, and `docs/CONSUMER_UI_SPEC.md` in favor of source constants and automated tests.

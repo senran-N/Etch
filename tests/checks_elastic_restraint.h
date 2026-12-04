@@ -8,8 +8,50 @@
 #include <cstdlib>
 #include <cstring>
 
+inline bool verify_state_map_pressure() noexcept {
+    using namespace etch;
+    Context* ctx = create_context({.headless = true, .gpu_driver = "nonexistent_driver_xyz"});
+    if (!ctx) return false;
+
+    constexpr uint32_t near_capacity = (32768u * 3u) / 4u - 1u;
+    const uint32_t visited_id = id("state_pressure_visited");
+    const uint32_t focused_id = id("state_pressure_focused");
+    const uint32_t unseen_id = id("state_pressure_unseen");
+    const uint32_t bulk_id = id("state_pressure_bulk");
+    const uint32_t inserted_id = id("state_pressure_inserted");
+    begin_frame(ctx, {});
+    set_collapsible_open(visited_id, true);
+    set_collapsible_open(focused_id, true);
+    set_collapsible_open(unseen_id, true);
+    request_focus(focused_id);
+    end_frame(ctx);
+
+    begin_frame(ctx, {});
+    for (uint32_t i = 0u; i < near_capacity - 3u; ++i) set_collapsible_open(id_index(bulk_id, i), true);
+    end_frame(ctx);
+
+    begin_frame(ctx, {});
+    box({.id = visited_id, .width = Sizing::fixed(20.0f), .height = Sizing::fixed(20.0f)});
+    const bool visited_kept = is_collapsible_open(visited_id);
+    const bool unseen_still_present = is_collapsible_open(unseen_id);
+    set_collapsible_open(inserted_id, true);
+    const bool focus_kept = focused(focused_id) && is_collapsible_open(focused_id);
+    const bool oldest_evicted = !is_collapsible_open(unseen_id);
+    const bool inserted = is_collapsible_open(inserted_id);
+    end_frame(ctx);
+    destroy_context(ctx);
+    set_current_context(nullptr);
+    if (!visited_kept || !unseen_still_present || !focus_kept || !oldest_evicted || !inserted) {
+        std::fprintf(stderr, "StateMap pressure: visited=%d unseen-before-insert=%d focus=%d evicted=%d inserted=%d\n",
+                     visited_kept, unseen_still_present, focus_kept, oldest_evicted, inserted);
+        return false;
+    }
+    return true;
+}
+
 inline bool verify_elastic_restraint_cpu() noexcept {
     using namespace etch;
+    if (!verify_state_map_pressure()) return false;
     Context* ctx = create_context({.headless = true});
     if (!ctx) return false;
     set_current_context(ctx);

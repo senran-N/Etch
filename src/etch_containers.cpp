@@ -20,8 +20,8 @@ SplitResult begin_split(const SplitDesc& desc) noexcept {
     }
 
     const uint32_t div_id = id_index(desc.id, kSplitDividerTag);
-    state_map_get_or_insert(&ctx->active_ui->states, desc.id, ctx->active_ui->frame_index);
-    WidgetState* ws_div = state_map_get_or_insert(&ctx->active_ui->states, div_id, ctx->active_ui->frame_index);
+    state_map_get_or_insert(*ctx->active_ui, desc.id);
+    WidgetState* ws_div = state_map_get_or_insert(*ctx->active_ui, div_id);
     WidgetState* ws_split = state_map_find(&ctx->active_ui->states, desc.id);
     WidgetCold* sc = ensure_widget_cold(ws_split);
     if (!ws_split || !ws_div || !sc || !ensure_split_stack(ctx->active_ui)) {
@@ -380,7 +380,7 @@ void set_split_ratio(uint32_t split_id, float ratio) noexcept {
     if (!ctx || split_id == 0u) {
         return;
     }
-    if (WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, split_id, ctx->active_ui->frame_index)) {
+    if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, split_id)) {
         ws->is_user_element = true;
         if (WidgetCold* sc = ensure_widget_cold(ws)) {
             sc->split_initialized = true;
@@ -812,7 +812,7 @@ VirtualListSlice begin_virtual_list_with_c_measure(const VirtualListDesc& desc, 
     if (!ctx || !ctx->in_frame || desc.id == 0u) {
         return VirtualListSlice{};
     }
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, desc.id, ctx->active_ui->frame_index);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, desc.id);
     WidgetCold* vc = ensure_widget_cold(ws);
     if (!vc) {
         return VirtualListSlice{};
@@ -1055,7 +1055,7 @@ void set_virtual_list_scroll_offset(uint32_t list_id, double offset_y, bool stop
     if (!ctx || list_id == 0u) {
         return;
     }
-    if (WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, list_id, ctx->active_ui->frame_index)) {
+    if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, list_id)) {
         ws->is_user_element = true;
         ws->is_virtual_list = true;
         if (WidgetCold* vc = ensure_widget_cold(ws)) {
@@ -1091,7 +1091,7 @@ void virtual_list_scroll_to_bottom(uint32_t list_id, bool stop_momentum) noexcep
     if (!ctx || list_id == 0u) {
         return;
     }
-    if (WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, list_id, ctx->active_ui->frame_index)) {
+    if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, list_id)) {
         ws->is_user_element = true;
         ws->is_virtual_list = true;
         if (WidgetCold* vc = ensure_widget_cold(ws)) {
@@ -1117,7 +1117,7 @@ void virtual_list_scroll_to_row(
     if (!ctx || list_id == 0u) {
         return;
     }
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, list_id, ctx->active_ui->frame_index);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, list_id);
     WidgetCold* vc = ensure_widget_cold(ws);
     if (!vc) {
         return;
@@ -1154,7 +1154,7 @@ CanvasState begin_canvas(const CanvasDesc& desc_in) noexcept {
     desc.marquee_fill = resolve_theme_color(desc.marquee_fill, thm.marquee_fill);
     desc.marquee_border = resolve_theme_color(desc.marquee_border, thm.marquee_border);
 
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, desc.id, ctx->active_ui->frame_index);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, desc.id);
     WidgetCold* cc = ensure_widget_cold(ws);
     if (!cc) {
         return CanvasState{};
@@ -1346,7 +1346,7 @@ CanvasNodeResult begin_canvas_node(const CanvasNodeDesc& desc) noexcept {
         return CanvasNodeResult{};
     }
     CanvasStackEntry& ce = ctx->active_ui->canvas_stack[ctx->active_ui->canvas_depth - 1u];
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, desc.id, ctx->active_ui->frame_index);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, desc.id);
     WidgetCold* nc = ensure_widget_cold(ws);
     if (!nc) {
         return CanvasNodeResult{};
@@ -1476,7 +1476,7 @@ void set_canvas_view(uint32_t canvas_id, Vec2 pan, float zoom) noexcept {
     if (!ctx || canvas_id == 0u) {
         return;
     }
-    if (WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, canvas_id, ctx->active_ui->frame_index)) {
+    if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, canvas_id)) {
         if (WidgetCold* cc = ensure_widget_cold(ws)) {
             const float min_z = (cc->canvas_min_zoom > 0.02f) ? cc->canvas_min_zoom : 0.02f;
             const float max_z = (cc->canvas_max_zoom > min_z) ? cc->canvas_max_zoom : 16.0f;
@@ -3205,7 +3205,7 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
     auto* arena_widths = ctx->frame_arena.alloc_uninit<float>(col_count);
     auto* arena_order  = ctx->frame_arena.alloc_uninit<uint32_t>(col_count);
     if (!arena_cols || !arena_tracks || !arena_widths || !arena_order) return {};
-    auto* ws = state_map_get_or_insert(&ctx->active_ui->states, desc.id, ctx->active_ui->frame_index);
+    auto* ws = state_map_get_or_insert(*ctx->active_ui, desc.id);
     WidgetCold* tc = ensure_widget_cold(ws);
     if (!tc) return {};
     auto& t = ctx->active_ui->table_stack[ctx->active_ui->table_depth++];
@@ -3259,8 +3259,8 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
     for (uint32_t vis = 0u; vis < t.count; ++vis) {
         const uint32_t orig = vis_order[vis];
         const auto& col = t.columns[vis]; const uint32_t cid = table_col_id(desc_in, orig), rid = id_index(cid, 0x7600u);
-        state_map_get_or_insert(&ctx->active_ui->states, rid, ctx->active_ui->frame_index);
-        auto* cw = state_map_get_or_insert(&ctx->active_ui->states, cid, ctx->active_ui->frame_index);
+        state_map_get_or_insert(*ctx->active_ui, rid);
+        auto* cw = state_map_get_or_insert(*ctx->active_ui, cid);
         WidgetCold* cwc = ensure_widget_cold(cw);
         if (!cwc) continue;
         if (metadata->count != 0 && metadata->count != t.count && col.id == 0) cwc->column_override = false;
@@ -3268,8 +3268,9 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
         const bool ended = cwc->column_resizing && !active;
         cwc->column_resizing = active;
         if (col.resizable) {
+            const WidgetState* resize_state = state_map_find(&ctx->active_ui->states, rid);
             if (double_clicked(rid)) { cwc->column_override = false; request_redraw(ctx); }
-            else if (state_map_find(&ctx->active_ui->states, rid)->pressed_this_frame) { cwc->column_grab = ctx->active_ui->pointer_pos.x - (cwc->column_width > 0 ? cwc->column_width : col.width); }
+            else if (resize_state && resize_state->pressed_this_frame) { cwc->column_grab = ctx->active_ui->pointer_pos.x - (cwc->column_width > 0 ? cwc->column_width : col.width); }
             else if (active && ctx->active_ui->prev_pointer_down) {
                 cwc->column_width = clamp_range(ctx->active_ui->pointer_pos.x - cwc->column_grab, col.min_width, col.max_width);
                 cwc->column_override = true; request_redraw(ctx);
@@ -3437,13 +3438,13 @@ void set_table_column_width(uint32_t id, uint32_t col, float width) noexcept {
     Context* ctx = current_context(); if (!ctx || !id || col >= kMaxTableColumns || !std::isfinite(width) || width <= 0) return;
     auto* metadata = table_metadata(ctx,id); if (!metadata || col >= metadata->count || col >= metadata->cap) return;
     width = clamp_range(width,metadata->min_widths[col],metadata->max_widths[col]); metadata->widths[col] = width;
-    const uint32_t cid = metadata->column_ids[col]; auto* cw = state_map_get_or_insert(&ctx->active_ui->states,cid,ctx->active_ui->frame_index);
+    const uint32_t cid = metadata->column_ids[col]; auto* cw = state_map_get_or_insert(*ctx->active_ui, cid);
     if (WidgetCold* cwc = ensure_widget_cold(cw)) { cwc->column_width = width; cwc->column_override = true; }
     request_redraw(ctx);
 }
 void set_table_sort(uint32_t id, uint32_t col, bool descending) noexcept {
     Context* ctx = current_context(); if (!ctx || !id || col >= kMaxTableColumns) return;
-    auto* ws = state_map_get_or_insert(&ctx->active_ui->states,id,ctx->active_ui->frame_index);
+    auto* ws = state_map_get_or_insert(*ctx->active_ui, id);
     const auto* metadata = table_metadata(ctx,id);
     if (metadata && col >= metadata->count) return;
     if (WidgetCold* tc = ensure_widget_cold(ws)) {
@@ -3529,7 +3530,7 @@ bool is_tree_open(uint32_t id) noexcept {
 }
 void set_tree_open(uint32_t id, bool open) noexcept {
     Context* ctx = current_context(); if (!ctx || !id) return;
-    auto* ws = state_map_get_or_insert(&ctx->active_ui->states,id,ctx->active_ui->frame_index); ws->tree_initialized = true; ws->tree_open = open; request_redraw(ctx);
+    auto* ws = state_map_get_or_insert(*ctx->active_ui, id); ws->tree_initialized = true; ws->tree_open = open; request_redraw(ctx);
 }
 TreeNodeResult begin_tree_node(const TreeNodeDesc& d_in) noexcept {
     Context* ctx = current_context(); if (!ctx || !ctx->in_frame || !d_in.id || ctx->active_ui->tree_depth >= kMaxTreeDepth) return {};
@@ -3541,7 +3542,7 @@ TreeNodeResult begin_tree_node(const TreeNodeDesc& d_in) noexcept {
     d.selected_accent = resolve_theme_color(d.selected_accent, thm.accent);
     d.hover_bg = resolve_theme_color(d.hover_bg, thm.surface_active);
     const uint32_t chev = id_index(d.id,kTreeChevronTag);
-    auto* ws = state_map_get_or_insert(&ctx->active_ui->states,d.id,ctx->active_ui->frame_index);
+    auto* ws = state_map_get_or_insert(*ctx->active_ui, d.id);
     if (!ws->tree_initialized) { ws->tree_initialized = true; ws->tree_open = d.default_open; }
     PendingA11yAction tree_act = {};
     const bool got_act = a11y_take_any(d.id, d.leaf ? 2u : 50u, &tree_act);
@@ -3604,7 +3605,7 @@ bool is_collapsible_open(uint32_t element_id) noexcept {
 void set_collapsible_open(uint32_t element_id, bool open) noexcept {
     Context* ctx = current_context();
     if (!ctx || !element_id) return;
-    if (auto* ws = state_map_get_or_insert(&ctx->active_ui->states,element_id,ctx->active_ui->frame_index)) {
+    if (auto* ws = state_map_get_or_insert(*ctx->active_ui, element_id)) {
         ws->collapsible_initialized = true; ws->collapsible_open = open; request_redraw(ctx);
     }
 }
@@ -3620,7 +3621,7 @@ CollapsibleResult begin_collapsible(const CollapsibleDesc& d_in) noexcept {
     d.border_color = resolve_theme_color(d.border_color, thm.border_subtle);
     d.text_color = resolve_theme_color(d.text_color, thm.text_secondary);
     d.icon_color = resolve_theme_color(d.icon_color, thm.accent);
-    auto* ws = state_map_get_or_insert(&ctx->active_ui->states,d.id,ctx->active_ui->frame_index);
+    auto* ws = state_map_get_or_insert(*ctx->active_ui, d.id);
     if (!ws) return {};
     if (!ws->collapsible_initialized) { ws->collapsible_initialized = true; ws->collapsible_open = d.default_open; }
     a11y_toggle(d.id,&ws->collapsible_open);
@@ -3679,7 +3680,7 @@ bool begin_collapse(const CollapseDesc& d) noexcept {
     if (!ctx || !ctx->in_frame || !d.id || ctx->active_ui->collapse_depth >= kMaxCollapsibleDepth) {
         return false;
     }
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, d.id, ctx->active_ui->frame_index);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, d.id);
     if (!ws) {
         return false;
     }

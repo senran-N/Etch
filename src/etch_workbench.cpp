@@ -247,7 +247,7 @@ TerminalGridResult terminal_grid_run(const TerminalGridDesc& d,const void* cells
     if (res.hovered) {
         res.wheel_delta_y = ui.frame_scroll_delta.y;
     }
-    WidgetState* term_ws = state_map_get_or_insert(&ui.states, d.id, ui.frame_index);
+    WidgetState* term_ws = state_map_get_or_insert(ui, d.id);
     WidgetCold* term_cold = ensure_widget_cold(term_ws);
     int32_t auto_url_row = -1;
     uint32_t auto_url_col0 = 0u;
@@ -641,7 +641,7 @@ TerminalGridResult terminal_grid_run(const TerminalGridDesc& d,const void* cells
         });
     }
     if(d.cursor_visible && d.cursor_column>=0 && uint32_t(d.cursor_column)<d.columns && d.cursor_row>=0 && uint32_t(d.cursor_row)<d.rows) {
-        WidgetState* ws=state_map_get_or_insert(&ui.states,d.id,ui.frame_index);
+        WidgetState* ws=state_map_get_or_insert(ui, d.id);
         if(WidgetCold* c = ensure_widget_cold(ws)) {
             const Vec2 target={float(d.cursor_column)*d.cell_width_px,float(d.cursor_row)*d.line_height_px};
             if(!c->terminal_initialized) {c->terminal_cursor=target;c->terminal_initialized=true;}
@@ -794,7 +794,7 @@ bool begin_sheet(const SheetDesc& d) noexcept {
     const uint32_t scrim_id=id_index(d.id,0x5343524D);
     const uint32_t motion_id=id_index(d.id,0x53484D4Fu);
     const bool handle_pressed=d.show_handle && pressed(handle);
-    WidgetState* ws=state_map_get_or_insert(&ui.states,d.id,ui.frame_index);
+    WidgetState* ws=state_map_get_or_insert(ui, d.id);
     WidgetCold* c = ensure_widget_cold(ws);
     if(!c) return false;
     if(!c->sheet_initialized) {

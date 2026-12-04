@@ -479,12 +479,6 @@ struct SubtreeCacheEntry {
     bool valid = false;
 };
 
-struct SubtreeCaptureFrame {
-    uint32_t id = 0;
-    SubtreeMeta* meta = nullptr;
-};
-
-
 // ============================================================================
 // Core Engine, Font Atlas, Window UI & Context Data Structures
 // ============================================================================
@@ -1475,7 +1469,7 @@ struct WindowUiState {
     uint32_t hovered_span_id = 0;
     float last_released_drag_dist_sq = 0.0f;
     PodBuf<SubtreeCacheEntry> subtree_cache = {};
-    SubtreeCaptureFrame subtree_stack[16] = {};
+    SubtreeMeta* subtree_capture = nullptr;
     uint32_t subtree_depth = 0;
     uint32_t* active_node_to_hitbox = nullptr;
     uint32_t active_node_to_hitbox_count = 0;
@@ -2428,8 +2422,8 @@ void state_map_destroy(StateMap* map) noexcept;
 bool state_map_rehash(StateMap* map, uint32_t new_cap) noexcept;
 WidgetState* state_map_find(StateMap* map, uint32_t key) noexcept;
 bool state_is_persistent(const WidgetState& ws) noexcept;
-bool state_map_prune(StateMap* map, uint32_t frame_index, uint32_t keep_a, uint32_t keep_b, uint32_t keep_c, uint32_t keep_d, bool allow_shrink) noexcept;
-WidgetState* state_map_get_or_insert(StateMap* map, uint32_t key, uint32_t frame_index) noexcept;
+bool state_map_prune(WindowUiState& ui, bool allow_shrink) noexcept;
+WidgetState* state_map_get_or_insert(WindowUiState& ui, uint32_t key) noexcept;
 void state_map_clear_flags(StateMap* map, bool clear_frame_edges, bool clear_pressed) noexcept;
 
 // Internal test support hooks (exported inside etch.lib for tests/etch_internal_checks.cpp)

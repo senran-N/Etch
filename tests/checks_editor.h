@@ -55,6 +55,21 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
         free_text_buffer(&multilingual);
     } else check(false,__LINE__);
     {
+        TextBuffer search = {};
+        check(init_text_buffer(&search, str_lit("preToken Token Tokenized Token")), __LINE__);
+        check(text_buffer_replace(&search, 11u, 11u, {}, false), __LINE__);
+        TextSearchMatch match = {};
+        check(text_buffer_find(&search, str_lit("Token"), 0u, true, true, &match) &&
+            match.byte_start == 9u && match.byte_end == 14u, __LINE__);
+        check(text_buffer_find(&search, str_lit("Token"), 10u, true, true, &match) &&
+            match.byte_start == 25u && match.byte_end == 30u, __LINE__);
+        check(text_buffer_find(&search, str_lit("Token"), 0u, true, false, &match) &&
+            match.byte_start == 3u && match.byte_end == 8u, __LINE__);
+        check(text_buffer_find_all(&search, str_lit("token"), false, true, nullptr, 0u) == 2u, __LINE__);
+        check(!text_buffer_find(&search, str_lit("TokenTokens"), 0u, true, false, &match), __LINE__);
+        free_text_buffer(&search);
+    }
+    {
         TextBuffer batch = {};
         check(init_text_buffer(&batch, str_lit("alpha\nbeta\n")),__LINE__);
         const uint64_t batch_revision = text_buffer_revision(&batch);
@@ -73,6 +88,28 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
         check(text_buffer_undo(&batch,&cursor,&anchor) && cursor == 0 && anchor == 0 &&
               text_buffer_redo(&batch,&cursor,&anchor) && cursor == 14 && anchor == 14,__LINE__);
         free_text_buffer(&batch);
+    }
+    {
+        TextBuffer replace = {};
+        constexpr uint32_t matches = 70000u;
+        char* text = static_cast<char*>(std::malloc(matches));
+        if (!text) return false;
+        std::memset(text, 'x', matches);
+        check(init_text_buffer(&replace, {text, matches}), __LINE__);
+        std::free(text);
+        check(text_buffer_replace_all(&replace, str_lit("x"), str_lit("y"), {.case_sensitive = true}) == matches,
+              __LINE__);
+        check(text_buffer_find_all(&replace, str_lit("y"), true, false, nullptr, 0u) == matches, __LINE__);
+        check(text_buffer_undo(&replace) &&
+              text_buffer_find_all(&replace, str_lit("x"), true, false, nullptr, 0u) == matches, __LINE__);
+        check(text_buffer_redo(&replace) &&
+              text_buffer_find_all(&replace, str_lit("y"), true, false, nullptr, 0u) == matches, __LINE__);
+        const uint64_t revision = text_buffer_revision(&replace);
+        check(text_buffer_replace_all(&replace, str_lit("y"),
+              str_lit("replacement exceeds the undo budget when repeated across all matches"),
+              {.case_sensitive = true}) == 0u && text_buffer_revision(&replace) == revision &&
+              text_buffer_find_all(&replace, str_lit("y"), true, false, nullptr, 0u) == matches, __LINE__);
+        free_text_buffer(&replace);
     }
     check(text_buffer_line_count(&b)==lines && text_buffer_line_start(&b,999985)==999985*stride,__LINE__);
     const uint32_t at=999985*stride+5;

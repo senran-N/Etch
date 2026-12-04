@@ -533,28 +533,40 @@ bool text_buffer_find(
     const uint32_t total = tb_len(buf);
     if (start_byte > total || needle.length > total - start_byte) return false;
     const uint32_t last = total - needle.length;
-    const char n0 = case_sensitive ? needle.chars[0] : ed_ascii_lower(needle.chars[0]);
-    for (uint32_t pos = start_byte; pos <= last; ++pos) {
-        const char h0 = case_sensitive ? tb_byte(buf, pos) : ed_ascii_lower(tb_byte(buf, pos));
-        if (h0 != n0) continue;
-        bool matched = true;
-        for (uint32_t j = 1u; j < needle.length; ++j) {
-            const char hc = case_sensitive ? tb_byte(buf, pos + j) : ed_ascii_lower(tb_byte(buf, pos + j));
-            const char nc = case_sensitive ? needle.chars[j] : ed_ascii_lower(needle.chars[j]);
-            if (hc != nc) {
-                matched = false;
-                break;
-            }
-        }
-        if (!matched) continue;
+    const auto accept = [&](uint32_t pos) noexcept {
         if (whole_word) {
-            if (pos > 0u && ed_is_ident_byte(tb_byte(buf, pos - 1u))) continue;
-            if (pos + needle.length < total && ed_is_ident_byte(tb_byte(buf, pos + needle.length))) continue;
+            if (pos > 0u && ed_is_ident_byte(tb_byte(buf, pos - 1u))) return false;
+            if (pos + needle.length < total && ed_is_ident_byte(tb_byte(buf, pos + needle.length))) return false;
         }
-        if (out_match) {
-            *out_match = { pos, pos + needle.length };
-        }
+        if (out_match) *out_match = {pos, pos + needle.length};
         return true;
+    };
+    if (case_sensitive) {
+        for (uint32_t pos = start_byte; pos <= last;) {
+            const bool before_gap = pos < buf->gap_start;
+            const uint32_t segment_end = before_gap ? buf->gap_start : total;
+            const uint32_t end = std::min(segment_end, last + 1u);
+            const char* segment = buf->data + (before_gap ? 0u : buf->gap_end - buf->gap_start);
+            const char* hit = static_cast<const char*>(std::memchr(segment + pos, needle.chars[0], end - pos));
+            if (!hit) {
+                pos = end;
+                continue;
+            }
+            pos = static_cast<uint32_t>(hit - segment);
+            const uint32_t head = std::min(needle.length, segment_end - pos);
+            if ((head == 1u || std::memcmp(hit + 1, needle.chars + 1, head - 1u) == 0) &&
+                (head == needle.length || std::memcmp(buf->data + buf->gap_end, needle.chars + head, needle.length - head) == 0) &&
+                accept(pos)) return true;
+            ++pos;
+        }
+        return false;
+    }
+    const char first = ed_ascii_lower(needle.chars[0]);
+    for (uint32_t pos = start_byte; pos <= last; ++pos) {
+        if (ed_ascii_lower(tb_byte(buf, pos)) != first) continue;
+        uint32_t j = 1u;
+        while (j < needle.length && ed_ascii_lower(tb_byte(buf, pos + j)) == ed_ascii_lower(needle.chars[j])) ++j;
+        if (j == needle.length && accept(pos)) return true;
     }
     return false;
 }
@@ -841,20 +853,19 @@ uint32_t text_buffer_replace_all(
     if (!buf || !buf->data || !pattern.chars || pattern.length == 0u) return 0u;
     if (!replacement.chars && replacement.length > 0u) return 0u;
     const uint32_t count = text_buffer_find_all_ex(buf, pattern, opts, nullptr, 0u);
-    if (count == 0u) return 0u;
-    const uint32_t cap = count <= 65536u ? count : 65536u;
-    auto* matches = static_cast<TextSearchMatch*>(std::malloc(size_t(cap) * sizeof(TextSearchMatch)));
-    auto* edits = static_cast<TextEdit*>(std::malloc(size_t(cap) * sizeof(TextEdit)));
+    if (count == 0u || count > kEditorUndoBytes / (sizeof(BatchPart) + 1u)) return 0u;
+    auto* matches = static_cast<TextSearchMatch*>(std::malloc(size_t(count) * sizeof(TextSearchMatch)));
+    auto* edits = static_cast<TextEdit*>(std::malloc(size_t(count) * sizeof(TextEdit)));
     if (!matches || !edits) {
         std::free(matches);
         std::free(edits);
         return 0u;
     }
-    const uint32_t got = text_buffer_find_all_ex(buf, pattern, opts, matches, cap);
+    const uint32_t got = text_buffer_find_all_ex(buf, pattern, opts, matches, count);
     for (uint32_t i = 0u; i < got; ++i) {
         edits[i] = { matches[i].byte_start, matches[i].byte_end, replacement };
     }
-    const bool ok = got > 0u && text_buffer_apply_edits(buf, text_buffer_revision(buf), std::span<const TextEdit>(edits, got));
+    const bool ok = got == count && text_buffer_apply_edits(buf, text_buffer_revision(buf), std::span<const TextEdit>(edits, count));
     std::free(matches);
     std::free(edits);
     return ok ? got : 0u;
@@ -1662,7 +1673,7 @@ float editor_gutter(const CodeEditorDesc& d, uint32_t lines, float eff_font_px) 
 void code_editor_set_cursor(uint32_t id, uint32_t a, uint32_t c, bool reveal) noexcept {
     auto* ctx = current_context();
     if (!ctx || !id) return;
-    auto* ws = state_map_get_or_insert(&ctx->active_ui->states, id, ctx->active_ui->frame_index);
+    auto* ws = state_map_get_or_insert(*ctx->active_ui, id);
     WidgetCold* cold = ensure_widget_cold(ws);
     if (!cold) return;
     const bool valid_backing = cold->edit_text_buffer && cold->sel_text_epoch == ctx->arena_epoch;
@@ -1677,7 +1688,7 @@ void code_editor_set_cursor(uint32_t id, uint32_t a, uint32_t c, bool reveal) no
 void code_editor_scroll_to_line(uint32_t id, uint32_t line, AlignY align) noexcept {
     auto* ctx = current_context();
     if (!ctx || !id) return;
-    auto* ws = state_map_get_or_insert(&ctx->active_ui->states, id, ctx->active_ui->frame_index);
+    auto* ws = state_map_get_or_insert(*ctx->active_ui, id);
     WidgetCold* cold = ensure_widget_cold(ws);
     if (!cold) return;
     ws->is_user_element = true;
@@ -1873,7 +1884,7 @@ void code_editor_set_scroll_offset(uint32_t editor_id, Vec2 offset, bool stop_mo
     Context* ctx = current_context();
     if (!ctx || !ctx->active_ui || editor_id == 0u) return;
     if (!std::isfinite(offset.x) || !std::isfinite(offset.y)) return;
-    WidgetState* ws = state_map_get_or_insert(&ctx->active_ui->states, editor_id, ctx->active_ui->frame_index);
+    WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, editor_id);
     WidgetCold* cold = ensure_widget_cold(ws);
     if (!cold) return;
     cold->edit_scroll_x = std::fmax(0.0f, offset.x);
@@ -2151,7 +2162,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     const float eff_font_px = scaled_font_span_px(ctx, d.font_id, d.font_size_px);
     const float stride = d.line_height_px > 0.0f ? d.line_height_px : std::floor(std::fmax(eff_font_px * 1.25f, d.font_size_px * 1.50f) + 0.5f);
     auto& ui = *ctx->active_ui;
-    auto* ws = state_map_get_or_insert(&ui.states, d.id, ui.frame_index);
+    auto* ws = state_map_get_or_insert(ui, d.id);
     WidgetCold* cold = ensure_widget_cold(ws);
     if (!cold) return {};
     if (d.auto_height) d.show_scrollbar = false;
