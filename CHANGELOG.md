@@ -13,6 +13,7 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Paint a lone negative-z floating root behind normal flow.
 - Keep fixed-position descendants visible when their enclosing subtree uses caching.
 - Preserve line wrapping when a frame grows or fills the layout text cache.
 - Keep cached subtree geometry and interaction metadata intact when scopes are nested, including disabled scopes.
@@ -22,6 +23,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Sort large absolute-position sibling groups without repeated full scans.
 - Index completed hitboxes on demand for bulk geometry and screen-to-local queries.
 - Scan contiguous spans of the editor's gap buffer during case-sensitive text search, including matches that cross the gap.
 

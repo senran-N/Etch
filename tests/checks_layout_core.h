@@ -263,6 +263,54 @@ inline bool verify_layout_core_cpu() noexcept {
         check(!os_drag_hovering(outer_id) && !os_drag_hovering(leaf_id), __LINE__);
     }
 
+    {
+        const uint32_t flow_id = id("negative_z_flow");
+        const uint32_t behind_id = id("negative_z_fixed");
+        for (uint32_t frame = 0u; frame < 2u; ++frame) {
+            begin_frame(ctx, {.viewport_w = 200, .viewport_h = 120, .pointer_pos = {15.0f, 15.0f}});
+            box({.id = flow_id, .width = Sizing::fixed(40.0f), .height = Sizing::fixed(40.0f),
+                 .background = Color::rgb_hex(0x334155)});
+            box({.id = behind_id, .width = Sizing::fixed(40.0f), .height = Sizing::fixed(40.0f),
+                 .background = Color::rgb_hex(0x556677), .z_index = -1, .position_mode = PositionMode::Fixed});
+            end_frame(ctx);
+        }
+        check(topmost_hovered_id() == flow_id && !hovered(behind_id), __LINE__);
+    }
+
+    {
+        const uint32_t nested_winner = id("absolute_nested_winner");
+        const uint32_t later_winner = id("absolute_later_winner");
+        constexpr int16_t sibling_count = 128;
+        const auto draw_siblings = [=](uint32_t group, uint32_t last_id) noexcept {
+            for (int16_t i = 0; i < sibling_count; ++i) {
+                box({.id = i == sibling_count - 1 ? last_id : id_index(group, static_cast<uint32_t>(i)),
+                     .width = Sizing::fixed(20.0f), .height = Sizing::fixed(20.0f),
+                     .z_index = static_cast<int16_t>(i % 7 + 1), .position_mode = PositionMode::Absolute});
+            }
+        };
+        const auto run_frame = [&](Vec2 pointer) noexcept {
+            begin_frame(ctx, {.viewport_w = 200, .viewport_h = 120, .pointer_pos = pointer});
+            begin_box({.width = Sizing::fixed(100.0f), .height = Sizing::fixed(100.0f)});
+            draw_siblings(id("absolute_outer_siblings"), id("absolute_outer_last"));
+            begin_box({.width = Sizing::fixed(60.0f), .height = Sizing::fixed(20.0f),
+                       .z_index = 100, .position_mode = PositionMode::Absolute});
+            draw_siblings(id("absolute_inner_siblings"), id("absolute_inner_last"));
+            box({.id = nested_winner, .width = Sizing::fixed(20.0f), .height = Sizing::fixed(20.0f),
+                 .z_index = 7, .position_mode = PositionMode::Absolute});
+            end_box();
+            box({.id = later_winner, .width = Sizing::fixed(20.0f), .height = Sizing::fixed(20.0f),
+                 .z_index = 100, .position_mode = PositionMode::Absolute,
+                 .insets = Insets::trbl(0.0f, 0.0f, 0.0f, 40.0f, InsetFlag_Left)});
+            end_box();
+            end_frame(ctx);
+        };
+        run_frame({10.0f, 10.0f});
+        run_frame({10.0f, 10.0f});
+        check(topmost_hovered_id() == nested_winner, __LINE__);
+        run_frame({45.0f, 10.0f});
+        check(topmost_hovered_id() == later_winner, __LINE__);
+    }
+
     destroy_context(ctx);
     set_current_context(nullptr);
     return ok;

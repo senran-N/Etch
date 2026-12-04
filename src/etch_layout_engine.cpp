@@ -2164,20 +2164,22 @@ inline Vec2 layout_resolve_floating_target_size(LayoutEngine* le, const LayoutRo
     return le->viewport;
 }
 
-// Stable O(F log F) iterative bottom-up merge sort on floating roots by (z_index, order).
 inline void layout_sort_roots(LayoutEngine* le) noexcept {
     const uint32_t n = le->roots.count;
-    if (n <= 2u) return;
+    if (n < 2u) return;
+    if (n == 2u) {
+        auto* roots = le->roots.data;
+        if (roots[0].z_index > roots[1].z_index) std::swap(roots[0], roots[1]);
+        return;
+    }
     if (!le->root_scratch.reserve(n)) return;
     LayoutRoot* src = le->roots.data;
     LayoutRoot* dst = le->root_scratch.data;
-    // Keep root 0 (main tree) in place at index 0; sort roots [1..n) or sort all by z_index cleanly.
-    // Note: roots with z_index < 0 can sort behind root 0 (z_index == 0), so sort all [0..n)!
     bool swapped = false;
     for (uint32_t width = 1u; width < n; width *= 2u) {
         for (uint32_t left = 0u; left < n; left += 2u * width) {
-            const uint32_t mid = layout_minf(float(left + width), float(n)) < float(n) ? (left + width) : n;
-            const uint32_t right = (left + 2u * width < n) ? (left + 2u * width) : n;
+            const uint32_t mid = std::min(left + width, n);
+            const uint32_t right = std::min(left + 2u * width, n);
             uint32_t i = left, j = mid, k = left;
             while (i < mid && j < right) {
                 if (src[i].z_index <= src[j].z_index) dst[k++] = src[i++];
@@ -2367,13 +2369,13 @@ inline void layout_emit_subtree_cmds(
             }
         };
         const auto emit_abs_bucket = [&](bool positive) noexcept {
-            uint32_t bucket_nodes[64];
+            uint32_t bucket_nodes[kLayoutInlineZBucket];
             uint32_t cnt = 0u;
             bool overflow = false;
             for (uint32_t ci = n.first_abs_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
                 const int16_t az = le->nodes.data[ci].cfg.z_index;
                 if (positive ? (az <= 0) : (az >= 0)) continue;
-                if (cnt < 64u) bucket_nodes[cnt++] = ci;
+                if (cnt < kLayoutInlineZBucket) bucket_nodes[cnt++] = ci;
                 else { overflow = true; break; }
             }
             if (!overflow) {
@@ -2388,6 +2390,24 @@ inline void layout_emit_subtree_cmds(
                     bucket_nodes[j] = key;
                 }
                 for (uint32_t i = 0u; i < cnt; ++i) emit_abs_one(bucket_nodes[i]);
+                return;
+            }
+            const uint32_t scratch_base = le->scratch_children.count;
+            if (le->scratch_children.reserve(scratch_base + n.abs_child_count)) {
+                for (uint32_t ci = n.first_abs_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
+                    const int16_t az = le->nodes.data[ci].cfg.z_index;
+                    if (positive ? az > 0 : az < 0) le->scratch_children.push(ci);
+                }
+                const uint32_t scratch_end = le->scratch_children.count;
+                std::sort(le->scratch_children.data + scratch_base, le->scratch_children.data + scratch_end,
+                          [le](uint32_t a, uint32_t b) noexcept {
+                              const LayoutNode& na = le->nodes.data[a];
+                              const LayoutNode& nb = le->nodes.data[b];
+                              if (na.cfg.z_index != nb.cfg.z_index) return na.cfg.z_index < nb.cfg.z_index;
+                              return na.decl_order < nb.decl_order;
+                          });
+                for (uint32_t i = scratch_base; i < scratch_end; ++i) emit_abs_one(le->scratch_children.data[i]);
+                le->scratch_children.count = scratch_base;
             } else {
                 int32_t min_allowed = positive ? 1 : -32768;
                 const int32_t max_allowed = positive ? 32767 : -1;
@@ -2623,6 +2643,7 @@ std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept {
 
     // Pass 7: O(F log F) stable sort by z_index + emit render commands.
     layout_sort_roots(le);
+    le->scratch_children.clear();
     const Rect vp_rect = {0.0f, 0.0f, le->viewport.x, le->viewport.y};
     for (uint32_t ri = 0; ri < le->roots.count; ++ri) {
         const LayoutRoot& r = le->roots.data[ri];

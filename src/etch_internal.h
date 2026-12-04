@@ -119,6 +119,7 @@ inline constexpr float kLayoutEpsilon = 0.01f;
 inline constexpr uint32_t kLayoutTextCacheEntries = 16384u;
 inline constexpr uint32_t kLayoutTextCacheWords = 131072u;
 inline constexpr uint32_t kGeometryIndexMinHitboxes = 64u;
+inline constexpr uint32_t kLayoutInlineZBucket = 64u;
 
 template <typename T>
 struct PodBuf {
