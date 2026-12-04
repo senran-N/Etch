@@ -36,6 +36,10 @@ only when an explicit release is cut.
 - Index completed hitboxes on demand for bulk geometry and screen-to-local queries.
 - Scan contiguous spans of the editor's gap buffer during case-sensitive text search, including matches that cross the gap.
 
+### Refactored
+
+- Share the JSON writer used for dock layouts and automation reports.
+
 ### Documentation
 
 - Reduce the architecture brief to design boundaries and link to the engineering contract for verification.

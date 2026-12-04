@@ -109,6 +109,82 @@ typedef void (*EtchCGpuResetFn)(EtchContext* ctx, uint64_t device_generation, vo
 
 namespace etch {
 
+struct JsonWriter {
+    char* buf = nullptr;
+    uint32_t cap = 0u;
+    uint32_t total = 0u;
+
+    void append_raw(const char* src, uint32_t len) noexcept {
+        if (buf && cap > 1u && total < cap - 1u) {
+            const uint32_t avail = (cap - 1u) - total;
+            const uint32_t copy_n = (len < avail) ? len : avail;
+            if (copy_n > 0u) std::memcpy(buf + total, src, copy_n);
+        }
+        total += len;
+    }
+
+    void append_char(char ch) noexcept {
+        append_raw(&ch, 1u);
+    }
+
+    void append_cstr(const char* src) noexcept {
+        append_raw(src, static_cast<uint32_t>(std::strlen(src)));
+    }
+
+    void append_u32(uint32_t v) noexcept {
+        char tmp[16];
+        const int n = std::snprintf(tmp, sizeof(tmp), "%u", v);
+        if (n > 0) append_raw(tmp, static_cast<uint32_t>(n));
+    }
+
+    void append_float(float v, const char* fmt) noexcept {
+        const double d = std::isfinite(v) ? static_cast<double>(v) : 0.0;
+        char tmp[32];
+        const int n = std::snprintf(tmp, sizeof(tmp), fmt, d);
+        if (n > 0) {
+            const uint32_t clamped = static_cast<uint32_t>(
+                static_cast<size_t>(n) < sizeof(tmp) ? static_cast<size_t>(n) : (sizeof(tmp) - 1u));
+            append_raw(tmp, clamped);
+        }
+    }
+
+    void append_escaped(Str s) noexcept {
+        append_char('"');
+        if (s.chars && s.length > 0u) {
+            for (uint32_t i = 0u; i < s.length; ++i) {
+                const unsigned char ch = static_cast<unsigned char>(s.chars[i]);
+                switch (ch) {
+                    case '"':  append_raw("\\\"", 2u); break;
+                    case '\\': append_raw("\\\\", 2u); break;
+                    case '\b': append_raw("\\b", 2u); break;
+                    case '\f': append_raw("\\f", 2u); break;
+                    case '\n': append_raw("\\n", 2u); break;
+                    case '\r': append_raw("\\r", 2u); break;
+                    case '\t': append_raw("\\t", 2u); break;
+                    default:
+                        if (ch < 0x20u) {
+                            char esc[7];
+                            std::snprintf(esc, sizeof(esc), "\\u%04X", static_cast<unsigned int>(ch));
+                            append_raw(esc, 6u);
+                        } else {
+                            const char out_c = static_cast<char>(ch);
+                            append_raw(&out_c, 1u);
+                        }
+                        break;
+                }
+            }
+        }
+        append_char('"');
+    }
+
+    void finish() noexcept {
+        if (buf && cap > 0u) {
+            const uint32_t term = (total < cap - 1u) ? total : (cap - 1u);
+            buf[term] = '\0';
+        }
+    }
+};
+
 // ============================================================================
 // Layout Engine, Hitbox Tree & Subtree Cache Data Structures
 // ============================================================================

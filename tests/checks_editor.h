@@ -872,7 +872,7 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
             const uint32_t r0 = dock_reset_root(dk_src);
             uint32_t l1 = 0u, l2 = 0u;
             check(r0 != 0u && dock_split_node(dk_src, r0, Axis::Row, 0.35f, &l1, &l2), __LINE__);
-            check(dock_add_pane(dk_src, l1, {.id = jp1, .title = str_lit("Alpha \"Quoted\"")}) &&
+            check(dock_add_pane(dk_src, l1, {.id = jp1, .title = str_lit("Alpha \"Quoted\"\\\n\x01")}) &&
                   dock_add_pane(dk_src, l2, {.id = jp2, .title = str_lit("Beta")}) &&
                   dock_add_pane(dk_src, l2, {.id = jp3, .title = str_lit("Gamma"), .default_open = false}), __LINE__);
 
@@ -885,7 +885,9 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
             check(dock_save_layout_json(dk_src, jbuf, sizeof(jbuf)) == req &&
                   jbuf[req] == '\0' && std::strstr(jbuf, "\"nodes\"") != nullptr &&
                   std::strstr(jbuf, "\"is_split\":true") != nullptr &&
-                  std::strstr(jbuf, "\"tabs\"") != nullptr, __LINE__);
+                  std::strstr(jbuf, "\"tabs\"") != nullptr &&
+                  std::strstr(jbuf, "Alpha \\\"Quoted\\\"\\\\\\n\\u0001") != nullptr &&
+                  std::memcmp(trunc_buf, jbuf, sizeof(trunc_buf) - 1u) == 0, __LINE__);
 
             check(dock_load_layout_json(dk_dst, str_cstr(jbuf)), __LINE__);
             check(dock_space_initialized(dk_dst) &&
@@ -1093,6 +1095,7 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
 
             const uint32_t rep_len = automation_export_failure_report_json(test, nullptr, 0u);
             char report_json[4096] = {};
+            char truncated_report[] = "xxxx";
             check(rep_len > 32u && rep_len < sizeof(report_json), __LINE__);
             check(automation_export_failure_report_json(test, report_json, sizeof(report_json)) == rep_len &&
                   report_json[rep_len] == '\0' &&
@@ -1100,6 +1103,9 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                   std::strstr(report_json, "\"a11y_nodes\"") != nullptr &&
                   std::strstr(report_json, "ReplayBtn") != nullptr &&
                   std::strstr(report_json, "Hi!") != nullptr, __LINE__);
+            check(automation_export_failure_report_json(test, truncated_report, sizeof(truncated_report)) == rep_len &&
+                  truncated_report[sizeof(truncated_report) - 1u] == '\0' &&
+                  std::memcmp(truncated_report, report_json, sizeof(truncated_report) - 1u) == 0, __LINE__);
 
             automation_set_recording(test, false);
             automation_clear_recording(test);

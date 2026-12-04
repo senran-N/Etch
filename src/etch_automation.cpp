@@ -44,82 +44,6 @@ bool auto_node_matches(const A11yNode& node, const AutomationQuery& query) noexc
     return true;
 }
 
-struct AutoJsonWriter {
-    char* buf = nullptr;
-    uint32_t cap = 0u;
-    uint32_t total = 0u;
-
-    void append_raw(const char* src, uint32_t len) noexcept {
-        if (buf && cap > 1u && total < cap - 1u) {
-            const uint32_t avail = (cap - 1u) - total;
-            const uint32_t copy_n = (len < avail) ? len : avail;
-            if (copy_n > 0u) std::memcpy(buf + total, src, copy_n);
-        }
-        total += len;
-    }
-
-    void append_char(char ch) noexcept {
-        append_raw(&ch, 1u);
-    }
-
-    void append_cstr(const char* src) noexcept {
-        append_raw(src, static_cast<uint32_t>(std::strlen(src)));
-    }
-
-    void append_u32(uint32_t v) noexcept {
-        char tmp[16];
-        const int n = std::snprintf(tmp, sizeof(tmp), "%u", v);
-        if (n > 0) append_raw(tmp, static_cast<uint32_t>(n));
-    }
-
-    void append_float(float v, const char* fmt) noexcept {
-        const double d = std::isfinite(v) ? static_cast<double>(v) : 0.0;
-        char tmp[32];
-        const int n = std::snprintf(tmp, sizeof(tmp), fmt, d);
-        if (n > 0) {
-            const uint32_t clamped = static_cast<uint32_t>(
-                static_cast<size_t>(n) < sizeof(tmp) ? static_cast<size_t>(n) : (sizeof(tmp) - 1u));
-            append_raw(tmp, clamped);
-        }
-    }
-
-    void append_escaped(const char* chars, uint32_t len) noexcept {
-        append_char('"');
-        if (chars && len > 0u) {
-            for (uint32_t i = 0u; i < len; ++i) {
-                const unsigned char ch = static_cast<unsigned char>(chars[i]);
-                switch (ch) {
-                    case '"':  append_raw("\\\"", 2u); break;
-                    case '\\': append_raw("\\\\", 2u); break;
-                    case '\b': append_raw("\\b", 2u); break;
-                    case '\f': append_raw("\\f", 2u); break;
-                    case '\n': append_raw("\\n", 2u); break;
-                    case '\r': append_raw("\\r", 2u); break;
-                    case '\t': append_raw("\\t", 2u); break;
-                    default:
-                        if (ch < 0x20u) {
-                            char esc[7];
-                            std::snprintf(esc, sizeof(esc), "\\u%04X", static_cast<unsigned int>(ch));
-                            append_raw(esc, 6u);
-                        } else {
-                            const char out_c = static_cast<char>(ch);
-                            append_raw(&out_c, 1u);
-                        }
-                        break;
-                }
-            }
-        }
-        append_char('"');
-    }
-
-    void finish() noexcept {
-        if (buf && cap > 0u) {
-            const uint32_t term = (total < cap - 1u) ? total : (cap - 1u);
-            buf[term] = '\0';
-        }
-    }
-};
-
 } // namespace
 
 void free_automation_recording(Context* ctx) noexcept {
@@ -290,7 +214,7 @@ uint32_t automation_export_failure_report_json(
         return 0u;
     }
 
-    AutoJsonWriter w{out_buf, cap, 0u};
+    JsonWriter w{out_buf, cap, 0u};
     w.append_cstr("{\"recorded_frames\":[");
     const uint32_t rec_count = automation_recorded_count(c);
     for (uint32_t i = 0u; i < rec_count; ++i) {
@@ -317,7 +241,7 @@ uint32_t automation_export_failure_report_json(
         w.append_u32(r.key_pressed_code);
         w.append_cstr(",\"typed_utf8\":");
         const uint32_t tlen = (r.typed_utf8_len < 63u) ? r.typed_utf8_len : 63u;
-        w.append_escaped(r.typed_utf8, tlen);
+        w.append_escaped({r.typed_utf8, tlen});
         w.append_char('}');
     }
 
@@ -329,10 +253,9 @@ uint32_t automation_export_failure_report_json(
         w.append_cstr("{\"id\":");
         w.append_u32(n.id);
         w.append_cstr(",\"role\":");
-        const char* role = a11y_role_name(n.role);
-        w.append_escaped(role, static_cast<uint32_t>(std::strlen(role)));
+        w.append_escaped(str_cstr(a11y_role_name(n.role)));
         w.append_cstr(",\"label\":");
-        w.append_escaped(n.label.chars, n.label.length);
+        w.append_escaped(n.label);
         w.append_cstr(",\"bounds\":[");
         w.append_float(n.bounds.x, "%.2f");
         w.append_char(',');
