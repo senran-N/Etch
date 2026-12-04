@@ -398,7 +398,6 @@ struct LayoutEngine {
 
     LayoutBoundsEntry* prev_map = nullptr;
     uint32_t prev_map_cap = 0;
-    uint32_t prev_map_count = 0;
 
     // Persistent text word measurement cache across frames (reset on font_revision change)
     LayoutTextCacheEntry* text_cache = nullptr;
@@ -2575,7 +2574,7 @@ void layout_engine_set_viewport(LayoutEngine* le, float w, float h) noexcept;
 Rect layout_engine_bounds(const LayoutEngine* le, uint32_t id, bool* found_out = nullptr) noexcept;
 LayoutScrollData layout_engine_scroll_data(const LayoutEngine* le, uint32_t id) noexcept;
 LayoutNode* layout_engine_open_node(LayoutEngine* le) noexcept;
-LayoutNode* layout_engine_find_cur_node(LayoutEngine* le, uint32_t id) noexcept;
+const LayoutNode* layout_engine_find_completed_node(const LayoutEngine* le, uint32_t id) noexcept;
 void layout_begin(LayoutEngine* le, float viewport_w, float viewport_h) noexcept;
 uint32_t layout_open(LayoutEngine* le, uint32_t explicit_id) noexcept;
 void layout_configure_open(LayoutEngine* le, const LayoutNodeConfig& cfg) noexcept;

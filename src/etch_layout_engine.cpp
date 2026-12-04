@@ -9,20 +9,12 @@ namespace etch {
 // Internal hash & geometry helpers
 // ============================================================================
 
-inline uint32_t layout_hash_u32(uint32_t x) noexcept {
-    x ^= x >> 16;
-    x *= 0x7FEB352Du;
-    x ^= x >> 15;
-    x *= 0x846CA68Bu;
-    x ^= x >> 16;
-    return x ? x : 1u;
-}
-
 inline uint32_t layout_auto_id(uint32_t parent_id, uint32_t child_index) noexcept {
     uint32_t h = 2166136261u;
     h = (h ^ parent_id) * 16777619u;
     h = (h ^ (child_index + 1u)) * 16777619u;
-    return layout_hash_u32(h);
+    h = hash_u32(h);
+    return h ? h : 1u;
 }
 
 inline float layout_minf(float a, float b) noexcept { return a < b ? a : b; }
@@ -43,7 +35,7 @@ inline void layout_bounds_map_clear(LayoutBoundsEntry* map, uint32_t cap) noexce
     if (map && cap) std::fill_n(map, cap, LayoutBoundsEntry{});
 }
 
-inline bool layout_bounds_map_reserve(LayoutBoundsEntry** map, uint32_t* cap, uint32_t* count, uint32_t needed) noexcept {
+inline bool layout_bounds_map_reserve(LayoutBoundsEntry** map, uint32_t* cap, uint32_t needed) noexcept {
     if (*cap > 0u && needed * 2u <= *cap) return true;
     uint32_t next = *cap ? (*cap * 2u) : 256u;
     while (needed * 2u > next) next *= 2u;
@@ -52,14 +44,13 @@ inline bool layout_bounds_map_reserve(LayoutBoundsEntry** map, uint32_t* cap, ui
     const uint32_t mask = next - 1u;
     for (uint32_t i = 0; i < *cap; ++i) {
         if ((*map)[i].id == 0u) continue;
-        uint32_t slot = layout_hash_u32((*map)[i].id) & mask;
+        uint32_t slot = hash_u32((*map)[i].id) & mask;
         while (fresh[slot].id != 0u) slot = (slot + 1u) & mask;
         fresh[slot] = (*map)[i];
     }
     std::free(*map);
     *map = fresh;
     *cap = next;
-    (void)count;
     return true;
 }
 
@@ -70,9 +61,9 @@ inline void layout_bounds_map_put(
     const LayoutBoundsEntry& entry) noexcept
 {
     if (entry.id == 0u) return;
-    if (!layout_bounds_map_reserve(map, cap, count, *count + 1u)) return;
+    if (!layout_bounds_map_reserve(map, cap, *count + 1u)) return;
     const uint32_t mask = *cap - 1u;
-    uint32_t slot = layout_hash_u32(entry.id) & mask;
+    uint32_t slot = hash_u32(entry.id) & mask;
     while ((*map)[slot].id != 0u && (*map)[slot].id != entry.id) {
         slot = (slot + 1u) & mask;
     }
@@ -83,7 +74,7 @@ inline void layout_bounds_map_put(
 inline const LayoutBoundsEntry* layout_bounds_map_find(const LayoutBoundsEntry* map, uint32_t cap, uint32_t id) noexcept {
     if (!map || cap == 0u || id == 0u) return nullptr;
     const uint32_t mask = cap - 1u;
-    uint32_t slot = layout_hash_u32(id) & mask;
+    uint32_t slot = hash_u32(id) & mask;
     for (uint32_t probe = 0u; probe < cap; ++probe) {
         const LayoutBoundsEntry& e = map[slot];
         if (e.id == 0u) return nullptr;
@@ -187,9 +178,9 @@ LayoutNode* layout_engine_open_node(LayoutEngine* le) noexcept {
     return idx < le->nodes.count ? &le->nodes.data[idx] : nullptr;
 }
 
-LayoutNode* layout_engine_find_cur_node(LayoutEngine* le, uint32_t id) noexcept {
+const LayoutNode* layout_engine_find_completed_node(const LayoutEngine* le, uint32_t id) noexcept {
     if (!le || id == 0u) return nullptr;
-    if (const LayoutBoundsEntry* e = layout_bounds_map_find(le->cur_map, le->cur_map_cap, id)) {
+    if (const LayoutBoundsEntry* e = layout_bounds_map_find(le->prev_map, le->prev_map_cap, id)) {
         if (!e->is_replayed && e->node_idx < le->nodes.count) return &le->nodes.data[e->node_idx];
     }
     return nullptr;
@@ -2694,32 +2685,8 @@ std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept {
         }
     }
 
-    // Publish current-frame bounds/scroll map into prev_map for queries after end_frame() and next frame!
-    if (le->cur_map_cap > 0u) {
-        if (le->prev_map_cap < le->cur_map_cap) {
-            auto* fresh = static_cast<LayoutBoundsEntry*>(std::malloc(size_t(le->cur_map_cap) * sizeof(LayoutBoundsEntry)));
-            if (fresh) {
-                std::free(le->prev_map);
-                le->prev_map = fresh;
-                le->prev_map_cap = le->cur_map_cap;
-            }
-        }
-        if (le->prev_map && le->prev_map_cap >= le->cur_map_cap) {
-            if (le->prev_map_cap > le->cur_map_cap) {
-                layout_bounds_map_clear(le->prev_map, le->prev_map_cap);
-                le->prev_map_count = 0;
-                for (uint32_t i = 0; i < le->cur_map_cap; ++i) {
-                    if (le->cur_map[i].id != 0u) {
-                        layout_bounds_map_put(&le->prev_map, &le->prev_map_cap, &le->prev_map_count, le->cur_map[i]);
-                    }
-                }
-            } else {
-                std::memcpy(le->prev_map, le->cur_map, size_t(le->cur_map_cap) * sizeof(LayoutBoundsEntry));
-                le->prev_map_count = le->cur_map_count;
-            }
-        }
-    }
-
+    std::swap(le->cur_map, le->prev_map);
+    std::swap(le->cur_map_cap, le->prev_map_cap);
     return {le->cmds.data, le->cmds.count};
 }
 

@@ -26,6 +26,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Publish completed layout bounds by swapping buffers.
 - Sort large absolute-position sibling groups without repeated full scans.
 - Index completed hitboxes on demand for bulk geometry and screen-to-local queries.
 - Scan contiguous spans of the editor's gap buffer during case-sensitive text search, including matches that cross the gap.

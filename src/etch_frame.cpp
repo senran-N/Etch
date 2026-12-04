@@ -105,7 +105,7 @@ void end_frame(Context* ctx_arg) noexcept {
         // Lock variable row heights while actively dragging this list's vertical scrollbar thumb to prevent thumb jitter.
         if (ctx->active_ui->active_id == id_index(rec->list_id, kScrollbarYTag)) continue;
         auto* cache = find_vlist(ctx->active_ui, rec->list_id);
-        LayoutNode* list = layout_engine_find_cur_node(le, rec->list_id);
+        const LayoutNode* list = layout_engine_find_completed_node(le, rec->list_id);
         if (!cache || !list) continue;
         uint32_t count = rec->end_index - rec->first_index;
         if (count > list->child_count) count = list->child_count;
@@ -1066,7 +1066,7 @@ void end_frame(Context* ctx_arg) noexcept {
                 if (r.w <= 0.0f || r.h <= 0.0f) {
                     continue;
                 }
-                const LayoutNode* node = layout_engine_find_cur_node(active_ui.layout, ws.key);
+                const LayoutNode* node = layout_engine_find_completed_node(active_ui.layout, ws.key);
                 const bool passive_container = node && node->child_count > 0u && !ws.is_focusable &&
                     !node->is_floating && !node->is_absolute && node->cfg.z_index == 0 &&
                     node->cfg.hitbox_behavior != HitboxBehavior::BlockMouse;

@@ -330,9 +330,38 @@ static bool geometry_lookup_regression() noexcept {
     return ok;
 }
 
+static bool layout_bounds_publication_regression() noexcept {
+    Context* ctx = create_context({.frame_arena_bytes = 2u * 1024u * 1024u, .headless = true});
+    if (!ctx) return false;
+    constexpr uint32_t first = 410000u;
+    constexpr uint32_t row_counts[] = {4u, 384u, 2u, 128u};
+    bool ok = true;
+    uint32_t previous = 0u;
+    for (const uint32_t rows : row_counts) {
+        begin_frame(ctx, {.viewport_w = 100u, .viewport_h = 900u});
+        begin_box({.axis = Axis::Col, .width = Sizing::grow(), .height = Sizing::grow()});
+        for (uint32_t i = 0u; i < rows; ++i) {
+            box({.id = first + i, .width = Sizing::fixed(static_cast<float>(rows % 67u + 1u)),
+                 .height = Sizing::fixed(2.0f)});
+        }
+        end_box();
+        const Rect during = element_bounds(first);
+        ok &= during.w == (previous ? static_cast<float>(previous % 67u + 1u) : 0.0f);
+        end_frame(ctx);
+        const Rect last = element_bounds(first + rows - 1u);
+        ok &= last.w == static_cast<float>(rows % 67u + 1u) && last.y == static_cast<float>((rows - 1u) * 2u);
+        ok &= element_bounds(first + rows).is_empty();
+        previous = rows;
+    }
+    if (!ok) std::fprintf(stderr, "Layout bounds publication returned stale or incomplete geometry\n");
+    destroy_context(ctx);
+    set_current_context(nullptr);
+    return ok;
+}
+
 static bool layout_suite() noexcept {
     if(!verify_snap_sheet() || !verify_caret_deadline() || !input_focus_ime_regression() ||
-       !geometry_lookup_regression())return false;
+       !geometry_lookup_regression() || !layout_bounds_publication_regression())return false;
     Context* c=create_context({.headless=true});if(!c)return false;
     begin_frame(c,{.viewport_w=400,.viewport_h=200});begin_box({.id=id("grid"),.width=Sizing::fixed(400),.height=Sizing::fixed(200),.gap=10,.grid_columns=2});
     box({.id=id("left"),.width=Sizing::grow(),.height=Sizing::fixed(40)});box({.id=id("right"),.width=Sizing::grow(),.height=Sizing::fixed(40)});end_box();end_frame(c);
