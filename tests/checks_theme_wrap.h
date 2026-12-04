@@ -6,10 +6,51 @@
 #include <cstdlib>
 #include <cstring>
 
+inline bool verify_layout_text_cache_wrap() noexcept {
+    using namespace etch;
+    Context* previous = current_context();
+    Context* ctx = create_context({.frame_arena_bytes = 8u * 1024u * 1024u,
+                                   .headless = true, .gpu_driver = "nonexistent_driver_xyz"});
+    if (!ctx) return false;
+
+    const uint32_t first = id("text_cache_first");
+    const uint32_t last = id("text_cache_last");
+    const auto emit_lines = [](uint32_t element, Str lines) noexcept {
+        begin_box({.id = element, .width = Sizing::fixed(160.0f)});
+        text(lines, {.line_height_px = 10.0f});
+        end_box();
+    };
+
+    bool ok = true;
+    for (const uint32_t labels : {600u, 18000u, 0u}) {
+        begin_frame(ctx, {.viewport_w = 240, .viewport_h = 160});
+        emit_lines(first, str_lit("First\nSecond\nThird"));
+        for (uint32_t i = 0u; i < labels; ++i) {
+            char label[32];
+            std::snprintf(label, sizeof(label), "Label %u", i);
+            text(str_cstr(label), {.wrap = false});
+        }
+        char tail[48];
+        std::snprintf(tail, sizeof(tail), "Count %u\nFourth\nFifth", labels);
+        emit_lines(last, str_cstr(tail));
+        end_frame(ctx);
+        const float first_height = element_bounds(first).h;
+        const float last_height = element_bounds(last).h;
+        if (first_height != 30.0f || last_height != 30.0f) {
+            std::fprintf(stderr, "Wrapped text with %u intervening labels had heights %.1f and %.1f\n",
+                labels, first_height, last_height);
+            ok = false;
+        }
+    }
+    destroy_context(ctx);
+    set_current_context(previous);
+    return ok;
+}
+
 inline bool verify_theme_wrap_checks(const char* temp_prefix = "_etch_v070") noexcept {
     using namespace etch;
     Context* previous = current_context();
-    bool ok = true;
+    bool ok = verify_layout_text_cache_wrap();
     const auto check = [&](bool pass, int line) noexcept {
         if (!pass) {
             ok = false;

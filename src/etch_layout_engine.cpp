@@ -107,6 +107,7 @@ void layout_engine_reset_text_cache(LayoutEngine* le) noexcept {
         std::fill_n(le->text_cache, le->text_cache_cap, LayoutTextCacheEntry{});
     }
     le->text_cache_count = 0;
+    le->text_cache_full = false;
     le->cached_words.clear();
 }
 
@@ -148,6 +149,7 @@ void layout_engine_destroy(LayoutEngine* le) noexcept {
     std::free(le->prev_map);
     std::free(le->text_cache);
     le->cached_words.destroy();
+    le->frame_words.destroy();
     std::free(le);
 }
 
@@ -236,39 +238,59 @@ inline bool layout_is_cjk_breakable(uint32_t cp) noexcept {
            (cp >= 0x20000u && cp <= 0x3FFFFu);
 }
 
-inline uint32_t layout_measure_text_cached(LayoutEngine* le, Str text, const LayoutTextConfig& cfg) noexcept {
-    if (!le || !le->measure_text_fn) return UINT32_MAX;
-    if (le->text_cache_count > 16384u || le->cached_words.count > 131072u) {
-        layout_engine_reset_text_cache(le);
-    }
-    if (le->text_cache_cap == 0u || (le->text_cache_count + 1u) * 2u > le->text_cache_cap) {
-        const uint32_t next_cap = le->text_cache_cap ? (le->text_cache_cap * 2u) : 512u;
-        auto* fresh = static_cast<LayoutTextCacheEntry*>(std::calloc(next_cap, sizeof(LayoutTextCacheEntry)));
-        if (!fresh) return UINT32_MAX;
-        const uint32_t mask = next_cap - 1u;
-        for (uint32_t i = 0; i < le->text_cache_cap; ++i) {
-            if (!le->text_cache[i].occupied) continue;
-            uint32_t s = static_cast<uint32_t>(le->text_cache[i].hash) & mask;
-            while (fresh[s].occupied) s = (s + 1u) & mask;
-            fresh[s] = le->text_cache[i];
-        }
-        std::free(le->text_cache);
-        le->text_cache = fresh;
-        le->text_cache_cap = next_cap;
-    }
+inline LayoutTextCacheEntry layout_measure_text_cached(LayoutEngine* le, Str text, const LayoutTextConfig& cfg) noexcept {
+    if (!le->measure_text_fn) return {.unwrapped = {0.0f, cfg.font_size_px}};
 
     const uint64_t key = layout_hash_text_key(text, cfg);
-    const uint32_t mask = le->text_cache_cap - 1u;
-    uint32_t slot = static_cast<uint32_t>(key) & mask;
-    while (le->text_cache[slot].occupied) {
-        if (le->text_cache[slot].hash == key) return slot;
-        slot = (slot + 1u) & mask;
+    uint32_t slot = 0u;
+    if (le->text_cache_cap != 0u) {
+        const uint32_t mask = le->text_cache_cap - 1u;
+        slot = static_cast<uint32_t>(key) & mask;
+        while (le->text_cache[slot].occupied) {
+            if (le->text_cache[slot].hash == key) return le->text_cache[slot];
+            slot = (slot + 1u) & mask;
+        }
     }
 
+    // At most one word record is emitted per input byte.
+    const uint32_t word_limit = cfg.wrap ? text.length : 0u;
+    bool cacheable = le->text_cache_count < kLayoutTextCacheEntries &&
+                     word_limit <= kLayoutTextCacheWords - le->cached_words.count;
+    le->text_cache_full |= !cacheable && word_limit <= kLayoutTextCacheWords;
+    if (cacheable && (le->text_cache_count + 1u) * 2u > le->text_cache_cap) {
+        const uint32_t next_cap = le->text_cache_cap ? (le->text_cache_cap * 2u) : 512u;
+        auto* fresh = static_cast<LayoutTextCacheEntry*>(std::calloc(next_cap, sizeof(LayoutTextCacheEntry)));
+        if (fresh) {
+            const uint32_t mask = next_cap - 1u;
+            for (uint32_t i = 0; i < le->text_cache_cap; ++i) {
+                if (!le->text_cache[i].occupied) continue;
+                uint32_t s = static_cast<uint32_t>(le->text_cache[i].hash) & mask;
+                while (fresh[s].occupied) s = (s + 1u) & mask;
+                fresh[s] = le->text_cache[i];
+            }
+            std::free(le->text_cache);
+            le->text_cache = fresh;
+            le->text_cache_cap = next_cap;
+            slot = static_cast<uint32_t>(key) & mask;
+            while (le->text_cache[slot].occupied) slot = (slot + 1u) & mask;
+        } else {
+            cacheable = false;
+        }
+    }
+
+    PodBuf<LayoutMeasuredWord>& words = cacheable ? le->cached_words : le->frame_words;
     LayoutTextCacheEntry entry = {};
     entry.hash = key;
     entry.occupied = true;
-    entry.word_start = le->cached_words.count;
+    entry.uses_frame_words = !cacheable;
+    entry.word_start = words.count;
+    const auto publish = [&]() noexcept {
+        if (cacheable) {
+            le->text_cache[slot] = entry;
+            ++le->text_cache_count;
+        }
+        return entry;
+    };
 
     if (!cfg.wrap) {
         uint32_t len = 0;
@@ -276,10 +298,7 @@ inline uint32_t layout_measure_text_cached(LayoutEngine* le, Str text, const Lay
         entry.unwrapped = le->measure_text_fn(Str{text.chars, len, text.is_static}, cfg, le->measure_text_user);
         entry.min_width = 0.0f;
         entry.contains_newlines = len < text.length;
-        entry.word_count = 0;
-        le->text_cache[slot] = entry;
-        ++le->text_cache_count;
-        return slot;
+        return publish();
     }
 
     const Vec2 space_dims = le->measure_text_fn(Str{" ", 1u, true}, cfg, le->measure_text_user);
@@ -289,9 +308,9 @@ inline uint32_t layout_measure_text_cached(LayoutEngine* le, Str text, const Lay
     uint32_t start = 0;
     uint32_t end = 0;
 
+    bool words_complete = true;
     const auto push_word = [&](uint32_t ws, uint32_t wl, float ww) noexcept {
-        le->cached_words.push(LayoutMeasuredWord{ws, wl, ww});
-        ++entry.word_count;
+        words_complete = words_complete && words.push(LayoutMeasuredWord{ws, wl, ww});
     };
 
     while (end < text.length) {
@@ -407,9 +426,12 @@ inline uint32_t layout_measure_text_cached(LayoutEngine* le, Str text, const Lay
     max_line_w = layout_maxf(max_line_w, cur_line_w);
     if (max_h <= 0.0f) max_h = space_dims.y > 0.0f ? space_dims.y : cfg.font_size_px;
     entry.unwrapped = {max_line_w, max_h};
-    le->text_cache[slot] = entry;
-    ++le->text_cache_count;
-    return slot;
+    if (!words_complete) {
+        words.count = entry.word_start;
+        return entry;
+    }
+    entry.word_count = words.count - entry.word_start;
+    return publish();
 }
 
 // ============================================================================
@@ -607,6 +629,7 @@ inline void layout_compute_grid_columns(LayoutEngine* le, LayoutNode& p, float* 
 
 void layout_begin(LayoutEngine* le, float viewport_w, float viewport_h) noexcept {
     if (!le) return;
+    if (le->text_cache_full) layout_engine_reset_text_cache(le);
     layout_engine_set_viewport(le, viewport_w, viewport_h);
     le->nodes.clear();
     le->open_stack.clear();
@@ -943,21 +966,17 @@ uint32_t layout_open_text(LayoutEngine* le, Str text, const LayoutTextConfig& cf
     parent.last_child = idx;
     ++parent.child_count;
 
-    n->text_cache_idx = layout_measure_text_cached(le, text, cfg);
-    Vec2 unwrapped = {0.0f, cfg.font_size_px};
-    float min_w = 0.0f;
-    if (n->text_cache_idx < le->text_cache_cap && le->text_cache[n->text_cache_idx].occupied) {
-        const auto& ce = le->text_cache[n->text_cache_idx];
-        unwrapped = ce.unwrapped;
-        min_w = ce.min_width;
-    } else if (le->measure_text_fn) {
-        unwrapped.y = le->measure_text_fn(Str{}, cfg, le->measure_text_user).y;
-    }
+    const LayoutTextCacheEntry measured = layout_measure_text_cached(le, text, cfg);
+    n->text_word_start = measured.word_start;
+    n->text_word_count = measured.word_count;
+    n->text_contains_newlines = measured.contains_newlines;
+    n->text_uses_frame_words = measured.uses_frame_words;
+    const Vec2 unwrapped = measured.unwrapped;
     const float line_h = cfg.line_height > 0.0f ? cfg.line_height : unwrapped.y;
     n->text_preferred = unwrapped;
     n->width = unwrapped.x;
     n->height = line_h;
-    n->min_w = (cfg.ellipsis || cfg.max_lines > 0u) ? 0.0f : min_w;
+    n->min_w = (cfg.ellipsis || cfg.max_lines > 0u) ? 0.0f : measured.min_width;
     n->min_h = line_h;
     n->first_baseline_px = cfg.first_baseline_px >= 0.0f ? cfg.first_baseline_px : (line_h * 0.8f);
 
@@ -1571,13 +1590,10 @@ inline void layout_wrap_all_text(LayoutEngine* le) noexcept {
         const bool single_line = !tc.wrap;
         const uint32_t line_limit = single_line ? 1u : tc.max_lines;
 
-        const LayoutTextCacheEntry* ce = (n.text_cache_idx < le->text_cache_cap && le->text_cache[n.text_cache_idx].occupied)
-            ? &le->text_cache[n.text_cache_idx] : nullptr;
-
         if (single_line) {
             uint32_t len = 0;
             while (len < n.text.length && n.text.chars[len] != '\n') ++len;
-            const float mw = ce ? ce->unwrapped.x : n.text_preferred.x;
+            const float mw = n.text_preferred.x;
             const bool trunc = tc.ellipsis && (mw > n.width + kLayoutEpsilon || len < n.text.length);
             le->wrapped_lines.push(LayoutWrappedLine{
                 .line = {n.text.chars, len, n.text.is_static},
@@ -1591,7 +1607,7 @@ inline void layout_wrap_all_text(LayoutEngine* le) noexcept {
             continue;
         }
 
-        if (!ce || (!ce->contains_newlines && n.text_preferred.x <= n.width + kLayoutEpsilon)) {
+        if (n.text_word_count == 0u || (!n.text_contains_newlines && n.text_preferred.x <= n.width + kLayoutEpsilon)) {
             le->wrapped_lines.push(LayoutWrappedLine{
                 .line = n.text,
                 .width = n.width,
@@ -1611,18 +1627,19 @@ inline void layout_wrap_all_text(LayoutEngine* le) noexcept {
         float line_w = 0.0f;
         uint32_t line_start = 0;
         uint32_t line_len = 0;
-        const uint32_t w_end = ce->word_start + ce->word_count;
+        const LayoutMeasuredWord* words = n.text_uses_frame_words ? le->frame_words.data : le->cached_words.data;
+        const uint32_t w_end = n.text_word_start + n.text_word_count;
 
-        for (uint32_t wi = ce->word_start; wi < w_end;) {
+        for (uint32_t wi = n.text_word_start; wi < w_end;) {
             if (line_limit > 0u && n.wrapped_count >= line_limit) {
                 LayoutWrappedLine& last = le->wrapped_lines.data[n.wrapped_start + line_limit - 1u];
-                const LayoutMeasuredWord& rem = le->cached_words.data[wi];
+                const LayoutMeasuredWord& rem = words[wi];
                 const bool has_more = rem.length > 0u || (wi + 1u) < w_end;
                 if (tc.ellipsis && has_more) last.truncated = true;
                 line_len = 0;
                 break;
             }
-            const LayoutMeasuredWord& w = le->cached_words.data[wi];
+            const LayoutMeasuredWord& w = words[wi];
             if (line_len == 0u && w.length > 0u && line_w + w.width > n.width) {
                 le->wrapped_lines.push(LayoutWrappedLine{
                     .line = {n.text.chars + w.start, w.length, false},
@@ -2487,6 +2504,7 @@ std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept {
 
     // Pass 3: Wrap all text elements with their resolved widths.
     layout_wrap_all_text(le);
+    le->frame_words.destroy();
 
     // Pass 4: Aspect ratio height + bottom-up Y propagation.
     for (uint32_t i = 0; i < le->aspect_nodes.count; ++i) {

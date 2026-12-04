@@ -116,6 +116,8 @@ namespace etch {
 inline constexpr uint32_t kLayoutInvalidNode = UINT32_MAX;
 inline constexpr float kLayoutMaxFloat = 1.0e20f;
 inline constexpr float kLayoutEpsilon = 0.01f;
+inline constexpr uint32_t kLayoutTextCacheEntries = 16384u;
+inline constexpr uint32_t kLayoutTextCacheWords = 131072u;
 inline constexpr uint32_t kGeometryIndexMinHitboxes = 64u;
 
 template <typename T>
@@ -285,7 +287,10 @@ struct LayoutNode {
     bool is_floating = false;
     bool is_absolute = false;
     bool positioned = false;
-    uint32_t text_cache_idx = UINT32_MAX;
+    bool text_contains_newlines = false;
+    bool text_uses_frame_words = false;
+    uint32_t text_word_start = 0;
+    uint32_t text_word_count = 0;
     uint32_t wrapped_start = 0;
     uint32_t wrapped_count = 0;
     Str text = {};
@@ -355,6 +360,7 @@ struct LayoutTextCacheEntry {
     float min_width = 0.0f;
     bool contains_newlines = false;
     bool occupied = false;
+    bool uses_frame_words = false;
 };
 
 using LayoutMeasureTextFn = Vec2 (*)(Str slice, const LayoutTextConfig& cfg, void* user_data) noexcept;
@@ -396,6 +402,8 @@ struct LayoutEngine {
     uint32_t text_cache_cap = 0;
     uint32_t text_cache_count = 0;
     PodBuf<LayoutMeasuredWord> cached_words = {};
+    PodBuf<LayoutMeasuredWord> frame_words = {};
+    bool text_cache_full = false;
 };
 
 // True Occlusion Hitbox Tree entry (built in paint order during end_frame).
