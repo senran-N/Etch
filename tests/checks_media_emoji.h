@@ -8,8 +8,18 @@
 
 namespace media_emoji_checks {
 struct Bytes {
-    uint8_t data[65536] = {};
-    uint32_t size = 0;
+    uint8_t data[65536];
+    uint32_t size;
+};
+struct MediaFixtures {
+    Bytes baseline;
+    Bytes progressive;
+    Bytes image_png;
+    Bytes bmp;
+    Bytes sbix;
+    Bytes cbdt;
+    Bytes font_png_a;
+    Bytes font_png_b;
 };
 inline void put16(uint8_t* p, uint32_t v) noexcept {
     p[0] = uint8_t(v >> 8);
@@ -19,11 +29,11 @@ inline void put32(uint8_t* p, uint32_t v) noexcept {
     put16(p, v >> 16);
     put16(p + 2, v);
 }
-inline Bytes png(uint32_t dim, uint32_t color) noexcept {
-    Bytes b{};
+inline void png(Bytes& b, uint32_t dim, uint32_t color) noexcept {
+    b.size = 0;
     auto* s = SDL_CreateSurface(int(dim), int(dim), SDL_PIXELFORMAT_RGBA32);
     if (!s)
-        return b;
+        return;
     auto* p = static_cast<uint8_t*>(s->pixels);
     for (uint32_t y = 0; y < dim; ++y)
         for (uint32_t x = 0; x < dim; ++x) {
@@ -40,11 +50,10 @@ inline Bytes png(uint32_t dim, uint32_t color) noexcept {
         SDL_CloseIO(io);
     }
     SDL_DestroySurface(s);
-    return b;
 }
 // One-component, one-pixel JPEG with zero DC and AC coefficients. SOF2 uses separate DC/AC scans.
-inline Bytes jpeg(bool progressive) noexcept {
-    Bytes b{};
+inline void jpeg(Bytes& b, bool progressive) noexcept {
+    b.size = 0;
     auto byte = [&](uint32_t v) noexcept { b.data[b.size++] = uint8_t(v); };
     auto marker = [&](uint32_t tag, uint32_t len) noexcept {
         byte(255);
@@ -96,10 +105,8 @@ inline Bytes jpeg(bool progressive) noexcept {
     }
     byte(255);
     byte(217);
-    return b;
 }
-inline Bytes font(bool cbdt) noexcept {
-    Bytes b{};
+inline void font(Bytes& b, bool cbdt, Bytes& png_a, Bytes& png_b) noexcept {
     const uint32_t n = cbdt ? 9u : 8u;
     b.size = 12 + n * 16;
     put32(b.data, 0x10000);
@@ -145,7 +152,10 @@ inline Bytes font(bool cbdt) noexcept {
     p = table("post", 32);
     put32(p, 0x30000);
     if (!cbdt) {
-        const Bytes cyan = png(16, 0x00FFFF), magenta = png(32, 0xFF00FF);
+        png(png_a, 16, 0x00FFFF);
+        png(png_b, 32, 0xFF00FF);
+        const Bytes& cyan = png_a;
+        const Bytes& magenta = png_b;
         const uint32_t len0 = 24 + 8 + cyan.size + 10, len1 = 24 + 8 + magenta.size + 10;
         p = table("sbix", 16 + len0 + len1);
         put16(p, 1);
@@ -169,7 +179,8 @@ inline Bytes font(bool cbdt) noexcept {
             put16(s + 40 + image.size, 1);
         }
     } else {
-        const Bytes green = png(16, 0x00CC66);
+        png(png_a, 16, 0x00CC66);
+        const Bytes& green = png_a;
         p = table("CBDT", 4 + 9 + green.size);
         put32(p, 0x30000);
         p[4] = 16;
@@ -199,7 +210,6 @@ inline Bytes font(bool cbdt) noexcept {
         put32(p + 72, 0);
         put32(p + 76, 9 + green.size);
     }
-    return b;
 }
 inline bool pixel(SDL_Surface* s, int x, int y, uint32_t rgb) noexcept {
     if (!s || x < 0 || y < 0 || x >= s->w || y >= s->h)
@@ -216,10 +226,16 @@ inline bool pixel(SDL_Surface* s, int x, int y, uint32_t rgb) noexcept {
 inline bool verify_media_emoji_checks(const char* temp_prefix = "_etch_v060") noexcept {
     using namespace etch;
     using namespace media_emoji_checks;
+    // The font fixtures leave reserved table fields zeroed.
+    auto* fixtures = static_cast<MediaFixtures*>(std::calloc(1, sizeof(MediaFixtures)));
+    if (!fixtures)
+        return false;
     Context* previous = current_context();
     Context* c = create_context({.headless = true});
-    if (!c)
+    if (!c) {
+        std::free(fixtures);
         return false;
+    }
     bool ok = true;
     auto check = [&](bool pass, int line) noexcept {
         if (!pass) {
@@ -233,8 +249,10 @@ inline bool verify_media_emoji_checks(const char* temp_prefix = "_etch_v060") no
     const uint8_t gif[] = {71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0, 255, 0, 0, 0, 0,
                            0,  44, 0,  0,  0,  0,  1, 0, 1, 0, 0,   2, 2, 68,  1, 0, 59};
     const uint8_t tga[] = {0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 24, 32, 0, 0, 255};
-    const Bytes baseline = jpeg(false), progressive = jpeg(true), image_png = png(8, 0xFF0000);
-    Bytes bmp{};
+    jpeg(fixtures->baseline, false);
+    jpeg(fixtures->progressive, true);
+    png(fixtures->image_png, 8, 0xFF0000);
+    Bytes& bmp = fixtures->bmp;
     {
         auto* surf = SDL_CreateSurface(1, 1, SDL_PIXELFORMAT_RGBA32);
         auto* io = SDL_IOFromMem(bmp.data, sizeof(bmp.data));
@@ -245,9 +263,10 @@ inline bool verify_media_emoji_checks(const char* temp_prefix = "_etch_v060") no
         if (surf)
             SDL_DestroySurface(surf);
     }
-    const void* data[] = {baseline.data, progressive.data, gif, tga, image_png.data, bmp.data};
-    const size_t sizes[] = {baseline.size, progressive.size, sizeof(gif),
-                            sizeof(tga),   image_png.size,   bmp.size};
+    const void* data[] = {
+        fixtures->baseline.data, fixtures->progressive.data, gif, tga, fixtures->image_png.data, bmp.data};
+    const size_t sizes[] = {
+        fixtures->baseline.size, fixtures->progressive.size, sizeof(gif), sizeof(tga), fixtures->image_png.size, bmp.size};
     // All sprite decoding runs before the first GPU request.
     for (uint32_t i = 0; i < 6; ++i) {
         const uint32_t id = load_sprite_memory(c, data[i], sizes[i]);
@@ -296,7 +315,10 @@ inline bool verify_media_emoji_checks(const char* temp_prefix = "_etch_v060") no
         std::free(filler);
     }
     check(fill_id != 0, __LINE__);
-    const Bytes sbix = font(false), cbdt = font(true);
+    Bytes& sbix = fixtures->sbix;
+    Bytes& cbdt = fixtures->cbdt;
+    font(sbix, false, fixtures->font_png_a, fixtures->font_png_b);
+    font(cbdt, true, fixtures->font_png_a, fixtures->font_png_b);
     const uint16_t fs = load_font_memory(c, sbix.data, sbix.size),
                    fc = load_font_memory(c, cbdt.data, cbdt.size);
     check(fs != kInvalidFont && fc != kInvalidFont, __LINE__);
@@ -431,6 +453,7 @@ inline bool verify_media_emoji_checks(const char* temp_prefix = "_etch_v060") no
     std::remove(render);
     destroy_context(c);
     set_current_context(previous);
+    std::free(fixtures);
     return ok;
 }
 

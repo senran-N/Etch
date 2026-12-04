@@ -25,6 +25,7 @@ only when an explicit release is cut.
 - Preserve pointer hover and OS drag-and-drop reachability through deep hitbox trees.
 - Preserve focused widget state when the state map prunes under insertion pressure.
 - Keep obsolete generated shader headers from overriding shipped fallbacks when compiler tools change.
+- Prevent stack overflows in the unoptimized Windows media and emoji test.
 - Apply every Replace All match in one undoable edit when it fits the undo budget. Leave the buffer intact when the batch exceeds the budget.
 
 ### Performance

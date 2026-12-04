@@ -756,8 +756,14 @@ inline bool verify_os_window_a11y_checks() noexcept {
             return false;
         }
         set_current_context(dc);
-        const auto sbix = media_emoji_checks::font(false);
-        const uint16_t fs = load_font_memory(dc, sbix.data, sbix.size);
+        using media_emoji_checks::Bytes;
+        auto* font_data = static_cast<Bytes*>(std::calloc(3u, sizeof(Bytes)));
+        uint16_t fs = kInvalidFont;
+        if (font_data) {
+            media_emoji_checks::font(font_data[0], false, font_data[1], font_data[2]);
+            fs = load_font_memory(dc, font_data[0].data, font_data[0].size);
+            std::free(font_data);
+        }
         check(fs != kInvalidFont, __LINE__);
 
         uint32_t btn_hits = 0u;
