@@ -146,6 +146,7 @@ void end_frame(Context* ctx_arg) noexcept {
         uint32_t grad_stop_start = 0;
         uint32_t filter_group_start = 0;
         bool had_layer = false;
+        bool has_ancestor_scissor = false;
         SubtreeRenderCapture render_capture = {};
     };
     ActiveSubtreeCap cap_stack[16] = {};
@@ -223,16 +224,20 @@ void end_frame(Context* ctx_arg) noexcept {
                         .clip_shape_start = ctx->clip_shape_count,
                         .grad_stop_start = ctx->grad_stop_count,
                         .filter_group_start = ctx->filter_group_count,
+                        .has_ancestor_scissor = clip_stack.depth > 1u,
                         .render_capture = {.outer_clip = cur_clip.rect},
                     };
-                    ctx->subtree_render_capture = &cap_stack[cap_depth - 1u].render_capture;
+                    if (cap_stack[cap_depth - 1u].has_ancestor_scissor) {
+                        ctx->subtree_render_capture = &cap_stack[cap_depth - 1u].render_capture;
+                    }
                 }
                 break;
             }
             case LayoutCmdKind::SubtreeEnd: {
                 if (cap_depth == 0u) break;
                 const ActiveSubtreeCap cap = cap_stack[--cap_depth];
-                ctx->subtree_render_capture = cap_depth ? &cap_stack[cap_depth - 1u].render_capture : nullptr;
+                ctx->subtree_render_capture = cap_depth && cap_stack[cap_depth - 1u].has_ancestor_scissor
+                    ? &cap_stack[cap_depth - 1u].render_capture : nullptr;
                 SubtreeMeta* meta = cap.meta;
                 bool tainted = !meta || meta->tainted ||
                     ctx->blur_split_count != cap.blur_start ||
@@ -242,7 +247,7 @@ void end_frame(Context* ctx_arg) noexcept {
                     ctx->active_filter_group != nullptr ||
                     cap.had_layer || cap.render_capture.clipped ||
                     cur_clip.shape != 0u;
-                if (!tainted) {
+                if (!tainted && cap.has_ancestor_scissor) {
                     const Rect clip = cap.render_capture.outer_clip;
                     for (uint32_t k = cmd->node_idx + 1u; k < meta->node_end; ++k) {
                         const Rect box = le->nodes.data[k].bounds;
