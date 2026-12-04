@@ -724,10 +724,12 @@ inline bool verify_cached_subtree_gpu() noexcept {
         constexpr uint32_t rows = 132u;
         const uint32_t base = id("retained_rows");
         const uint32_t shared = id("retained_rows_shared");
+        const uint32_t anchor = id("retained_rows_anchor");
         const auto row_id = [&](uint32_t row) noexcept { return id_index(base, row); };
-        const auto run = [&](bool filter, bool reverse, uint32_t expected_builds) noexcept {
+        const auto run = [&](bool filter, bool reverse, uint32_t expected_builds, float top = 0.0f) noexcept {
             begin_frame(ctx, {.viewport_w=240u, .viewport_h=180u});
-            begin_box({.axis=Axis::Col,.width=Sizing::fixed(200.0f),.height=Sizing::fixed(140.0f),.scroll_y=true});
+            begin_box({.axis=Axis::Col,.width=Sizing::fixed(200.0f),.height=Sizing::fixed(140.0f),
+                       .padding={.top=top},.scroll_y=true});
             uint32_t builds = 0u;
             for (uint32_t i = 0u; i < rows; ++i) {
                 const uint32_t row = reverse ? rows - 1u - i : i;
@@ -743,18 +745,24 @@ inline bool verify_cached_subtree_gpu() noexcept {
                 }
             }
             end_box();
+            const uint32_t front = reverse ? rows - 1u : (filter ? 1u : 0u);
+            box({.id=anchor,.width=Sizing::percent(0.5f),.height=Sizing::fixed(4.0f),
+                 .attach_to=AttachTo::Element,.attach_element_id=row_id(front)});
             end_frame(ctx);
             const uint32_t present = filter ? rows * 2u / 3u : rows;
             check(builds == expected_builds && frame_stats(ctx).cached_subtree_hits == present - builds, __LINE__);
-            const uint32_t front = reverse ? rows - 1u : (filter ? 1u : 0u);
-            check(element_bounds(row_id(front)).y == 0.0f && find_a11y_node(row_id(front), ctx), __LINE__);
+            const auto* front_semantics = find_a11y_node(row_id(front), ctx);
+            check(element_bounds(row_id(front)).y == top && front_semantics && front_semantics->bounds.y == top, __LINE__);
+            const Rect anchored = element_bounds(anchor);
+            check(anchored.y == top + 12.0f && anchored.w == 90.0f, __LINE__);
             check((find_a11y_node(row_id(0u), ctx) == nullptr) == filter, __LINE__);
             check(element_bounds(shared).w == (reverse ? 1.0f : 2.0f), __LINE__);
         };
         run(false, false, rows);
         for (uint32_t i = 0u; i < 6u; ++i) run(true, false, 0u);
+        run(true, false, 0u, 32.0f);
         run(false, true, 0u);
-        run(false, true, 0u);
+        run(false, true, 0u, 16.0f);
     }
 
     const uint32_t first_id = id("cache_scope_first");

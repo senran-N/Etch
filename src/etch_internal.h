@@ -520,6 +520,7 @@ struct LayoutEngine {
     PodBuf<LayoutBoundsReplay> prev_retained_bounds = {};
     mutable LayoutBoundsReplayIndex cur_retained_index = {};
     mutable LayoutBoundsReplayIndex prev_retained_index = {};
+    bool reuse_retained_index = false;
 
     // Persistent text word measurement cache across frames (reset on font_revision change)
     LayoutTextCacheEntry* text_cache = nullptr;
@@ -1657,6 +1658,14 @@ struct A11ySnapshotRange {
     uint32_t first = 0u;
     uint32_t parent = UINT32_MAX;
 };
+
+struct A11ySnapshotReuse {
+    bool order = false;
+    bool roles = false;
+    bool properties = false;
+};
+
+inline constexpr uint32_t kUiaProviderIndexMinNodes = 8u;
 struct A11yPatch { A11yOverrideDesc desc = {}; A11yPatch* next = nullptr; };
 struct A11yIndexEntry { uint32_t id = 0; A11yBuild* build = nullptr; A11yPatch* patches = nullptr; A11yPatch* tail = nullptr; };
 struct SelectionGroupMember {
@@ -1675,6 +1684,7 @@ struct WindowUiState {
     uint32_t* a11y_parent_indices = nullptr;
     A11ySnapshotRange* a11y_snapshot_ranges = nullptr;
     uint32_t a11y_snapshot_range_count = 0u;
+    A11ySnapshotReuse a11y_snapshot_reuse = {};
     uint64_t a11y_capture_serial = 0u;
     PendingA11yAction* a11y_actions = nullptr; uint32_t a11y_action_count = 0;
     PendingA11yAction* frame_a11y_actions = nullptr; uint32_t frame_a11y_action_count = 0;

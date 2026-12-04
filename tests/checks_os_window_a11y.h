@@ -100,8 +100,11 @@ struct UiaWorkerData {
     POINT hit_screen_pt = {};
     bool test_hit_from_point = false;
     HANDLE ev_live_done = nullptr;
+    HANDLE ev_reappear_go = nullptr;
+    HANDLE ev_reappear_done = nullptr;
     HANDLE ev_stale_go = nullptr;
     bool live_ok = false;
+    bool reappear_ok = false;
     bool stale_ok = false;
     HRESULT stale_hr = S_OK;
     int fail_line = 0;
@@ -204,6 +207,7 @@ inline DWORD WINAPI uia_worker_proc(LPVOID param) noexcept {
     IUIAutomationElement* e_tbl = nullptr;
     IUIAutomationElement* e_layout = nullptr;
     IUIAutomationInvokePattern* stale_invoke = nullptr;
+    IUIAutomationValuePattern* stale_value = nullptr;
 
     InterlockedExchange(&d->stage, 1);
     HRESULT hr = CoCreateInstance(
@@ -352,7 +356,7 @@ inline DWORD WINAPI uia_worker_proc(LPVOID param) noexcept {
         BSTR over_val = SysAllocString(over_buf);
         const HRESULT hr_over = over_val ? p_val->SetValue(over_val) : E_FAIL;
         if (over_val) SysFreeString(over_val);
-        p_val->Release();
+        stale_value = p_val;
         if (!focus_ok || !val_ok || FAILED(hr_set) || SUCCEEDED(hr_over)) {
             fail_at(__LINE__);
             goto done_live;
@@ -661,12 +665,19 @@ done_live:
     if (d->ev_live_done) {
         SetEvent(d->ev_live_done);
     }
+    if (WaitForSingleObject(d->ev_reappear_go, 5000u) == WAIT_OBJECT_0 && d->live_ok && stale_invoke) {
+        // This is the original provider even though a matching ID exists again.
+        d->reappear_ok = FAILED(stale_invoke->Invoke());
+    }
+    SetEvent(d->ev_reappear_done);
     if (d->ev_stale_go) {
         WaitForSingleObject(d->ev_stale_go, 5000u);
     }
-    if (d->live_ok && stale_invoke) {
-        d->stale_hr = stale_invoke->Invoke();
-        d->stale_ok = FAILED(d->stale_hr);
+    if (d->live_ok && stale_value) {
+        BSTR value = SysAllocString(L"Stale provider write");
+        d->stale_hr = value ? stale_value->SetValue(value) : E_OUTOFMEMORY;
+        d->stale_ok = value && FAILED(d->stale_hr);
+        SysFreeString(value);
         if (!d->stale_ok && d->fail_line == 0) {
             d->fail_line = __LINE__;
         }
@@ -674,6 +685,7 @@ done_live:
     if (stale_invoke) {
         stale_invoke->Release();
     }
+    if (stale_value) stale_value->Release();
     CoUninitialize();
     return 0u;
 }
@@ -1185,6 +1197,7 @@ inline bool verify_os_window_a11y_checks() noexcept {
         const uint32_t overlay_btn_id = id("uia_overlay_btn");
         Rect overlay_rect = {};
         bool show_overlay = false;
+        bool show_run_action = true;
         float motion_probe_val = 0.0f;
         bool run_motion_probe = false;
 
@@ -1209,7 +1222,7 @@ inline bool verify_os_window_a11y_checks() noexcept {
                 end_box();
             }
             begin_box({.axis = Axis::Col, .width = Sizing::fixed(230.0f), .height = Sizing::fixed(320.0f), .gap = 4.0f});
-            if (button({.id = btn_id, .label = str_lit("Run Action")})) ++uia_btn_hits;
+            if (show_run_action && button({.id = btn_id, .label = str_lit("Run Action")})) ++uia_btn_hits;
             checkbox({.id = chk_id, .label = str_lit("Enable Sync"), .checked = &uia_chk_val});
             slider({.id = sld_id, .value = &uia_sld_val, .min_value = 0.0f, .max_value = 100.0f, .step = 1.0f});
             text_input({.id = txt_id, .buffer = uia_txt_buf, .capacity = sizeof(uia_txt_buf)});
@@ -1312,19 +1325,16 @@ inline bool verify_os_window_a11y_checks() noexcept {
             .hit_screen_pt = hit_pt,
             .test_hit_from_point = can_hit_test,
             .ev_live_done = CreateEventW(nullptr, TRUE, FALSE, nullptr),
+            .ev_reappear_go = CreateEventW(nullptr, TRUE, FALSE, nullptr),
+            .ev_reappear_done = CreateEventW(nullptr, TRUE, FALSE, nullptr),
             .ev_stale_go = CreateEventW(nullptr, TRUE, FALSE, nullptr),
         };
-        HANDLE th = (wd.ev_live_done && wd.ev_stale_go && hwnd)
+        HANDLE th = (wd.ev_live_done && wd.ev_reappear_go && wd.ev_reappear_done && wd.ev_stale_go && hwnd)
             ? CreateThread(nullptr, 0u, uia_worker_proc, &wd, 0u, nullptr)
             : nullptr;
         check(th != nullptr, __LINE__);
         if (th) {
             const bool live_waited = pump_until_event(wd.ev_live_done, 5000u);
-            if (hwnd) {
-                ShowWindow(hwnd, SW_HIDE);
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex);
-                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            }
             check(live_waited, __LINE__);
             if (live_waited) {
                 check(wd.live_ok, __LINE__);
@@ -1341,6 +1351,22 @@ inline bool verify_os_window_a11y_checks() noexcept {
                 check(is_collapsible_open(col_id), __LINE__);
                 check(scroll_offset(scr_id).y > 40.0f, __LINE__);
 
+                show_run_action = false;
+                uia_step();
+                check(find_a11y_node(btn_id, wctx, win) == nullptr, __LINE__);
+                show_run_action = true;
+                uia_step();
+                check(find_a11y_node(btn_id, wctx, win) != nullptr && os_a11y_active(wctx, win), __LINE__);
+                SetEvent(wd.ev_reappear_go);
+                check(pump_until_event(wd.ev_reappear_done, 5000u) && wd.reappear_ok, __LINE__);
+            }
+            if (hwnd) {
+                ShowWindow(hwnd, SW_HIDE);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, orig_ex);
+                SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+
+            if (live_waited) {
                 // Verify live WM_THEMECHANGED / WM_SETTINGCHANGE handling on the Win32 subclass.
                 for (int si = 0; si < 4; ++si) {
                     begin_window_frame(wctx, win, 0.0f);
@@ -1372,6 +1398,7 @@ inline bool verify_os_window_a11y_checks() noexcept {
             release_window(wctx, win);
             check(!os_a11y_active(wctx, win), __LINE__);
 
+            SetEvent(wd.ev_reappear_go);
             SetEvent(wd.ev_stale_go);
             const bool worker_done = pump_until_event(th, 5000u);
             check(worker_done, __LINE__);
@@ -1389,6 +1416,8 @@ inline bool verify_os_window_a11y_checks() noexcept {
             CloseHandle(th);
         }
         if (wd.ev_live_done) CloseHandle(wd.ev_live_done);
+        if (wd.ev_reappear_go) CloseHandle(wd.ev_reappear_go);
+        if (wd.ev_reappear_done) CloseHandle(wd.ev_reappear_done);
         if (wd.ev_stale_go) CloseHandle(wd.ev_stale_go);
         free_text_buffer(&uia_doc);
     }

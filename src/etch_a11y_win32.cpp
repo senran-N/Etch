@@ -178,7 +178,6 @@ struct WinUiaTrackedNode {
     uint64_t value_hash;
     uint32_t label_len;
     uint32_t value_len;
-    A11yRole role;
 };
 
 struct WinUiaSlot {
@@ -193,6 +192,7 @@ struct WinUiaSlot {
     uint32_t node_count;
     uint32_t node_cap;
     bool has_prev_snapshot;
+    bool tracking_current;
     uint32_t prev_node_count;
     uint64_t prev_struct_hash;
     WinUiaTrackedNode* prev_tracked;
@@ -3131,7 +3131,7 @@ const ITableItemProviderVtbl kUiaTableItemVtbl = {
 };
 
 WinUiaNode* uia_get_or_create_node(WinUiaSlot* slot, uint32_t elem_id, bool is_root) noexcept {
-    if (!slot) {
+    if (!slot || (!is_root && elem_id == 0u)) {
         return nullptr;
     }
     if (is_root && slot->root) {
@@ -3215,14 +3215,14 @@ const WinUiaTrackedNode* uia_tracked_find(const WinUiaSlot* uia, uint32_t elem_i
     return nullptr;
 }
 
-void uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, const WindowUiState& ui) noexcept {
+bool uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, const WindowUiState& ui) noexcept {
     const uint32_t n_nodes = static_cast<uint32_t>(span.size());
     const uint32_t want = (n_nodes < kUiaMaxTrackedNodes) ? n_nodes : kUiaMaxTrackedNodes;
     uint32_t cap = 64u;
     while (cap < want * 2u && cap < 16384u) cap *= 2u;
     if (cap > uia->prev_tracked_cap) {
         auto* next = static_cast<WinUiaTrackedNode*>(std::calloc(cap, sizeof(WinUiaTrackedNode)));
-        if (!next) return;
+        if (!next) return false;
         std::free(uia->prev_tracked);
         uia->prev_tracked = next;
         uia->prev_tracked_cap = cap;
@@ -3230,7 +3230,6 @@ void uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, const 
         std::memset(uia->prev_tracked, 0, static_cast<size_t>(uia->prev_tracked_cap) * sizeof(WinUiaTrackedNode));
     }
     uia->prev_tracked_count = 0u;
-    if (!uia->prev_tracked || uia->prev_tracked_cap == 0u) return;
     const uint32_t mask = uia->prev_tracked_cap - 1u;
     const auto insert = [&](const A11yNode& an) noexcept {
         if (an.id == 0u || uia->prev_tracked_count >= kUiaMaxTrackedNodes) return;
@@ -3245,7 +3244,6 @@ void uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, const 
                 e.value_hash = uia_hash_str(an.value_text);
                 e.label_len = an.label.length;
                 e.value_len = an.value_text.length;
-                e.role = an.role;
                 ++uia->prev_tracked_count;
                 return;
             }
@@ -3269,6 +3267,60 @@ void uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, const 
             insert(span[i]);
         }
     }
+    return true;
+}
+
+void uia_prune_nodes(WinUiaSlot& uia, std::span<const A11yNode> span) noexcept {
+    struct ProviderMembership {
+        uint32_t id;
+        bool alive;
+    };
+    // Index the existing providers, whose count is usually much smaller than the tree.
+    // Membership is determined from the published snapshot, independent of frame builders.
+    auto& arena = uia.ctx->frame_arena;
+    const size_t mark = arena.mark();
+    uint32_t cap = 1u;
+    ProviderMembership* slots = nullptr;
+    if (uia.node_count >= kUiaProviderIndexMinNodes && span.size() >= kUiaProviderIndexMinNodes) {
+        while (cap < uia.node_count * 2u) cap *= 2u;
+        slots = arena.alloc<ProviderMembership>(cap);
+    }
+    const auto slot = [&](uint32_t id) noexcept -> ProviderMembership& {
+        uint32_t i = hash_u32(id) & (cap - 1u);
+        while (slots[i].id && slots[i].id != id) i = (i + 1u) & (cap - 1u);
+        return slots[i];
+    };
+    if (slots) {
+        uint32_t missing = 0u;
+        for (auto* node : std::span(uia.nodes, uia.node_count)) {
+            if (node->is_root) continue;
+            slot(node->element_id).id = node->element_id;
+            ++missing;
+        }
+        for (const auto& an : span) {
+            if (!missing) break;
+            if (!an.id) continue;
+            auto& member = slot(an.id);
+            if (member.id && !member.alive) {
+                member.alive = true;
+                --missing;
+            }
+        }
+    }
+
+    uint32_t write = 0u;
+    for (auto* node : std::span(uia.nodes, uia.node_count)) {
+        if (node->is_root || (slots ? slot(node->element_id).alive :
+                                      uia_find_index_by_id(span, node->element_id) != UINT32_MAX)) {
+            uia.nodes[write++] = node;
+        } else {
+            InterlockedExchange(&node->detached, 1L);
+            node->slot = nullptr;
+            uia_release(node);
+        }
+    }
+    uia.node_count = write;
+    arena.rewind(mark);
 }
 
 void uia_refresh_reduced_motion(Context* ctx, SDL_Window* win, bool force_redraw) noexcept {
@@ -3446,23 +3498,9 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
     }
     auto* uia = static_cast<WinUiaSlot*>(slot->os_a11y);
     const WindowUiState& ui = slot->ui;
-    uint32_t write = 0u;
-    for (uint32_t i = 0u; i < uia->node_count; ++i) {
-        WinUiaNode* n = uia->nodes[i];
-        bool alive = n && n->is_root;
-        if (n && !n->is_root) {
-            const auto* entry = a11y_index(ctx, n->element_id);
-            alive = entry && entry->build;
-        }
-        if (alive) {
-            uia->nodes[write++] = n;
-        } else if (n) {
-            InterlockedExchange(&n->detached, 1L);
-            n->slot = nullptr;
-            uia_release(n);
-        }
-    }
-    uia->node_count = write;
+    const auto span = frame_a11y_nodes(ctx, slot->window);
+    const auto reuse = ui.a11y_snapshot_reuse;
+    if (!reuse.order) uia_prune_nodes(*uia, span);
 
     const bool can_raise = g_win_uia.ok && g_win_uia.clients_listening && g_win_uia.clients_listening() && g_win_uia.raise_event;
     if (can_raise && ui.frame_a11y_actions) {
@@ -3481,7 +3519,8 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
         }
     }
 
-    if (ui.focus_id != ui.prev_a11y_focus_id) {
+    const bool focus_changed = ui.focus_id != ui.prev_a11y_focus_id;
+    if (focus_changed) {
         slot->ui.prev_a11y_focus_id = ui.focus_id;
         if (ui.focus_id != 0u && can_raise && find_a11y_node(ui.focus_id, ctx, slot->window) != nullptr) {
             WinUiaNode* fn = uia_get_or_create_node(uia, ui.focus_id, false);
@@ -3504,10 +3543,11 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
         uia->has_prev_snapshot = false;
         return;
     }
+    if (uia->has_prev_snapshot && uia->tracking_current && reuse.roles && reuse.properties && !focus_changed) return;
 
-    const auto span = frame_a11y_nodes(ctx, slot->window);
     const uint32_t count = static_cast<uint32_t>(span.size());
-    const uint64_t struct_hash = uia_compute_struct_hash(span);
+    const uint64_t struct_hash = uia->has_prev_snapshot && reuse.roles ?
+        uia->prev_struct_hash : uia_compute_struct_hash(span);
 
     if (uia->has_prev_snapshot) {
         if ((struct_hash != uia->prev_struct_hash || count != uia->prev_node_count) &&
@@ -3621,7 +3661,7 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
     uia->has_prev_snapshot = true;
     uia->prev_node_count = count;
     uia->prev_struct_hash = struct_hash;
-    uia_tracked_rebuild(uia, span, ui);
+    uia->tracking_current = uia_tracked_rebuild(uia, span, ui);
 }
 #endif // _WIN32 && ETCH_ENABLE_OS_A11Y
 

@@ -32,6 +32,8 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Reuse the retained geometry index when cached scopes stay in the same order.
+- Skip unchanged Windows UI Automation notification work and check provider lifetime against the published snapshot.
 - Keep filtered and reordered layout scopes reusable by stable ID, with small captures sized to their contents.
 - Reuse published accessibility links and strings while cached semantic ranges and their order stay the same.
 - Resolve parent relationships directly when Windows UI Automation tracks a large semantic tree.

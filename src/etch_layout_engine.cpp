@@ -152,6 +152,16 @@ static void layout_build_replay_index(LayoutBoundsReplayIndex& index, const PodB
     }
 }
 
+static bool layout_reuse_replay_index(const LayoutEngine& le) noexcept {
+    const auto& current = le.cur_retained_bounds;
+    const auto& previous = le.prev_retained_bounds;
+    // The index stores positions in the ordered scopes and their immutable tables.
+    // Both frames hold references, so a table cannot be freed and reused here.
+    return le.prev_retained_index.slots.count && current.count == previous.count &&
+        std::equal(current.data, current.data + current.count, previous.data,
+            [](const LayoutBoundsReplay& a, const LayoutBoundsReplay& b) noexcept { return a.source == b.source; });
+}
+
 static LayoutBoundsHit layout_bounds_lookup(const LayoutEngine& le, uint32_t id, bool completed) noexcept {
     const auto* ordinary = layout_bounds_map_find(completed ? le.prev_map : le.cur_map,
         completed ? le.prev_map_cap : le.cur_map_cap, id);
@@ -160,7 +170,7 @@ static LayoutBoundsHit layout_bounds_lookup(const LayoutEngine& le, uint32_t id,
         return {.entry = ordinary};
     }
     if (scopes.count >= kLayoutBoundsIndexMinScopes) {
-        auto& index = completed ? le.prev_retained_index : le.cur_retained_index;
+        auto& index = completed || le.reuse_retained_index ? le.prev_retained_index : le.cur_retained_index;
         if (index.remaining_scan && !index.slots.count) {
             if (index.remaining_scan > scopes.count) index.remaining_scan -= scopes.count;
             else {
@@ -2579,6 +2589,7 @@ inline void layout_emit_subtree_cmds(
 std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept {
     if (!le || le->nodes.count == 0u) return {};
     while (le->open_stack.count > 0u) layout_close(le);
+    le->reuse_retained_index = layout_reuse_replay_index(*le);
 
     // Pass 2: Top-down X sizing (root 0 first, then floating roots so AttachTo::Element Percent resolves on Frame 0!).
     layout_size_axis_tree(le, 0u, true);
@@ -2761,7 +2772,8 @@ std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept {
     std::swap(le->cur_map, le->prev_map);
     std::swap(le->cur_map_cap, le->prev_map_cap);
     std::swap(le->cur_retained_bounds, le->prev_retained_bounds);
-    std::swap(le->cur_retained_index, le->prev_retained_index);
+    if (!le->reuse_retained_index) std::swap(le->cur_retained_index, le->prev_retained_index);
+    le->reuse_retained_index = false;
     clear_retained_bounds(le->cur_retained_bounds);
     le->cur_retained_index.slots.clear();
     le->cur_retained_index.remaining_scan = kLayoutBoundsIndexScanBudget;

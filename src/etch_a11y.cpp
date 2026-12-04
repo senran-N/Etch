@@ -133,7 +133,9 @@ bool a11y_can_reuse_snapshot(const Context& ctx, const WindowUiState& ui) noexce
     return next_range == ui.a11y_snapshot_range_count;
 }
 
-void a11y_refresh_snapshot(const Context& ctx, WindowUiState& ui) noexcept {
+A11ySnapshotReuse a11y_refresh_snapshot(const Context& ctx, WindowUiState& ui) noexcept {
+    A11ySnapshotReuse reuse{.order = true, .roles = true, .properties = true};
+    constexpr uint32_t pointer_states = A11yState_Hovered | A11yState_Pressed;
     for (auto* b = ctx.a11y_first; b; b = b->next) {
         if (b->is_cached_range) {
             const auto& meta = *reinterpret_cast<const A11yCachedRange*>(b)->meta;
@@ -146,8 +148,13 @@ void a11y_refresh_snapshot(const Context& ctx, WindowUiState& ui) noexcept {
             }
         } else {
             A11yNode& n = ui.a11y_nodes[b->index];
+            const uint32_t states = b->node.state_flags | a11y_interaction_states(ui, n.id);
+            reuse.roles &= n.role == b->node.role;
+            reuse.properties &= ((n.state_flags ^ states) & ~pointer_states) == 0u &&
+                n.actions_mask == b->node.actions_mask && n.value_num == b->node.value_num &&
+                n.min_value == b->node.min_value && n.max_value == b->node.max_value;
             n.bounds = b->parent ? a11y_live_bounds(ui, *b) : a11y_viewport_bounds(ui);
-            n.state_flags = b->node.state_flags | a11y_interaction_states(ui, n.id);
+            n.state_flags = states;
             n.role = b->node.role;
             n.actions_mask = b->node.actions_mask;
             n.value_num = b->node.value_num;
@@ -155,6 +162,9 @@ void a11y_refresh_snapshot(const Context& ctx, WindowUiState& ui) noexcept {
             n.max_value = b->node.max_value;
         }
     }
+    // For retained ranges, capture identity guarantees equal text and properties.
+    // Window focus is checked by the bridge because it also affects tracking priority.
+    return reuse;
 }
 
 } // namespace
@@ -295,7 +305,7 @@ void a11y_finish_actions(Context* ctx,bool snapshot_updated) noexcept {
 bool a11y_commit_snapshot(Context* ctx) noexcept {
     auto& ui=*ctx->active_ui;
     if (a11y_can_reuse_snapshot(*ctx, ui)) {
-        a11y_refresh_snapshot(*ctx, ui);
+        ui.a11y_snapshot_reuse = a11y_refresh_snapshot(*ctx, ui);
         ctx->stats.a11y_node_count = ui.a11y_node_count;
         return true;
     }
@@ -329,6 +339,7 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
     ui.a11y_parent_indices = ui.a11y_arena.alloc_uninit<uint32_t>(ctx->a11y_count);
     ui.a11y_snapshot_ranges = ui.a11y_arena.alloc_uninit<A11ySnapshotRange>(range_count);
     ui.a11y_snapshot_range_count = 0u;
+    ui.a11y_snapshot_reuse = {};
     for(uint32_t i=0;i<ctx->a11y_count;++i)tails[i]=0xFFFFFFFFu;
     const auto publish = [&](uint32_t index, A11yNode node, uint32_t parent) noexcept {
         auto& n = ui.a11y_nodes[index];
