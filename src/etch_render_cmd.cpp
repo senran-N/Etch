@@ -1070,6 +1070,14 @@ void push_prim(
         min_x = aabb.x; min_y = aabb.y;
         max_x = aabb.x + aabb.w; max_y = aabb.y + aabb.h;
     }
+    if (auto* capture = ctx->subtree_render_capture; capture && !capture->clipped) {
+        const Rect outer = capture->outer_clip;
+        const bool extends_bounds = kind == PrimKind::Shadow || kind == PrimKind::BorderBeam ||
+            kind == PrimKind::RotatedRect || kind == PrimKind::RingArc;
+        const float extension = extends_bounds ? cull_pad_px : 0.0f;
+        capture->clipped = min_x - extension < outer.x || min_y - extension < outer.y ||
+            max_x + extension > outer.x + outer.w || max_y + extension > outer.y + outer.h;
+    }
     if ((max_x + cull_pad_px <= prim.clip.x) ||
         (min_x - cull_pad_px >= prim.clip.z) ||
         (max_y + cull_pad_px <= prim.clip.y) ||

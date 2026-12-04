@@ -331,6 +331,8 @@ inline bool verify_cached_subtree_gpu() noexcept {
 
     const uint32_t sub_id = id("p2_cached_card");
     const uint32_t inner_lbl_id = id("p2_cached_lbl");
+    const uint32_t inner_card_id = id("p2_cached_card_body");
+    const uint32_t anchor_id = id("p2_cached_external_anchor");
     uint32_t body_runs = 0u;
     const auto run_card_frame = [&](float pad_x, float pad_y, uint64_t hash) noexcept {
         begin_frame(ctx, {.viewport_w = 240, .viewport_h = 160});
@@ -338,7 +340,7 @@ inline bool verify_cached_subtree_gpu() noexcept {
                    .padding = {pad_x, 0.0f, pad_y, 0.0f}, .background = Color::rgb_hex(0x0F172A)});
         if (begin_cached_subtree(sub_id, hash)) {
             ++body_runs;
-            begin_box({.width = Sizing::fixed(120), .height = Sizing::fixed(60),
+            begin_box({.id = inner_card_id, .width = Sizing::fixed(120), .height = Sizing::fixed(60),
                        .padding = Padding::all(10.0f),
                        .background = Color::rgb_hex(0x1E293B),
                        .border_color = Color::rgb_hex(0x38BDF8), .border_width = 2.0f,
@@ -348,7 +350,13 @@ inline bool verify_cached_subtree_gpu() noexcept {
             end_cached_subtree();
         }
         end_box();
+        box({.id = anchor_id, .width = Sizing::percent(0.5f), .height = Sizing::fixed(5),
+             .attach_to = AttachTo::Element, .attach_element_id = inner_card_id});
         end_frame(ctx);
+        const Rect card = element_bounds(inner_card_id);
+        const Rect anchor = element_bounds(anchor_id);
+        check(card.x == pad_x && card.y == pad_y && card.w == 120.0f && card.h == 60.0f, __LINE__);
+        check(anchor.x == pad_x && anchor.y == pad_y + 60.0f && anchor.w == 60.0f, __LINE__);
     };
 
     // Frame 1: Cache MISS -> builds subtree and snapshots prims + hitboxes + A11y
@@ -416,6 +424,71 @@ inline bool verify_cached_subtree_gpu() noexcept {
         if (n.id == inner_lbl_id) { found_a11y_shift = true; shift_a11y_bounds = n.bounds; break; }
     }
     check(found_a11y_shift && std::fabs(shift_a11y_bounds.x - 66.0f) < 1.0f && std::fabs(shift_a11y_bounds.y - 51.0f) < 1.0f, __LINE__);
+
+    {
+        const uint32_t scroll = id("cached_outer_scroll");
+        const uint32_t cache = id("cached_scrolled_scope");
+        const uint32_t card = id("cached_scrolled_box");
+        const Color orange = Color::rgba8(255u, 32u, 0u);
+        const auto run_scroll = [&](float offset, float radius) noexcept {
+            set_scroll_offset(scroll, {0.0f, offset});
+            begin_frame(ctx, {.viewport_w = 120u, .viewport_h = 110u});
+            begin_box({.id = scroll, .axis = Axis::Col, .width = Sizing::fixed(100.0f),
+                       .height = Sizing::fixed(80.0f), .background = Color::black(),
+                       .radius = Corners::all(radius), .scroll_y = true, .show_scrollbar = false});
+            box({.height = Sizing::fixed(24.0f)});
+            if (begin_cached_subtree(cache, 1u)) {
+                box({.id = card, .width = Sizing::fixed(40.0f), .height = Sizing::fixed(70.0f),
+                     .background = orange, .margin = {.left = 8.0f}});
+                end_cached_subtree();
+            }
+            box({.height = Sizing::fixed(90.0f)});
+            end_box();
+            end_frame(ctx);
+        };
+        run_scroll(0.0f, 0.0f);
+        run_scroll(20.0f, 0.0f);
+        ElementGeometry geometry = {};
+        check(element_geometry(card, &geometry) && geometry.bounds.y == 4.0f &&
+              geometry.visible_bounds.h == 70.0f && frame_stats(ctx).cached_subtree_hits == 0u, __LINE__);
+
+        run_scroll(18.0f, 0.0f);
+        check(element_geometry(card, &geometry) && geometry.bounds.y == 6.0f &&
+              geometry.visible_bounds.h == 70.0f && frame_stats(ctx).cached_subtree_hits == 1u, __LINE__);
+        const char* scroll_png = "p2_cache_scroll_reveal.png";
+        check(render_headless_png(ctx, 120u, 110u, scroll_png), __LINE__);
+        if (SDL_Surface* pixels = SDL_LoadPNG(scroll_png)) {
+            Uint8 r = 0, g = 0, b = 0, a = 0;
+            check(SDL_ReadSurfacePixel(pixels, 20, 72, &r, &g, &b, &a) &&
+                  r >= 250u && g <= 35u && b <= 3u && a == 255u, __LINE__);
+            SDL_DestroySurface(pixels);
+        } else {
+            check(false, __LINE__);
+        }
+
+        run_scroll(18.0f, 20.0f);
+        check(frame_stats(ctx).cached_subtree_hits == 0u, __LINE__);
+        std::remove(scroll_png);
+
+        const uint32_t sticky = id("cached_sticky_box");
+        for (const float offset : {0.0f, 30.0f}) {
+            set_scroll_offset(scroll, {0.0f, offset});
+            begin_frame(ctx, {.viewport_w = 120u, .viewport_h = 110u});
+            begin_box({.id = scroll, .axis = Axis::Col, .width = Sizing::fixed(100.0f),
+                       .height = Sizing::fixed(80.0f), .scroll_y = true, .show_scrollbar = false});
+            if (begin_cached_subtree(cache, 2u)) {
+                box({.height = Sizing::fixed(20.0f)});
+                box({.id = sticky, .width = Sizing::fixed(40.0f), .height = Sizing::fixed(10.0f),
+                     .background = orange, .margin = {.left = 8.0f}, .position_mode = PositionMode::Sticky,
+                     .insets = Insets::trbl(6.0f, 0.0f, 0.0f, 0.0f, InsetFlag_Top)});
+                box({.height = Sizing::fixed(170.0f)});
+                end_cached_subtree();
+            }
+            end_box();
+            end_frame(ctx);
+            check(element_bounds(sticky).y == (offset == 0.0f ? 20.0f : 6.0f), __LINE__);
+        }
+    }
 
     // Frame 4: Hash change -> cache MISS, body re-runs
     run_card_frame(56.0f, 41.0f, 0x2222ull);

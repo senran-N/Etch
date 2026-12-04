@@ -146,6 +146,7 @@ void end_frame(Context* ctx_arg) noexcept {
         uint32_t grad_stop_start = 0;
         uint32_t filter_group_start = 0;
         bool had_layer = false;
+        SubtreeRenderCapture render_capture = {};
     };
     ActiveSubtreeCap cap_stack[16] = {};
     uint32_t cap_depth = 0u;
@@ -222,13 +223,16 @@ void end_frame(Context* ctx_arg) noexcept {
                         .clip_shape_start = ctx->clip_shape_count,
                         .grad_stop_start = ctx->grad_stop_count,
                         .filter_group_start = ctx->filter_group_count,
+                        .render_capture = {.outer_clip = cur_clip.rect},
                     };
+                    ctx->subtree_render_capture = &cap_stack[cap_depth - 1u].render_capture;
                 }
                 break;
             }
             case LayoutCmdKind::SubtreeEnd: {
                 if (cap_depth == 0u) break;
                 const ActiveSubtreeCap cap = cap_stack[--cap_depth];
+                ctx->subtree_render_capture = cap_depth ? &cap_stack[cap_depth - 1u].render_capture : nullptr;
                 SubtreeMeta* meta = cap.meta;
                 bool tainted = !meta || meta->tainted ||
                     ctx->blur_split_count != cap.blur_start ||
@@ -236,8 +240,19 @@ void end_frame(Context* ctx_arg) noexcept {
                     ctx->grad_stop_count != cap.grad_stop_start ||
                     ctx->filter_group_count != cap.filter_group_start ||
                     ctx->active_filter_group != nullptr ||
-                    cap.had_layer ||
-                    cur_clip.indexed;
+                    cap.had_layer || cap.render_capture.clipped ||
+                    cur_clip.shape != 0u;
+                if (!tainted) {
+                    const Rect clip = cap.render_capture.outer_clip;
+                    for (uint32_t k = cmd->node_idx + 1u; k < meta->node_end; ++k) {
+                        const Rect box = le->nodes.data[k].bounds;
+                        if (!box.is_empty() && (box.x * dpi < clip.x || box.y * dpi < clip.y ||
+                            (box.x + box.w) * dpi > clip.x + clip.w || (box.y + box.h) * dpi > clip.y + clip.h)) {
+                            tainted = true;
+                            break;
+                        }
+                    }
+                }
                 const uint32_t p_end = ctx->prim_count;
                 if (!tainted && p_end >= cap.prim_start) {
                     uint32_t bi = 0u;
@@ -269,6 +284,23 @@ void end_frame(Context* ctx_arg) noexcept {
                 }
                 SubtreeCacheEntry* entry = subtree_cache_get_or_create(&ctx->active_ui->subtree_cache, cap.id);
                 if (!entry) break;
+                auto& bounds = entry->layout_bounds;
+                bounds.clear();
+                if (!bounds.reserve(meta->node_end - cmd->node_idx - 1u)) {
+                    entry->valid = false;
+                    break;
+                }
+                for (uint32_t k = cmd->node_idx + 1u; k < meta->node_end; ++k) {
+                    const LayoutNode& child = le->nodes.data[k];
+                    bounds.data[bounds.count++] = LayoutBoundsEntry{
+                        .id = child.id,
+                        .bounds = {child.bounds.x - cmd->bounds.x, child.bounds.y - cmd->bounds.y,
+                                   child.bounds.w, child.bounds.h},
+                        .content_size = child.content_size,
+                        .has_scroll = child.cfg.clip_x || child.cfg.clip_y,
+                        .is_replayed = true,
+                    };
+                }
                 const uint32_t p_cnt = p_end - cap.prim_start;
                 if (p_cnt > entry->prim_cap) {
                     auto* fresh = static_cast<CachedPrimRecord*>(std::realloc(entry->prims, size_t(p_cnt) * sizeof(CachedPrimRecord)));
@@ -810,6 +842,7 @@ void end_frame(Context* ctx_arg) noexcept {
                 break;
         }
     }
+    ctx->subtree_render_capture = nullptr;
     finalize_filter_group(ctx);
 
     // Retain coordinate mapping for viewport-culled boxes without emitting primitives or disabling culling.

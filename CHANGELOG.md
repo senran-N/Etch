@@ -13,6 +13,8 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Preserve layout bounds and floating anchors through cached subtree replay.
+- Preserve scroll reveal and sticky positioning for cached content.
 - Paint a lone negative-z floating root behind normal flow.
 - Keep fixed-position descendants visible when their enclosing subtree uses caching.
 - Preserve line wrapping when a frame grows or fills the layout text cache.

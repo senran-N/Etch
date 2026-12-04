@@ -190,7 +190,7 @@ LayoutNode* layout_engine_open_node(LayoutEngine* le) noexcept {
 LayoutNode* layout_engine_find_cur_node(LayoutEngine* le, uint32_t id) noexcept {
     if (!le || id == 0u) return nullptr;
     if (const LayoutBoundsEntry* e = layout_bounds_map_find(le->cur_map, le->cur_map_cap, id)) {
-        if (e->node_idx < le->nodes.count) return &le->nodes.data[e->node_idx];
+        if (!e->is_replayed && e->node_idx < le->nodes.count) return &le->nodes.data[e->node_idx];
     }
     return nullptr;
 }
@@ -252,7 +252,6 @@ inline LayoutTextCacheEntry layout_measure_text_cached(LayoutEngine* le, Str tex
         }
     }
 
-    // At most one word record is emitted per input byte.
     const uint32_t word_limit = cfg.wrap ? text.length : 0u;
     bool cacheable = le->text_cache_count < kLayoutTextCacheEntries &&
                      word_limit <= kLayoutTextCacheWords - le->cached_words.count;
@@ -678,6 +677,13 @@ void layout_configure_open(LayoutEngine* le, const LayoutNodeConfig& cfg) noexce
     if (!n) return;
     const uint32_t idx = le->open_stack.data[le->open_stack.count - 1u];
     n->cfg = cfg;
+    if (cfg.cached_subtree_hit) {
+        const auto* meta = static_cast<const SubtreeMeta*>(cfg.user_data);
+        for (auto entry : meta->replay_bounds) {
+            entry.node_idx = idx;
+            layout_bounds_map_put(&le->cur_map, &le->cur_map_cap, &le->cur_map_count, entry);
+        }
+    }
     if (n->cfg.attach_to != AttachTo::None || n->cfg.position_mode == PositionMode::Fixed) {
         n->is_floating = true;
         le->roots.push(LayoutRoot{
@@ -2119,10 +2125,21 @@ inline void layout_position_subtree(LayoutEngine* le, uint32_t root_idx, Vec2 ro
             le->bfs_queue.push(ci);
         }
 
-        if (LayoutBoundsEntry* entry = layout_bounds_map_find_mut(le->cur_map, le->cur_map_cap, n.id)) {
+        if (auto* entry = layout_bounds_map_find_mut(le->cur_map, le->cur_map_cap, n.id);
+            entry && entry->node_idx == idx && !entry->is_replayed) {
             entry->bounds = n.bounds;
             entry->content_size = n.content_size;
             entry->has_scroll = has_scroll;
+        }
+        if (c.cached_subtree_hit) {
+            const auto* meta = static_cast<const SubtreeMeta*>(c.user_data);
+            for (const auto& saved : meta->replay_bounds) {
+                if (auto* entry = layout_bounds_map_find_mut(le->cur_map, le->cur_map_cap, saved.id);
+                    entry && entry->node_idx == idx && entry->is_replayed) {
+                    entry->bounds.x = saved.bounds.x + n.bounds.x;
+                    entry->bounds.y = saved.bounds.y + n.bounds.y;
+                }
+            }
         }
     }
 }
@@ -2138,7 +2155,7 @@ inline Rect layout_resolve_floating_target_rect(LayoutEngine* le, const LayoutRo
     if (n.cfg.attach_to == AttachTo::Element && n.cfg.attach_element_id != 0u) {
         if (const LayoutBoundsEntry* e = layout_bounds_map_find(le->cur_map, le->cur_map_cap, n.cfg.attach_element_id)) {
             if (e->node_idx < le->nodes.count && le->nodes.data[e->node_idx].positioned) {
-                return le->nodes.data[e->node_idx].bounds;
+                return e->is_replayed ? e->bounds : le->nodes.data[e->node_idx].bounds;
             }
         }
         if (const LayoutBoundsEntry* pe = layout_bounds_map_find(le->prev_map, le->prev_map_cap, n.cfg.attach_element_id)) {
@@ -2157,6 +2174,7 @@ inline Vec2 layout_resolve_floating_target_size(LayoutEngine* le, const LayoutRo
     if (n.cfg.attach_to == AttachTo::Element && n.cfg.attach_element_id != 0u) {
         if (const LayoutBoundsEntry* e = layout_bounds_map_find(le->cur_map, le->cur_map_cap, n.cfg.attach_element_id)) {
             if (e->node_idx < le->nodes.count) {
+                if (e->is_replayed) return {e->bounds.w, e->bounds.h};
                 return {le->nodes.data[e->node_idx].width, le->nodes.data[e->node_idx].height};
             }
         }
@@ -2855,6 +2873,7 @@ void subtree_cache_entry_destroy(SubtreeCacheEntry* e) noexcept {
     std::free(e->hitboxes);
     std::free(e->a11y_nodes);
     std::free(e->a11y_strings);
+    e->layout_bounds.destroy();
     *e = SubtreeCacheEntry{};
 }
 

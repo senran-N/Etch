@@ -246,6 +246,7 @@ struct LayoutNodeConfig {
     void* image_data = nullptr;
     uint32_t cached_subtree_id = 0;
     bool cached_subtree_hit = false;
+    bool nonrect_clip = false;
 };
 
 struct LayoutWrappedLine {
@@ -339,6 +340,7 @@ struct LayoutBoundsEntry {
     Rect bounds = {};
     Vec2 content_size = {};
     bool has_scroll = false;
+    bool is_replayed = false;
 };
 
 struct LayoutScrollData {
@@ -456,7 +458,9 @@ struct SubtreeMeta {
     uint32_t a11y_start = 0;
     uint32_t a11y_end = 0;
     uint32_t anim_count_start = 0;
+    uint32_t node_end = 0;
     void* parent_a11y = nullptr;
+    std::span<const LayoutBoundsEntry> replay_bounds = {};
     bool tainted = false;
     bool has_interactive = false;
 };
@@ -472,6 +476,7 @@ struct SubtreeCacheEntry {
     uint32_t viewport_h = 0;
     Rect logical_bounds = {};
     Vec2 origin_px = {};
+    PodBuf<LayoutBoundsEntry> layout_bounds = {};
     CachedPrimRecord* prims = nullptr;
     uint32_t prim_count = 0;
     uint32_t prim_cap = 0;
@@ -487,6 +492,11 @@ struct SubtreeCacheEntry {
     uint32_t last_used_frame = 0;
     bool has_interactive = false;
     bool valid = false;
+};
+
+struct SubtreeRenderCapture {
+    Rect outer_clip = {};
+    bool clipped = false;
 };
 
 // ============================================================================
@@ -1793,6 +1803,7 @@ struct Context {
     ClipShapeGpu* clip_shapes = nullptr;
     SDL_GPUTexture** clip_mask_textures = nullptr; // Parallel to clip_shapes (same capacity)
     uint32_t clip_shape_count = 1, clip_shape_capacity = 0, render_clip_index = 0, render_clip_shape = 0, render_clip_depth = 1;
+    SubtreeRenderCapture* subtree_render_capture = nullptr;
     bool clip_shape_sentinel_uploaded = false;
     SDL_GPUBuffer* clip_shape_gpu = nullptr; SDL_GPUTransferBuffer* clip_shape_transfer = nullptr;
     uint32_t clip_shape_gpu_capacity = 0, clip_shape_transfer_capacity = 0;

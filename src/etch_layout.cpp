@@ -1827,6 +1827,7 @@ void begin_box(const BoxDesc& desc_in) noexcept {
     if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) {
         if (desc.id != 0u) sm->has_interactive = true;
         if (eff_desc.attach_to != AttachTo::None || eff_desc.position_mode == PositionMode::Fixed ||
+            eff_desc.position_mode == PositionMode::Sticky ||
             eff_desc.backdrop_blur > 0.0f || has_multi_grad ||
             eff_desc.opacity < 1.0f || eff_desc.animate_layout || eff_desc.animate_children || eff_desc.hero_id != 0u || is_scroll)
         {
@@ -1908,6 +1909,10 @@ void begin_box(const BoxDesc& desc_in) noexcept {
     pack_grid_tracks(desc.grid_tracks, &decl.grid_col_tracks, &decl.grid_col_track_count);
     pack_grid_tracks(desc.grid_row_tracks, &decl.grid_row_tracks, &decl.grid_row_track_count);
     decl.corner_radius = desc.radius;
+    decl.nonrect_clip = any_clip &&
+        (desc.radius.tl > 0.0f || desc.radius.tr > 0.0f || desc.radius.br > 0.0f || desc.radius.bl > 0.0f ||
+         desc.edge_fade.left > 0.0f || desc.edge_fade.right > 0.0f || desc.edge_fade.top > 0.0f ||
+         desc.edge_fade.bottom > 0.0f || desc.scroll_fade_px > 0.0f);
     decl.hitbox_behavior = eff_hitbox;
     decl.user_data = extra;
 
@@ -2896,7 +2901,17 @@ bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
         ui.canvas_depth == 0u &&
         ui.subtree_depth == 0u;
 
+    bool rectangular_ancestors = true;
     if (cache_eligible) {
+        for (const uint32_t idx : std::span(ui.layout->open_stack.data, ui.layout->open_stack.count)) {
+            if (ui.layout->nodes.data[idx].cfg.nonrect_clip) {
+                rectangular_ancestors = false;
+                break;
+            }
+        }
+    }
+
+    if (cache_eligible && rectangular_ancestors) {
         SubtreeCacheEntry* entry = subtree_cache_find(ui.subtree_cache.data, ui.subtree_cache.count, subtree_id);
         if (entry && entry->valid &&
             entry->content_hash == content_hash &&
@@ -2941,24 +2956,26 @@ bool begin_cached_subtree(uint32_t subtree_id, uint64_t content_hash) noexcept {
                 }
             }
             if (!interactive_hot) {
-                entry->last_used_frame = ui.frame_index;
-                SubtreeMeta* meta = ctx->frame_arena.alloc<SubtreeMeta>();
-                if (meta) {
-                    meta->id = subtree_id;
-                    meta->content_hash = content_hash;
-                    meta->parent_a11y = ctx->a11y_parent;
-                }
-                const uint32_t node_idx = layout_open(ui.layout, id_index(subtree_id, 0xCA7Eu));
-                if (node_idx != kLayoutInvalidNode) {
-                    LayoutNodeConfig decl = {};
-                    decl.width = Sizing::fixed(entry->logical_bounds.w);
-                    decl.height = Sizing::fixed(entry->logical_bounds.h);
-                    decl.cached_subtree_id = subtree_id;
-                    decl.cached_subtree_hit = true;
-                    decl.user_data = meta;
-                    layout_configure_open(ui.layout, decl);
-                    layout_close(ui.layout);
-                    return false;
+                if (auto* meta = ctx->frame_arena.alloc<SubtreeMeta>()) {
+                    *meta = SubtreeMeta{
+                        .id = subtree_id,
+                        .content_hash = content_hash,
+                        .parent_a11y = ctx->a11y_parent,
+                        .replay_bounds = {entry->layout_bounds.data, entry->layout_bounds.count},
+                    };
+                    const uint32_t node_idx = layout_open(ui.layout, id_index(subtree_id, 0xCA7Eu));
+                    if (node_idx != kLayoutInvalidNode) {
+                        entry->last_used_frame = ui.frame_index;
+                        LayoutNodeConfig decl = {};
+                        decl.width = Sizing::fixed(entry->logical_bounds.w);
+                        decl.height = Sizing::fixed(entry->logical_bounds.h);
+                        decl.cached_subtree_id = subtree_id;
+                        decl.cached_subtree_hit = true;
+                        decl.user_data = meta;
+                        layout_configure_open(ui.layout, decl);
+                        layout_close(ui.layout);
+                        return false;
+                    }
                 }
             }
         }
@@ -3004,6 +3021,7 @@ void end_cached_subtree() noexcept {
     SubtreeMeta* meta = ui.subtree_capture;
     ui.subtree_capture = nullptr;
     meta->a11y_end = ctx->a11y_count;
+    meta->node_end = ui.layout->nodes.count;
     if (ui.active_anim_count > meta->anim_count_start) {
         meta->tainted = true;
     }
