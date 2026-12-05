@@ -537,6 +537,57 @@ static bool test_large_text_buffer(EtchContext* ctx) {
     return created && loaded;
 }
 
+static bool c_text_line_offsets_match(
+    EtchTextBuffer* tb, uint32_t rows, uint32_t width, uint32_t prefix_rows, uint32_t suffix_rows)
+{
+    const uint32_t newlines = rows + prefix_rows + suffix_rows;
+    if (etch_text_buffer_line_count(tb) != newlines + 1u) return false;
+    uint32_t random = 0x827ac55eu;
+    for (uint32_t i = 0u; i < 8192u; ++i) {
+        random = 1664525u * random + 1013904223u;
+        const uint32_t line = random % (newlines + 1u);
+        const uint32_t end_of_body = prefix_rows + rows;
+        const uint32_t start = line < prefix_rows ? 2u * line :
+            2u * prefix_rows + (line <= end_of_body ? (line - prefix_rows) * width :
+                rows * width + (line - end_of_body) * 2u);
+        const uint32_t line_width = line == newlines ? 0u : (line < prefix_rows || line >= end_of_body ? 1u : width - 1u);
+        const EtchTextLineCol position = etch_text_buffer_line_col(tb, start);
+        if (etch_text_buffer_line_start(tb, line) != start ||
+            etch_text_buffer_line_end(tb, line) != start + line_width ||
+            position.line != line || position.col_byte != 0u) return false;
+    }
+    return true;
+}
+
+static bool test_large_text_line_queries(void) {
+    const EtchStr row = ETCH_STR_LIT("A中😀z 0123456789012345678901234567890123456789\n");
+    const uint32_t rows = 32768u;
+    const uint32_t size = rows * row.length;
+    EtchArena fixture = etch_arena_create(size);
+    char* bytes = (char*)etch_arena_alloc_bytes(&fixture, size, 1u);
+    if (!bytes) {
+        etch_arena_destroy(&fixture);
+        return false;
+    }
+    for (uint32_t i = 0u; i < rows; ++i) memcpy(bytes + i * row.length, row.chars, row.length);
+    EtchTextBuffer* tb = etch_create_text_buffer(etch_str_n(bytes, size, false), 0u);
+    const EtchTextEdit patch[] = {
+        {0u, 0u, ETCH_STR_LIT("h\n")},
+        {0u, 0u, ETCH_STR_LIT("i\n")},
+        {size, size, ETCH_STR_LIT("t\n")},
+    };
+    const bool ok = tb && c_text_line_offsets_match(tb, rows, row.length, 0u, 0u) &&
+        etch_text_buffer_apply_edits(tb, etch_text_buffer_revision(tb), patch, 3u) &&
+        c_text_line_offsets_match(tb, rows, row.length, 2u, 1u) &&
+        etch_text_buffer_undo(tb, NULL, NULL) && c_text_line_offsets_match(tb, rows, row.length, 0u, 0u) &&
+        etch_text_buffer_redo(tb, NULL, NULL) && c_text_line_offsets_match(tb, rows, row.length, 2u, 1u) &&
+        etch_text_buffer_set(tb, etch_str_n(bytes, 2u * row.length, false)) &&
+        c_text_line_offsets_match(tb, 2u, row.length, 0u, 0u);
+    etch_destroy_text_buffer(tb);
+    etch_arena_destroy(&fixture);
+    return ok;
+}
+
 static bool test_containers_and_canvas(EtchContext* ctx) {
     const uint32_t vlist_id = etch_id("c_vlist");
     CustomMeasureState mstate = { 0u };
@@ -2176,7 +2227,8 @@ int main(void) {
     const bool ok_release = ok_desktop_tooling && test_release_api(ctx);
     if (!ok_release) fprintf(stderr, "c99_abi_smoke: Etch %s public API failed\n", ETCH_VERSION_STRING);
     const bool ok_layout = ok_release && ok_material_defaults && ok_closure && ok_numerals && test_layout_widgets_and_a11y(ctx);
-    const bool ok_editor = test_text_buffer_and_code_editor(ctx) && test_large_text_buffer(ctx);
+    const bool ok_editor = test_text_buffer_and_code_editor(ctx) && test_large_text_buffer(ctx) &&
+        test_large_text_line_queries();
     const bool ok_containers = test_containers_and_canvas(ctx);
     const bool ok_audit = test_kernel_audit_c_abi(ctx);
     bool ok_ade_c99 = false;

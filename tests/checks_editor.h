@@ -93,6 +93,19 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
             match.byte_start == 3u && match.byte_end == 8u, __LINE__);
         check(text_buffer_find_all(&search, str_lit("token"), false, true, nullptr, 0u) == 2u, __LINE__);
         check(!text_buffer_find(&search, str_lit("TokenTokens"), 0u, true, false, &match), __LINE__);
+        check(text_buffer_set(&search, str_lit("AaAaAaAaAaAa ![x{")), __LINE__);
+        check(text_buffer_replace(&search, 2u, 2u, {}, false), __LINE__);
+        TextSearchMatch capped[3] = {{}, {}, {99u, 99u}};
+        check(text_buffer_find_all(&search, str_lit("aaaa"), false, false, capped, 2u) == 2u &&
+              capped[0].byte_start == 0u && capped[0].byte_end == 4u &&
+              capped[1].byte_start == 4u && capped[1].byte_end == 8u && capped[2].byte_start == 99u, __LINE__);
+        check(text_buffer_find_all(&search, str_lit("aaaa"), false, false, nullptr, 0u) == 3u &&
+              text_buffer_find_all(&search, str_lit("aaaa"), false, true, nullptr, 0u) == 0u &&
+              text_buffer_find_all(&search, str_lit("["), false, false, nullptr, 0u) == 1u, __LINE__);
+        check(text_buffer_replace_all(&search, str_lit("AaAa"), str_lit("x"), {}) == 3u &&
+              text_buffer_find_all(&search, str_lit("x"), true, false, nullptr, 0u) == 4u &&
+              text_buffer_undo(&search) &&
+              text_buffer_find_all(&search, str_lit("aaaa"), false, false, nullptr, 0u) == 3u, __LINE__);
         free_text_buffer(&search);
     }
     {

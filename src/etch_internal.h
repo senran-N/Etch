@@ -741,6 +741,12 @@ inline constexpr uint32_t kEditorLexInitialCheckpoints = 16u;
 inline constexpr uint32_t kTextChunkBytes = 4096u;
 inline constexpr uint32_t kTextChunkBranchCache = 64u;
 inline constexpr uint32_t kTextChunkDocumentThreshold = 256u * 1024u;
+inline constexpr uint32_t kTextChunkLineIndexMinLines = 4096u;
+inline constexpr uint32_t kTextChunkLineIndexMaxLines = 1024u * 1024u;
+inline constexpr uint32_t kTextChunkLineIndexTextBytesPerEntry = 8u * sizeof(uint32_t);
+inline constexpr uint32_t kTextChunkLineIndexMinJump = 128u;
+inline constexpr uint32_t kTextChunkLineIndexReads = 256u;
+inline constexpr uint32_t kTextChunkLineIndexIdleEdits = 8u;
 
 struct TextChunkStore;
 struct TextChunkNode;

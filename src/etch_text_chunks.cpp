@@ -1,6 +1,8 @@
 #include "etch_internal.h"
 
 #include <algorithm>
+#include <atomic>
+#include <new>
 
 namespace etch {
 struct TextChunkNode {
@@ -18,17 +20,43 @@ struct TextChunkBorrow {
     uint32_t length;
 };
 
+struct TextChunkLineIndex {
+    uint32_t* starts;
+    uint32_t capacity;
+    uint32_t idle_edits;
+    std::atomic<uint32_t> reads;
+};
+
 struct TextChunkStore {
     TextChunkNode* root;
+    uint64_t identity;
+    uint64_t revision;
     TextChunkNode* free_branches;
     uint32_t free_branch_count;
     mutable TextChunkBorrow* borrowed;
+    mutable TextChunkLineIndex line_index;
 };
 
 namespace {
+struct TextChunkLineCursor {
+    uint64_t identity;
+    uint64_t revision;
+    const TextChunkNode* leaf;
+    uint32_t first_line;
+    uint32_t byte;
+    uint32_t previous;
+};
+
+std::atomic<uint64_t> next_chunk_identity{1u};
+thread_local TextChunkLineCursor chunk_line_cursor;
+
 uint32_t tc_bytes(const TextChunkNode* node) noexcept { return node ? node->bytes : 0u; }
 uint32_t tc_breaks(const TextChunkNode* node) noexcept { return node ? node->breaks : 0u; }
 uint32_t tc_height(const TextChunkNode* node) noexcept { return node ? node->height : 0u; }
+
+// The final counted reader builds the index. Concurrent readers can still follow the tree.
+constexpr uint32_t kLineIndexReady = kTextChunkLineIndexReads + 1u;
+constexpr uint32_t kLineIndexDisabled = kLineIndexReady + 1u;
 
 const uint16_t* tc_offsets(const TextChunkNode* node) noexcept {
     return reinterpret_cast<const uint16_t*>(node + 1);
@@ -338,11 +366,62 @@ void tc_clear_borrows(TextChunkStore& store) noexcept {
         std::free(current);
     }
 }
+
+void tc_collect_line_starts(const TextChunkNode* node, uint32_t byte, uint32_t* out) noexcept {
+    if (node->height > 1u) {
+        const auto* left = node->left;
+        if (left->breaks) tc_collect_line_starts(left, byte, out);
+        if (node->right->breaks) tc_collect_line_starts(node->right, byte + left->bytes, out + left->breaks);
+        return;
+    }
+    const uint16_t* offsets = tc_offsets(node);
+    for (uint32_t i = 0; i < node->breaks; ++i) out[i] = byte + offsets[i];
+}
+
+uint32_t tc_line_index_limit(const TextChunkNode* root) noexcept {
+    return std::min(kTextChunkLineIndexMaxLines, tc_bytes(root) / kTextChunkLineIndexTextBytesPerEntry);
+}
+
+bool tc_build_line_index(TextChunkLineIndex& index, const TextChunkNode* root) noexcept {
+    const uint32_t count = root->breaks;
+    if (count > index.capacity) {
+        const uint32_t reserve = std::min(tc_line_index_limit(root),
+            std::max(count, index.capacity + index.capacity / 2u));
+        auto* starts = static_cast<uint32_t*>(std::realloc(index.starts, size_t(reserve) * sizeof(uint32_t)));
+        if (!starts) {
+            index.reads.store(kLineIndexDisabled, std::memory_order_release);
+            return false;
+        }
+        index.starts = starts;
+        index.capacity = reserve;
+    }
+    tc_collect_line_starts(root, 0u, index.starts);
+    index.idle_edits = 0u;
+    index.reads.store(kLineIndexReady, std::memory_order_release);
+    return true;
+}
+
+void tc_reset_line_index(TextChunkLineIndex& index, const TextChunkNode* root) noexcept {
+    const uint32_t lines = tc_breaks(root);
+    const uint32_t limit = tc_line_index_limit(root);
+    const bool eligible = lines >= kTextChunkLineIndexMinLines && lines <= limit;
+    if (index.starts && (!eligible || index.capacity > limit || lines <= index.capacity / 2u ||
+        ++index.idle_edits == kTextChunkLineIndexIdleEdits)) {
+        std::free(index.starts);
+        index.starts = nullptr;
+        index.capacity = 0u;
+        index.idle_edits = 0u;
+    }
+    index.reads.store(eligible ? 0u : kLineIndexDisabled, std::memory_order_relaxed);
+}
 } // namespace
 
 TextChunkStore* text_chunks_create() noexcept {
-    auto* store = static_cast<TextChunkStore*>(std::malloc(sizeof(TextChunkStore)));
-    if (store) *store = {};
+    void* memory = std::malloc(sizeof(TextChunkStore));
+    if (!memory) return nullptr;
+    auto* store = new (memory) TextChunkStore{};
+    store->identity = next_chunk_identity.fetch_add(1u, std::memory_order_relaxed);
+    store->line_index.reads.store(kLineIndexDisabled, std::memory_order_relaxed);
     return store;
 }
 
@@ -354,6 +433,7 @@ void text_chunks_destroy(TextChunkStore* store) noexcept {
         store->free_branches = branch->left;
         std::free(branch);
     }
+    std::free(store->line_index.starts);
     std::free(store);
 }
 
@@ -416,6 +496,10 @@ bool text_chunks_replace(TextChunkStore* store, TextChunkNode*& owned,
 
 void text_chunks_commit(TextChunkStore* store, TextChunkNode* owned) noexcept {
     tc_clear_borrows(*store);
+    if (store->root != owned) {
+        ++store->revision;
+        tc_reset_line_index(store->line_index, owned);
+    }
     tc_drop(*store, store->root);
     store->root = owned;
 }
@@ -426,8 +510,28 @@ uint32_t text_chunks_breaks(const TextChunkStore* store) noexcept { return tc_br
 
 uint32_t text_chunks_line_start(const TextChunkStore* store, uint32_t line) noexcept {
     if (!line) return 0u;
+    auto& index = store->line_index;
+    uint32_t reads = index.reads.load(std::memory_order_acquire);
+    if (reads == kLineIndexReady) return index.starts[line - 1u];
     const auto* node = store->root;
+    auto& cursor = chunk_line_cursor;
+    if (cursor.identity == store->identity && cursor.revision == store->revision) {
+        const uint32_t previous = cursor.previous;
+        cursor.previous = line;
+        if (line > cursor.first_line && line - cursor.first_line <= cursor.leaf->breaks) {
+            return cursor.byte + tc_offsets(cursor.leaf)[line - cursor.first_line - 1u];
+        }
+        const uint32_t distance = line > previous ? line - previous : previous - line;
+        if (reads < kTextChunkLineIndexReads && distance > kTextChunkLineIndexMinJump) {
+            const uint32_t next = reads + 1u;
+            if (index.reads.compare_exchange_weak(reads, next, std::memory_order_relaxed) &&
+                next == kTextChunkLineIndexReads && tc_build_line_index(index, node)) {
+                return index.starts[line - 1u];
+            }
+        }
+    }
     uint32_t byte = 0u;
+    const uint32_t requested = line;
     while (node->height > 1u) {
         const auto* left = node->left;
         if (line <= left->breaks) {
@@ -438,6 +542,7 @@ uint32_t text_chunks_line_start(const TextChunkStore* store, uint32_t line) noex
             node = node->right;
         }
     }
+    cursor = {store->identity, store->revision, node, requested - line, byte, requested};
     return byte + tc_offsets(node)[line - 1u];
 }
 

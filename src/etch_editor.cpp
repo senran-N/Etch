@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 
 namespace etch {
 struct EditorCursor {
@@ -680,26 +681,27 @@ void text_buffer_clear_diagnostics(TextBuffer* b) noexcept {
     b->diagnostics_revision = 0u;
 }
 
-bool text_buffer_find(
-    const TextBuffer* buf,
-    Str needle,
-    uint32_t start_byte,
-    bool case_sensitive,
-    bool whole_word,
-    TextSearchMatch* out_match) noexcept
-{
-    if (!buf || !buf->data || !needle.chars || needle.length == 0u) return false;
+namespace {
+uint32_t tb_scan_literal(const TextBuffer* buf, Str needle, uint32_t pos, bool case_sensitive, bool whole_word,
+                         TextSearchMatch* out_matches, uint32_t limit) noexcept {
     const uint32_t total = tb_len(buf);
-    if (start_byte > total || needle.length > total - start_byte) return false;
+    if (!limit || pos > total || needle.length > total - pos) return 0u;
     const uint32_t last = total - needle.length;
-    const auto accept = [&](uint32_t pos) noexcept {
-        if (whole_word) {
-            if (pos > 0u && ed_is_ident_byte(tb_byte(buf, pos - 1u))) return false;
-            if (pos + needle.length < total && ed_is_ident_byte(tb_byte(buf, pos + needle.length))) return false;
+    const char first = case_sensitive ? needle.chars[0] : ed_ascii_lower(needle.chars[0]);
+    const bool fold_first = !case_sensitive && first >= 'a' && first <= 'z';
+    const uint64_t repeated_first = UINT64_C(0x0101010101010101) * static_cast<unsigned char>(first);
+    uint64_t folded_needle = 0u;
+    uint64_t compare_mask = 0u;
+    const uint32_t prefix = std::min(needle.length, static_cast<uint32_t>(sizeof(uint64_t)));
+    if (!case_sensitive) {
+        // Only ASCII letters may differ in the case bit.
+        std::memcpy(&folded_needle, needle.chars, prefix);
+        auto* mask_bytes = reinterpret_cast<unsigned char*>(&compare_mask);
+        for (uint32_t i = 0u; i < prefix; ++i) {
+            const char ch = ed_ascii_lower(needle.chars[i]);
+            mask_bytes[i] = ch >= 'a' && ch <= 'z' ? 0xDFu : 0xFFu;
         }
-        if (out_match) *out_match = {pos, pos + needle.length};
-        return true;
-    };
+    }
     const auto matches = [&](const char* bytes, uint32_t from, uint32_t count) noexcept {
         if (case_sensitive) return std::memcmp(bytes, needle.chars + from, count) == 0;
         for (uint32_t i = 0u; i < count; ++i) {
@@ -707,58 +709,92 @@ bool text_buffer_find(
         }
         return true;
     };
-    const char first = case_sensitive ? needle.chars[0] : ed_ascii_lower(needle.chars[0]);
-    for (uint32_t pos = start_byte; pos <= last;) {
+    uint32_t found = 0u;
+    while (pos <= last) {
         const Str span = tb_span(buf, pos);
         const uint32_t count = std::min(span.length, last - pos + 1u);
-        for (uint32_t at = 0u; at < count;) {
-            if (case_sensitive) {
+        uint32_t at = 0u;
+        while (at < count) {
+            if (!fold_first) {
                 const auto* hit = static_cast<const char*>(std::memchr(span.chars + at, first, count - at));
                 if (!hit) break;
                 at = static_cast<uint32_t>(hit - span.chars);
-            } else if (ed_ascii_lower(span.chars[at]) != first) {
+            } else {
+                constexpr uint64_t low_bits = UINT64_C(0x7F7F7F7F7F7F7F7F);
+                constexpr uint64_t high_bits = UINT64_C(0x8080808080808080);
+                while (count - at >= sizeof(uint64_t)) {
+                    uint64_t bytes;
+                    std::memcpy(&bytes, span.chars + at, sizeof(bytes));
+                    const uint64_t different = (bytes | UINT64_C(0x2020202020202020)) ^ repeated_first;
+                    // Set each byte's high bit when its folded value matches.
+                    const uint64_t equal = ~(((different & low_bits) + low_bits) | different) & high_bits;
+                    if (equal) {
+                        if constexpr (std::endian::native == std::endian::little) {
+                            at += static_cast<uint32_t>(std::countr_zero(equal)) / 8u;
+                        } else {
+                            at += static_cast<uint32_t>(std::countl_zero(equal)) / 8u;
+                        }
+                        break;
+                    }
+                    at += sizeof(bytes);
+                }
+                while (at < count && (static_cast<unsigned char>(span.chars[at]) | 0x20u) !=
+                       static_cast<unsigned char>(first)) ++at;
+                if (at == count) break;
+            }
+            const uint32_t start = pos + at;
+            if (whole_word && start > 0u &&
+                ed_is_ident_byte(at ? span.chars[at - 1u] : tb_byte(buf, start - 1u))) {
                 ++at;
                 continue;
             }
+            uint32_t checked = 1u;
+            if (!case_sensitive && span.length - at >= sizeof(uint64_t)) {
+                uint64_t bytes;
+                std::memcpy(&bytes, span.chars + at, sizeof(bytes));
+                if (((bytes ^ folded_needle) & compare_mask) != 0u) {
+                    ++at;
+                    continue;
+                }
+                checked = prefix;
+            }
             const uint32_t head = std::min(needle.length, span.length - at);
-            if (matches(span.chars + at + 1u, 1u, head - 1u)) {
+            if (checked == head || matches(span.chars + at + checked, checked, head - checked)) {
                 uint32_t done = head;
                 while (done < needle.length) {
-                    const Str tail = tb_span(buf, pos + at + done);
+                    const Str tail = tb_span(buf, start + done);
                     const uint32_t take = std::min(needle.length - done, tail.length);
                     if (!matches(tail.chars, done, take)) break;
                     done += take;
                 }
-                if (done == needle.length && accept(pos + at)) return true;
+                const uint32_t end = start + needle.length;
+                if (done == needle.length && (!whole_word || end == total ||
+                    !ed_is_ident_byte(at + needle.length < span.length ? span.chars[at + needle.length] : tb_byte(buf, end)))) {
+                    if (out_matches) out_matches[found] = {start, end};
+                    if (++found == limit) return found;
+                    at += needle.length;
+                    continue;
+                }
             }
             ++at;
         }
-        pos += count;
-    }
-    return false;
-}
-
-uint32_t text_buffer_find_all(
-    const TextBuffer* buf,
-    Str needle,
-    bool case_sensitive,
-    bool whole_word,
-    TextSearchMatch* out_matches,
-    uint32_t max_matches) noexcept
-{
-    if (!buf || !buf->data || !needle.chars || needle.length == 0u) return 0u;
-    uint32_t found = 0u;
-    uint32_t pos = 0u;
-    TextSearchMatch m = {};
-    while (text_buffer_find(buf, needle, pos, case_sensitive, whole_word, &m)) {
-        if (out_matches) {
-            if (found >= max_matches) break;
-            out_matches[found] = m;
-        }
-        ++found;
-        pos = m.byte_end;
+        pos += std::max(count, at);
     }
     return found;
+}
+}
+
+bool text_buffer_find(const TextBuffer* buf, Str needle, uint32_t start_byte, bool case_sensitive,
+                      bool whole_word, TextSearchMatch* out_match) noexcept {
+    if (!buf || !buf->data || !needle.chars || needle.length == 0u) return false;
+    return tb_scan_literal(buf, needle, start_byte, case_sensitive, whole_word, out_match, 1u) != 0u;
+}
+
+uint32_t text_buffer_find_all(const TextBuffer* buf, Str needle, bool case_sensitive, bool whole_word,
+                             TextSearchMatch* out_matches, uint32_t max_matches) noexcept {
+    if (!buf || !buf->data || !needle.chars || needle.length == 0u) return 0u;
+    const uint32_t limit = out_matches ? max_matches : UINT32_MAX;
+    return tb_scan_literal(buf, needle, 0u, case_sensitive, whole_word, out_matches, limit);
 }
 
 namespace {
