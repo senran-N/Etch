@@ -255,16 +255,17 @@ bool verify_arena_exhausted_glyph_pipeline_and_caches() noexcept {
 
 #if defined(_WIN32)
         // Hinted DirectWrite glyph with 100% exhausted frame_arena must succeed via stack buffer.
-        const EmojiBitmapEntry he_m = get_or_cache_hinted_glyph(ctx, kFontSans, static_cast<uint32_t>(gid_m), 14.0f, 0u);
-        if (!he_m.has_bitmap || he_m.width_px == 0u || he_m.height_px == 0u) {
+        const auto lookup = prepare_hinted_glyph_key(ctx->atlas, kFontSans, 14.0f);
+        const auto* he_m = get_or_cache_hinted_glyph(ctx, lookup, static_cast<uint32_t>(gid_m), 0u);
+        if (!he_m || !he_m->has_bitmap || !he_m->width_px || !he_m->height_px) {
             ctx->frame_arena.offset = saved_offset;
             destroy_context(ctx);
             set_current_context(prev_ctx);
             return false;
         }
         // Space glyph genuinely reports empty bounds and may cache negative safely.
-        const EmojiBitmapEntry he_sp = get_or_cache_hinted_glyph(ctx, kFontSans, static_cast<uint32_t>(gid_sp), 14.0f, 0u);
-        if (he_sp.has_bitmap || he_sp.key == 0u) {
+        const auto* he_sp = get_or_cache_hinted_glyph(ctx, lookup, static_cast<uint32_t>(gid_sp), 0u);
+        if (!he_sp || he_sp->has_bitmap || !he_sp->key) {
             ctx->frame_arena.offset = saved_offset;
             destroy_context(ctx);
             set_current_context(prev_ctx);
@@ -282,7 +283,7 @@ bool verify_arena_exhausted_glyph_pipeline_and_caches() noexcept {
         a.subpixel_shelf_y = 4096u;
         a.subpixel_shelf_h = 0u;
         a.hinted_shelf_count = 0u;
-        const EmojiBitmapEntry he_fail = get_or_cache_hinted_glyph(ctx, kFontSans, static_cast<uint32_t>(gid_g), 14.0f, 0u);
+        const auto* he_fail = get_or_cache_hinted_glyph(ctx, lookup, static_cast<uint32_t>(gid_g), 0u);
         a.subpixel_w = sv_w;
         a.subpixel_h = sv_h;
         a.subpixel_shelf_x0 = sv_x0;
@@ -291,14 +292,14 @@ bool verify_arena_exhausted_glyph_pipeline_and_caches() noexcept {
         a.subpixel_shelf_h = sv_sh;
         a.hinted_shelf_count = sv_sc;
         a.hinted_gc_pending = false;
-        if (he_fail.has_bitmap) {
+        if (he_fail) {
             ctx->frame_arena.offset = saved_offset;
             destroy_context(ctx);
             set_current_context(prev_ctx);
             return false;
         }
-        const EmojiBitmapEntry he_retry = get_or_cache_hinted_glyph(ctx, kFontSans, static_cast<uint32_t>(gid_g), 14.0f, 0u);
-        if (!he_retry.has_bitmap || he_retry.width_px == 0u || he_retry.height_px == 0u) {
+        const auto* he_retry = get_or_cache_hinted_glyph(ctx, lookup, static_cast<uint32_t>(gid_g), 0u);
+        if (!he_retry || !he_retry->has_bitmap || !he_retry->width_px || !he_retry->height_px) {
             ctx->frame_arena.offset = saved_offset;
             destroy_context(ctx);
             set_current_context(prev_ctx);

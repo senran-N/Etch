@@ -1460,7 +1460,7 @@ namespace {
 #endif
 
 #if !defined(_WIN32)
-EmojiBitmapEntry rasterize_hinted_stbtt(
+const EmojiBitmapEntry* rasterize_hinted_stbtt(
     Context* ctx,
     FontAtlas& a,
     const FontSlot& s,
@@ -1479,7 +1479,7 @@ EmojiBitmapEntry rasterize_hinted_stbtt(
     if (ix1 <= ix0 || iy1 <= iy0) {
         a.hinted_glyphs[idx] = entry;
         ++a.hinted_count;
-        return entry;
+        return &a.hinted_glyphs[idx];
     }
     const uint32_t w = static_cast<uint32_t>(ix1 - ix0);
     const uint32_t h = static_cast<uint32_t>(iy1 - iy0);
@@ -1544,38 +1544,16 @@ EmojiBitmapEntry rasterize_hinted_stbtt(
     entry.has_bitmap = true;
     a.hinted_glyphs[idx] = entry;
     ++a.hinted_count;
-    return entry;
+    return &a.hinted_glyphs[idx];
 }
 #endif
 
-} // namespace
-
-EmojiBitmapEntry get_or_cache_hinted_glyph(Context* ctx, uint16_t slot_idx, uint32_t glyph_id, float phys_px, uint8_t x_phase) noexcept {
-    if (!ctx || slot_idx >= ctx->atlas.slot_cap || glyph_id > 0xFFFFu || phys_px < 6.0f || phys_px > 48.5f) return {};
+const EmojiBitmapEntry* rasterize_hinted_glyph(Context* ctx, uint64_t key, uint32_t idx, uint32_t cur_frame) noexcept {
     auto& a = ctx->atlas;
-    auto& s = a.slots[slot_idx];
-    if (!s.loaded || !s.has_outlines) return {};
-    const uint32_t ppem_half = static_cast<uint32_t>(std::round(phys_px * 2.0f));
-    if (ppem_half < 12u || ppem_half > 98u) return {};
-    const uint32_t phase2 = uint32_t(x_phase & 3u);
-    const uint64_t key = (uint64_t(slot_idx + 1u) << 36) | (uint64_t(s.generation) << 28) |
-                         (uint64_t(ppem_half & 0x3FFu) << 18) | (uint64_t(phase2) << 16) | uint64_t(glyph_id);
-    const uint32_t cur_frame = ctx->active_ui ? ctx->active_ui->frame_index : a.current_frame;
-    if (!a.hinted_cap || (a.hinted_count + 1u) * 4u > a.hinted_cap * 3u) {
-        if (!hinted_rehash(&a)) return {};
-    }
-    uint32_t idx = uint32_t(hash_u64(key)) & (a.hinted_cap - 1u);
-    while (a.hinted_glyphs[idx].key && a.hinted_glyphs[idx].key != key) {
-        idx = (idx + 1u) & (a.hinted_cap - 1u);
-    }
-    if (a.hinted_glyphs[idx].key) {
-        a.hinted_glyphs[idx].last_used_frame = cur_frame;
-        const uint16_t si = a.hinted_glyphs[idx].shelf_idx;
-        if (si < a.hinted_shelf_count && cur_frame > a.hinted_shelves[si].last_used_frame) {
-            a.hinted_shelves[si].last_used_frame = cur_frame;
-        }
-        return a.hinted_glyphs[idx];
-    }
+    auto& s = a.slots[(key >> 36) - 1u];
+    const uint32_t ppem_half = uint32_t(key >> 18) & 0x3FFu;
+    const uint32_t phase2 = uint32_t(key >> 16) & 3u;
+    const uint32_t glyph_id = uint32_t(key) & 0xFFFFu;
 
     EmojiBitmapEntry entry{};
     entry.key = key;
@@ -1621,7 +1599,7 @@ EmojiBitmapEntry get_or_cache_hinted_glyph(Context* ctx, uint16_t slot_idx, uint
         analysis->Release();
         a.hinted_glyphs[idx] = entry;
         ++a.hinted_count;
-        return entry;
+        return &a.hinted_glyphs[idx];
     }
 
     const uint32_t w = static_cast<uint32_t>(rc.right - rc.left);
@@ -1703,7 +1681,7 @@ EmojiBitmapEntry get_or_cache_hinted_glyph(Context* ctx, uint16_t slot_idx, uint
     }
     a.hinted_glyphs[idx] = entry;
     ++a.hinted_count;
-    return entry;
+    return &a.hinted_glyphs[idx];
 #elif defined(__APPLE__)
     CGFontRef cg_font = ensure_cg_font(&s);
     if (!cg_font) {
@@ -1768,7 +1746,7 @@ EmojiBitmapEntry get_or_cache_hinted_glyph(Context* ctx, uint16_t slot_idx, uint
         CFRelease(ct_font);
         a.hinted_glyphs[idx] = entry;
         ++a.hinted_count;
-        return entry;
+        return &a.hinted_glyphs[idx];
     }
 
     const CGFloat shift_x = static_cast<CGFloat>(phase2) * 0.25;
@@ -1780,7 +1758,7 @@ EmojiBitmapEntry get_or_cache_hinted_glyph(Context* ctx, uint16_t slot_idx, uint
         CFRelease(ct_font);
         a.hinted_glyphs[idx] = entry;
         ++a.hinted_count;
-        return entry;
+        return &a.hinted_glyphs[idx];
     }
     const uint32_t w = static_cast<uint32_t>(ix1 - ix0);
     const uint32_t h = static_cast<uint32_t>(iy_top - iy_bot);
@@ -1868,7 +1846,7 @@ EmojiBitmapEntry get_or_cache_hinted_glyph(Context* ctx, uint16_t slot_idx, uint
     if (!entry.has_bitmap) return {};
     a.hinted_glyphs[idx] = entry;
     ++a.hinted_count;
-    return entry;
+    return &a.hinted_glyphs[idx];
 #elif defined(ETCH_USE_FREETYPE)
     FT_Face face = ensure_ft_face(&a, &s);
     if (!face) {
@@ -1894,7 +1872,7 @@ EmojiBitmapEntry get_or_cache_hinted_glyph(Context* ctx, uint16_t slot_idx, uint
     if (bm.width == 0u || bm.rows == 0u || !bm.buffer) {
         a.hinted_glyphs[idx] = entry;
         ++a.hinted_count;
-        return entry;
+        return &a.hinted_glyphs[idx];
     }
     const bool lcd_mode = (!a.subpixel_is_r8 && bm.pixel_mode == FT_PIXEL_MODE_LCD);
     if (a.subpixel_is_r8 && bm.pixel_mode != FT_PIXEL_MODE_GRAY) return {};
@@ -1947,10 +1925,42 @@ EmojiBitmapEntry get_or_cache_hinted_glyph(Context* ctx, uint16_t slot_idx, uint
     entry.has_bitmap = true;
     a.hinted_glyphs[idx] = entry;
     ++a.hinted_count;
-    return entry;
+    return &a.hinted_glyphs[idx];
 #else
     return rasterize_hinted_stbtt(ctx, a, s, idx, entry, glyph_id, ppem_half, phase2);
 #endif
+}
+
+} // namespace
+
+uint64_t prepare_hinted_glyph_key(const FontAtlas& atlas, uint16_t slot_idx, float phys_px) noexcept {
+    if (slot_idx >= atlas.slot_cap || !(phys_px >= 6.0f && phys_px <= 48.5f)) return 0u;
+    const auto& slot = atlas.slots[slot_idx];
+    if (!slot.loaded || !slot.has_outlines) return 0u;
+    const auto ppem = static_cast<uint16_t>(std::round(phys_px * 2.0f));
+    return (uint64_t(slot_idx + 1u) << 36) | (uint64_t(slot.generation) << 28) | (uint64_t(ppem) << 18);
+}
+
+const EmojiBitmapEntry* get_or_cache_hinted_glyph(Context* ctx, uint64_t key_prefix, uint32_t glyph_id, uint8_t x_phase) noexcept {
+    if (!key_prefix || glyph_id > 0xFFFFu) return nullptr;
+    auto& a = ctx->atlas;
+    const uint32_t phase = x_phase & 3u;
+    const uint64_t key = key_prefix | (uint64_t(phase) << 16) | glyph_id;
+    const uint32_t cur_frame = ctx->active_ui ? ctx->active_ui->frame_index : a.current_frame;
+    if (!a.hinted_cap || (a.hinted_count + 1u) * 4u > a.hinted_cap * 3u) {
+        if (!hinted_rehash(&a)) return nullptr;
+    }
+    const uint32_t mask = a.hinted_cap - 1u;
+    uint32_t idx = uint32_t(hash_u64(key)) & mask;
+    while (a.hinted_glyphs[idx].key && a.hinted_glyphs[idx].key != key) idx = (idx + 1u) & mask;
+    auto& entry = a.hinted_glyphs[idx];
+    if (!entry.key) return rasterize_hinted_glyph(ctx, key, idx, cur_frame);
+    entry.last_used_frame = cur_frame;
+    const uint16_t si = entry.shelf_idx;
+    if (si < a.hinted_shelf_count && cur_frame > a.hinted_shelves[si].last_used_frame) {
+        a.hinted_shelves[si].last_used_frame = cur_frame;
+    }
+    return &entry;
 }
 
 void set_hinted_small_text(Context* ctx, bool enabled) noexcept {

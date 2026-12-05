@@ -2728,7 +2728,9 @@ SlugGlyphEntry slug_get_glyph(FontAtlas* atlas, uint16_t slot_idx, uint32_t glyp
 bool hinted_rehash(FontAtlas* a) noexcept;
 bool ensure_subpixel_atlas(Context* ctx, uint32_t w, uint32_t h, uint32_t* out_x, uint32_t* out_y, uint16_t* out_shelf = nullptr) noexcept;
 void maybe_gc_hinted_atlas(Context* ctx) noexcept;
-EmojiBitmapEntry get_or_cache_hinted_glyph(Context* ctx, uint16_t slot_idx, uint32_t glyph_id, float phys_px, uint8_t x_phase = 0u) noexcept;
+uint64_t prepare_hinted_glyph_key(const FontAtlas& atlas, uint16_t slot_idx, float phys_px) noexcept;
+// Borrowed until the next hinted-glyph lookup or atlas mutation.
+const EmojiBitmapEntry* get_or_cache_hinted_glyph(Context* ctx, uint64_t key_prefix, uint32_t glyph_id, uint8_t x_phase) noexcept;
 void undo_push_snapshot(TextUndoSlot* slot, const char* buf, uint32_t len, uint32_t cursor, uint32_t anchor, float elapsed_sec, uint8_t op_group) noexcept;
 bool undo_restore(TextUndoSlot* slot, uint32_t target_cur, char* buf, uint32_t cap, uint32_t* io_len, uint32_t* io_cursor, uint32_t* io_anchor) noexcept;
 

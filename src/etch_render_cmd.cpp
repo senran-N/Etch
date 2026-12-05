@@ -1842,11 +1842,48 @@ void emit_box_background_and_shadow(
     }
 }
 
-void emit_slug_outline_quad(
+static bool emit_hinted_glyph_quad(
+    Context* ctx, uint64_t key_prefix, uint32_t glyph_id, float raw_x, float y,
+    const ClipEntry& clip_px, Color tint, const TextWipeParams* wipe = nullptr) noexcept
+{
+    const float qx = std::round(raw_x * 4.0f);
+    if (!(qx >= static_cast<float>(INT32_MIN) && qx < static_cast<float>(INT32_MAX))) return false;
+    const int32_t quarter_px = static_cast<int32_t>(qx);
+    const float floor_x = static_cast<float>(quarter_px >> 2);
+    const uint8_t phase = static_cast<uint8_t>(quarter_px) & 3u;
+    const auto* glyph = get_or_cache_hinted_glyph(ctx, key_prefix, glyph_id, phase);
+    if (!glyph || !glyph->has_bitmap || !glyph->width_px || !glyph->height_px) return false;
+    const float inv_aw = 1.0f / static_cast<float>(ctx->atlas.subpixel_w);
+    const float inv_ah = 1.0f / static_cast<float>(ctx->atlas.subpixel_h);
+    const Vec2 uv0 = {static_cast<float>(glyph->tile_x) * inv_aw, static_cast<float>(glyph->tile_y) * inv_ah};
+    const Vec2 uv1 = {static_cast<float>(glyph->tile_x + glyph->width_px) * inv_aw,
+                      static_cast<float>(glyph->tile_y + glyph->height_px) * inv_ah};
+    const float gx = floor_x + glyph->bearing_x;
+    const float gy = y - glyph->bearing_y_top;
+    const float gw = static_cast<float>(glyph->width_px);
+    const float gh = static_cast<float>(glyph->height_px);
+    Prim p = Prim::make_glyph({gx, gy, gw, gh}, clip_px.rect, tint, uv0, uv1, 0u, clip_px.radius, PrimFlag_StemDarken);
+    if (wipe && wipe->enabled) {
+        const float x0_rel = wipe->x0_px - gx;
+        const float x1_rel = wipe->x1_px - gx;
+        if (x1_rel <= -1.0f) {
+            p.style.y = wipe->color_end.pack_rgba8();
+        } else if (x0_rel < gw + 1.0f) {
+            p.style.x |= static_cast<uint32_t>(PrimFlag_LinearGrad) << 4;
+            p.style.z = wipe->color_end.pack_rgba8();
+            p.payload.w = pack_f16x2(clamp_range(x0_rel, -32768.0f, 32768.0f),
+                                     clamp_range(x1_rel, -32768.0f, 32768.0f));
+        }
+    }
+    push_prim(ctx, p);
+    return true;
+}
+
+static void emit_unhinted_outline_quad(
     Context* ctx,
     uint16_t slot_idx,
     uint32_t glyph_id,
-    float phys_px,
+    float scale_px,
     float pen_x_px,
     float baseline_y_px,
     float x_offset_em,
@@ -1854,66 +1891,6 @@ void emit_slug_outline_quad(
     const ClipEntry& clip_px,
     Color tint, bool color_layer = false, const TextWipeParams* wipe = nullptr) noexcept
 {
-    if (ctx->active_render_layer) {
-        resolve_layer_chain(ctx, ctx->active_render_layer, ctx->active_ui->dpi_scale);
-    }
-    const bool layer_rotated = ctx->active_render_layer &&
-        std::fabs(ctx->active_render_layer->resolved_rotation_rad) > 1e-4f;
-    const bool snap_glyph = ctx->active_ui->pixel_snap &&
-        !(ctx->active_render_layer && (ctx->active_render_layer->resolved_animating || layer_rotated));
-    if (snap_glyph) {
-        baseline_y_px = std::round(baseline_y_px);
-    }
-    const float scale_px = ctx->atlas.slots[slot_idx].scale_1px * phys_px;
-    const float dpi = (ctx->active_ui && ctx->active_ui->dpi_scale > 0.0f) ? ctx->active_ui->dpi_scale : 1.0f;
-    const float logical_px = phys_px / dpi;
-    const bool layer_scaled_or_animating = ctx->active_render_layer && (
-        ctx->active_render_layer->resolved_animating ||
-        std::fabs(ctx->active_render_layer->resolved_scale.x - 1.0f) > 1e-3f ||
-        std::fabs(ctx->active_render_layer->resolved_scale.y - 1.0f) > 1e-3f);
-    const bool allow_hinted = ctx->atlas.hinted_small_text && !color_layer &&
-        logical_px <= 24.5f && phys_px <= 48.5f && snap_glyph &&
-        !layer_rotated && !layer_scaled_or_animating;
-    if (allow_hinted) {
-        const float raw_x = pen_x_px + x_offset_em * scale_px;
-        const float qx = std::round(raw_x * 4.0f);
-        const float floor_x = std::floor(qx * 0.25f);
-        const uint8_t x_phase = static_cast<uint8_t>(static_cast<int32_t>(qx) - static_cast<int32_t>(floor_x) * 4) & 3u;
-        const EmojiBitmapEntry he = get_or_cache_hinted_glyph(ctx, slot_idx, glyph_id, phys_px, x_phase);
-        if (he.has_bitmap && he.width_px > 0u && he.height_px > 0u && ctx->atlas.subpixel_w > 0u && ctx->atlas.subpixel_h > 0u) {
-            const float inv_aw = 1.0f / static_cast<float>(ctx->atlas.subpixel_w);
-            const float inv_ah = 1.0f / static_cast<float>(ctx->atlas.subpixel_h);
-            const Vec2 uv0 = { static_cast<float>(he.tile_x) * inv_aw, static_cast<float>(he.tile_y) * inv_ah };
-            const Vec2 uv1 = { static_cast<float>(he.tile_x + he.width_px) * inv_aw, static_cast<float>(he.tile_y + he.height_px) * inv_ah };
-            const float gx = floor_x + he.bearing_x;
-            const float gy = std::round(baseline_y_px - y_offset_em * scale_px) - he.bearing_y_top;
-            const float gw = static_cast<float>(he.width_px);
-            const float gh = static_cast<float>(he.height_px);
-            Prim p = Prim::make_glyph(
-                Rect{ gx, gy, gw, gh },
-                clip_px.rect,
-                tint,
-                uv0,
-                uv1,
-                0u,
-                clip_px.radius,
-                PrimFlag_StemDarken);
-            if (wipe && wipe->enabled) {
-                const float x0_rel = wipe->x0_px - gx;
-                const float x1_rel = wipe->x1_px - gx;
-                if (x1_rel <= -1.0f) {
-                    p.style.y = wipe->color_end.pack_rgba8();
-                } else if (x0_rel < gw + 1.0f) {
-                    p.style.x |= static_cast<uint32_t>(PrimFlag_LinearGrad) << 4;
-                    p.style.z = wipe->color_end.pack_rgba8();
-                    p.payload.w = pack_f16x2(clamp_range(x0_rel, -32768.0f, 32768.0f),
-                                             clamp_range(x1_rel, -32768.0f, 32768.0f));
-                }
-            }
-            push_prim(ctx, p);
-            return;
-        }
-    }
     const SlugGlyphEntry ge = slug_get_glyph(&ctx->atlas, slot_idx, glyph_id);
     if (!ge.has_outline) {
         return;
@@ -1947,6 +1924,30 @@ void emit_slug_outline_quad(
         }
     }
     push_prim(ctx, p);
+}
+
+static void emit_slug_outline_quad(
+    Context* ctx, uint16_t slot_idx, uint32_t glyph_id, float phys_px, float pen_x_px,
+    float baseline_y_px, float x_offset_em, float y_offset_em, const ClipEntry& clip_px,
+    Color tint, bool color_layer, const TextWipeParams* wipe) noexcept
+{
+    const auto* layer = ctx->active_render_layer;
+    if (layer) resolve_layer_chain(ctx, layer, ctx->active_ui->dpi_scale);
+    const bool layer_rotated = layer && std::fabs(layer->resolved_rotation_rad) > 1e-4f;
+    const bool snap_glyph = ctx->active_ui->pixel_snap && !(layer && (layer->resolved_animating || layer_rotated));
+    if (snap_glyph) baseline_y_px = std::round(baseline_y_px);
+    const float scale_px = ctx->atlas.slots[slot_idx].scale_1px * phys_px;
+    const float dpi = ctx->active_ui->dpi_scale > 0.0f ? ctx->active_ui->dpi_scale : 1.0f;
+    const bool layer_scaled = layer && (std::fabs(layer->resolved_scale.x - 1.0f) > 1e-3f ||
+                                       std::fabs(layer->resolved_scale.y - 1.0f) > 1e-3f);
+    if (ctx->atlas.hinted_small_text && !color_layer && phys_px / dpi <= 24.5f && snap_glyph && !layer_scaled) {
+        const uint64_t key_prefix = prepare_hinted_glyph_key(ctx->atlas, slot_idx, phys_px);
+        if (key_prefix &&
+            emit_hinted_glyph_quad(ctx, key_prefix, glyph_id, pen_x_px + x_offset_em * scale_px,
+                                  std::round(baseline_y_px - y_offset_em * scale_px), clip_px, tint, wipe)) return;
+    }
+    emit_unhinted_outline_quad(ctx, slot_idx, glyph_id, scale_px, pen_x_px, baseline_y_px,
+                              x_offset_em, y_offset_em, clip_px, tint, color_layer, wipe);
 }
 
 void emit_slug_glyph_quad(Context* ctx, uint16_t slot_idx, uint32_t glyph_id, float phys_px, float pen_x_px,
@@ -2630,6 +2631,9 @@ void emit_text_command(
         !(ctx->active_render_layer && ctx->active_render_layer->resolved_animating);
     const float baseline_y = snap_text ? std::round(line_top_px + ascender_px) : (line_top_px + ascender_px);
     const float letter_spacing_px = td.letter_spacing * dpi;
+    const float tab_advance_px = 4.0f * primary.space_advance_em * phys_px + letter_spacing_px;
+    const bool flat_hinted = !ctx->active_render_layer && snap_text && ctx->atlas.hinted_small_text &&
+        phys_px / dpi <= 24.5f;
 
     const Color tint = td.text_color;
 
@@ -2659,7 +2663,7 @@ void emit_text_command(
     uint32_t pos = 0u;
     while (pos < ulen) {
         if (chars[pos] == '\t') {
-            pen_x += 4.0f * primary.space_advance_em * phys_px + letter_spacing_px;
+            pen_x += tab_advance_px;
             ++pos;
             continue;
         }
@@ -2668,18 +2672,21 @@ void emit_text_command(
             ++run_end;
         }
         const std::span<const ShapedGlyph> glyphs = shape_utf8_run(ctx, primary_slot, chars + pos, run_end - pos);
+        const auto& run_font = ctx->atlas.slots[primary_slot];
+        const float scale_px = run_font.scale_1px * phys_px;
+        const uint64_t key_prefix = flat_hinted && !run_font.has_color_emoji
+            ? prepare_hinted_glyph_key(ctx->atlas, primary_slot, phys_px) : 0u;
         for (const ShapedGlyph& g : glyphs) {
-            emit_slug_glyph_quad(
-                ctx,
-                g.font_slot,
-                g.glyph_id,
-                phys_px,
-                pen_x,
-                baseline_y,
-                g.x_offset_em,
-                g.y_offset_em,
-                clip,
-                tint);
+            if (key_prefix && g.font_slot == primary_slot) {
+                const float y = g.y_offset_em == 0.0f ? baseline_y : std::round(baseline_y - g.y_offset_em * scale_px);
+                if (!emit_hinted_glyph_quad(ctx, key_prefix, g.glyph_id, pen_x + g.x_offset_em * scale_px, y, clip, tint)) {
+                    emit_unhinted_outline_quad(ctx, g.font_slot, g.glyph_id, scale_px, pen_x, baseline_y,
+                                              g.x_offset_em, g.y_offset_em, clip, tint);
+                }
+            } else {
+                emit_slug_glyph_quad(ctx, g.font_slot, g.glyph_id, phys_px, pen_x, baseline_y,
+                                    g.x_offset_em, g.y_offset_em, clip, tint);
+            }
             pen_x += g.x_advance_1px * phys_px + letter_spacing_px;
         }
         pos = run_end;
