@@ -33,6 +33,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Keep the editor text and line-index gaps stationary for same-length, single-span replacements without line breaks.
 - Skip unchanged accessibility bounds and interaction states when replaying cached layout ranges.
 - Skip the spatial grid when ordinary quads, images, and grayscale text can batch without changing paint order.
 - Reuse the retained geometry index when cached scopes stay in the same order.

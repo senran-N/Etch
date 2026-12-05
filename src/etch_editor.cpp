@@ -875,6 +875,16 @@ uint32_t text_buffer_replace_all(
 namespace {
 // The caller has reserved room in both gaps. Positions use the current document.
 void tb_splice(TextBuffer* b, uint32_t start, uint32_t end, Str text, bool normalize) noexcept {
+    // A same-size replacement inside either span can leave both gaps in place.
+    // Crossing the gap can put its boundary inside a new UTF-8 scalar.
+    if (text.length && text.length == end - start &&
+        (end <= b->gap_start || start >= b->gap_start)) {
+        char* dest = b->data + (start < b->gap_start ? start : start + (b->gap_end - b->gap_start));
+        if (!std::memchr(text.chars, '\n', text.length) && !std::memchr(dest, '\n', text.length)) {
+            std::memcpy(dest, text.chars, text.length);
+            return;
+        }
+    }
     tb_move(b, start);
     const uint32_t old_length = tb_len(b);
     while (b->line_gap_end < b->line_cap && old_length - b->line_data[b->line_gap_end] <= end)
@@ -909,7 +919,7 @@ bool tb_replace_impl(TextBuffer* b,uint32_t a,uint32_t z,Str s,bool normalize_cr
     tb_splice(b, a, z, s, normalize_crlf);
     if(edit){
         edit->after_cursor=tb_clamp(b,ac);edit->after_anchor=tb_clamp(b,aa);
-        std::memcpy(b->undo_blob+b->undo_blob_used,b->data+a,n);b->undo_blob_used+=n;
+        tb_copy(b,a,a+n,b->undo_blob+b->undo_blob_used);b->undo_blob_used+=n;
         if(b->undo_count>1){
             auto& prev=b->undo_ops[b->undo_count-2];
             if(group==1 && z==a && is_single_nonbreak_utf8_codepoint({b->data+a,n}) && utf8_char_class(utf8_decode_at(b->data+a,n,0))!=0){

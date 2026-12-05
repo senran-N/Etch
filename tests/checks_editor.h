@@ -55,6 +55,32 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
         free_text_buffer(&multilingual);
     } else check(false,__LINE__);
     {
+        TextBuffer split = {};
+        check(init_text_buffer(&split, str_lit("ab\ncd\n中z")), __LINE__);
+        check(text_buffer_replace(&split, 4u, 4u, {}, false), __LINE__);
+        const uint32_t gap = split.gap_start;
+        const auto equals = [&](Str expected) noexcept {
+            char bytes[16];
+            return text_buffer_copy_range(&split, 0u, UINT32_MAX, bytes, sizeof(bytes)) == expected.length &&
+                   std::memcmp(bytes, expected.chars, expected.length) == 0;
+        };
+        check(text_buffer_replace(&split, 6u, 9u, str_lit("界")) && split.gap_start == gap &&
+              equals(str_lit("ab\ncd\n界z")), __LINE__);
+        const Str prefix = text_buffer_line(&split, 0u);
+        const TextEdit edits[] = {{0u, 2u, str_lit("xy")}, {9u, 10u, {prefix.chars, 1u}}};
+        check(text_buffer_apply_edits(&split, text_buffer_revision(&split), edits) &&
+              split.gap_start == gap && equals(str_lit("xy\ncd\n界a")), __LINE__);
+        check(text_buffer_undo(&split) && equals(str_lit("ab\ncd\n界z")) &&
+              text_buffer_undo(&split) && equals(str_lit("ab\ncd\n中z")) &&
+              text_buffer_redo(&split) && text_buffer_redo(&split) &&
+              equals(str_lit("xy\ncd\n界a")), __LINE__);
+        check(text_buffer_replace(&split, 3u, 5u, str_lit("é")) &&
+              text_buffer_line_start(&split, 2u) == 6u && equals(str_lit("xy\né\n界a")), __LINE__);
+        check(text_buffer_replace(&split, 2u, 3u, str_lit(":")) &&
+              text_buffer_line_count(&split) == 2u && equals(str_lit("xy:é\n界a")), __LINE__);
+        free_text_buffer(&split);
+    }
+    {
         TextBuffer search = {};
         check(init_text_buffer(&search, str_lit("preToken Token Tokenized Token")), __LINE__);
         check(text_buffer_replace(&search, 11u, 11u, {}, false), __LINE__);
