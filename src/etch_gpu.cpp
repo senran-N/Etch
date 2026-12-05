@@ -384,7 +384,8 @@ SDL_GPUGraphicsPipeline* get_batch_pipeline(
     const DepthMode dm = use_depth ? DepthMode::TestLess : DepthMode::None;
     switch (kind) {
         case GpuPipelineKind::QuadOpaque:
-            return get_or_create_pso(ctx, GpuShaderKind::Quad, GpuBlendMode::Opaque, DepthMode::WriteLess, fmt);
+            return get_or_create_pso(ctx, GpuShaderKind::Quad, GpuBlendMode::Opaque,
+                                    use_depth ? DepthMode::WriteLess : DepthMode::None, fmt);
         case GpuPipelineKind::QuadAlpha:
             return get_or_create_pso(ctx, GpuShaderKind::Quad, to_gpu_blend_mode(blend_mode), dm, fmt);
         case GpuPipelineKind::GrayscaleText:
@@ -642,7 +643,7 @@ bool ensure_prim_buffers(Context* ctx, uint32_t needed_count) noexcept {
     return true;
 }
 
-bool ensure_prim_depth_buffers(Context* ctx, uint32_t needed_count) noexcept {
+bool ensure_prim_depth_buffers(Context* ctx, uint32_t needed_count, bool upload_depth) noexcept {
     if (needed_count == 0u) needed_count = 1u;
     if (needed_count > kMaxPrimHardCap) return false;
     if (!ctx->prim_depth_gpu_buf || ctx->prim_depth_gpu_cap < needed_count) {
@@ -659,8 +660,8 @@ bool ensure_prim_depth_buffers(Context* ctx, uint32_t needed_count) noexcept {
         ctx->prim_depth_gpu_buf = next;
         ctx->prim_depth_gpu_cap = cap;
     }
-    const uint32_t want_tbuf = (needed_count > kMaxPrimHardCap / 2u) ? kMaxPrimHardCap : (needed_count * 2u);
-    if (!ctx->prim_depth_transfer_buf || ctx->prim_depth_tbuf_cap < needed_count) {
+    if (upload_depth && (!ctx->prim_depth_transfer_buf || ctx->prim_depth_tbuf_cap < needed_count)) {
+        const uint32_t want_tbuf = (needed_count > kMaxPrimHardCap / 2u) ? kMaxPrimHardCap : (needed_count * 2u);
         uint32_t cap = ctx->prim_depth_tbuf_cap >= 2048u ? ctx->prim_depth_tbuf_cap : 2048u;
         while (cap < want_tbuf) cap = cap > kMaxPrimHardCap / 2u ? kMaxPrimHardCap : cap * 2u;
         const SDL_GPUTransferBufferCreateInfo info = {
@@ -1288,7 +1289,7 @@ bool record_frame_commands(
     if (!ctx->prim_depth_gpu_buf || needed_depths > ctx->prim_depth_gpu_cap ||
         (use_seg0_depth && (!ctx->prim_depth_transfer_buf || needed_depths > ctx->prim_depth_tbuf_cap)))
     {
-        if (!ensure_prim_depth_buffers(ctx, needed_depths)) return false;
+        if (!ensure_prim_depth_buffers(ctx, needed_depths, use_seg0_depth)) return false;
     }
     auto& atlas = ctx->atlas;
     if (!atlas.gpu_tex || atlas.gpu_w != atlas.width || atlas.gpu_h != atlas.height) {
@@ -2233,7 +2234,7 @@ bool ensure_gpu_device(Context* ctx) noexcept {
     }
 
     const uint32_t init_prim_cap = ctx->max_prims < 1024u ? ctx->max_prims : 1024u;
-    if (!ensure_prim_buffers(ctx, init_prim_cap) || !ensure_prim_depth_buffers(ctx, 64u)) {
+    if (!ensure_prim_buffers(ctx, init_prim_cap) || !ensure_prim_depth_buffers(ctx, 1u, false)) {
         return fail();
     }
 
@@ -3323,7 +3324,11 @@ void optimize_render_batches(Context* ctx) noexcept {
     uint32_t next_split = 0u;
     uint32_t seg_start = 0u;
 
-    if (allow_seg0_early_z && seg0_opaque_count > 0u) {
+    if (seg0_opaque_count == 1u && items[0].pipe == GpuPipelineKind::QuadOpaque) {
+        // The only opaque rect already precedes every other primitive in the segment.
+        (void)append_gpu_opt_prim(ctx, &out_prim_cursor, items[0], true);
+        seg_start = 1u;
+    } else if (seg0_opaque_count > 0u) {
         ctx->gpu_use_early_z = true;
         // Pass 0 (Segment 0): Front-to-back opaque Early-Z quad batch (writes depth, zero alpha blending).
         bool first_op = true;

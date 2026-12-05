@@ -57,6 +57,45 @@ void rebuild_gpu_batches_for_test(Context* ctx) noexcept {
     ctx->stats.draw_call_count = ctx->gpu_batch_count;
 }
 
+bool verify_opaque_backdrop_depth() noexcept {
+    Context* ctx = create_context({.headless = true});
+    if (!ctx) return false;
+    bool ok = true;
+    for (uint32_t frame = 0u; frame < 3u; ++frame) {
+        const bool needs_depth = frame == 1u;
+        begin_frame(ctx, {.viewport_w=96u, .viewport_h=64u});
+        begin_box({.width=Sizing::fixed(96), .height=Sizing::fixed(64)});
+        if (needs_depth) {
+            draw_rect({.rect={0, 0, 96, 64}, .fill=Color::rgba8(0, 255, 0, 180)});
+        }
+        draw_rect({.rect={0, 0, 96, 64}, .fill=Color::rgb_hex(0xE02020)});
+        draw_rect({.rect={32, 16, 32, 32}, .fill=Color::rgba8(0, 0, 255, 180)});
+        end_box();
+        end_frame(ctx);
+        bool frame_ok = render_headless_pixels(ctx, {.frame_width=96u,.frame_height=64u,.width=96u,.height=64u,
+            .receive=[](const uint8_t* pixels, uint32_t, uint32_t, uint32_t pitch, void*) noexcept {
+                const auto* base = pixels + 8u * pitch + 8u * 4u;
+                const auto* blend = pixels + 32u * pitch + 48u * 4u;
+                const bool valid = base[0] > 210u && base[1] < 40u && base[2] < 40u && blend[0] > 60u && blend[2] > 140u;
+                if (!valid) std::fprintf(stderr, "backdrop pixels %u %u %u / %u %u %u\n",
+                                         base[0], base[1], base[2], blend[0], blend[1], blend[2]);
+                return valid;
+            }});
+        frame_ok &= ctx->gpu_use_early_z == (needs_depth && ctx->supports_d32_depth);
+        if (needs_depth && ctx->supports_d32_depth) {
+            frame_ok &= ctx->headless_ui->depth_tex && ctx->prim_depth_transfer_buf;
+        } else if (frame == 0u) {
+            frame_ok &= !ctx->headless_ui->depth_tex && !ctx->prim_depth_transfer_buf;
+        }
+        if (!frame_ok) std::fprintf(stderr, "backdrop depth expected=%d used=%d supported=%d target=%d upload=%d frame=%u\n",
+                                    needs_depth, ctx->gpu_use_early_z, ctx->supports_d32_depth,
+                                    ctx->headless_ui->depth_tex != nullptr, ctx->prim_depth_transfer_buf != nullptr, frame);
+        ok &= frame_ok;
+    }
+    destroy_context(ctx);
+    return ok;
+}
+
 bool verify_arena_exhausted_glyph_pipeline_and_caches() noexcept {
     {
         Context* ctx = create_context({.headless = true});

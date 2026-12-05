@@ -14,6 +14,8 @@ inline bool verify_gpu_primitives() noexcept {
         }
     };
     const char* path = "gpu-primitives-check.png";
+    check(verify_opaque_backdrop_depth(), __LINE__);
+    set_current_context(c);
 
     // 1. Multi-pipeline dispatch, over(fill, border) compositing, single-DC R8_UNORM text, opt-in LCD RGB & TextClip.
     {
