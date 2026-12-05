@@ -14,7 +14,8 @@ misrepresent origin; mark altered source versions and preserve the notice in
 source distributions.
 
 The optional [Windows SDL3 build](tools/windows-sdl3) downloads SDL 3.4.22
-and applies Etch's D3D12 adapter-probe and Vulkan memory-allocation patches.
+and applies Etch's D3D12 adapter-probe, Vulkan memory-allocation, and Vulkan
+nonblocking swapchain acquisition patches.
 Its installed binaries are built from modified SDL source under the same zlib
 license.
 

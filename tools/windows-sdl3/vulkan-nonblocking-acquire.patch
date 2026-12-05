@@ -1,0 +1,21 @@
+diff --git a/src/gpu/vulkan/SDL_gpu_vulkan.c b/src/gpu/vulkan/SDL_gpu_vulkan.c
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -10204,11 +10204,15 @@ static bool VULKAN_INTERNAL_AcquireSwapchainTexture(
+         acquireResult = renderer->vkAcquireNextImageKHR(
+             renderer->logicalDevice,
+             windowData->swapchain,
+-            SDL_MAX_UINT64,
++            block ? SDL_MAX_UINT64 : 0,
+             windowData->imageAvailableSemaphore[windowData->frameCounter],
+             VK_NULL_HANDLE,
+             &swapchainImageIndex);
+-
++
++        if (!block && acquireResult == VK_NOT_READY) {
++            return true;
++        }
++
+         if (acquireResult == VK_SUCCESS || acquireResult == VK_SUBOPTIMAL_KHR) {
+             break;  // we got the next image!
+         }

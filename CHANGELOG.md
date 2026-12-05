@@ -13,6 +13,7 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Keep secondary Vulkan windows from waiting for an available swapchain image in the patched Windows SDL3 package.
 - Deliver Windows UI Automation child invalidation events when the semantic tree changes.
 - Preserve multiline syntax highlighting beyond the editor's viewport and across document changes.
 - Keep large layouts, hit geometry, and accessibility trees complete on the first frame when frame memory grows.
@@ -36,6 +37,8 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Cancel secondary window render commands when acquisition returns no swapchain image.
+- Skip redraw scheduling for hidden windows and GPU acquisition for hidden secondary windows.
 - Store cached render primitives and auxiliary flags contiguously for bulk replay, allocating texture mappings only for subtrees that need them.
 - Process per-frame widget bounds and transient input state without scanning hidden widgets.
 - Recycle the layout bounds tables without clearing their retained capacity every frame.

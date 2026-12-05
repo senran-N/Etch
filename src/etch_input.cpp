@@ -15,7 +15,7 @@ bool needs_redraw(const Context* ctx) noexcept {
         if (!ctx->claimed_windows[i]) continue;
         const ClaimedWindowSlot& slot = *ctx->claimed_windows[i];
         if (!slot.window) continue;
-        if ((SDL_GetWindowFlags(slot.window) & SDL_WINDOW_MINIMIZED) != 0u) continue;
+        if (SDL_GetWindowFlags(slot.window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) continue;
         if (slot.ui.redraw_budget || slot.ui.active_anim_count) return true;
     }
     return shader_surface_timeout(ctx, nullptr, true, -1) == 0;
@@ -80,7 +80,7 @@ bool wait_events(Context* ctx, SDL_Event* first_event_out, int32_t timeout_ms) n
         for (uint32_t i = 0; i < ctx->claimed_window_cap; ++i) {
             ClaimedWindowSlot* slot = ctx->claimed_windows[i];
             if (!slot || !slot->window) continue;
-            if ((SDL_GetWindowFlags(slot->window) & SDL_WINDOW_MINIMIZED) != 0u) continue;
+            if (SDL_GetWindowFlags(slot->window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) continue;
             check_tooltip_deadline(slot->ui);
         }
     }
@@ -644,6 +644,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             request_redraw(ctx);
             break;
         }
+        case SDL_EVENT_WINDOW_SHOWN:
         case SDL_EVENT_WINDOW_EXPOSED:
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
         case SDL_EVENT_WINDOW_MOUSE_ENTER:

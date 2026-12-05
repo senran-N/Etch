@@ -105,8 +105,9 @@ ctest --test-dir build --output-on-failure
 build\etch_showcase.exe
 ```
 
-The patched SDL 3.4.22 package reduces D3D12 startup work and starts Vulkan
-memory pools with smaller allocations. Build it and select it with `SDL3_DIR`
+The patched SDL 3.4.22 package reduces D3D12 startup work, starts Vulkan
+memory pools with smaller allocations, and skips busy Vulkan swapchain images
+when acquiring for a secondary window. Build it and select it with `SDL3_DIR`
 in a fresh Etch build. The package uses Git and downloads the pinned SDL
 source. Use the same HarfBuzz setup as above.
 

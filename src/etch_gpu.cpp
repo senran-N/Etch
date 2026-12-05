@@ -3807,6 +3807,8 @@ bool render_window(Context* ctx, Color clear_color, SDL_Window* window_override)
     if (!target_win || !claim_window_swapchain(ctx, target_win)) {
         return false;
     }
+    const bool is_secondary = (target_win != ctx->window && ctx->claimed_window_count > 1u);
+    if (is_secondary && (SDL_GetWindowFlags(target_win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) return true;
 
     const uint64_t t0 = SDL_GetPerformanceCounter();
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(ctx->device);
@@ -3818,7 +3820,6 @@ bool render_window(Context* ctx, Color clear_color, SDL_Window* window_override)
     SDL_GPUTexture* swap_tex = nullptr;
     Uint32 swap_w = 0u;
     Uint32 swap_h = 0u;
-    const bool is_secondary = (target_win != ctx->window && ctx->claimed_window_count > 1u);
     const bool acquired = is_secondary
         ? SDL_AcquireGPUSwapchainTexture(cmd, target_win, &swap_tex, &swap_w, &swap_h)
         : SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target_win, &swap_tex, &swap_w, &swap_h);
@@ -3828,17 +3829,16 @@ bool render_window(Context* ctx, Color clear_color, SDL_Window* window_override)
     }
 
     if (!swap_tex || swap_w == 0u || swap_h == 0u) {
-        // Window is minimized, hidden, or secondary swapchain busy; submit empty command buffer cleanly.
         if (is_secondary) {
             if (WindowUiState* tui = window_ui(ctx, target_win)) {
                 if (tui->redraw_budget == 0u) tui->redraw_budget = 1u;
             }
         }
-        if (!SDL_SubmitGPUCommandBuffer(cmd)) {
-            ctx->gpu_device_lost = true;
-            return false;
-        }
-        return true;
+        // Primary submissions also let SDL retire GPU resources while the window is hidden.
+        const bool released = is_secondary && !swap_tex
+            ? SDL_CancelGPUCommandBuffer(cmd) : SDL_SubmitGPUCommandBuffer(cmd);
+        if (!released) ctx->gpu_device_lost = true;
+        return released;
     }
 
     WindowUiState* target_ui = window_ui(ctx, target_win);

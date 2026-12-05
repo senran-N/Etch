@@ -18,6 +18,7 @@ ExternalProject_Add(etch_windows_sdl3
         "${GIT_EXECUTABLE}" apply
         "${CMAKE_CURRENT_LIST_DIR}/d3d12-reuse-probe.patch"
         "${CMAKE_CURRENT_LIST_DIR}/vulkan-adaptive-pages.patch"
+        "${CMAKE_CURRENT_LIST_DIR}/vulkan-nonblocking-acquire.patch"
     INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/install"
     CMAKE_ARGS
         "-DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}"
