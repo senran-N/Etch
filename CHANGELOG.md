@@ -36,6 +36,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Preserve accessibility snapshot topology across text updates and changing cached subtree boundaries.
 - Reuse font and atlas lookup parameters across small text runs, and read cached hinted glyphs in place.
 - Build non-overlapping rectangle and grayscale glyph batches directly from the source draw list.
 - Verify Windows UI Automation providers at their last snapshot positions before rebuilding a membership index.

@@ -1715,7 +1715,7 @@ struct WindowUiState {
     Arena a11y_arena = {}; A11yNode* a11y_nodes = nullptr; uint32_t a11y_node_count = 0;
     uint32_t* a11y_parent_indices = nullptr;
     A11ySnapshotRange* a11y_snapshot_ranges = nullptr;
-    uint32_t a11y_snapshot_range_count = 0u;
+    uint32_t a11y_snapshot_range_capacity = 0u; // The first unused range has first == UINT32_MAX.
     A11ySnapshotReuse a11y_snapshot_reuse = {};
     uint64_t a11y_capture_serial = 0u;
     PendingA11yAction* a11y_actions = nullptr; uint32_t a11y_action_count = 0;

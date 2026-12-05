@@ -110,27 +110,63 @@ bool a11y_same_text(Str a, Str b) noexcept {
     return a.length == b.length && (!a.length || std::memcmp(a.chars, b.chars, a.length) == 0);
 }
 
-bool a11y_can_reuse_snapshot(const Context& ctx, const WindowUiState& ui) noexcept {
-    // The arena owns all returned strings. A capture serial identifies its bytes
-    // even if the subtree pool later reuses the same entry or heap address.
-    if (!ui.a11y_snapshot_range_count || ui.a11y_node_count != ctx.a11y_count || ctx.a11y_has_patches) return false;
-    uint32_t next_range = 0u;
+const A11ySnapshotRange* a11y_retained_range(const WindowUiState& ui, uint32_t& cursor,
+                                           const A11yBuild& marker, const SubtreeMeta& meta, uint32_t parent) noexcept {
+    while (cursor < ui.a11y_snapshot_range_capacity) {
+        const auto& saved = ui.a11y_snapshot_ranges[cursor];
+        if (saved.first > marker.index) break;
+        ++cursor;
+        if (saved.first == marker.index && saved.parent == parent &&
+            saved.capture_serial == meta.a11y_capture_serial) return &saved;
+    }
+    return nullptr;
+}
+
+struct A11yRefreshPlan {
+    uint32_t range_count = 0u;
+    bool same_ranges = true;
+};
+
+bool a11y_plan_refresh(const Context& ctx, const WindowUiState& ui, A11yRefreshPlan& plan) noexcept {
+    if (!ui.a11y_node_count || ui.a11y_node_count != ctx.a11y_count || ctx.a11y_has_patches) return false;
+    uint32_t cursor = 0u;
+    size_t string_bytes = 0u;
+    const auto match = [&](uint32_t index, const A11yNode& node, uint32_t parent) noexcept {
+        const auto& old = ui.a11y_nodes[index];
+        if (old.id != node.id || ui.a11y_parent_indices[index] != parent) return false;
+        if (node.label.length > old.label.length) string_bytes += size_t(node.label.length) + 1u;
+        if (node.value_text.length > old.value_text.length) string_bytes += size_t(node.value_text.length) + 1u;
+        return true;
+    };
     for (auto* b = ctx.a11y_first; b; b = b->next) {
         const uint32_t parent = b->parent ? b->parent->index : UINT32_MAX;
         if (b->is_cached_range) {
             const auto& range = *reinterpret_cast<const A11yCachedRange*>(b);
-            if (range.edits || parent == UINT32_MAX || next_range == ui.a11y_snapshot_range_count) return false;
-            const auto& previous = ui.a11y_snapshot_ranges[next_range++];
-            if (previous.capture_serial != range.meta->a11y_capture_serial || previous.first != b->index ||
-                previous.parent != parent) return false;
-        } else {
-            const A11yNode& previous = ui.a11y_nodes[b->index];
-            if (previous.id != b->node.id || ui.a11y_parent_indices[b->index] != parent ||
-                !a11y_same_text(previous.label, b->node.label) ||
-                !a11y_same_text(previous.value_text, b->node.value_text)) return false;
+            if (range.edits || parent == UINT32_MAX) return false;
+            const auto& meta = *range.meta;
+            const auto* saved = a11y_retained_range(ui, cursor, *b, meta, parent);
+            ++plan.range_count;
+            if (saved) {
+                plan.same_ranges &= cursor == plan.range_count;
+                continue;
+            }
+            plan.same_ranges = false;
+            for (uint32_t i = 0u; i < meta.a11y_records.size(); ++i) {
+                const auto& record = meta.a11y_records[i];
+                const uint32_t p = record.parent_rel == UINT32_MAX ? parent : b->index + record.parent_rel;
+                if (!match(b->index + i, record.node, p)) return false;
+            }
+        } else if (!match(b->index, b->node, parent)) {
+            return false;
         }
     }
-    return next_range == ui.a11y_snapshot_range_count;
+    const uint32_t range_capacity = ui.a11y_snapshot_range_capacity;
+    plan.same_ranges &= plan.range_count == range_capacity ||
+        (plan.range_count < range_capacity && ui.a11y_snapshot_ranges[plan.range_count].first == UINT32_MAX);
+    const size_t range_bytes = plan.range_count > range_capacity ?
+        size_t(plan.range_count) * sizeof(A11ySnapshotRange) + alignof(A11ySnapshotRange) : 0u;
+    // Let the full publication compact the arena when longer strings no longer fit.
+    return string_bytes + range_bytes <= ui.a11y_arena.remaining();
 }
 
 A11yIdMask a11y_id_mask(uint32_t id) noexcept {
@@ -138,10 +174,19 @@ A11yIdMask a11y_id_mask(uint32_t id) noexcept {
     return {uint64_t{1} << (hash & 63u), uint64_t{1} << ((hash >> 16u) & 63u)};
 }
 
-A11ySnapshotReuse a11y_refresh_snapshot(Context& ctx, WindowUiState& ui) noexcept {
+bool a11y_refresh_snapshot(Context& ctx, WindowUiState& ui, A11yRefreshPlan plan) noexcept {
     A11ySnapshotReuse reuse{.order = true, .roles = true, .properties = true};
     constexpr uint32_t pointer_states = A11yState_Hovered | A11yState_Pressed;
     const size_t mark = ctx.frame_arena.mark();
+    auto* ranges = plan.same_ranges ? ui.a11y_snapshot_ranges :
+        ctx.frame_arena.alloc_uninit<A11ySnapshotRange>(plan.range_count);
+    if (plan.range_count && !ranges) return false;
+    auto* stored_ranges = ui.a11y_snapshot_ranges;
+    uint32_t stored_capacity = ui.a11y_snapshot_range_capacity;
+    if (plan.range_count > stored_capacity) {
+        stored_ranges = ui.a11y_arena.alloc_uninit<A11ySnapshotRange>(plan.range_count);
+        stored_capacity = plan.range_count;
+    }
     const auto& under_pointer = ui.pointer_over_ids;
     auto* masks = ctx.frame_arena.alloc_uninit<A11yIdMask>(3u + under_pointer.count);
     size_t mask_count = 0u;
@@ -158,11 +203,60 @@ A11ySnapshotReuse a11y_refresh_snapshot(Context& ctx, WindowUiState& ui) noexcep
             }
         }
     }
+    const auto update_text = [&](Str& previous, Str text) noexcept {
+        if (a11y_same_text(previous, text)) return false;
+        if (!text.length || text.length > previous.length) {
+            previous = ui.a11y_arena.push_str(text.chars, text.length);
+        } else {
+            auto* dst = const_cast<char*>(previous.chars);
+            std::memcpy(dst, text.chars, text.length);
+            dst[text.length] = '\0';
+            previous.length = text.length;
+        }
+        return true;
+    };
+    const auto update_node = [&](A11yNode& n, const A11yNode& src, Rect bounds) noexcept {
+        const uint32_t states = src.state_flags | a11y_interaction_states(ui, n.id);
+        const bool label_changed = update_text(n.label, src.label);
+        const bool value_changed = update_text(n.value_text, src.value_text);
+        reuse.roles &= n.role == src.role;
+        reuse.properties &= !label_changed && !value_changed &&
+            ((n.state_flags ^ states) & ~pointer_states) == 0u &&
+            n.actions_mask == src.actions_mask && n.value_num == src.value_num &&
+            n.min_value == src.min_value && n.max_value == src.max_value;
+        n.bounds = bounds;
+        n.state_flags = states;
+        n.role = src.role;
+        n.actions_mask = src.actions_mask;
+        n.value_num = src.value_num;
+        n.min_value = src.min_value;
+        n.max_value = src.max_value;
+    };
+    uint32_t cursor = 0u;
     uint32_t range_index = 0u;
     for (auto* b = ctx.a11y_first; b; b = b->next) {
         if (b->is_cached_range) {
             const auto& meta = *reinterpret_cast<const A11yCachedRange*>(b)->meta;
-            auto& previous = ui.a11y_snapshot_ranges[range_index++];
+            const uint32_t parent = b->parent->index;
+            const auto* saved = a11y_retained_range(ui, cursor, *b, meta, parent);
+            auto& previous = ranges[range_index++];
+            if (!saved) {
+                previous = {.capture_serial = meta.a11y_capture_serial, .first = b->index,
+                            .parent = parent, .delta = meta.a11y_delta};
+                for (uint32_t i = 0u; i < meta.a11y_records.size(); ++i) {
+                    A11yNode src = a11y_cached_node(meta.a11y_strings, meta.a11y_records[i]);
+                    src.bounds.x += meta.a11y_delta.x;
+                    src.bounds.y += meta.a11y_delta.y;
+                    auto& node = ui.a11y_nodes[b->index + i];
+                    update_node(node, src, src.bounds);
+                    const auto mask = a11y_id_mask(src.id);
+                    previous.members.low |= mask.low;
+                    previous.members.high |= mask.high;
+                    previous.has_interaction_state |= node.state_flags != src.state_flags;
+                }
+                continue;
+            }
+            previous = *saved;
             const bool geometry_dirty = previous.delta.x != meta.a11y_delta.x || previous.delta.y != meta.a11y_delta.y;
             // Every matching ID contributes both bits, including IDs shared by multiple ranges.
             bool state_dirty = previous.has_interaction_state || !masks;
@@ -185,25 +279,21 @@ A11ySnapshotReuse a11y_refresh_snapshot(Context& ctx, WindowUiState& ui) noexcep
                 }
             }
         } else {
-            A11yNode& n = ui.a11y_nodes[b->index];
-            const uint32_t states = b->node.state_flags | a11y_interaction_states(ui, n.id);
-            reuse.roles &= n.role == b->node.role;
-            reuse.properties &= ((n.state_flags ^ states) & ~pointer_states) == 0u &&
-                n.actions_mask == b->node.actions_mask && n.value_num == b->node.value_num &&
-                n.min_value == b->node.min_value && n.max_value == b->node.max_value;
-            n.bounds = b->parent ? a11y_live_bounds(ui, *b) : a11y_viewport_bounds(ui);
-            n.state_flags = states;
-            n.role = b->node.role;
-            n.actions_mask = b->node.actions_mask;
-            n.value_num = b->node.value_num;
-            n.min_value = b->node.min_value;
-            n.max_value = b->node.max_value;
+            update_node(ui.a11y_nodes[b->index], b->node,
+                        b->parent ? a11y_live_bounds(ui, *b) : a11y_viewport_bounds(ui));
         }
     }
     // For retained ranges, capture identity guarantees equal text and properties.
     // Window focus is checked by the bridge because it also affects tracking priority.
+    if (!plan.same_ranges && plan.range_count) {
+        std::memcpy(stored_ranges, ranges, size_t(plan.range_count) * sizeof(A11ySnapshotRange));
+    }
     ctx.frame_arena.rewind(mark);
-    return reuse;
+    ui.a11y_snapshot_ranges = stored_ranges;
+    if (plan.range_count < stored_capacity) stored_ranges[plan.range_count].first = UINT32_MAX;
+    ui.a11y_snapshot_range_capacity = stored_capacity;
+    ui.a11y_snapshot_reuse = reuse;
+    return true;
 }
 
 } // namespace
@@ -344,8 +434,8 @@ void a11y_finish_actions(Context* ctx,bool snapshot_updated) noexcept {
 
 bool a11y_commit_snapshot(Context* ctx) noexcept {
     auto& ui=*ctx->active_ui;
-    if (a11y_can_reuse_snapshot(*ctx, ui)) {
-        ui.a11y_snapshot_reuse = a11y_refresh_snapshot(*ctx, ui);
+    A11yRefreshPlan plan;
+    if (a11y_plan_refresh(*ctx, ui, plan) && a11y_refresh_snapshot(*ctx, ui, plan)) {
         ctx->stats.a11y_node_count = ui.a11y_node_count;
         return true;
     }
@@ -378,7 +468,7 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
     ui.a11y_arena.reset();ui.a11y_nodes=ui.a11y_arena.alloc_uninit<A11yNode>(ctx->a11y_count);ui.a11y_node_count=ctx->a11y_count;
     ui.a11y_parent_indices = ui.a11y_arena.alloc_uninit<uint32_t>(ctx->a11y_count);
     ui.a11y_snapshot_ranges = ui.a11y_arena.alloc_uninit<A11ySnapshotRange>(range_count);
-    ui.a11y_snapshot_range_count = 0u;
+    ui.a11y_snapshot_range_capacity = range_count;
     ui.a11y_snapshot_reuse = {};
     for(uint32_t i=0;i<ctx->a11y_count;++i)tails[i]=0xFFFFFFFFu;
     const auto publish = [&](uint32_t index, A11yNode node, uint32_t parent) noexcept {
@@ -406,12 +496,13 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
         node.label = ui.a11y_arena.push_str(node.label.chars, node.label.length);
         node.value_text = ui.a11y_arena.push_str(node.value_text.chars, node.value_text.length);
     };
+    uint32_t range_index = 0u;
     for (auto* b = ctx->a11y_first; b; b = b->next) {
         const uint32_t parent = b->parent ? b->parent->index : UINT32_MAX;
         if (b->is_cached_range) {
             const auto& range = *reinterpret_cast<const A11yCachedRange*>(b);
             const SubtreeMeta& meta = *range.meta;
-            auto& saved = ui.a11y_snapshot_ranges[ui.a11y_snapshot_range_count++];
+            auto& saved = ui.a11y_snapshot_ranges[range_index++];
             saved = {
                 .capture_serial = range.edits ? 0u : meta.a11y_capture_serial,
                 .first = b->index,

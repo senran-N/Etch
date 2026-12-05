@@ -42,10 +42,65 @@ static bool verify_first_frame_a11y() noexcept {
     return ok;
 }
 
+static bool verify_repriced_cached_a11y() noexcept {
+    using namespace etch;
+    Context* restore = current_context();
+    Context* ctx = create_context({.headless = true});
+    if (!ctx) return false;
+    constexpr uint32_t group_id = id("repriced_group");
+    const auto row_id = [](uint32_t slot) noexcept { return id_index(group_id, slot + 1u); };
+    const auto label_id = [](uint32_t row) noexcept { return id_index(row, 1u); };
+    const auto quote = [](uint32_t revision) noexcept {
+        return (revision & 1u) ? str_lit("123.45") :
+            str_lit("Market price 12,345.67 with a long description for the accessibility snapshot.");
+    };
+    bool ok = true;
+    for (uint32_t frame = 0u; frame < 256u && ok; ++frame) {
+        const uint32_t first = frame < 240u ? 0u : (frame / 7u) & 1u;
+        const float y = static_cast<float>(frame & 3u);
+        begin_frame(ctx, {.viewport_w = 640u, .viewport_h = 180u});
+        begin_box({.id = group_id, .axis = Axis::Col, .padding = {.top = y}});
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            const uint32_t slot = first ^ i;
+            const uint32_t row = row_id(slot);
+            const uint32_t revision = (frame + slot) / 2u;
+            if (begin_cached_subtree(row, revision + 1u)) {
+                begin_box({.id = row, .width = Sizing::fixed(480.0f), .height = Sizing::fixed(24.0f)});
+                text(quote(revision), {.id = label_id(row)});
+                end_box();
+                end_cached_subtree();
+            }
+        }
+        end_box();
+        end_frame(ctx);
+        const auto nodes = frame_a11y_nodes(ctx);
+        const auto* group = find_a11y_node(group_id, ctx);
+        uint32_t next = group ? group->first_child_idx : UINT32_MAX;
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            const uint32_t slot = first ^ i;
+            if (next >= nodes.size()) { ok = false; break; }
+            const auto& row = nodes[next];
+            const auto* label = find_a11y_node(label_id(row.id), ctx);
+            const Str expected = quote((frame + slot) / 2u);
+            ok &= row.id == row_id(slot) && row.parent_id == group_id && row.bounds.y == y + 24.0f * static_cast<float>(i) &&
+                label && row.first_child_idx < nodes.size() && &nodes[row.first_child_idx] == label &&
+                label->parent_id == row.id && label->label.length == expected.length &&
+                std::memcmp(label->label.chars, expected.chars, expected.length) == 0 &&
+                label->label.chars[expected.length] == '\0';
+            next = row.next_sibling_idx;
+        }
+        ok &= next == UINT32_MAX;
+    }
+    if (!ok) std::fprintf(stderr, "Repriced cached accessibility nodes changed text, bounds, or sibling order\n");
+    destroy_context(ctx);
+    set_current_context(restore);
+    return ok;
+}
+
 static bool verify_a11y_checks(etch::Context* restore) noexcept {
     using namespace etch;
     Context* ctx=create_context({.headless=true});if(!ctx)return false;set_current_context(ctx);
-    bool ok=verify_first_frame_a11y();const auto check=[&](bool pass,int line) noexcept {if(!pass){ok=false;std::fprintf(stderr,"a11y check line %d failed\n",line);}};
+    bool ok=verify_first_frame_a11y() && verify_repriced_cached_a11y();const auto check=[&](bool pass,int line) noexcept {if(!pass){ok=false;std::fprintf(stderr,"a11y check line %d failed\n",line);}};
     const uint32_t group=id("a11y_group"),bid=id("a11y_button"),bid_after=id("a11y_btn_after"),sid=id("a11y_slider"),tid=id("a11y_text"),tid2=id("a11y_text2"),pid=id("a11y_password"),cid=id("a11y_combo"),mid=id("a11y_modal"),scrid=id("a11y_scroll"),tblid=id("a11y_table");
     float value=5;bool checked=false,modal=false;int hits=0,index=0;TextBuffer document={};check(init_text_buffer(&document,str_lit("first\nsecond")),__LINE__);char input[32]="initial",input2[32]="second",password[32]="a\xE4\xB8\xAD";
     const Str items[]={str_lit("one"),str_lit("two")};
