@@ -35,6 +35,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Append stationary cached primitives directly to compatible draw batches and shrink cached primitive records.
 - Draw an opaque backdrop without allocating or clearing a depth target when it already comes first.
 - Advance scroll inertia for moving widgets without scanning the full window state map each frame.
 - Start Vulkan memory pools with smaller pages and grow them as demand increases in the opt-in Windows SDL3 build.

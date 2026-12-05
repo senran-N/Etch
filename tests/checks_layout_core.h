@@ -426,6 +426,45 @@ inline bool verify_cached_subtree_gpu() noexcept {
     check(found_a11y_shift && std::fabs(shift_a11y_bounds.x - 66.0f) < 1.0f && std::fabs(shift_a11y_bounds.y - 51.0f) < 1.0f, __LINE__);
 
     {
+        const uint8_t blue[] = {40u, 70u, 220u, 255u};
+        const uint8_t green[] = {30u, 200u, 100u, 255u};
+        auto cached_texture = create_texture_rgba(ctx, {.rgba_pixels=blue, .width=1u, .height=1u});
+        auto preceding_texture = create_texture_rgba(ctx, {.rgba_pixels=green, .width=1u, .height=1u});
+        check(cached_texture.texture && preceding_texture.texture, __LINE__);
+        const auto run = [&](bool cached, bool preceding) noexcept {
+            begin_frame(ctx, {.viewport_w=96u, .viewport_h=72u});
+            begin_box({.width=Sizing::fixed(96),.height=Sizing::fixed(72),.background=Color::rgb_hex(0x301818)});
+            if (preceding) draw_image({.texture=preceding_texture.texture,.rect={12, 12, 20, 20}});
+            if (!cached || begin_cached_subtree(id("render_cache_texture_and_blend"), 1u)) {
+                begin_box({.width=Sizing::fixed(56),.height=Sizing::fixed(48),.background=Color::rgb_hex(0x201008),
+                           .blend_mode=BlendMode::Additive});
+                draw_image({.texture=cached_texture.texture,.rect={26, 22, 24, 24}});
+                end_box();
+                if (cached) end_cached_subtree();
+            }
+            end_box();
+            end_frame(ctx);
+            check(frame_stats(ctx).prim_count >= (preceding ? 4u : 3u), __LINE__);
+            uint64_t hash = 14695981039346656037ull;
+            check(render_headless_pixels(ctx, {.frame_width=96u,.frame_height=72u,.width=96u,.height=72u,
+                .receive=[](const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void* data) noexcept {
+                    auto& hash = *static_cast<uint64_t*>(data);
+                    for (uint32_t y = 0u; y < h; ++y) {
+                        for (uint32_t x = 0u; x < w * 4u; ++x) hash = (hash ^ rgba[y * pitch + x]) * 1099511628211ull;
+                    }
+                    return true;
+                },.user_data=&hash}), __LINE__);
+            return hash;
+        };
+        run(true, false);
+        const uint64_t replayed = run(true, true);
+        check(frame_stats(ctx).cached_subtree_hits == 1u, __LINE__);
+        check(replayed == run(false, true), __LINE__);
+        destroy_texture(ctx, &cached_texture);
+        destroy_texture(ctx, &preceding_texture);
+    }
+
+    {
         const uint32_t parent = id("render_cache_semantic_parent");
         const uint32_t cache = id("render_cache_semantic_scope");
         const uint32_t first = id("render_cache_semantic_row");

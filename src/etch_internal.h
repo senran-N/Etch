@@ -557,14 +557,10 @@ struct HitboxEntry {
     bool window_drag_passthrough = false;
 };
 
-// Dirty Subtree Caching records (O(1) replay of Prims + Hitboxes + A11y).
 struct CachedPrimRecord {
     Prim prim = {};
-    SDL_GPUTexture* ext1 = nullptr;
-    SDL_GPUTexture* ext2 = nullptr;
-    uint8_t blend_mode = 0;
+    SDL_GPUTexture* texture = nullptr;
     uint8_t aux_flags = 0;
-    bool is_punch = false;
 };
 
 struct CachedA11yRecord {
@@ -665,6 +661,8 @@ struct SubtreeCacheEntry {
     bool retain_layout = false;
     bool has_interactive = false;
     bool viewport_clip_only = false;
+    bool copy_root_prims = false;
+    bool pixel_snap = true;
     bool valid = false;
 };
 
@@ -2159,7 +2157,6 @@ struct Context {
     uint32_t      filter_group_cap = 0;
     uint32_t      filter_group_count = 0;
     FilterBlurGroup* active_filter_group = nullptr;
-    bool          layer_has_bg_prims = false;
     uint64_t      blur_dirty_grid[4] = {};
     bool          blur_dirty_valid = false;
 

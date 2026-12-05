@@ -1161,9 +1161,6 @@ void push_prim(
 
     const uint32_t pkind = prim.style.x & 0xFu;
     if (pkind != static_cast<uint32_t>(PrimKind::Shadow)) {
-        if (pkind != static_cast<uint32_t>(PrimKind::BlurGlass)) {
-            ctx->layer_has_bg_prims = true;
-        }
         if (ctx->blur_split_count > 0u) {
             const float vw = static_cast<float>(ctx->active_ui->viewport_w > 0u ? ctx->active_ui->viewport_w : 1u);
             const float vh = static_cast<float>(ctx->active_ui->viewport_h > 0u ? ctx->active_ui->viewport_h : 1u);
@@ -1423,7 +1420,6 @@ bool begin_blur_layer(Context* ctx, Rect box_px, float radius_px) noexcept {
         .blur_radius_px = radius_px,
         .union_bounds = box_px,
     };
-    ctx->layer_has_bg_prims = false;
     ctx->blur_dirty_valid = false;
     ctx->blur_dirty_grid[0] = ctx->blur_dirty_grid[1] = ctx->blur_dirty_grid[2] = ctx->blur_dirty_grid[3] = 0ULL;
     return true;

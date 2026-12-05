@@ -1094,7 +1094,6 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     maybe_gc_hinted_atlas(ctx);
     maybe_gc_slug_cache(ctx);
     ctx->active_filter_group = nullptr;
-    ctx->layer_has_bg_prims = true;
     ctx->blur_dirty_valid = false;
     ctx->blur_dirty_grid[0] = ctx->blur_dirty_grid[1] = ctx->blur_dirty_grid[2] = ctx->blur_dirty_grid[3] = 0ULL;
     ctx->gpu_batch_count = 0u;
