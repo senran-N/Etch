@@ -1,0 +1,156 @@
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -474,11 +474,20 @@
+     };
+ } VulkanMemoryUsedRegion;
+
++typedef enum VulkanMemoryPageType
++{
++    VULKAN_MEMORY_PAGE_DEDICATED,
++    VULKAN_MEMORY_PAGE_SMALL,
++    VULKAN_MEMORY_PAGE_LARGE
++} VulkanMemoryPageType;
++
+ typedef struct VulkanMemorySubAllocator
+ {
+     Uint32 memoryTypeIndex;
+     VulkanMemoryAllocation **allocations;
+     Uint32 allocationCount;
++    VkDeviceSize smallPageBytes;
++    VkDeviceSize largePageBytes;
+     VulkanMemoryFreeRegion **sortedFreeRegions;
+     Uint32 sortedFreeRegionCount;
+     Uint32 sortedFreeRegionCapacity;
+@@ -489,6 +498,7 @@
+     VulkanMemorySubAllocator *allocator;
+     VkDeviceMemory memory;
+     VkDeviceSize size;
++    VulkanMemoryPageType pageType;
+     VulkanMemoryUsedRegion **usedRegions;
+     Uint32 usedRegionCount;
+     Uint32 usedRegionCapacity;
+@@ -1791,6 +1801,12 @@
+      */
+     SDL_free(allocation->usedRegions);
+
++    if (allocation->pageType == VULKAN_MEMORY_PAGE_SMALL) {
++        allocator->smallPageBytes -= allocation->size;
++    } else if (allocation->pageType == VULKAN_MEMORY_PAGE_LARGE) {
++        allocator->largePageBytes -= allocation->size;
++    }
++
+     renderer->vkFreeMemory(
+         renderer->logicalDevice,
+         allocation->memory,
+@@ -1826,6 +1842,7 @@
+     allocInfo.allocationSize = allocationSize;
+
+     allocation = SDL_malloc(sizeof(VulkanMemoryAllocation));
++    allocation->pageType = VULKAN_MEMORY_PAGE_DEDICATED;
+     allocation->size = allocationSize;
+     allocation->freeSpace = 0; // added by FreeRegions
+     allocation->usedSpace = 0; // added by UsedRegions
+@@ -1943,6 +1960,22 @@
+     return 1;
+ }
+
++static VkDeviceSize VULKAN_INTERNAL_MemoryPageSize(
++    VkDeviceSize requiredSize, VkDeviceSize pageBytes, VkDeviceSize firstBlock, VkDeviceSize normalBlock)
++{
++    VkDeviceSize blockSize = firstBlock;
++    while (blockSize < normalBlock && blockSize * 2 <= pageBytes) {
++        blockSize *= 2;
++    }
++
++    VkDeviceSize allocationSize = VULKAN_INTERNAL_NextHighestAlignment(requiredSize, blockSize);
++    if (pageBytes < normalBlock && requiredSize <= normalBlock - pageBytes) {
++        // Avoid reserving more than one normal block while the resource still fits in that budget.
++        allocationSize = SDL_min(allocationSize, normalBlock - pageBytes);
++    }
++    return allocationSize;
++}
++
+ static Uint8 VULKAN_INTERNAL_BindResourceMemory(
+     VulkanRenderer *renderer,
+     Uint32 memoryTypeIndex,
+@@ -1962,7 +1995,8 @@
+     VkDeviceSize requiredSize, allocationSize;
+     VkDeviceSize alignedOffset = 0;
+     VkDeviceSize newRegionSize, newRegionOffset;
+-    Uint8 isHostVisible, smallAllocation, allocationResult;
++    Uint8 isHostVisible, allocationResult;
++    VulkanMemoryPageType pageType;
+     Sint32 i;
+
+     isHostVisible =
+@@ -1971,7 +2005,13 @@
+
+     allocator = &renderer->memoryAllocator->subAllocators[memoryTypeIndex];
+     requiredSize = memoryRequirements->size;
+-    smallAllocation = requiredSize <= SMALL_ALLOCATION_THRESHOLD;
++    if (dedicated) {
++        pageType = VULKAN_MEMORY_PAGE_DEDICATED;
++    } else if (requiredSize <= SMALL_ALLOCATION_THRESHOLD) {
++        pageType = VULKAN_MEMORY_PAGE_SMALL;
++    } else {
++        pageType = VULKAN_MEMORY_PAGE_LARGE;
++    }
+
+     if ((buffer == VK_NULL_HANDLE && image == VK_NULL_HANDLE) ||
+         (buffer != VK_NULL_HANDLE && image != VK_NULL_HANDLE)) {
+@@ -1991,13 +2031,7 @@
+         for (i = allocator->sortedFreeRegionCount - 1; i >= 0; i -= 1) {
+             region = allocator->sortedFreeRegions[i];
+
+-            if (smallAllocation && region->allocation->size != SMALL_ALLOCATION_SIZE) {
+-                // region is not in a small allocation
+-                continue;
+-            }
+-
+-            if (!smallAllocation && region->allocation->size == SMALL_ALLOCATION_SIZE) {
+-                // allocation is not small and current region is in a small allocation
++            if (region->allocation->pageType != pageType) {
+                 continue;
+             }
+
+@@ -2081,12 +2115,12 @@
+             VULKAN_INTERNAL_MarkAllocationsForDefrag(renderer);
+         }
+
+-        if (requiredSize > SMALL_ALLOCATION_THRESHOLD) {
+-            // allocate a page of required size aligned to LARGE_ALLOCATION_INCREMENT increments
+-            allocationSize =
+-                VULKAN_INTERNAL_NextHighestAlignment(requiredSize, LARGE_ALLOCATION_INCREMENT);
++        if (pageType == VULKAN_MEMORY_PAGE_LARGE) {
++            allocationSize = VULKAN_INTERNAL_MemoryPageSize(
++                requiredSize, allocator->largePageBytes, LARGE_ALLOCATION_INCREMENT / 8u, LARGE_ALLOCATION_INCREMENT);
+         } else {
+-            allocationSize = SMALL_ALLOCATION_SIZE;
++            allocationSize = VULKAN_INTERNAL_MemoryPageSize(
++                requiredSize, allocator->smallPageBytes, SMALL_ALLOCATION_THRESHOLD, SMALL_ALLOCATION_SIZE);
+         }
+     }
+
+@@ -2103,6 +2137,13 @@
+
+         // Responsibility of the caller to handle being out of memory
+         return 2;
++    }
++
++    allocation->pageType = pageType;
++    if (pageType == VULKAN_MEMORY_PAGE_SMALL) {
++        allocator->smallPageBytes += allocationSize;
++    } else if (pageType == VULKAN_MEMORY_PAGE_LARGE) {
++        allocator->largePageBytes += allocationSize;
+     }
+
+     usedRegion = VULKAN_INTERNAL_NewMemoryUsedRegion(
+@@ -12939,6 +12980,8 @@
+         renderer->memoryAllocator->subAllocators[i].memoryTypeIndex = i;
+         renderer->memoryAllocator->subAllocators[i].allocations = NULL;
+         renderer->memoryAllocator->subAllocators[i].allocationCount = 0;
++        renderer->memoryAllocator->subAllocators[i].smallPageBytes = 0;
++        renderer->memoryAllocator->subAllocators[i].largePageBytes = 0;
+         renderer->memoryAllocator->subAllocators[i].sortedFreeRegions = SDL_malloc(
+             sizeof(VulkanMemoryFreeRegion *) * 4);
+         renderer->memoryAllocator->subAllocators[i].sortedFreeRegionCount = 0;

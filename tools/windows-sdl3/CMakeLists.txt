@@ -15,14 +15,16 @@ ExternalProject_Add(etch_windows_sdl3
     TLS_VERIFY TRUE
     # Apply within the SDL archive even when the build directory is inside Etch's checkout.
     PATCH_COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${CMAKE_CURRENT_BINARY_DIR}"
-        "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_LIST_DIR}/d3d12-reuse-probe.patch"
+        "${GIT_EXECUTABLE}" apply
+        "${CMAKE_CURRENT_LIST_DIR}/d3d12-reuse-probe.patch"
+        "${CMAKE_CURRENT_LIST_DIR}/vulkan-adaptive-pages.patch"
     INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/install"
     CMAKE_ARGS
         "-DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}"
         "-DCMAKE_BUILD_TYPE:STRING=${CMAKE_BUILD_TYPE}"
         "-DCMAKE_INSTALL_PREFIX:PATH=<INSTALL_DIR>"
         -DSDL_REVISION:STRING=SDL-release-3.4.22-0-g4efb4a0d9
-        "-DSDL_VENDOR_INFO:STRING=Etch D3D12 startup patch"
+        "-DSDL_VENDOR_INFO:STRING=Etch GPU patches"
         -DSDL_SHARED=ON
         -DSDL_STATIC=OFF
         -DSDL_TESTS=OFF
