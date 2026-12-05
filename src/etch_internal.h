@@ -608,7 +608,6 @@ struct SubtreeMeta {
     uint32_t a11y_end = 0;
     uint32_t anim_count_start = 0;
     uint32_t node_end = 0;
-    void* parent_a11y = nullptr;
     void* a11y_before = nullptr;
     std::span<const CachedA11yRecord> a11y_records = {};
     const char* a11y_strings = nullptr;
@@ -2785,8 +2784,8 @@ void linux_atspi_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 // Cross-TU internals (etch_a11y.cpp)
 A11yIndexEntry* a11y_index(Context* ctx, uint32_t id, bool insert = false) noexcept;
 A11yBuild* a11y_emit(Context* ctx, uint32_t id, A11yRole role, Str label = {}, Str value = {}, uint32_t states = 0, uint32_t actions = 0) noexcept;
-bool a11y_reserve_cached_layout(Context* ctx, const SubtreeCacheEntry& entry) noexcept;
-void a11y_replay_cached_layout(Context* ctx, SubtreeMeta* meta) noexcept;
+bool a11y_reserve_cached_subtree(Context* ctx, const SubtreeCacheEntry& entry) noexcept;
+void a11y_replay_cached_subtree(Context* ctx, SubtreeMeta* meta) noexcept;
 void a11y_begin(Context* ctx) noexcept;
 void a11y_finish_actions(Context* ctx, bool snapshot_updated) noexcept;
 bool a11y_commit_snapshot(Context* ctx) noexcept;

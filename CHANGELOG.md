@@ -17,6 +17,7 @@ only when an explicit release is cut.
 - Keep large layouts, hit geometry, and accessibility trees complete on the first frame when frame memory grows.
 - Update glyph and sprite atlas coordinates only in the draw lists that own them.
 - Preserve layout bounds and floating anchors through cached subtree replay.
+- Preserve accessibility reading order when cached and freshly declared subtrees share a parent.
 - Preserve scroll reveal and sticky positioning for cached content.
 - Preserve viewport-edge pixels and hit bounds when cached content moves on screen.
 - Build white-box tests with system HarfBuzz on Linux and macOS.

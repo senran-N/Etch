@@ -3015,14 +3015,13 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
                     }
                 }
             }
-            if (!interactive_hot && (!retain_layout || a11y_reserve_cached_layout(ctx, *entry))) {
+            if (!interactive_hot && a11y_reserve_cached_subtree(ctx, *entry)) {
                 if (auto* meta = ctx->frame_arena.alloc<SubtreeMeta>()) {
                     *meta = SubtreeMeta{
                         .id = subtree_id,
                         .content_hash = content_hash,
                         .a11y_start = ctx->a11y_count,
                         .a11y_end = ctx->a11y_count,
-                        .parent_a11y = ctx->a11y_parent,
                         .a11y_before = ctx->a11y_last,
                         .a11y_records = {entry->a11y_nodes, entry->a11y_count},
                         .a11y_strings = entry->a11y_strings,
@@ -3043,8 +3042,8 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
                         decl.user_data = meta;
                         layout_configure_open(ui.layout, decl);
                         layout_close(ui.layout);
+                        a11y_replay_cached_subtree(ctx, meta);
                         if (retain_layout) {
-                            a11y_replay_cached_layout(ctx, meta);
                             for (uint32_t i = 0u; i < entry->hitbox_count; ++i) {
                                 const uint32_t id = entry->hitboxes[i].id;
                                 if (id) state_map_get_or_insert(ui, id);
@@ -3069,7 +3068,6 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
         .a11y_start = ctx->a11y_count,
         .a11y_end = ctx->a11y_count,
         .anim_count_start = ui.active_anim_count,
-        .parent_a11y = ctx->a11y_parent,
         .a11y_before = ctx->a11y_last,
         .retain_layout = retain_layout,
     };

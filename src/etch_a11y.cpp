@@ -223,7 +223,8 @@ A11yIndexEntry* a11y_index(Context* ctx, uint32_t id, bool insert) noexcept {
     return entry.id ? &entry : nullptr;
 }
 
-bool a11y_reserve_cached_layout(Context* ctx, const SubtreeCacheEntry& entry) noexcept {
+bool a11y_reserve_cached_subtree(Context* ctx, const SubtreeCacheEntry& entry) noexcept {
+    if (!entry.a11y_count) return true;
     if (ctx->a11y_index_cap && !a11y_index_reserve(ctx, ctx->a11y_index_count + entry.a11y_count)) {
         return false;
     }
@@ -233,7 +234,7 @@ bool a11y_reserve_cached_layout(Context* ctx, const SubtreeCacheEntry& entry) no
     return reserve_arena_space(ctx->frame_arena, bytes);
 }
 
-void a11y_replay_cached_layout(Context* ctx, SubtreeMeta* meta) noexcept {
+void a11y_replay_cached_subtree(Context* ctx, SubtreeMeta* meta) noexcept {
     if (meta->a11y_records.empty()) return;
     auto* range = ctx->frame_arena.alloc_uninit<A11yCachedRange>();
     if (!range) return;

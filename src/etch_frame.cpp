@@ -574,7 +574,8 @@ void end_frame(Context* ctx_arg) noexcept {
                 }
                 SubtreeCacheEntry* entry = subtree_cache_get_or_create(subtree_cache, cap.id);
                 if (!entry) break;
-                if (entry->retain_layout && entry->last_used_frame == ctx->active_ui->frame_index) break;
+                // A subtree selected during declaration borrows the cache entry's storage for this frame.
+                if (entry->last_used_frame == ctx->active_ui->frame_index) break;
                 entry->valid = false;
                 subtree_cache_unaccount(subtree_cache, *entry);
                 const uint32_t first_node = cmd->node_idx + 1u;
@@ -775,15 +776,15 @@ void end_frame(Context* ctx_arg) noexcept {
                     subtree_cache_evict(subtree_cache, *entry);
                     break;
                 }
-                if (retain_layout && out_a) entry->a11y_capture_serial = ++ctx->active_ui->a11y_capture_serial;
+                if (out_a) entry->a11y_capture_serial = ++ctx->active_ui->a11y_capture_serial;
                 entry->valid = true;
                 break;
             }
             case LayoutCmdKind::SubtreeReplay: {
                 SubtreeCacheEntry* entry = subtree_cache_find(subtree_cache, cmd->id);
                 auto* meta = static_cast<SubtreeMeta*>(cmd->user_data);
-                if (!entry || (!entry->valid && (!entry->retain_layout ||
-                    entry->last_used_frame != ctx->active_ui->frame_index || entry->content_hash != meta->content_hash))) {
+                if (!entry || (!entry->valid && (entry->last_used_frame != ctx->active_ui->frame_index ||
+                    entry->content_hash != meta->content_hash))) {
                     break;
                 }
                 const float dx_logical = cmd->bounds.x - entry->logical_bounds.x;
@@ -854,39 +855,7 @@ void end_frame(Context* ctx_arg) noexcept {
                     }
                     ctx->active_ui->hitboxes.push(h);
                 }
-                if (entry->retain_layout) {
-                    meta->a11y_delta = {dx_logical, dy_logical};
-                } else if (entry->a11y_count > 0u) {
-                    A11yBuild* outer_parent = meta ? static_cast<A11yBuild*>(meta->parent_a11y) : ctx->a11y_first;
-                    A11yBuild* saved_parent = ctx->a11y_parent;
-                    A11yBuild** replayed = ctx->frame_arena.alloc<A11yBuild*>(entry->a11y_count);
-                    for (uint32_t k = 0; k < entry->a11y_count; ++k) {
-                        const CachedA11yRecord& rec = entry->a11y_nodes[k];
-                        const Str lbl = rec.node.label.length > 0u
-                            ? Str{entry->a11y_strings + rec.label_off, rec.node.label.length, false}
-                            : Str{};
-                        const Str val = rec.node.value_text.length > 0u
-                            ? Str{entry->a11y_strings + rec.value_off, rec.node.value_text.length, false}
-                            : Str{};
-                        ctx->a11y_parent = (rec.parent_rel != UINT32_MAX && replayed && rec.parent_rel < k && replayed[rec.parent_rel])
-                            ? replayed[rec.parent_rel]
-                            : outer_parent;
-                        if (A11yBuild* nb = a11y_emit(ctx, rec.node.id, rec.node.role, lbl, val, rec.node.state_flags, rec.node.actions_mask)) {
-                            nb->node.bounds = {
-                                rec.node.bounds.x + dx_logical,
-                                rec.node.bounds.y + dy_logical,
-                                rec.node.bounds.w,
-                                rec.node.bounds.h,
-                            };
-                            nb->node.value_num = rec.node.value_num;
-                            nb->node.min_value = rec.node.min_value;
-                            nb->node.max_value = rec.node.max_value;
-                            nb->has_explicit_bounds = true;
-                            if (replayed) replayed[k] = nb;
-                        }
-                    }
-                    ctx->a11y_parent = saved_parent;
-                }
+                meta->a11y_delta = {dx_logical, dy_logical};
                 ++ctx->active_ui->cached_subtree_hits;
                 break;
             }

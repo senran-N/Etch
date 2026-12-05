@@ -426,6 +426,56 @@ inline bool verify_cached_subtree_gpu() noexcept {
     check(found_a11y_shift && std::fabs(shift_a11y_bounds.x - 66.0f) < 1.0f && std::fabs(shift_a11y_bounds.y - 51.0f) < 1.0f, __LINE__);
 
     {
+        const uint32_t parent = id("render_cache_semantic_parent");
+        const uint32_t cache = id("render_cache_semantic_scope");
+        const uint32_t first = id("render_cache_semantic_row");
+        const uint32_t second = id_index(first, 1u);
+        const uint32_t tail = id_index(first, 2u);
+        uint32_t declarations = 0u;
+        const auto run = [&](uint64_t revision, float top, bool override_first, bool invalidate_first = false) noexcept {
+            begin_frame(ctx, {.viewport_w=240u, .viewport_h=180u});
+            begin_box({.id=parent, .axis=Axis::Col, .padding={.top=top}});
+            for (uint32_t i = 0u; i < 2u; ++i) {
+                if (!begin_cached_subtree(id_index(cache, i), i == 0u ? 1u : revision)) continue;
+                ++declarations;
+                const uint32_t row = i == 0u ? first : second;
+                begin_box({.id=row, .width=Sizing::fixed(100.0f), .height=Sizing::fixed(20.0f)});
+                text(i == 0u ? "First row" : revision == 1u ? "Initial row" : "Updated row",
+                     {.id=id_index(row, 0x52u)});
+                end_box();
+                end_cached_subtree();
+            }
+            box({.id=tail, .width=Sizing::fixed(100.0f), .height=Sizing::fixed(20.0f)});
+            end_box();
+            if (override_first) set_a11y_override({.element_id=first,.label=str_lit("First override"),.has_label=true});
+            if (invalidate_first) invalidate_cached_subtree(id_index(cache, 0u), ctx);
+            end_frame(ctx);
+
+            const auto nodes = frame_a11y_nodes(ctx);
+            const auto* group = find_a11y_node(parent, ctx);
+            const auto* row = find_a11y_node(first, ctx);
+            const auto* updated = find_a11y_node(second, ctx);
+            const auto* footer = find_a11y_node(tail, ctx);
+            const auto node_at = [&](uint32_t index) noexcept {
+                return index < nodes.size() ? &nodes[index] : nullptr;
+            };
+            check(group && row && updated && footer && node_at(group->first_child_idx) == row &&
+                  node_at(row->next_sibling_idx) == updated && node_at(updated->next_sibling_idx) == footer &&
+                  node_at(row->first_child_idx) == find_a11y_node(id_index(first, 0x52u), ctx) &&
+                  row->bounds.y == top && updated->bounds.y == top + 20.0f &&
+                  row->label.length == (override_first ? 14u : 0u), __LINE__);
+        };
+        run(1u, 0.0f, false);
+        check(declarations == 2u && frame_stats(ctx).cached_subtree_hits == 0u, __LINE__);
+        run(2u, 11.0f, true);
+        check(declarations == 3u && frame_stats(ctx).cached_subtree_hits == 1u, __LINE__);
+        run(2u, 15.0f, false, true);
+        check(declarations == 3u && frame_stats(ctx).cached_subtree_hits == 2u, __LINE__);
+        run(2u, 19.0f, false);
+        check(declarations == 4u && frame_stats(ctx).cached_subtree_hits == 1u, __LINE__);
+    }
+
+    {
         const uint32_t cache = id("cached_viewport_scope");
         const uint32_t card = id("cached_viewport_box");
         const Color orange = Color::rgba8(255u, 32u, 0u);
