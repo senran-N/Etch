@@ -63,6 +63,50 @@ inline bool verify_elastic_restraint_cpu() noexcept {
         }
     };
 
+    // Wheel momentum survives a disabled axis and StateMap growth while another widget scrolls.
+    {
+        const uint32_t scroll_id = id("inertia_scroll");
+        const uint32_t list_id = id("inertia_list");
+        const uint32_t filler_id = id("inertia_filler");
+        const auto frame = [&](bool scroll_enabled, Vec2 pointer = {-100.0f, -100.0f},
+                               Vec2 wheel = {}, bool grow_states = false) noexcept {
+            begin_frame(ctx, {.viewport_w = 360, .viewport_h = 200, .dt_seconds = 1.0f / 60.0f,
+                              .pointer_pos = pointer, .scroll_delta = wheel});
+            begin_box({.axis = Axis::Row, .gap = 12.0f});
+            begin_box({.id = scroll_id, .axis = Axis::Col, .width = Sizing::fixed(112.0f),
+                       .height = Sizing::fixed(80.0f), .scroll_y = scroll_enabled});
+            for (int row = 0; row < 8; ++row) {
+                box({.width = Sizing::grow(), .height = Sizing::fixed(28.0f)});
+            }
+            end_box();
+            begin_virtual_list({.id = list_id, .item_count = 64u, .item_height_px = 24.0f,
+                                .width = Sizing::fixed(112.0f), .height = Sizing::fixed(80.0f)});
+            end_virtual_list();
+            end_box();
+            if (grow_states) {
+                for (uint32_t i = 0u; i < 384u; ++i) set_collapsible_open(id_index(filler_id, i), true);
+            }
+            end_frame(ctx);
+        };
+        frame(true);
+        const Rect scroll_box = element_bounds(scroll_id);
+        const Rect list_box = element_bounds(list_id);
+        frame(false, {scroll_box.x + 12.0f, scroll_box.y + 12.0f}, {0.0f, -1.0f});
+        const float paused = scroll_offset(scroll_id).y;
+        check(paused > 0.0f, __LINE__);
+        frame(false, {list_box.x + 12.0f, list_box.y + 12.0f}, {0.0f, -1.0f}, true);
+        const double list_offset = virtual_list_scroll_offset(list_id);
+        check(list_offset > 0.0 && scroll_offset(scroll_id).y == paused, __LINE__);
+        frame(true);
+        check(virtual_list_scroll_offset(list_id) > list_offset && scroll_offset(scroll_id).y == paused, __LINE__);
+        frame(true);
+        check(scroll_offset(scroll_id).y > paused, __LINE__);
+        set_scroll_offset(scroll_id, {0.0f, 64.0f});
+        set_virtual_list_scroll_offset(list_id, 64.0);
+        frame(true);
+        check(scroll_offset(scroll_id).y == 64.0f && virtual_list_scroll_offset(list_id) == 64.0, __LINE__);
+    }
+
     // 1. StateMap persistence across >600 unseen frames + stale hover reset + LRU cap.
     {
         const uint32_t sc_id = id("er_tab_scroll");

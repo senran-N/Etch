@@ -1074,6 +1074,7 @@ void destroy_window_ui_state(Context*, WindowUiState* ui) noexcept {
     ui->geometry_index.destroy();
     ui->pointer_over_ids.destroy();
     subtree_cache_destroy_all(ui->subtree_cache);
+    ui->scroll_inertia_ids.destroy();
     state_map_destroy(&ui->states);
 }
 

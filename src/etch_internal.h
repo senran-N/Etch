@@ -1763,6 +1763,8 @@ struct WindowUiState {
     uint32_t active_node_to_hitbox_count = 0;
     uint32_t cached_subtree_hits = 0;
     StateMap states = {};
+    PodBuf<uint32_t> scroll_inertia_ids = {};
+    bool scroll_inertia_rescan = false;
     SDL_GPUTexture* scene_tex = nullptr;
     SDL_GPUTexture* blur_ping_tex = nullptr;
     SDL_GPUTexture* blur_pong_tex = nullptr;

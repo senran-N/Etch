@@ -34,6 +34,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Advance scroll inertia for moving widgets without scanning the full window state map each frame.
 - Start Vulkan memory pools with smaller pages and grow them as demand increases in the opt-in Windows SDL3 build.
 - Add an opt-in Windows SDL3 build that reuses the D3D12 adapter probe for the renderer when both select the same adapter.
 - Cache line offsets after repeated distant lookups in a stable document, and reuse the current chunk when traversing nearby lines.

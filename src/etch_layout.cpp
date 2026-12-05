@@ -814,6 +814,74 @@ void emit_draw_list_command(
     ctx->active_render_layer=previous_layer;
 }
 
+static bool has_scroll_velocity(const WidgetState& ws) noexcept {
+    // Axes disabled by the layout keep their velocity until re-enabled or reset.
+    return ws.scroll_vel.x != 0.0f || ws.scroll_vel.y != 0.0f ||
+        (ws.cold && ws.cold->vscroll_vel_y != 0.0);
+}
+
+static void integrate_scroll_inertia(WindowUiState& ui) noexcept {
+    auto& ids = ui.scroll_inertia_ids;
+    if (ui.sim_dt <= 0.0f || (ids.count == 0u && !ui.scroll_inertia_rescan)) {
+        return;
+    }
+
+    constexpr float kScrollFriction = 10.5f;
+    const float decay = std::exp(-kScrollFriction * ui.sim_dt);
+    const float step_factor = (1.0f - decay) / kScrollFriction;
+    const auto step = [&](WidgetState& ws) noexcept {
+        bool moving = false;
+        if (ws.is_scroll_x) {
+            moving |= step_scroll_axis(&ws.scroll_pos.x, &ws.scroll_vel.x, ws.scroll_max.x, decay, step_factor);
+        }
+        if (ws.is_scroll_y) {
+            const float vel_before = ws.scroll_vel.y;
+            moving |= step_scroll_axis(&ws.scroll_pos.y, &ws.scroll_vel.y, ws.scroll_max.y, decay, step_factor);
+            if (vel_before > 0.0f && ws.scroll_vel.y >= -1.0f && ws.scroll_pos.y >= ws.scroll_max.y - 2.0f) {
+                ws.scroll_stuck_bottom = true;
+            }
+        }
+        if (ws.is_virtual_list && ws.cold) {
+            moving |= step_scroll_axis_d(
+                &ws.cold->vscroll_pos_y,
+                &ws.cold->vscroll_vel_y,
+                ws.cold->vscroll_max_y,
+                static_cast<double>(decay),
+                static_cast<double>(step_factor));
+        }
+        if (moving) {
+            ++ui.active_anim_count;
+        }
+    };
+
+    if (ui.scroll_inertia_rescan) {
+        ids.clear();
+        ui.scroll_inertia_rescan = false;
+        for (uint32_t i = 0u; i < ui.states.capacity; ++i) {
+            WidgetState& ws = ui.states.entries[i];
+            if (ws.key == 0u) {
+                continue;
+            }
+            step(ws);
+            if (!ui.scroll_inertia_rescan && has_scroll_velocity(ws) && !ids.push(ws.key)) {
+                ui.scroll_inertia_rescan = true;
+            }
+        }
+        return;
+    }
+
+    uint32_t active_count = 0u;
+    for (uint32_t i = 0u; i < ids.count; ++i) {
+        if (WidgetState* ws = state_map_find(&ui.states, ids.data[i])) {
+            step(*ws);
+            if (has_scroll_velocity(*ws)) {
+                ids.data[active_count++] = ws->key;
+            }
+        }
+    }
+    ids.count = active_count;
+}
+
 void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     if (!ctx || ctx->in_frame || !ctx->active_ui) {
         return;
@@ -1535,6 +1603,15 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                     }
                 }
             }
+            auto& ui = *ctx->active_ui;
+            if (ui.sim_dt > 0.0f && !ui.scroll_inertia_rescan && has_scroll_velocity(*ws)) {
+                auto& ids = ui.scroll_inertia_ids;
+                const std::span<const uint32_t> active_ids{ids.data, ids.count};
+                if (std::find(active_ids.begin(), active_ids.end(), ws->key) == active_ids.end() &&
+                    !ids.push(ws->key)) {
+                    ui.scroll_inertia_rescan = true;
+                }
+            }
             request_redraw(ctx);
         };
         if (target_scroll) {
@@ -1559,42 +1636,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         }
     }
 
-    // Integrate frame-rate-independent inertial scroll damping
-    if (ctx->active_ui->sim_dt > 0.0f && ctx->active_ui->states.entries) {
-        constexpr float kScrollFriction = 10.5f;
-        const float decay = std::exp(-kScrollFriction * ctx->active_ui->sim_dt);
-        const float step_factor = (1.0f - decay) / kScrollFriction;
-        for (uint32_t i = 0u; i < ctx->active_ui->states.capacity; ++i) {
-            WidgetState& ws = ctx->active_ui->states.entries[i];
-            if (ws.key == 0u || (!ws.is_scroll_x && !ws.is_scroll_y && !ws.is_virtual_list)) {
-                continue;
-            }
-            bool moving = false;
-            if (ws.is_scroll_x) {
-                moving |= step_scroll_axis(&ws.scroll_pos.x, &ws.scroll_vel.x, ws.scroll_max.x, decay, step_factor);
-            }
-            if (ws.is_scroll_y) {
-                const float vel_before = ws.scroll_vel.y;
-                moving |= step_scroll_axis(&ws.scroll_pos.y, &ws.scroll_vel.y, ws.scroll_max.y, decay, step_factor);
-                if (vel_before > 0.0f && ws.scroll_vel.y >= -1.0f &&
-                    ws.scroll_pos.y >= ws.scroll_max.y - 2.0f)
-                {
-                    ws.scroll_stuck_bottom = true;
-                }
-            }
-            if (ws.is_virtual_list && ws.cold) {
-                moving |= step_scroll_axis_d(
-                    &ws.cold->vscroll_pos_y,
-                    &ws.cold->vscroll_vel_y,
-                    ws.cold->vscroll_max_y,
-                    static_cast<double>(decay),
-                    static_cast<double>(step_factor));
-            }
-            if (moving) {
-                ++ctx->active_ui->active_anim_count;
-            }
-        }
-    }
+    integrate_scroll_inertia(*ctx->active_ui);
 
     if (ctx->active_ui->applied_font_revision != ctx->atlas.font_revision) {
         layout_engine_reset_text_cache(ctx->active_ui->layout);
