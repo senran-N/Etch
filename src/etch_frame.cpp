@@ -1581,12 +1581,6 @@ void end_frame(Context* ctx_arg) noexcept {
             dpi);
     }
 
-    if (ctx->frame_arena.capacity > 0u &&
-        ctx->frame_arena.capacity < (32u * 1024u * 1024u) &&
-        ctx->frame_arena.peak_offset >= (ctx->frame_arena.capacity * 7u) / 8u)
-    {
-        request_redraw(ctx);
-    }
     const bool idle_now = !needs_redraw(ctx);
     if (ctx->active_ui->debug_hud_open) {
         const float vp_w = static_cast<float>(ctx->active_ui->viewport_w) / dpi;

@@ -13,6 +13,7 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Keep large layouts, hit geometry, and accessibility trees complete on the first frame when frame memory grows.
 - Update glyph and sprite atlas coordinates only in the draw lists that own them.
 - Preserve layout bounds and floating anchors through cached subtree replay.
 - Preserve scroll reveal and sticky positioning for cached content.

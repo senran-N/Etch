@@ -732,6 +732,7 @@ inline constexpr uint32_t kMaxSlugBands = 8u;
 inline constexpr uint32_t kInitialSlugCurveCap = 1024u;
 inline constexpr uint32_t kInitialSlugBandCap = 2048u;
 inline constexpr uint32_t kDefaultStateCapacity = 256u;
+inline constexpr size_t kFrameArenaReserveBytes = 32u * 1024u * 1024u;
 inline constexpr uint32_t kMaxClipDepth = 64u;
 inline constexpr uint32_t kMaxSplitDepth = 32u;
 inline constexpr uint32_t kMaxCanvasDepth = 8u;
@@ -2054,6 +2055,7 @@ struct Context {
     uint32_t theme_epoch = 1u;
     uint32_t svg_font_revision = 0u;
     Arena         frame_arena = {};
+    Context*      frame_arena_next = nullptr;
     FontAtlas     atlas = {};
 
     struct ShapeCacheEntry {
@@ -2291,6 +2293,12 @@ struct Context {
     bool automation_recording = false;
     InputRecordRing* input_record_ring = nullptr;
 };
+
+void init_frame_arena(Context* ctx, size_t initial_bytes) noexcept;
+void destroy_frame_arena(Context* ctx) noexcept;
+inline bool reserve_arena_space(Arena& arena, size_t bytes) noexcept {
+    return bytes <= arena.remaining() || detail::arena_try_grow(&arena, bytes);
+}
 
 
 // ============================================================================

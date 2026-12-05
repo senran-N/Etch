@@ -191,7 +191,7 @@ bool a11y_reserve_cached_layout(Context* ctx, const SubtreeCacheEntry& entry) no
     const size_t bytes = sizeof(A11yCachedRange) + alignof(A11yCachedRange) +
         sizeof(SubtreeMeta) + alignof(SubtreeMeta) +
         (ctx->a11y_index_cap ? size_t(entry.a11y_count) * sizeof(A11yBuild) + alignof(A11yBuild) : 0u);
-    return bytes <= ctx->frame_arena.remaining();
+    return reserve_arena_space(ctx->frame_arena, bytes);
 }
 
 void a11y_replay_cached_layout(Context* ctx, SubtreeMeta* meta) noexcept {

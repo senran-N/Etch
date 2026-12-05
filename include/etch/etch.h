@@ -357,6 +357,11 @@ uint32_t scoped_id(Str label) noexcept;
 // Frame Linear Allocator (O(1) Reset, Zero Heap Churn on Hot Path)
 // ============================================================================
 
+struct Arena;
+namespace detail {
+bool arena_try_grow(Arena* arena, size_t additional) noexcept;
+}
+
 struct Arena {
     uint8_t* base = nullptr;
     size_t capacity = 0;
@@ -396,16 +401,14 @@ struct Arena {
         const uintptr_t mask = static_cast<uintptr_t>(align - 1);
         const uintptr_t aligned_addr = (cur_addr + mask) & ~mask;
         const size_t pad = static_cast<size_t>(aligned_addr - cur_addr);
-        if (pad > capacity - offset) {
-            peak_offset = capacity;
-            return nullptr;
+        const size_t available = capacity - offset;
+        if (pad > available || size > available - pad) {
+            if (size > SIZE_MAX - pad || !detail::arena_try_grow(this, pad + size)) {
+                peak_offset = capacity;
+                return nullptr;
+            }
         }
-        const size_t aligned_offset = offset + pad;
-        if (size > capacity - aligned_offset) {
-            peak_offset = capacity;
-            return nullptr;
-        }
-        offset = aligned_offset + size;
+        offset += pad + size;
         if (offset > peak_offset) {
             peak_offset = offset;
         }

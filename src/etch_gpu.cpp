@@ -3389,7 +3389,7 @@ Context* create_context(const ContextDesc& desc) noexcept {
     ctx->max_prims = (desc.max_prims_per_frame > 0u) ? desc.max_prims_per_frame : 2048u;
     if (ctx->max_prims < kMinPrimCap) ctx->max_prims = kMinPrimCap;
     if (ctx->max_prims > kMaxPrimHardCap) ctx->max_prims = kMaxPrimHardCap;
-    ctx->frame_arena = arena_create(desc.frame_arena_bytes ? desc.frame_arena_bytes : (512u * 1024u));
+    init_frame_arena(ctx, desc.frame_arena_bytes ? desc.frame_arena_bytes : ContextDesc{}.frame_arena_bytes);
     if (!ctx->frame_arena.base) {
         destroy_context(ctx);
         return nullptr;
@@ -3644,7 +3644,7 @@ void destroy_context(Context* ctx) noexcept {
     ctx->mipmapped_textures = nullptr;
     ctx->mipmapped_texture_count = ctx->mipmapped_texture_cap = 0u;
     arena_destroy(&ctx->opt_scratch);
-    arena_destroy(&ctx->frame_arena);
+    destroy_frame_arena(ctx);
 
     if (ctx->owns_video_init) {
 #if !defined(_WIN32)

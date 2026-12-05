@@ -2,10 +2,50 @@
 #include <cstdio>
 #include <cstring>
 
+static bool verify_first_frame_a11y() noexcept {
+    using namespace etch;
+    Context* restore = current_context();
+    Context* ctx = create_context({.headless = true});
+    if (!ctx) return false;
+    constexpr uint32_t list_id = id("first_frame_a11y_list");
+    constexpr uint32_t row_count = 3000u;
+    const auto row_id = [](uint32_t index) noexcept { return id_index(list_id, index); };
+    begin_frame(ctx, {.viewport_w = 640, .viewport_h = 480});
+    begin_box({.id = list_id, .axis = Axis::Col, .width = Sizing::grow(),
+               .height = Sizing::grow(), .scroll_y = true});
+    for (uint32_t i = 0u; i < row_count; ++i) {
+        char label[32];
+        std::snprintf(label, sizeof(label), "Order %u", i + 1u);
+        begin_box({.id = row_id(i), .width = Sizing::grow(), .height = Sizing::fixed(20)});
+        text(str_cstr(label));
+        end_box();
+    }
+    end_box();
+    end_frame(ctx);
+
+    const auto nodes = frame_a11y_nodes(ctx);
+    const auto* list = find_a11y_node(list_id, ctx);
+    const auto* last = find_a11y_node(row_id(row_count - 1u), ctx);
+    ElementGeometry last_geometry = {};
+    bool ok = nodes.size() == 2u * row_count + 2u && list && list->role == A11yRole::ScrollArea &&
+        last && last->parent_id == list_id && last->first_child_idx < nodes.size() &&
+        element_geometry(last->id, &last_geometry) && last_geometry.bounds.h == 20.0f;
+    if (ok) {
+        const auto& label = nodes[last->first_child_idx];
+        ok = label.role == A11yRole::StaticText && label.parent_id == last->id &&
+            label.label.length == 10u && std::memcmp(label.label.chars, "Order 3000", 10u) == 0;
+    }
+    if (!ok) std::fprintf(stderr, "first frame a11y published %zu nodes, expected %u\n",
+                          nodes.size(), 2u * row_count + 2u);
+    destroy_context(ctx);
+    set_current_context(restore);
+    return ok;
+}
+
 static bool verify_a11y_checks(etch::Context* restore) noexcept {
     using namespace etch;
     Context* ctx=create_context({.headless=true});if(!ctx)return false;set_current_context(ctx);
-    bool ok=true;const auto check=[&](bool pass,int line) noexcept {if(!pass){ok=false;std::fprintf(stderr,"a11y check line %d failed\n",line);}};
+    bool ok=verify_first_frame_a11y();const auto check=[&](bool pass,int line) noexcept {if(!pass){ok=false;std::fprintf(stderr,"a11y check line %d failed\n",line);}};
     const uint32_t group=id("a11y_group"),bid=id("a11y_button"),bid_after=id("a11y_btn_after"),sid=id("a11y_slider"),tid=id("a11y_text"),tid2=id("a11y_text2"),pid=id("a11y_password"),cid=id("a11y_combo"),mid=id("a11y_modal"),scrid=id("a11y_scroll"),tblid=id("a11y_table");
     float value=5;bool checked=false,modal=false;int hits=0,index=0;TextBuffer document={};check(init_text_buffer(&document,str_lit("first\nsecond")),__LINE__);char input[32]="initial",input2[32]="second",password[32]="a\xE4\xB8\xAD";
     const Str items[]={str_lit("one"),str_lit("two")};

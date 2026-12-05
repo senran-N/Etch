@@ -512,7 +512,7 @@ ClipboardMimeData copy_bytes_to_arena(const void* raw, size_t sz, Arena* dst_are
     if (sz == 0u) {
         return ClipboardMimeData{};
     }
-    if (!raw || !dst_arena || sz > static_cast<size_t>(UINT32_MAX) || sz > dst_arena->remaining()) {
+    if (!raw || !dst_arena || sz > static_cast<size_t>(UINT32_MAX) || !reserve_arena_space(*dst_arena, sz)) {
         return ClipboardMimeData{};
     }
     uint8_t* copy = dst_arena->alloc_uninit<uint8_t>(sz);

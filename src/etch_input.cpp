@@ -834,7 +834,7 @@ ClipboardImageData get_clipboard_image(Arena* arena) noexcept {
             continue;
         }
         ClipboardImageData out = {};
-        if (sz > 0u && sz <= static_cast<size_t>(UINT32_MAX) && sz <= dst_arena->remaining()) {
+        if (sz > 0u && sz <= static_cast<size_t>(UINT32_MAX) && reserve_arena_space(*dst_arena, sz)) {
             uint8_t* copy = dst_arena->alloc_uninit<uint8_t>(sz);
             if (copy) {
                 std::memcpy(copy, raw, sz);

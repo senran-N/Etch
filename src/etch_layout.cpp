@@ -969,19 +969,6 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         request_redraw(ctx);
     }
 
-    constexpr size_t kMaxAutoFrameArenaBytes = 32u * 1024u * 1024u;
-    if (ctx->frame_arena.capacity > 0u &&
-        ctx->frame_arena.capacity < kMaxAutoFrameArenaBytes &&
-        ctx->frame_arena.peak_offset >= (ctx->frame_arena.capacity * 7u) / 8u)
-    {
-        size_t next_cap = ctx->frame_arena.capacity * 2u;
-        if (next_cap > kMaxAutoFrameArenaBytes) next_cap = kMaxAutoFrameArenaBytes;
-        Arena grown = arena_create(next_cap);
-        if (grown.base) {
-            arena_destroy(&ctx->frame_arena);
-            ctx->frame_arena = grown;
-        }
-    }
     ctx->frame_arena.reset();
     ctx->active_ui->frame_drop_count = 0;
     ctx->active_ui->frame_text_drop_count = 0;
@@ -2634,11 +2621,11 @@ void draw_area_series(const AreaSeriesDesc& desc) noexcept {
 
 void draw_polyline(const PolylineDesc& desc) noexcept {
     const size_t n = desc.points.size();
-    if (n < 2u || desc.color.a == 0u) {
+    if (n < 2u || n > UINT32_MAX || desc.color.a == 0u) {
         return;
     }
     Context* ctx = current_context();
-    if (!ctx || n > (ctx->frame_arena.remaining() / sizeof(Vec2))) {
+    if (!ctx || n > SIZE_MAX / sizeof(Vec2) || !reserve_arena_space(ctx->frame_arena, n * sizeof(Vec2))) {
         return;
     }
     Vec2* copy = ctx->frame_arena.alloc_uninit<Vec2>(n);

@@ -55,14 +55,25 @@ static bool arena_suite() noexcept {
     auto* p=a.alloc<uint32_t>(8);const bool ok=p && (reinterpret_cast<uintptr_t>(p)%alignof(uint32_t)==0) && a.remaining()==96 && std::strcmp(ETCH_VERSION_STRING, ETCH_EXPECTED_VERSION_STRING) == 0 && etch_id("x") == id("x");
     a.reset();const bool reset=a.offset==0 && a.alloc<uint32_t>(8)==p;arena_destroy(&a);
     EtchArena ca = etch_arena_create(64);
-    const bool ca_ok = ca.base && etch_arena_alloc_bytes(&ca, 16, 8) != nullptr;
+    const bool ca_ok = ca.base && etch_arena_alloc_bytes(&ca, 16, 8) != nullptr &&
+        etch_arena_alloc_bytes(&ca, 64, 8) == nullptr;
     etch_arena_destroy(&ca);
     Context* c=create_context({.frame_arena_bytes=64u*1024u,.max_prims_per_frame=64,.headless=true});if(!c)return false;
-    begin_frame(c,{.viewport_w=800,.viewport_h=500});for(uint32_t i=0;i<400;++i)box({.width=Sizing::fixed(1),.height=Sizing::fixed(1),.background=Color::white()});end_frame(c);
-    const bool grew_redraw=needs_redraw(c);
-    begin_frame(c,{.viewport_w=800,.viewport_h=500});for(uint32_t i=0;i<400;++i)box({.width=Sizing::fixed(1),.height=Sizing::fixed(1),.background=Color::white()});end_frame(c);
-    const bool elastic=frame_stats(c).prim_capacity>64 && frame_arena(c)->capacity>64u*1024u && frame_stats(c).arena_used_bytes>64u*1024u;
-    destroy_context(c);set_current_context(nullptr);return ok && reset && ca_ok && grew_redraw && elastic;
+    begin_frame(c, {.viewport_w=800, .viewport_h=500});
+    Arena* scratch = frame_arena(c);
+    const Str first = scratch->push_str("first allocation", 16u);
+    const size_t mark = scratch->mark();
+    auto* grown = scratch->alloc<uint8_t>(128u * 1024u);
+    const bool retained = grown && first.length == 16u && std::strcmp(first.chars, "first allocation") == 0;
+    scratch->rewind(mark);
+    const bool rewound = grown && scratch->alloc_uninit<uint8_t>(1u) == grown;
+    for (uint32_t i = 0u; i < 400u; ++i) {
+        box({.width=Sizing::fixed(1), .height=Sizing::fixed(1), .background=Color::white()});
+    }
+    end_frame(c);
+    const bool elastic = frame_stats(c).prim_count == 400u && frame_stats(c).arena_used_bytes > 64u * 1024u;
+    destroy_context(c);
+    return ok && reset && ca_ok && retained && rewound && elastic;
 }
 static bool unicode_suite() noexcept {
     Context* c=create_context({.headless=true});if(!c)return false;set_current_context(c);

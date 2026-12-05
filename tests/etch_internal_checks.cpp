@@ -90,7 +90,7 @@ bool verify_arena_exhausted_glyph_pipeline_and_caches() noexcept {
     // 1. Exhausted frame_arena during optimize_render_batches must still classify PrimKind::Glyph
     //    into GpuPipelineKind::SubpixelText (never Uber with tex_slot == 0).
     {
-        Context* ctx = create_context({.headless = true});
+        Context* ctx = create_context({.frame_arena_bytes = kFrameArenaReserveBytes, .headless = true});
         if (!ctx) return false;
         Context* prev_ctx = current_context();
         set_current_context(ctx);
@@ -181,7 +181,7 @@ bool verify_arena_exhausted_glyph_pipeline_and_caches() noexcept {
     // 2. Exhausted frame_arena during get_or_cache_hinted_glyph & slug_get_glyph must still produce
     //    valid glyphs and never poison caches on transient failure.
     {
-        Context* ctx = create_context({.headless = true});
+        Context* ctx = create_context({.frame_arena_bytes = kFrameArenaReserveBytes, .headless = true});
         if (!ctx) return false;
         Context* prev_ctx = current_context();
         set_current_context(ctx);

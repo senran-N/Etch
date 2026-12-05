@@ -22,6 +22,105 @@ void free_vlist(VarVirtualListCache* c) noexcept {
 
 static thread_local Context* g_current_context = nullptr;
 
+namespace {
+
+SDL_SpinLock frame_arena_lock = 0;
+Context* frame_arena_contexts = nullptr;
+
+size_t frame_storage_page_size() noexcept {
+#if defined(_WIN32)
+    SYSTEM_INFO info = {};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long page = sysconf(_SC_PAGESIZE);
+    return page > 0 ? static_cast<size_t>(page) : 0u;
+#endif
+}
+
+uint8_t* reserve_frame_storage() noexcept {
+#if defined(_WIN32)
+    return static_cast<uint8_t*>(VirtualAlloc(nullptr, kFrameArenaReserveBytes, MEM_RESERVE, PAGE_NOACCESS));
+#else
+    void* memory = mmap(nullptr, kFrameArenaReserveBytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return memory != MAP_FAILED ? static_cast<uint8_t*>(memory) : nullptr;
+#endif
+}
+
+bool commit_frame_storage(uint8_t* base, size_t bytes) noexcept {
+#if defined(_WIN32)
+    return VirtualAlloc(base, bytes, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#else
+    return mprotect(base, bytes, PROT_READ | PROT_WRITE) == 0;
+#endif
+}
+
+void release_frame_storage(uint8_t* base) noexcept {
+#if defined(_WIN32)
+    VirtualFree(base, 0u, MEM_RELEASE);
+#else
+    munmap(base, kFrameArenaReserveBytes);
+#endif
+}
+
+} // namespace
+
+void init_frame_arena(Context* ctx, size_t initial_bytes) noexcept {
+    if (initial_bytes < kFrameArenaReserveBytes) {
+        const size_t page = frame_storage_page_size();
+        if (page != 0u && kFrameArenaReserveBytes % page == 0u) {
+            const size_t capacity = ((initial_bytes + page - 1u) / page) * page;
+            if (uint8_t* base = reserve_frame_storage()) {
+                if (commit_frame_storage(base, capacity)) {
+                    ctx->frame_arena = {.base = base, .capacity = capacity};
+                    SDL_LockSpinlock(&frame_arena_lock);
+                    ctx->frame_arena_next = frame_arena_contexts;
+                    frame_arena_contexts = ctx;
+                    SDL_UnlockSpinlock(&frame_arena_lock);
+                    return;
+                }
+                release_frame_storage(base);
+            }
+        }
+    }
+    ctx->frame_arena = arena_create(initial_bytes);
+}
+
+void destroy_frame_arena(Context* ctx) noexcept {
+    SDL_LockSpinlock(&frame_arena_lock);
+    Context** owner = &frame_arena_contexts;
+    while (*owner && *owner != ctx) owner = &(*owner)->frame_arena_next;
+    const bool reserved = *owner != nullptr;
+    if (reserved) *owner = ctx->frame_arena_next;
+    SDL_UnlockSpinlock(&frame_arena_lock);
+
+    if (reserved) {
+        release_frame_storage(ctx->frame_arena.base);
+        ctx->frame_arena = {};
+    } else {
+        arena_destroy(&ctx->frame_arena);
+    }
+}
+
+bool detail::arena_try_grow(Arena* arena, size_t additional) noexcept {
+    if (arena->capacity >= kFrameArenaReserveBytes || additional > kFrameArenaReserveBytes - arena->offset) {
+        return false;
+    }
+    // The Arena layout is shared with C. Ownership is checked only on overflow.
+    SDL_LockSpinlock(&frame_arena_lock);
+    const Context* owner = frame_arena_contexts;
+    while (owner && &owner->frame_arena != arena) owner = owner->frame_arena_next;
+    SDL_UnlockSpinlock(&frame_arena_lock);
+    if (!owner) return false;
+
+    const size_t needed = arena->offset + additional;
+    size_t capacity = arena->capacity;
+    while (capacity < needed) capacity = std::min(capacity * 2u, kFrameArenaReserveBytes);
+    if (!commit_frame_storage(arena->base + arena->capacity, capacity - arena->capacity)) return false;
+    arena->capacity = capacity;
+    return true;
+}
+
 WindowUiState* ensure_headless_ui(Context* ctx) noexcept {
     if (!ctx) return nullptr;
     if (!ctx->headless_ui) {

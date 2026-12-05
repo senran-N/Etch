@@ -3390,11 +3390,10 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         extra->kind = CustomCmdKind::TextInput;
         ti_extra->desc = desc;
         ti_extra->desc.highlights = {};
-        if (highlight_count && committed_slice.length > 0u) {
-            Arena& arena = ctx->frame_arena;
-            const size_t capacity = arena.remaining() / sizeof(TextInputHighlight);
-            TextInputHighlight* copy = highlight_count < capacity
-                ? arena.alloc_uninit<TextInputHighlight>(highlight_count) : nullptr;
+        if (highlight_count && committed_slice.length > 0u &&
+            highlight_count <= SIZE_MAX / sizeof(TextInputHighlight) &&
+            reserve_arena_space(ctx->frame_arena, highlight_count * sizeof(TextInputHighlight))) {
+            TextInputHighlight* copy = ctx->frame_arena.alloc_uninit<TextInputHighlight>(highlight_count);
             if (copy) {
                 uint32_t count = 0;
                 const char* text = committed_slice.chars;
