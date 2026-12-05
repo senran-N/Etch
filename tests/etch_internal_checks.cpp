@@ -4,6 +4,64 @@
 
 namespace etch {
 
+bool verify_sparse_frame_widget_state() noexcept {
+    Context* restore = current_context();
+    Context* ctx = create_context({.headless = true});
+    if (!ctx) return false;
+    TextBuffer buffer = {};
+    if (!init_text_buffer(&buffer, str_lit("editor state"))) {
+        destroy_context(ctx);
+        set_current_context(restore);
+        return false;
+    }
+
+    constexpr uint32_t button_id = id("sparse_frame_button");
+    constexpr uint32_t editor_id = id("sparse_frame_editor");
+    FrameDesc frame = {.viewport_w = 480u, .viewport_h = 240u};
+    begin_frame(ctx, frame);
+    begin_box({.axis = Axis::Col});
+    box({.id = button_id, .width = Sizing::fixed(120.0f), .height = Sizing::fixed(24.0f), .focusable = true});
+    code_editor({.id = editor_id, .buffer = &buffer, .height = Sizing::fixed(100.0f)});
+    end_box();
+    end_frame(ctx);
+    auto& ui = *ctx->active_ui;
+    const auto editor = [&]() noexcept { return state_map_find(&ui.states, editor_id); };
+    const auto button = [&]() noexcept { return state_map_find(&ui.states, button_id); };
+    bool ok = editor() && editor()->cold && editor()->cold->edit_text_buffer == &buffer && button();
+    if (ok) {
+        const Rect hit = element_bounds(button_id);
+        const uint32_t previous_capacity = ui.states.capacity;
+        frame.pointer_pos = {hit.x + hit.w * 0.5f, hit.y + hit.h * 0.5f};
+        frame.pointer_down = true;
+        begin_frame(ctx, frame);
+        ok &= button()->pressed_down && button()->pressed_this_frame;
+        box({.id = button_id, .width = Sizing::fixed(180.0f), .height = Sizing::fixed(30.0f), .focusable = true});
+        for (uint32_t i = 0u; i < previous_capacity; ++i) {
+            set_collapsible_open(id_index(id("sparse_frame_growth"), i), true);
+        }
+        end_frame(ctx);
+        ok &= ui.states.capacity > previous_capacity && button()->last_box_logical.w == 180.0f &&
+            editor() && editor()->cold && !editor()->cold->edit_text_buffer;
+
+        begin_frame(ctx, frame);
+        ok &= !button()->pressed_this_frame && button()->pressed_down;
+        end_frame(ctx);
+        ui.layout->cur_map_epoch = UINT16_MAX;
+        frame.pointer_down = false;
+        begin_frame(ctx, frame);
+        ok &= ui.layout->cur_map_epoch == 1u && !button()->pressed_down && !button()->clicked_this_frame;
+        end_frame(ctx);
+        bool stale_bounds = false;
+        (void)layout_engine_bounds(ui.layout, button_id, &stale_bounds);
+        ok &= !stale_bounds;
+    }
+    if (!ok) std::fprintf(stderr, "Sparse widget state lost input, bounds, or an editor borrow after rehash\n");
+    free_text_buffer(&buffer);
+    destroy_context(ctx);
+    set_current_context(restore);
+    return ok;
+}
+
 bool verify_caret_deadline() noexcept {
     Context* ctx=create_context({.headless=true});
     if(!ctx)return false;

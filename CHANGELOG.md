@@ -36,6 +36,8 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Process per-frame widget bounds and transient input state without scanning hidden widgets.
+- Recycle the layout bounds tables without clearing their retained capacity every frame.
 - Preserve accessibility snapshot topology across text updates and changing cached subtree boundaries.
 - Reuse font and atlas lookup parameters across small text runs, and read cached hinted glyphs in place.
 - Build non-overlapping rectangle and grayscale glyph batches directly from the source draw list.

@@ -253,11 +253,19 @@ bool focus_scope_contains(const WindowUiState& ui, uint32_t scope) noexcept {
     return false;
 }
 
+static WidgetState* allocate_state_map_entries(uint32_t capacity) noexcept {
+    // Keep the frame-local bitmap in the same allocation as its hash slots.
+    const size_t seen_bytes = size_t(StateMap::seen_word_count(capacity)) * sizeof(uint64_t);
+    if (capacity > (SIZE_MAX - seen_bytes - (alignof(uint64_t) - 1u)) / sizeof(WidgetState)) return nullptr;
+    const size_t bytes = StateMap::seen_storage_offset(capacity) + seen_bytes;
+    return static_cast<WidgetState*>(std::calloc(1u, bytes));
+}
+
 bool state_map_init(StateMap* map, uint32_t capacity) noexcept {
     if (!map || capacity == 0 || (capacity & (capacity - 1u)) != 0u) {
         return false;
     }
-    map->entries = static_cast<WidgetState*>(std::calloc(capacity, sizeof(WidgetState)));
+    map->entries = allocate_state_map_entries(capacity);
     if (!map->entries) {
         return false;
     }
@@ -283,24 +291,28 @@ void state_map_destroy(StateMap* map) noexcept {
     map->count = 0;
 }
 
-bool state_map_rehash(StateMap* map, uint32_t new_cap) noexcept {
-    WidgetState* next = static_cast<WidgetState*>(std::calloc(new_cap, sizeof(WidgetState)));
+static void relocate_state(WindowUiState& ui, WidgetState* next, uint32_t mask, const WidgetState& ws) noexcept {
+    uint32_t idx = hash_u32(ws.key) & mask;
+    while (next[idx].key != 0u) idx = (idx + 1u) & mask;
+    next[idx] = ws;
+    if (ws.last_seen_frame == ui.frame_index) {
+        StateMap::seen_storage(next, mask + 1u)[idx / 64u] |= uint64_t{1} << (idx % 64u);
+    }
+}
+
+static bool state_map_rehash(WindowUiState& ui, uint32_t new_cap) noexcept {
+    auto& map = ui.states;
+    WidgetState* next = allocate_state_map_entries(new_cap);
     if (!next) {
         return false;
     }
     const uint32_t mask = new_cap - 1u;
-    for (uint32_t i = 0; i < map->capacity; ++i) {
-        if (map->entries[i].key != 0u) {
-            uint32_t idx = hash_u32(map->entries[i].key) & mask;
-            while (next[idx].key != 0u) {
-                idx = (idx + 1u) & mask;
-            }
-            next[idx] = map->entries[i];
-        }
+    for (uint32_t i = 0; i < map.capacity; ++i) {
+        if (map.entries[i].key != 0u) relocate_state(ui, next, mask, map.entries[i]);
     }
-    std::free(map->entries);
-    map->entries = next;
-    map->capacity = new_cap;
+    std::free(map.entries);
+    map.entries = next;
+    map.capacity = new_cap;
     return true;
 }
 
@@ -437,7 +449,7 @@ bool state_map_prune(WindowUiState& ui, bool allow_shrink) noexcept {
     while ((live + 1u) * 4u >= new_cap * 3u) {
         new_cap <<= 1u;
     }
-    WidgetState* next = static_cast<WidgetState*>(std::calloc(new_cap, sizeof(WidgetState)));
+    WidgetState* next = allocate_state_map_entries(new_cap);
     if (!next) {
         return false;
     }
@@ -459,9 +471,7 @@ bool state_map_prune(WindowUiState& ui, bool allow_shrink) noexcept {
             if (ws.cold) std::free(ws.cold);
             continue;
         }
-        uint32_t idx = hash_u32(ws.key) & mask;
-        while (next[idx].key != 0u) idx = (idx + 1u) & mask;
-        next[idx] = ws;
+        relocate_state(ui, next, mask, ws);
         ++written;
     }
     std::free(map->entries);
@@ -478,10 +488,11 @@ WidgetState* state_map_get_or_insert(WindowUiState& ui, uint32_t key) noexcept {
     }
     WidgetState* slot = state_map_slot(map, key);
     const uint32_t frame_index = ui.frame_index;
+    const bool first_seen = slot->key == 0u || slot->last_seen_frame != frame_index;
     if (slot->key == 0u) {
         if ((map.count + 1u) * 4u >= map.capacity * 3u) {
             state_map_prune(ui, false);
-            if ((map.count + 1u) * 4u >= map.capacity * 3u && !state_map_rehash(&map, map.capacity * 2u)) return nullptr;
+            if ((map.count + 1u) * 4u >= map.capacity * 3u && !state_map_rehash(ui, map.capacity * 2u)) return nullptr;
             slot = state_map_slot(map, key);
         }
         *slot = WidgetState{.key = key, .last_seen_frame = frame_index};
@@ -497,27 +508,84 @@ WidgetState* state_map_get_or_insert(WindowUiState& ui, uint32_t key) noexcept {
         slot->prev_seen_frame = slot->last_seen_frame;
         slot->last_seen_frame = frame_index;
     }
+    if (first_seen) {
+        const uint32_t index = static_cast<uint32_t>(slot - map.entries);
+        StateMap::seen_storage(map.entries, map.capacity)[index / 64u] |= uint64_t{1} << (index % 64u);
+    }
     return slot;
 }
 
-void state_map_clear_flags(StateMap* map, bool clear_frame_edges, bool clear_pressed) noexcept {
-    if (!map || !map->entries) {
+void track_widget_input_edges(WindowUiState& ui, WidgetState& ws) noexcept {
+    if (!ws.input_edges_pending) {
+        ws.input_edges_pending = true;
+        if (!ui.input_edges_scan) ui.input_edges_scan = !ui.input_edge_ids.push(ws.key);
+    }
+}
+
+void clear_widget_input_edges(WindowUiState& ui) noexcept {
+    const auto clear = [](WidgetState& ws) noexcept {
+        ws.pressed_this_frame = false;
+        ws.clicked_this_frame = false;
+        ws.right_clicked_this_frame = false;
+        ws.double_clicked_this_frame = false;
+        ws.span_hovered = false;
+        ws.suppress_popup_keys = false;
+        ws.accept_ghost_on_tab = false;
+        ws.input_edges_pending = false;
+    };
+    if (ui.input_edges_scan) {
+        for (auto& ws : std::span(ui.states.entries, ui.states.capacity)) {
+            if (ws.input_edges_pending) clear(ws);
+        }
+        ui.input_edges_scan = false;
+    } else {
+        for (uint32_t id : std::span(ui.input_edge_ids.data, ui.input_edge_ids.count)) {
+            if (auto* ws = state_map_find(&ui.states, id)) clear(*ws);
+        }
+    }
+    ui.input_edge_ids.clear();
+}
+
+void clear_pressed_widget(WindowUiState& ui) noexcept {
+    if (auto* ws = state_map_find(&ui.states, ui.pressed_state_id)) ws->pressed_down = false;
+    ui.pressed_state_id = 0u;
+}
+
+void track_editor_borrow(WindowUiState& ui, WidgetState& ws) noexcept {
+    if (!ws.editor_borrow_tracked) {
+        ws.editor_borrow_tracked = true;
+        if (!ui.editor_borrows_scan) ui.editor_borrows_scan = !ui.editor_borrow_ids.push(ws.key);
+    }
+}
+
+void release_hidden_editor_borrows(WindowUiState& ui) noexcept {
+    const auto keep = [&](WidgetState& ws) noexcept {
+        if (ws.last_seen_frame != ui.frame_index) ws.cold->edit_text_buffer = nullptr;
+        return ws.cold->edit_text_buffer != nullptr;
+    };
+    if (ui.editor_borrows_scan) {
+        ui.editor_borrow_ids.clear();
+        ui.editor_borrows_scan = false;
+        for (auto& ws : std::span(ui.states.entries, ui.states.capacity)) {
+            if (!ws.editor_borrow_tracked) continue;
+            ws.editor_borrow_tracked = keep(ws);
+            if (ws.editor_borrow_tracked && !ui.editor_borrows_scan) {
+                ui.editor_borrows_scan = !ui.editor_borrow_ids.push(ws.key);
+            }
+        }
         return;
     }
-    for (uint32_t i = 0; i < map->capacity; ++i) {
-        WidgetState& slot = map->entries[i];
-        if (clear_frame_edges) {
-            slot.pressed_this_frame = false;
-            slot.clicked_this_frame = false;
-            slot.right_clicked_this_frame = false;
-            slot.double_clicked_this_frame = false;
-            slot.span_hovered = false;
-            slot.suppress_popup_keys = false;
-            slot.accept_ghost_on_tab = false;
-        }
-        if (clear_pressed) {
-            slot.pressed_down = false;
-        }
+    uint32_t live = 0u;
+    for (uint32_t id : std::span(ui.editor_borrow_ids.data, ui.editor_borrow_ids.count)) {
+        auto* ws = state_map_find(&ui.states, id);
+        if (!ws || !ws->editor_borrow_tracked) continue;
+        ws->editor_borrow_tracked = false;
+        if (keep(*ws)) ui.editor_borrow_ids.data[live++] = id;
+    }
+    ui.editor_borrow_ids.count = live;
+    // A pruned and reinserted ID may be listed twice. Mark the compacted list after the walk.
+    for (uint32_t id : std::span(ui.editor_borrow_ids.data, live)) {
+        state_map_find(&ui.states, id)->editor_borrow_tracked = true;
     }
 }
 

@@ -919,6 +919,8 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->focus_scope = 0;
     ctx->layout_start_ticks = SDL_GetPerformanceCounter();
     ++ctx->active_ui->frame_index;
+    const auto seen_states = ctx->active_ui->states.seen_words();
+    if (!seen_states.empty()) std::memset(seen_states.data(), 0, seen_states.size_bytes());
     const float ts = std::isfinite(ctx->time_scale)
         ? ((ctx->time_scale > 0.0f) ? ctx->time_scale : 0.0f)
         : 1.0f;
@@ -1232,7 +1234,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         &ctx->active_ui->topmost_hovered_id,
         &ctx->active_ui->hovered_span_id);
 
-    state_map_clear_flags(&ctx->active_ui->states, true, false);
+    clear_widget_input_edges(*ctx->active_ui);
     const std::span<const uint32_t> over{
         ctx->active_ui->pointer_over_ids.data,
         ctx->active_ui->pointer_over_ids.count,
@@ -1242,6 +1244,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     if (hovered_span_id != 0u) {
         if (WidgetState* sws = state_map_find(&ctx->active_ui->states, hovered_span_id)) {
             sws->span_hovered = true;
+            track_widget_input_edges(*ctx->active_ui, *sws);
         }
     }
     bool pan_started_this_frame = false;
@@ -1293,6 +1296,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                         : pointer_over_id(ctx->active_ui, ctx->active_ui->right_active_id);
                     if (ws->is_user_element && over_right) {
                         ws->right_clicked_this_frame = true;
+                        track_widget_input_edges(*ctx->active_ui, *ws);
                     }
                 }
             }
@@ -1304,7 +1308,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     if (pressed_this_frame) {
         ctx->active_ui->left_press_origin = pointer_pos;
         ctx->active_ui->left_max_drag_dist_sq = 0.0f;
-        state_map_clear_flags(&ctx->active_ui->states, false, true);
+        clear_pressed_widget(*ctx->active_ui);
         WidgetState* space_pan_canvas = (ctx->active_ui->space_down && ctx->active_ui->focus_id == 0u) ? resolve_canvas_owner(ctx, over) : nullptr;
         if (space_pan_canvas) {
             ctx->active_ui->pan_canvas_id = space_pan_canvas->key;
@@ -1342,6 +1346,8 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                             if (sws->is_focusable) top_focus = hovered_span_id;
                             sws->pressed_down = true;
                             sws->pressed_this_frame = true;
+                            ctx->active_ui->pressed_state_id = sws->key;
+                            track_widget_input_edges(*ctx->active_ui, *sws);
                             if (ctx->active_ui->last_mouse_clicks >= 2u) {
                                 sws->double_clicked_this_frame = true;
                             }
@@ -1356,6 +1362,8 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                             top_hit = oid;
                             ws->pressed_down = true;
                             ws->pressed_this_frame = true;
+                            ctx->active_ui->pressed_state_id = ws->key;
+                            track_widget_input_edges(*ctx->active_ui, *ws);
                             if (ctx->active_ui->last_mouse_clicks >= 2u) {
                                 ws->double_clicked_this_frame = true;
                             }
@@ -1476,11 +1484,12 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                         : pointer_over_id(ctx->active_ui, ctx->active_ui->active_id);
                     if (ws->is_user_element && over_active) {
                         ws->clicked_this_frame = true;
+                        track_widget_input_edges(*ctx->active_ui, *ws);
                     }
                 }
             }
         }
-        state_map_clear_flags(&ctx->active_ui->states, false, true);
+        clear_pressed_widget(*ctx->active_ui);
         ctx->active_ui->last_released_drag_dist_sq = ctx->active_ui->left_max_drag_dist_sq;
         ctx->active_ui->active_id = 0u;
         ctx->active_ui->left_max_drag_dist_sq = 0.0f;

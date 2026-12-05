@@ -2720,6 +2720,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         ws->is_text_input_writable = writable;
         ws->is_multiline_input = desc.multiline;
         ws->suppress_popup_keys = desc.suppress_popup_keys;
+        if (ws->suppress_popup_keys) track_widget_input_edges(*ctx->active_ui, *ws);
         if (cold) {
             cold->edit_text_buffer = nullptr;
             if (ws->pressed_this_frame || ctx->active_ui->frame_text_op_count || ctx->active_ui->ime_comp_len) cold->edit_reveal_caret = true;
@@ -3329,6 +3330,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         ws->accept_ghost_on_tab = desc.accept_ghost_on_tab && writable && !desc.password &&
             desc.ghost_text.chars && desc.ghost_text.length > 0u &&
             cursor == len && cursor == anchor && !ghost_accepted;
+        if (ws->accept_ghost_on_tab) track_widget_input_edges(*ctx->active_ui, *ws);
     }
     if (cold) {
         cold->edit_cursor = cursor;

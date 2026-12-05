@@ -51,7 +51,7 @@ inline bool verify_state_map_pressure() noexcept {
 
 inline bool verify_elastic_restraint_cpu() noexcept {
     using namespace etch;
-    if (!verify_state_map_pressure()) return false;
+    if (!verify_state_map_pressure() || !verify_sparse_frame_widget_state()) return false;
     Context* ctx = create_context({.headless = true});
     if (!ctx) return false;
     set_current_context(ctx);

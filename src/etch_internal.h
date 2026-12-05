@@ -429,10 +429,12 @@ struct LayoutBoundsEntry {
     uint32_t node_idx = kLayoutInvalidNode;
     Rect bounds = {};
     Vec2 content_size = {};
-    bool has_scroll = false;
-    bool is_replayed = false;
-    bool is_passive_container = false;
+    bool has_scroll : 1 = false;
+    bool is_replayed : 1 = false;
+    bool is_passive_container : 1 = false;
+    uint16_t map_epoch = 0u;
 };
+static_assert(sizeof(LayoutBoundsEntry) == 36u);
 
 struct CachedLayoutBounds {
     PodBuf<LayoutBoundsEntry> entries = {};
@@ -516,6 +518,8 @@ struct LayoutEngine {
 
     LayoutBoundsEntry* prev_map = nullptr;
     uint32_t prev_map_cap = 0;
+    uint16_t cur_map_epoch = 0u;
+    uint16_t prev_map_epoch = 0u;
     PodBuf<LayoutBoundsReplay> cur_retained_bounds = {};
     PodBuf<LayoutBoundsReplay> prev_retained_bounds = {};
     mutable LayoutBoundsReplayIndex cur_retained_index = {};
@@ -917,6 +921,8 @@ struct WidgetState {
     bool     is_canvas_node : 1 = false;
     bool     is_text_span : 1 = false;
     bool     span_hovered : 1 = false;
+    bool     input_edges_pending : 1 = false;
+    bool     editor_borrow_tracked : 1 = false;
 };
 static_assert(sizeof(WidgetState) <= 128);
 
@@ -933,6 +939,23 @@ struct StateMap {
     WidgetState* entries = nullptr;
     uint32_t     capacity = 0; // Power of two
     uint32_t     count = 0;
+
+    static constexpr uint32_t seen_word_count(uint32_t capacity) noexcept {
+        return capacity / 64u + (capacity % 64u != 0u);
+    }
+
+    static constexpr size_t seen_storage_offset(uint32_t capacity) noexcept {
+        constexpr size_t mask = alignof(uint64_t) - 1u;
+        return (size_t(capacity) * sizeof(WidgetState) + mask) & ~mask;
+    }
+
+    std::span<uint64_t> seen_words() noexcept {
+        return entries ? std::span(seen_storage(entries, capacity), seen_word_count(capacity)) : std::span<uint64_t>{};
+    }
+
+    static uint64_t* seen_storage(WidgetState* entries, uint32_t capacity) noexcept {
+        return reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(entries) + seen_storage_offset(capacity));
+    }
 };
 
 struct alignas(16) SlugCurveGpu {
@@ -2007,6 +2030,12 @@ struct WindowUiState {
     uint32_t             sel_group_active = 0u;
     uint32_t             sel_group_anchor_id = 0u;
     uint32_t             sel_group_anchor_byte = 0u;
+
+    PodBuf<uint32_t> input_edge_ids = {};
+    PodBuf<uint32_t> editor_borrow_ids = {};
+    uint32_t pressed_state_id = 0u;
+    bool input_edges_scan = false;
+    bool editor_borrows_scan = false;
 };
 
 struct ClaimedWindowSlot {
@@ -2714,12 +2743,15 @@ bool claim_window_swapchain(Context* ctx, SDL_Window* win) noexcept;
 bool focus_scope_contains(const WindowUiState& ui, uint32_t scope) noexcept;
 bool state_map_init(StateMap* map, uint32_t capacity) noexcept;
 void state_map_destroy(StateMap* map) noexcept;
-bool state_map_rehash(StateMap* map, uint32_t new_cap) noexcept;
 WidgetState* state_map_find(StateMap* map, uint32_t key) noexcept;
 bool state_is_persistent(const WidgetState& ws) noexcept;
 bool state_map_prune(WindowUiState& ui, bool allow_shrink) noexcept;
 WidgetState* state_map_get_or_insert(WindowUiState& ui, uint32_t key) noexcept;
-void state_map_clear_flags(StateMap* map, bool clear_frame_edges, bool clear_pressed) noexcept;
+void track_widget_input_edges(WindowUiState& ui, WidgetState& ws) noexcept;
+void clear_widget_input_edges(WindowUiState& ui) noexcept;
+void clear_pressed_widget(WindowUiState& ui) noexcept;
+void track_editor_borrow(WindowUiState& ui, WidgetState& ws) noexcept;
+void release_hidden_editor_borrows(WindowUiState& ui) noexcept;
 
 // Internal test support hooks (exported inside etch.lib for tests/etch_internal_checks.cpp)
 void push_prim(Context* ctx, Prim prim, SDL_GPUTexture* ext_tex = nullptr, float cull_pad_px = 2.0f,

@@ -2640,6 +2640,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     ws->is_scroll_y = !d.auto_height;
     ws->is_text_input_writable = !d.read_only;
     cold->edit_text_buffer = d.buffer;
+    track_editor_borrow(ui, *ws);
     cold->editor_show_scrollbar = d.show_scrollbar;
     cold->sel_text_epoch = ctx->arena_epoch;
     cold->sel_text_ptr = nullptr;

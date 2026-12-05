@@ -31,11 +31,7 @@ inline float layout_sizing_max(const Sizing& s) noexcept {
     return s.max > 0.0f ? s.max : kLayoutMaxFloat;
 }
 
-inline void layout_bounds_map_clear(LayoutBoundsEntry* map, uint32_t cap) noexcept {
-    if (map && cap) std::fill_n(map, cap, LayoutBoundsEntry{});
-}
-
-inline bool layout_bounds_map_reserve(LayoutBoundsEntry** map, uint32_t* cap, uint32_t needed) noexcept {
+inline bool layout_bounds_map_reserve(LayoutBoundsEntry** map, uint32_t* cap, uint32_t needed, uint16_t epoch) noexcept {
     if (*cap > 0u && needed * 2u <= *cap) return true;
     uint32_t next = *cap ? (*cap * 2u) : 256u;
     while (needed * 2u > next) next *= 2u;
@@ -43,9 +39,9 @@ inline bool layout_bounds_map_reserve(LayoutBoundsEntry** map, uint32_t* cap, ui
     if (!fresh) return false;
     const uint32_t mask = next - 1u;
     for (uint32_t i = 0; i < *cap; ++i) {
-        if ((*map)[i].id == 0u) continue;
+        if ((*map)[i].map_epoch != epoch) continue;
         uint32_t slot = hash_u32((*map)[i].id) & mask;
-        while (fresh[slot].id != 0u) slot = (slot + 1u) & mask;
+        while (fresh[slot].map_epoch == epoch) slot = (slot + 1u) & mask;
         fresh[slot] = (*map)[i];
     }
     std::free(*map);
@@ -58,34 +54,36 @@ inline void layout_bounds_map_put(
     LayoutBoundsEntry** map,
     uint32_t* cap,
     uint32_t* count,
+    uint16_t epoch,
     const LayoutBoundsEntry& entry) noexcept
 {
     if (entry.id == 0u) return;
-    if (!layout_bounds_map_reserve(map, cap, *count + 1u)) return;
+    if (!layout_bounds_map_reserve(map, cap, *count + 1u, epoch)) return;
     const uint32_t mask = *cap - 1u;
     uint32_t slot = hash_u32(entry.id) & mask;
-    while ((*map)[slot].id != 0u && (*map)[slot].id != entry.id) {
+    while ((*map)[slot].map_epoch == epoch && (*map)[slot].id != entry.id) {
         slot = (slot + 1u) & mask;
     }
-    if ((*map)[slot].id == 0u) ++(*count);
+    if ((*map)[slot].map_epoch != epoch) ++(*count);
     (*map)[slot] = entry;
+    (*map)[slot].map_epoch = epoch;
 }
 
-inline const LayoutBoundsEntry* layout_bounds_map_find(const LayoutBoundsEntry* map, uint32_t cap, uint32_t id) noexcept {
+inline const LayoutBoundsEntry* layout_bounds_map_find(const LayoutBoundsEntry* map, uint32_t cap, uint16_t epoch, uint32_t id) noexcept {
     if (!map || cap == 0u || id == 0u) return nullptr;
     const uint32_t mask = cap - 1u;
     uint32_t slot = hash_u32(id) & mask;
     for (uint32_t probe = 0u; probe < cap; ++probe) {
         const LayoutBoundsEntry& e = map[slot];
-        if (e.id == 0u) return nullptr;
+        if (e.map_epoch != epoch) return nullptr;
         if (e.id == id) return &e;
         slot = (slot + 1u) & mask;
     }
     return nullptr;
 }
 
-inline LayoutBoundsEntry* layout_bounds_map_find_mut(LayoutBoundsEntry* map, uint32_t cap, uint32_t id) noexcept {
-    return const_cast<LayoutBoundsEntry*>(layout_bounds_map_find(map, cap, id));
+inline LayoutBoundsEntry* layout_bounds_map_find_mut(LayoutBoundsEntry* map, uint32_t cap, uint16_t epoch, uint32_t id) noexcept {
+    return const_cast<LayoutBoundsEntry*>(layout_bounds_map_find(map, cap, epoch, id));
 }
 
 static uint32_t retained_bounds_slot(const CachedLayoutBounds& table, uint32_t id) noexcept {
@@ -164,7 +162,7 @@ static bool layout_reuse_replay_index(const LayoutEngine& le) noexcept {
 
 static LayoutBoundsHit layout_bounds_lookup(const LayoutEngine& le, uint32_t id, bool completed) noexcept {
     const auto* ordinary = layout_bounds_map_find(completed ? le.prev_map : le.cur_map,
-        completed ? le.prev_map_cap : le.cur_map_cap, id);
+        completed ? le.prev_map_cap : le.cur_map_cap, completed ? le.prev_map_epoch : le.cur_map_epoch, id);
     const auto& scopes = completed ? le.prev_retained_bounds : le.cur_retained_bounds;
     if (!scopes.count || (ordinary && ordinary->node_idx > scopes.data[scopes.count - 1u].node_idx)) {
         return {.entry = ordinary};
@@ -745,7 +743,10 @@ void layout_begin(LayoutEngine* le, float viewport_w, float viewport_h) noexcept
     le->cmds.clear();
     le->text_nodes.clear();
     le->aspect_nodes.clear();
-    layout_bounds_map_clear(le->cur_map, le->cur_map_cap);
+    if (++le->cur_map_epoch == 0u) {
+        std::fill_n(le->cur_map, le->cur_map_cap, LayoutBoundsEntry{});
+        le->cur_map_epoch = 1u;
+    }
     clear_retained_bounds(le->cur_retained_bounds);
     le->cur_map_count = 0;
 
@@ -762,7 +763,8 @@ void layout_begin(LayoutEngine* le, float viewport_w, float viewport_h) noexcept
     root->min_h = le->viewport.y;
     le->open_stack.push(0u);
     le->roots.push(LayoutRoot{.node_idx = 0u, .parent_idx = kLayoutInvalidNode, .order = 0u, .z_index = 0});
-    layout_bounds_map_put(&le->cur_map, &le->cur_map_cap, &le->cur_map_count, LayoutBoundsEntry{.id = root->id, .node_idx = 0u});
+    layout_bounds_map_put(&le->cur_map, &le->cur_map_cap, &le->cur_map_count, le->cur_map_epoch,
+        LayoutBoundsEntry{.id = root->id, .node_idx = 0u});
 }
 
 uint32_t layout_open(LayoutEngine* le, uint32_t explicit_id) noexcept {
@@ -777,7 +779,8 @@ uint32_t layout_open(LayoutEngine* le, uint32_t explicit_id) noexcept {
     n->id = explicit_id ? explicit_id : layout_auto_id(parent_id, sib_ord);
     n->parent_idx = parent_idx;
     le->open_stack.push(idx);
-    layout_bounds_map_put(&le->cur_map, &le->cur_map_cap, &le->cur_map_count, LayoutBoundsEntry{.id = n->id, .node_idx = idx});
+    layout_bounds_map_put(&le->cur_map, &le->cur_map_cap, &le->cur_map_count, le->cur_map_epoch,
+        LayoutBoundsEntry{.id = n->id, .node_idx = idx});
     return idx;
 }
 
@@ -798,7 +801,7 @@ void layout_configure_open(LayoutEngine* le, const LayoutNodeConfig& cfg) noexce
         }
         for (auto entry : meta->replay_bounds) {
             entry.node_idx = idx;
-            layout_bounds_map_put(&le->cur_map, &le->cur_map_cap, &le->cur_map_count, entry);
+            layout_bounds_map_put(&le->cur_map, &le->cur_map_cap, &le->cur_map_count, le->cur_map_epoch, entry);
         }
     }
     if (n->cfg.attach_to != AttachTo::None || n->cfg.position_mode == PositionMode::Fixed) {
@@ -1104,7 +1107,8 @@ uint32_t layout_open_text(LayoutEngine* le, Str text, const LayoutTextConfig& cf
     n->first_baseline_px = cfg.first_baseline_px >= 0.0f ? cfg.first_baseline_px : (line_h * 0.8f);
 
     le->text_nodes.push(idx);
-    layout_bounds_map_put(&le->cur_map, &le->cur_map_cap, &le->cur_map_count, LayoutBoundsEntry{.id = n->id, .node_idx = idx});
+    layout_bounds_map_put(&le->cur_map, &le->cur_map_cap, &le->cur_map_count, le->cur_map_epoch,
+        LayoutBoundsEntry{.id = n->id, .node_idx = idx});
     return n->id;
 }
 
@@ -2209,7 +2213,7 @@ inline void layout_position_subtree(LayoutEngine* le, uint32_t root_idx, Vec2 ro
             le->bfs_queue.push(ci);
         }
 
-        if (auto* entry = layout_bounds_map_find_mut(le->cur_map, le->cur_map_cap, n.id);
+        if (auto* entry = layout_bounds_map_find_mut(le->cur_map, le->cur_map_cap, le->cur_map_epoch, n.id);
             entry && entry->node_idx == idx && !entry->is_replayed) {
             entry->bounds = n.bounds;
             entry->content_size = n.content_size;
@@ -2222,7 +2226,7 @@ inline void layout_position_subtree(LayoutEngine* le, uint32_t root_idx, Vec2 ro
                 le->cur_retained_bounds.data[meta->retained_bounds_slot].origin = {n.bounds.x, n.bounds.y};
             }
             for (const auto& saved : meta->replay_bounds) {
-                if (auto* entry = layout_bounds_map_find_mut(le->cur_map, le->cur_map_cap, saved.id);
+                if (auto* entry = layout_bounds_map_find_mut(le->cur_map, le->cur_map_cap, le->cur_map_epoch, saved.id);
                     entry && entry->node_idx == idx && entry->is_replayed) {
                     entry->bounds.x = saved.bounds.x + n.bounds.x;
                     entry->bounds.y = saved.bounds.y + n.bounds.y;
@@ -2771,6 +2775,7 @@ std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept {
 
     std::swap(le->cur_map, le->prev_map);
     std::swap(le->cur_map_cap, le->prev_map_cap);
+    std::swap(le->cur_map_epoch, le->prev_map_epoch);
     std::swap(le->cur_retained_bounds, le->prev_retained_bounds);
     if (!le->reuse_retained_index) std::swap(le->cur_retained_index, le->prev_retained_index);
     le->reuse_retained_index = false;

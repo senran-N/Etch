@@ -1355,29 +1355,31 @@ void end_frame(Context* ctx_arg) noexcept {
         ctx->active_ui->redraw_budget = 2u;
     }
 
-    if (ctx->active_ui->states.entries) {
-        for (uint32_t i = 0u; i < ctx->active_ui->states.capacity; ++i) {
-            WidgetState& ws = ctx->active_ui->states.entries[i];
-            if (ws.key == 0u || ws.last_seen_frame != ctx->active_ui->frame_index) {
-                if (ws.last_seen_frame != ctx->active_ui->frame_index && ws.cold) ws.cold->edit_text_buffer = nullptr;
-                continue;
-            }
-            const bool split_init = ws.cold && ws.cold->split_initialized;
-            if (ws.is_user_element || split_init || ws.is_canvas || ws.is_canvas_node || ws.is_virtual_list) {
-                bool found = false;
-                const Rect bb = layout_engine_bounds(le, ws.key, &found);
-                if (found) {
-                    ws.last_box_logical = bb;
-                    if (ws.cold && ws.cold->edit_text_buffer) {
-                        ws.viewport_dim = {bb.w, bb.h};
-                        ws.cold->vscroll_max_y = std::fmax(0.0, ws.cold->vscroll_total_h - bb.h);
-                    }
-                }
+    auto& active_ui = *ctx->active_ui;
+    release_hidden_editor_borrows(active_ui);
+    const auto visit_frame_states = [&](auto visit) noexcept {
+        const auto seen = active_ui.states.seen_words();
+        for (size_t block = 0u; block < seen.size(); ++block) {
+            uint64_t bits = seen[block];
+            while (bits) {
+                visit(active_ui.states.entries[block * 64u + static_cast<size_t>(std::countr_zero(bits))]);
+                bits &= bits - 1u;
             }
         }
-    }
+    };
+    visit_frame_states([&](WidgetState& ws) noexcept {
+        const bool split_init = ws.cold && ws.cold->split_initialized;
+        if (!(ws.is_user_element || split_init || ws.is_canvas || ws.is_canvas_node || ws.is_virtual_list)) return;
+        bool found = false;
+        const Rect bb = layout_engine_bounds(le, ws.key, &found);
+        if (!found) return;
+        ws.last_box_logical = bb;
+        if (ws.cold && ws.cold->edit_text_buffer) {
+            ws.viewport_dim = {bb.w, bb.h};
+            ws.cold->vscroll_max_y = std::fmax(0.0, ws.cold->vscroll_total_h - bb.h);
+        }
+    });
 
-    auto& active_ui = *ctx->active_ui;
     active_ui.chrome_drag_rects.clear();
     for (uint32_t i = 0u; i < active_ui.pending_chrome_drag_rects.count; ++i) {
         active_ui.chrome_drag_rects.push(active_ui.pending_chrome_drag_rects.data[i]);
@@ -1416,15 +1418,11 @@ void end_frame(Context* ctx_arg) noexcept {
                 }
             }
         }
-        if (active_ui.states.entries) {
-            for (uint32_t i = 0u; i < active_ui.states.capacity; ++i) {
-                const WidgetState& ws = active_ui.states.entries[i];
-                if (ws.key == 0u || ws.last_seen_frame != active_ui.frame_index || !ws.is_user_element || ws.window_drag_passthrough) {
-                    continue;
-                }
+        visit_frame_states([&](const WidgetState& ws) noexcept {
+                if (!ws.is_user_element || ws.window_drag_passthrough) return;
                 const Rect r = ws.last_box_logical;
                 if (r.w <= 0.0f || r.h <= 0.0f) {
-                    continue;
+                    return;
                 }
                 const bool passive_container = !ws.is_focusable &&
                     layout_engine_is_passive_container(active_ui.layout, ws.key);
@@ -1446,8 +1444,7 @@ void end_frame(Context* ctx_arg) noexcept {
                 if (hits_drag) {
                     push_client_rect(r);
                 }
-            }
-        }
+        });
     }
     active_ui.chrome_maximize_rect = active_ui.pending_chrome_maximize_id
         ? element_bounds(active_ui.pending_chrome_maximize_id) : active_ui.pending_chrome_maximize_rect;
