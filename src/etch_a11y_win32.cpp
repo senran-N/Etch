@@ -157,6 +157,7 @@ struct WinUiaNode {
     HWND hwnd;
     DWORD owner_tid;
     uint32_t element_id;
+    uint32_t snapshot_index;
     LONG ref_count;
     bool is_root;
     volatile LONG detached;
@@ -3171,6 +3172,7 @@ WinUiaNode* uia_get_or_create_node(WinUiaSlot* slot, uint32_t elem_id, bool is_r
     n->hwnd = slot->hwnd;
     n->owner_tid = slot->owner_tid;
     n->element_id = elem_id;
+    n->snapshot_index = UINT32_MAX;
     n->ref_count = 1L;
     n->is_root = is_root;
     n->detached = 0L;
@@ -3271,9 +3273,20 @@ bool uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, const 
 }
 
 void uia_prune_nodes(WinUiaSlot& uia, std::span<const A11yNode> span) noexcept {
+    const auto providers = std::span(uia.nodes, uia.node_count);
+    bool all_current = true;
+    for (const auto* node : providers) {
+        if (!node->is_root &&
+            (node->snapshot_index >= span.size() || span[node->snapshot_index].id != node->element_id)) {
+            all_current = false;
+            break;
+        }
+    }
+    if (all_current) return;
+
     struct ProviderMembership {
         uint32_t id;
-        bool alive;
+        uint32_t index_plus_one;
     };
     // Index the existing providers, whose count is usually much smaller than the tree.
     // Membership is determined from the published snapshot, independent of frame builders.
@@ -3292,32 +3305,37 @@ void uia_prune_nodes(WinUiaSlot& uia, std::span<const A11yNode> span) noexcept {
     };
     if (slots) {
         uint32_t missing = 0u;
-        for (auto* node : std::span(uia.nodes, uia.node_count)) {
+        for (const auto* node : providers) {
             if (node->is_root) continue;
             slot(node->element_id).id = node->element_id;
             ++missing;
         }
-        for (const auto& an : span) {
-            if (!missing) break;
+        for (uint32_t i = 0u; i < span.size() && missing; ++i) {
+            const auto& an = span[i];
             if (!an.id) continue;
             auto& member = slot(an.id);
-            if (member.id && !member.alive) {
-                member.alive = true;
+            if (member.id && !member.index_plus_one) {
+                member.index_plus_one = i + 1u;
                 --missing;
             }
         }
     }
 
     uint32_t write = 0u;
-    for (auto* node : std::span(uia.nodes, uia.node_count)) {
-        if (node->is_root || (slots ? slot(node->element_id).alive :
-                                      uia_find_index_by_id(span, node->element_id) != UINT32_MAX)) {
+    for (auto* node : providers) {
+        if (node->is_root) {
             uia.nodes[write++] = node;
-        } else {
-            InterlockedExchange(&node->detached, 1L);
-            node->slot = nullptr;
-            uia_release(node);
+            continue;
         }
+        node->snapshot_index = slots ? slot(node->element_id).index_plus_one - 1u :
+                                      uia_find_index_by_id(span, node->element_id);
+        if (node->snapshot_index != UINT32_MAX) {
+            uia.nodes[write++] = node;
+            continue;
+        }
+        InterlockedExchange(&node->detached, 1L);
+        node->slot = nullptr;
+        uia_release(node);
     }
     uia.node_count = write;
     arena.rewind(mark);
@@ -3553,12 +3571,11 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
         if ((struct_hash != uia->prev_struct_hash || count != uia->prev_node_count) &&
             g_win_uia.raise_structure_changed && uia->root)
         {
-            int rid[2] = {UiaAppendRuntimeId, static_cast<int>(uia->root->element_id)};
             g_win_uia.raise_structure_changed(
                 reinterpret_cast<IRawElementProviderSimple*>(&uia->root->simple),
                 StructureChangeType_ChildrenInvalidated,
-                rid,
-                2);
+                nullptr,
+                0);
         }
 
         uint32_t raised_events = 0u;

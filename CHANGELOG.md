@@ -13,6 +13,7 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Deliver Windows UI Automation child invalidation events when the semantic tree changes.
 - Preserve multiline syntax highlighting beyond the editor's viewport and across document changes.
 - Keep large layouts, hit geometry, and accessibility trees complete on the first frame when frame memory grows.
 - Update glyph and sprite atlas coordinates only in the draw lists that own them.
@@ -35,6 +36,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Verify Windows UI Automation providers at their last snapshot positions before rebuilding a membership index.
 - Append stationary cached primitives directly to compatible draw batches and shrink cached primitive records.
 - Draw an opaque backdrop without allocating or clearing a depth target when it already comes first.
 - Advance scroll inertia for moving widgets without scanning the full window state map each frame.

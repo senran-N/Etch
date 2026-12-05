@@ -15,6 +15,7 @@
 #    include <objbase.h>
 #    include <oleauto.h>
 #    include <UIAutomation.h>
+#    include <new>
 #    ifdef small
 #        undef small
 #    endif
@@ -83,6 +84,33 @@ inline void refresh_cb(etch::Context* ctx, SDL_Window* win, float dt_seconds, vo
 
 #if defined(_WIN32) && defined(ETCH_ENABLE_OS_A11Y) && ETCH_ENABLE_OS_A11Y
 
+struct UiaStructureListener final : IUIAutomationStructureChangedEventHandler {
+    HANDLE invalidated = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    volatile LONG refs = 1;
+
+    ~UiaStructureListener() { if (invalidated) CloseHandle(invalidated); }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) noexcept override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (id != __uuidof(IUnknown) && id != __uuidof(IUIAutomationStructureChangedEventHandler)) return E_NOINTERFACE;
+        *out = static_cast<IUIAutomationStructureChangedEventHandler*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return static_cast<ULONG>(InterlockedIncrement(&refs)); }
+    ULONG STDMETHODCALLTYPE Release() noexcept override {
+        const LONG left = InterlockedDecrement(&refs);
+        if (!left) delete this;
+        return static_cast<ULONG>(left);
+    }
+    HRESULT STDMETHODCALLTYPE HandleStructureChangedEvent(IUIAutomationElement*, StructureChangeType type,
+                                                         SAFEARRAY*) noexcept override {
+        if (type == StructureChangeType_ChildrenInvalidated) SetEvent(invalidated);
+        return S_OK;
+    }
+};
+
 struct UiaWorkerData {
     HWND hwnd = nullptr;
     uint32_t btn_id = 0u;
@@ -105,6 +133,7 @@ struct UiaWorkerData {
     HANDLE ev_stale_go = nullptr;
     bool live_ok = false;
     bool reappear_ok = false;
+    bool structure_ok = false;
     bool stale_ok = false;
     HRESULT stale_hr = S_OK;
     int fail_line = 0;
@@ -208,6 +237,8 @@ inline DWORD WINAPI uia_worker_proc(LPVOID param) noexcept {
     IUIAutomationElement* e_layout = nullptr;
     IUIAutomationInvokePattern* stale_invoke = nullptr;
     IUIAutomationValuePattern* stale_value = nullptr;
+    UiaStructureListener* structure = nullptr;
+    bool structure_attached = false;
 
     InterlockedExchange(&d->stage, 1);
     HRESULT hr = CoCreateInstance(
@@ -644,6 +675,13 @@ inline DWORD WINAPI uia_worker_proc(LPVOID param) noexcept {
         }
     }
 
+    structure = new (std::nothrow) UiaStructureListener;
+    structure_attached = structure && structure->invalidated &&
+        SUCCEEDED(uia->AddStructureChangedEventHandler(root, TreeScope_Subtree, nullptr, structure));
+    if (!structure_attached) {
+        fail_at(__LINE__);
+        goto done_live;
+    }
     d->live_ok = true;
 
 done_live:
@@ -659,16 +697,22 @@ done_live:
     if (e_btn) e_btn->Release();
     if (ctrl_walker) ctrl_walker->Release();
     if (walker) walker->Release();
-    if (root) root->Release();
-    if (uia) uia->Release();
-
     if (d->ev_live_done) {
         SetEvent(d->ev_live_done);
     }
-    if (WaitForSingleObject(d->ev_reappear_go, 5000u) == WAIT_OBJECT_0 && d->live_ok && stale_invoke) {
-        // This is the original provider even though a matching ID exists again.
-        d->reappear_ok = FAILED(stale_invoke->Invoke());
+    if (WaitForSingleObject(d->ev_reappear_go, 5000u) == WAIT_OBJECT_0 && d->live_ok && stale_invoke && stale_value) {
+        BSTR current = nullptr;
+        const HRESULT current_hr = stale_value->get_CurrentValue(&current);
+        // The text provider survives the index shift, while the removed button's provider stays detached.
+        d->reappear_ok = SUCCEEDED(current_hr) && bstr_equals_w(current, L"updated_\u4e2d\u6587") &&
+            FAILED(stale_invoke->Invoke());
+        SysFreeString(current);
+        d->structure_ok = WaitForSingleObject(structure->invalidated, 2000u) == WAIT_OBJECT_0;
     }
+    if (structure_attached) uia->RemoveStructureChangedEventHandler(root, structure);
+    if (structure) structure->Release();
+    if (root) root->Release();
+    if (uia) uia->Release();
     SetEvent(d->ev_reappear_done);
     if (d->ev_stale_go) {
         WaitForSingleObject(d->ev_stale_go, 5000u);
@@ -1359,6 +1403,7 @@ inline bool verify_os_window_a11y_checks() noexcept {
                 check(find_a11y_node(btn_id, wctx, win) != nullptr && os_a11y_active(wctx, win), __LINE__);
                 SetEvent(wd.ev_reappear_go);
                 check(pump_until_event(wd.ev_reappear_done, 5000u) && wd.reappear_ok, __LINE__);
+                check(wd.structure_ok, __LINE__);
             }
             if (hwnd) {
                 ShowWindow(hwnd, SW_HIDE);
