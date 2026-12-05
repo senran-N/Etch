@@ -10,6 +10,7 @@ namespace etch {
 using CTokenEmitFn = void (*)(void*, uint32_t, uint32_t, uint32_t, Color) noexcept;
 using CTerminalCellReadFn = TerminalCell (*)(const void*, size_t) noexcept;
 using TextEditReadFn = TextEdit (*)(const void*, size_t) noexcept;
+bool init_opaque_text_buffer(TextBuffer*, Str, uint32_t capacity) noexcept;
 bool apply_text_edits(TextBuffer*, uint64_t, const void*, size_t, TextEditReadFn) noexcept;
 
 bool c_bridge_can_draw_after_layout(const Context* ctx) noexcept;

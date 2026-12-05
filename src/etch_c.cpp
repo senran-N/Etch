@@ -2090,7 +2090,7 @@ ETCH_API uint32_t etch_poll_native_menu_item(EtchContext* ctx) {
 ETCH_API EtchTextBuffer* etch_create_text_buffer(EtchStr initial_utf8, uint32_t initial_cap) {
     auto* tb = static_cast<etch::TextBuffer*>(std::calloc(1u, sizeof(etch::TextBuffer)));
     if (!tb) return nullptr;
-    if (!etch::init_text_buffer(tb, to_cpp(initial_utf8), initial_cap ? initial_cap : 4096u)) {
+    if (!etch::init_opaque_text_buffer(tb, to_cpp(initial_utf8), initial_cap ? initial_cap : 4096u)) {
         std::free(tb);
         return nullptr;
     }

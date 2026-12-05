@@ -24,6 +24,7 @@
 #include "etch_widgets.cpp"
 #include "etch_workbench.cpp"
 #include "etch_editor.cpp"
+#include "etch_text_chunks.cpp"
 #include "etch_a11y.cpp"
 #include "etch_window_chrome.cpp"
 #include "etch_a11y_win32.cpp"

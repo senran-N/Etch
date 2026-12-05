@@ -1,4 +1,4 @@
-// Gap-indexed document storage and viewport editor. Compiled in etch_unity.cpp.
+// Document editing and the viewport editor. Compiled in etch_unity.cpp.
 #include "etch_internal.h"
 
 #include <algorithm>
@@ -99,11 +99,42 @@ struct EditorExtEntry {
 };
 bool text_buffer_set_diagnostics(TextBuffer*, uint64_t, std::span<const TextDiagnostic>) noexcept;
 namespace {
+constexpr uint64_t kOpaqueTextBuffer = uint64_t{1} << 63u;
+
+struct ChunkedText {
+    TextChunkStore* store;
+    uint64_t identity;
+};
+
+// Only C-owned opaque buffers can hold chunks. Public C++ buffers always have a byte gap.
+ChunkedText* tb_chunks(const TextBuffer* b) noexcept {
+    return b->cap == 0 ? reinterpret_cast<ChunkedText*>(b->data) : nullptr;
+}
+
 // The allocation trailer survives gap growth and distinguishes recycled TextBuffer addresses.
 uint64_t tb_document_id(const TextBuffer* buffer) noexcept {
+    if (const auto* chunks = tb_chunks(buffer)) return chunks->identity;
     uint64_t result;
     std::memcpy(&result, buffer->data + buffer->cap, sizeof(result));
     return result;
+}
+uint64_t tb_next_document_id(bool opaque) noexcept {
+    static std::atomic<uint64_t> next_document_id{1u};
+    return next_document_id.fetch_add(1u, std::memory_order_relaxed) | (opaque ? kOpaqueTextBuffer : 0u);
+}
+ChunkedText* tb_make_chunks(uint64_t identity) noexcept {
+    auto* chunks = static_cast<ChunkedText*>(std::malloc(sizeof(ChunkedText)));
+    if (!chunks) return nullptr;
+    *chunks = {text_chunks_create(), identity};
+    if (!chunks->store) {
+        std::free(chunks);
+        return nullptr;
+    }
+    return chunks;
+}
+void tb_free_chunks(ChunkedText* chunks) noexcept {
+    text_chunks_destroy(chunks->store);
+    std::free(chunks);
 }
 char* tb_allocate_bytes(uint32_t capacity, uint64_t document_id) noexcept {
     if constexpr (sizeof(size_t) == sizeof(uint32_t)) {
@@ -113,10 +144,22 @@ char* tb_allocate_bytes(uint32_t capacity, uint64_t document_id) noexcept {
     if (data) std::memcpy(data + capacity, &document_id, sizeof(document_id));
     return data;
 }
-uint32_t tb_len(const TextBuffer* b) noexcept { return b->cap - (b->gap_end - b->gap_start); }
-uint32_t tb_lines(const TextBuffer* b) noexcept { return b->line_cap - (b->line_gap_end - b->line_gap_start); }
+uint32_t tb_len(const TextBuffer* b) noexcept {
+    if (const auto* chunks = tb_chunks(b)) return text_chunks_size(chunks->store);
+    return b->cap - (b->gap_end - b->gap_start);
+}
+uint32_t tb_lines(const TextBuffer* b) noexcept {
+    if (const auto* chunks = tb_chunks(b)) return 1u + text_chunks_breaks(chunks->store);
+    return b->line_cap - (b->line_gap_end - b->line_gap_start);
+}
+Str tb_span(const TextBuffer* b, uint32_t pos) noexcept {
+    if (const auto* chunks = tb_chunks(b)) return text_chunks_span(chunks->store, pos);
+    if (pos < b->gap_start) return {b->data + pos, b->gap_start - pos};
+    const uint32_t physical = pos + (b->gap_end - b->gap_start);
+    return {b->data + physical, b->cap - physical};
+}
 char tb_byte(const TextBuffer* b, uint32_t pos) noexcept {
-    return b->data[pos < b->gap_start ? pos : pos + (b->gap_end - b->gap_start)];
+    return tb_span(b, pos).chars[0];
 }
 char ed_ascii_lower(char ch) noexcept {
     return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
@@ -302,15 +345,25 @@ bool ed_find_substr(const char* hay, uint32_t hay_len, const char* needle, uint3
     return false;
 }
 uint32_t tb_start(const TextBuffer* b, uint32_t i) noexcept {
-    return i < b->line_gap_start ? b->line_data[i] : tb_len(b) - b->line_data[i + (b->line_gap_end - b->line_gap_start)];
+    if (const auto* chunks = tb_chunks(b)) return text_chunks_line_start(chunks->store, i);
+    const uint32_t length = b->cap - (b->gap_end - b->gap_start);
+    return i < b->line_gap_start ? b->line_data[i] : length - b->line_data[i + (b->line_gap_end - b->line_gap_start)];
 }
 uint32_t tb_clamp(const TextBuffer* b, uint32_t p) noexcept {
     const uint32_t length = tb_len(b);
     if (p >= length) return length;
+    if (const auto* chunks = tb_chunks(b)) {
+        while (p && (static_cast<uint8_t>(text_chunks_span(chunks->store, p).chars[0]) & 0xC0u) == 0x80u) --p;
+        return p;
+    }
     if(p < b->gap_start) return utf8_clamp_boundary(b->data,b->gap_start,p);
     return b->gap_start + utf8_clamp_boundary(b->data+b->gap_end,b->cap-b->gap_end,p-b->gap_start);
 }
 void tb_copy(const TextBuffer* b, uint32_t a, uint32_t z, char* out) noexcept {
+    if (const auto* chunks = tb_chunks(b)) {
+        text_chunks_copy(chunks->store, a, z, out);
+        return;
+    }
     const uint32_t split = a < b->gap_start ? (z < b->gap_start ? z : b->gap_start) : a;
     if(split>a) std::memcpy(out,b->data+a,split-a);
     const uint32_t gap = b->gap_end - b->gap_start;
@@ -351,6 +404,45 @@ void tb_move(TextBuffer* b, uint32_t p) noexcept {
         std::memmove(b->data+b->gap_start,b->data+b->gap_end,n); b->gap_end+=n;
     }
     b->gap_start=p;
+}
+struct ChunkEdit {
+    ChunkedText* chunks;
+    TextChunkNode* root;
+};
+
+bool tb_uses_chunks(const TextBuffer* b, uint32_t length) noexcept {
+    return tb_chunks(b) || (length >= kTextChunkDocumentThreshold && (tb_document_id(b) & kOpaqueTextBuffer));
+}
+void tb_discard_chunks(const TextBuffer* b, ChunkEdit edit) noexcept {
+    text_chunks_release(edit.chunks->store, edit.root);
+    if (b->cap) tb_free_chunks(edit.chunks);
+}
+bool tb_stage_chunks(const TextBuffer* b, ChunkEdit& edit, bool copy_previous = true) noexcept {
+    if (auto* chunks = tb_chunks(b)) {
+        edit = {chunks, text_chunks_acquire(chunks->store)};
+        return true;
+    }
+    edit = {tb_make_chunks(tb_document_id(b)), nullptr};
+    if (!edit.chunks) return false;
+    if (!copy_previous) return true;
+    if (!text_chunks_replace(edit.chunks->store, edit.root, 0u, 0u, {b->data, b->gap_start}) ||
+        !text_chunks_replace(edit.chunks->store, edit.root, b->gap_start, b->gap_start,
+                             {b->data + b->gap_end, b->cap - b->gap_end})) {
+        tb_discard_chunks(b, edit);
+        return false;
+    }
+    return true;
+}
+void tb_commit_chunks(TextBuffer* b, ChunkEdit edit) noexcept {
+    text_chunks_commit(edit.chunks->store, edit.root);
+    if (b->cap) {
+        std::free(b->data);
+        std::free(b->line_data);
+        b->data = reinterpret_cast<char*>(edit.chunks);
+        b->cap = b->gap_start = b->gap_end = 0u;
+        b->line_data = nullptr;
+        b->line_cap = b->line_gap_start = b->line_gap_end = 0u;
+    }
 }
 constexpr uint32_t kEditorUndoEntries = 1024u;
 constexpr uint32_t kEditorUndoBytes = 4u * 1024u * 1024u;
@@ -401,20 +493,40 @@ uint32_t text_buffer_byte_length(const TextBuffer* b) noexcept { return b && b->
 uint32_t text_buffer_line_count(const TextBuffer* b) noexcept { return b && b->data ? tb_lines(b) : 0; }
 void free_text_buffer(TextBuffer* b) noexcept {
     if(!b) return;
-    std::free(b->data); std::free(b->line_data); std::free(b->undo_ops); std::free(b->undo_blob);
+    if (auto* chunks = tb_chunks(b)) tb_free_chunks(chunks);
+    else { std::free(b->data); std::free(b->line_data); }
+    std::free(b->undo_ops); std::free(b->undo_blob);
     std::free(b->diagnostics); *b={};
 }
 void text_buffer_clear_undo(TextBuffer* b) noexcept { if(b) b->undo_count=b->undo_cursor=b->undo_blob_used=0; }
-bool init_text_buffer(TextBuffer* b, Str s, uint32_t cap) noexcept {
+namespace {
+bool tb_init(TextBuffer* b, Str s, uint32_t cap, bool opaque) noexcept {
     if(!b || b->data || (!s.chars && s.length) || s.length>0x7FFFFFFFu) return false;
+    const uint64_t document_id = tb_next_document_id(opaque);
+    if (opaque && s.length >= kTextChunkDocumentThreshold) {
+        auto* chunks = tb_make_chunks(document_id);
+        if (!chunks) return false;
+        TextBuffer v = {};
+        v.data = reinterpret_cast<char*>(chunks);
+        *b = v;
+        if (text_buffer_replace(b, 0u, 0u, s, false)) return true;
+        free_text_buffer(b);
+        return false;
+    }
     TextBuffer v={}; v.cap=cap>4096?cap:4096; v.gap_end=v.cap;
     v.line_cap=64; v.line_gap_end=64;
-    static std::atomic<uint64_t> next_document_id{1u};
-    v.data = tb_allocate_bytes(v.cap, next_document_id.fetch_add(1u, std::memory_order_relaxed));
+    v.data = tb_allocate_bytes(v.cap, document_id);
     v.line_data=static_cast<uint32_t*>(std::malloc(size_t(v.line_cap)*sizeof(uint32_t)));
     if(!v.data || !v.line_data) { free_text_buffer(&v); return false; }
     v.line_data[0]=0; v.line_gap_start=1; *b=v;
     if(!text_buffer_replace(b,0,0,s,false)) {free_text_buffer(b);return false;} return true;
+}
+}
+bool init_text_buffer(TextBuffer* b, Str s, uint32_t cap) noexcept {
+    return tb_init(b, s, cap, false);
+}
+bool init_opaque_text_buffer(TextBuffer* b, Str s, uint32_t cap) noexcept {
+    return tb_init(b, s, cap, true);
 }
 bool text_buffer_set(TextBuffer* b, Str s) noexcept {
     if(!b || !b->data) return false;
@@ -438,15 +550,23 @@ uint32_t text_buffer_copy_range(const TextBuffer* b,uint32_t a,uint32_t z,char* 
 Str text_buffer_line(const TextBuffer* b,uint32_t i,Arena* scratch) noexcept {
     if(!b || !b->data || i>=tb_lines(b))return {};
     const uint32_t a=tb_start(b,i),z=text_buffer_line_end(b,i);
-    if(z<=b->gap_start)return {b->data+a,z-a};
-    const uint32_t gap = b->gap_end - b->gap_start;
-    if(a>=b->gap_start)return {b->data+(a+gap),z-a};
-    if(!scratch) {auto* ctx=current_context(); if(!ctx)return {};scratch=&ctx->frame_arena;}
+    if (b->cap && a == z && a == b->gap_start) return {b->data + a, 0u};
+    const Str span = tb_span(b, a);
+    if (span.length >= z - a) return {span.chars, z - a};
+    if (!scratch) {
+        if (auto* ctx = current_context()) scratch = &ctx->frame_arena;
+        else if (const auto* chunks = tb_chunks(b)) return text_chunks_borrow(chunks->store, a, z);
+        else return {};
+    }
     char* p=scratch->alloc<char>(size_t(z-a)+1);if(!p)return {};
     tb_copy(b,a,z,p);p[z-a]=0;return {p,z-a};
 }
 TextLineCol text_buffer_line_col(const TextBuffer* b,uint32_t p) noexcept {
     if(!b || !b->data) { return {}; } p=tb_clamp(b,p);
+    if (const auto* chunks = tb_chunks(b)) {
+        const uint32_t line = text_chunks_line_at(chunks->store, p);
+        return {line, p - text_chunks_line_start(chunks->store, line)};
+    }
     uint32_t lo=0,hi=tb_lines(b);
     while(lo+1<hi){const uint32_t m=lo+(hi-lo)/2;if(tb_start(b,m)<=p)lo=m;else hi=m;}
     return {lo,p-tb_start(b,lo)};
@@ -462,11 +582,27 @@ uint32_t tb_walk_utf16(const TextBuffer* b, uint32_t start, uint32_t end, uint32
     uint32_t byte = start;
     units = 0u;
     while (byte < end && units < limit) {
-        const bool prefix = byte < b->gap_start;
-        const uint32_t stop = prefix ? std::min(end, b->gap_start) : end;
-        const char* p = b->data + (prefix ? byte : b->gap_end + (byte - b->gap_start));
-        const char* last = p + (stop - byte);
+        const Str span = tb_span(b, byte);
+        const char* p = span.chars;
+        const char* last = p + std::min(end - byte, span.length);
         while (p != last) {
+            // An edit can complete a UTF-8 scalar across two chunks.
+            if (tb_chunks(b) && static_cast<uint8_t>(*p) >= 0xC0u &&
+                last - p < 4 && end - byte > static_cast<uint32_t>(last - p)) {
+                char scalar[4];
+                const uint32_t count = std::min(end - byte, 4u);
+                tb_copy(b, byte, byte + count, scalar);
+                const char* next = scalar;
+                const uint32_t width = next_utf8_codepoint(next, scalar + count) > 0xffffu ? 2u : 1u;
+                if (width > limit - units) return byte;
+                units += width;
+                const uint32_t taken = static_cast<uint32_t>(next - scalar);
+                byte += taken;
+                if (units == limit) return byte;
+                if (taken >= static_cast<uint32_t>(last - p)) break;
+                p += taken;
+                continue;
+            }
             const char* prev = p;
             const uint32_t width = next_utf8_codepoint(p, last) > 0xffffu ? 2u : 1u;
             if (width > limit - units) return byte;
@@ -564,32 +700,40 @@ bool text_buffer_find(
         if (out_match) *out_match = {pos, pos + needle.length};
         return true;
     };
-    if (case_sensitive) {
-        for (uint32_t pos = start_byte; pos <= last;) {
-            const bool before_gap = pos < buf->gap_start;
-            const uint32_t segment_end = before_gap ? buf->gap_start : total;
-            const uint32_t end = std::min(segment_end, last + 1u);
-            const char* segment = buf->data + (before_gap ? 0u : buf->gap_end - buf->gap_start);
-            const char* hit = static_cast<const char*>(std::memchr(segment + pos, needle.chars[0], end - pos));
-            if (!hit) {
-                pos = end;
+    const auto matches = [&](const char* bytes, uint32_t from, uint32_t count) noexcept {
+        if (case_sensitive) return std::memcmp(bytes, needle.chars + from, count) == 0;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (ed_ascii_lower(bytes[i]) != ed_ascii_lower(needle.chars[from + i])) return false;
+        }
+        return true;
+    };
+    const char first = case_sensitive ? needle.chars[0] : ed_ascii_lower(needle.chars[0]);
+    for (uint32_t pos = start_byte; pos <= last;) {
+        const Str span = tb_span(buf, pos);
+        const uint32_t count = std::min(span.length, last - pos + 1u);
+        for (uint32_t at = 0u; at < count;) {
+            if (case_sensitive) {
+                const auto* hit = static_cast<const char*>(std::memchr(span.chars + at, first, count - at));
+                if (!hit) break;
+                at = static_cast<uint32_t>(hit - span.chars);
+            } else if (ed_ascii_lower(span.chars[at]) != first) {
+                ++at;
                 continue;
             }
-            pos = static_cast<uint32_t>(hit - segment);
-            const uint32_t head = std::min(needle.length, segment_end - pos);
-            if ((head == 1u || std::memcmp(hit + 1, needle.chars + 1, head - 1u) == 0) &&
-                (head == needle.length || std::memcmp(buf->data + buf->gap_end, needle.chars + head, needle.length - head) == 0) &&
-                accept(pos)) return true;
-            ++pos;
+            const uint32_t head = std::min(needle.length, span.length - at);
+            if (matches(span.chars + at + 1u, 1u, head - 1u)) {
+                uint32_t done = head;
+                while (done < needle.length) {
+                    const Str tail = tb_span(buf, pos + at + done);
+                    const uint32_t take = std::min(needle.length - done, tail.length);
+                    if (!matches(tail.chars, done, take)) break;
+                    done += take;
+                }
+                if (done == needle.length && accept(pos + at)) return true;
+            }
+            ++at;
         }
-        return false;
-    }
-    const char first = ed_ascii_lower(needle.chars[0]);
-    for (uint32_t pos = start_byte; pos <= last; ++pos) {
-        if (ed_ascii_lower(tb_byte(buf, pos)) != first) continue;
-        uint32_t j = 1u;
-        while (j < needle.length && ed_ascii_lower(tb_byte(buf, pos + j)) == ed_ascii_lower(needle.chars[j])) ++j;
-        if (j == needle.length && accept(pos)) return true;
+        pos += count;
     }
     return false;
 }
@@ -625,8 +769,35 @@ struct TbRegexCtx {
     uint32_t total = 0u;
     bool case_sensitive = false;
     uint32_t steps = 0u;
+    Str span = {};
+    uint32_t span_start = 0u;
     static constexpr uint32_t kMaxSteps = 65536u;
 };
+void tb_re_seek(TbRegexCtx& r, uint32_t pos) noexcept {
+    if (pos - r.span_start >= r.span.length) {
+        r.span = tb_span(r.buf, pos);
+        r.span_start = pos;
+    }
+}
+char tb_re_byte(TbRegexCtx& r, uint32_t pos) noexcept {
+    tb_re_seek(r, pos);
+    return r.span.chars[pos - r.span_start];
+}
+bool tb_re_next_literal(TbRegexCtx& r, uint32_t& pos, char literal) noexcept {
+    while (pos < r.total) {
+        tb_re_seek(r, pos);
+        const uint32_t offset = pos - r.span_start;
+        const auto* start = r.span.chars + offset;
+        if (*start == literal) return true;
+        const auto* hit = static_cast<const char*>(std::memchr(start + 1u, literal, r.span.length - offset - 1u));
+        if (hit) {
+            pos = r.span_start + static_cast<uint32_t>(hit - r.span.chars);
+            return true;
+        }
+        pos = r.span_start + r.span.length;
+    }
+    return false;
+}
 bool tb_re_char_eq(char a, char b, bool cs) noexcept {
     return cs ? (a == b) : (ed_ascii_lower(a) == ed_ascii_lower(b));
 }
@@ -708,13 +879,13 @@ bool tb_re_match_seq(TbRegexCtx& r, const char* pat, uint32_t p, uint32_t pend, 
     if (p >= pend) { *out_end = pos; return true; }
     // Anchors
     if (pat[p] == '^') {
-        if (pos == 0u || tb_byte(r.buf, pos - 1u) == '\n') {
+        if (pos == 0u || tb_re_byte(r, pos - 1u) == '\n') {
             return tb_re_match_seq(r, pat, p + 1u, pend, pos, out_end, depth + 1u);
         }
         return false;
     }
     if (pat[p] == '$') {
-        if (pos == r.total || tb_byte(r.buf, pos) == '\n') {
+        if (pos == r.total || tb_re_byte(r, pos) == '\n') {
             return tb_re_match_seq(r, pat, p + 1u, pend, pos, out_end, depth + 1u);
         }
         return false;
@@ -787,7 +958,7 @@ bool tb_re_match_seq(TbRegexCtx& r, const char* pat, uint32_t p, uint32_t pend, 
     }
     auto match_one = [&](uint32_t idx) noexcept -> bool {
         if (idx >= r.total) return false;
-        const char ch = tb_byte(r.buf, idx);
+        const char ch = tb_re_byte(r, idx);
         if (is_escape) return tb_re_match_escape(pat[p + 1u], ch, r.case_sensitive);
         if (is_class) return tb_re_match_class(pat, p + 1u, atom_end - 1u, ch, r.case_sensitive);
         if (pat[p] == '.') return ch != '\n';
@@ -826,14 +997,21 @@ bool text_buffer_find_ex(
     }
     const uint32_t total = tb_len(buf);
     if (start_byte > total) return false;
+    const char first = pattern.chars[0];
+    // This literal is required at every match start, even for complex patterns.
+    const bool require_first = opts.case_sensitive && ed_is_ident_byte(first) &&
+        (pattern.length == 1u || (pattern.chars[1] != '?' && pattern.chars[1] != '*')) &&
+        !std::memchr(pattern.chars, '|', pattern.length);
+    TbRegexCtx r{buf, total, opts.case_sensitive};
     for (uint32_t pos = start_byte; pos <= total; ++pos) {
-        TbRegexCtx r{ buf, total, opts.case_sensitive, 0u };
+        if (require_first && !tb_re_next_literal(r, pos, first)) return false;
+        r.steps = 0u;
         uint32_t match_end = pos;
         if (tb_re_match_alt(r, pattern.chars, 0u, pattern.length, pos, &match_end, 0u)) {
             if (match_end == pos) continue; // skip zero-length matches to avoid infinite loops
             if (opts.whole_word) {
-                if (pos > 0u && ed_is_ident_byte(tb_byte(buf, pos - 1u))) continue;
-                if (match_end < total && ed_is_ident_byte(tb_byte(buf, match_end))) continue;
+                if (pos > 0u && ed_is_ident_byte(tb_re_byte(r, pos - 1u))) continue;
+                if (match_end < total && ed_is_ident_byte(tb_re_byte(r, match_end))) continue;
             }
             if (out_match) *out_match = { pos, match_end };
             return true;
@@ -895,6 +1073,16 @@ uint32_t text_buffer_replace_all(
 }
 
 namespace {
+uint32_t tb_copy_normalized(char* out, Str text) noexcept {
+    uint32_t size = 0u;
+    for (uint32_t i = 0u; i < text.length; ++i) {
+        const char c = text.chars[i];
+        if (c == '\r' && i + 1u < text.length && text.chars[i + 1u] == '\n') continue;
+        out[size++] = c;
+    }
+    return size;
+}
+
 // The caller has reserved room in both gaps. Positions use the current document.
 void tb_splice(TextBuffer* b, uint32_t start, uint32_t end, Str text, bool normalize) noexcept {
     // A same-size replacement inside either span can leave both gaps in place.
@@ -922,29 +1110,63 @@ void tb_splice(TextBuffer* b, uint32_t start, uint32_t end, Str text, bool norma
 bool tb_replace_impl(TextBuffer* b,uint32_t a,uint32_t z,Str s,bool normalize_crlf,bool record,uint32_t bc,uint32_t ba,uint32_t ac,uint32_t aa,uint8_t group,double time) noexcept {
     bc=tb_clamp(b,bc);ba=tb_clamp(b,ba);
     a=tb_clamp(b,a);z=tb_clamp(b,z);if(z<a){const uint32_t t=a;a=z;z=t;}
-    // Aliased slices must be detached before moving or growing the document gap.
-    char* alias=nullptr;
-    const uintptr_t addr=reinterpret_cast<uintptr_t>(s.chars),base=reinterpret_cast<uintptr_t>(b->data);
-    if(s.length && addr>=base && addr-base<b->cap){alias=static_cast<char*>(std::malloc(s.length));if(!alias)return false;std::memcpy(alias,s.chars,s.length);s.chars=alias;}
     uint32_t n=0,nl=0;
     for(uint32_t i=0;i<s.length;++i){if(normalize_crlf && s.chars[i]=='\r' && i+1<s.length && s.chars[i+1]=='\n')continue;++n;if(s.chars[i]=='\n')++nl;}
-    if(!tb_reserve(b,tb_len(b)-(z-a)+n+64,tb_lines(b)+nl+1)){std::free(alias);return false;}
     if(group==1 && (!is_single_nonbreak_utf8_codepoint(s) || utf8_char_class(utf8_decode_at(s.chars,s.length,0))==0))group=0;
+    const uint32_t length = tb_len(b);
+    const uint32_t kept = length - (z - a);
+    const uint32_t lines = tb_lines(b);
+    if (kept > UINT32_MAX - n - 64u || lines > UINT32_MAX - nl - 1u) return false;
+    ChunkEdit staged = {};
+    char* detached = nullptr;
+    if (tb_uses_chunks(b, kept + n)) {
+        const bool replace_entire_gap = b->cap && a == 0u && z == length;
+        if (!tb_stage_chunks(b, staged, !replace_entire_gap)) return false;
+        if (n != s.length) {
+            detached = static_cast<char*>(std::malloc(n));
+            if (!detached) { tb_discard_chunks(b, staged); return false; }
+            tb_copy_normalized(detached, s);
+            s = {detached, n};
+        }
+        if (!text_chunks_replace(staged.chunks->store, staged.root, a, replace_entire_gap ? 0u : z, s)) {
+            tb_discard_chunks(b, staged);
+            std::free(detached);
+            return false;
+        }
+    } else {
+        // Aliased slices must be detached before moving or growing the document gap.
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(s.chars), base = reinterpret_cast<uintptr_t>(b->data);
+        if (s.length && addr >= base && addr - base < b->cap) {
+            detached = static_cast<char*>(std::malloc(s.length));
+            if (!detached) return false;
+            std::memcpy(detached, s.chars, s.length);
+            s.chars = detached;
+        }
+        if (!tb_reserve(b, kept + n + 64u, lines + nl + 1u)) {
+            std::free(detached);
+            return false;
+        }
+    }
     TextBufferEdit* edit=nullptr;
     if(record){
         if(n <= kEditorUndoBytes && z-a <= kEditorUndoBytes-n){
-            if (!tb_prepare_undo(b, z-a+n)) { std::free(alias); return false; }
+            if (!tb_prepare_undo(b, z-a+n)) {
+                if (staged.chunks) tb_discard_chunks(b, staged);
+                std::free(detached);
+                return false;
+            }
             edit=&b->undo_ops[b->undo_count++];*edit={a,z-a,n,b->undo_blob_used,bc,ba,ac,aa,time,group};
             tb_copy(b,a,z,b->undo_blob+b->undo_blob_used);b->undo_blob_used+=z-a;
         }else text_buffer_clear_undo(b);
     }
-    tb_splice(b, a, z, s, normalize_crlf);
+    if (staged.chunks) tb_commit_chunks(b, staged);
+    else tb_splice(b, a, z, s, normalize_crlf);
     if(edit){
         edit->after_cursor=tb_clamp(b,ac);edit->after_anchor=tb_clamp(b,aa);
         tb_copy(b,a,a+n,b->undo_blob+b->undo_blob_used);b->undo_blob_used+=n;
         if(b->undo_count>1){
             auto& prev=b->undo_ops[b->undo_count-2];
-            if(group==1 && z==a && is_single_nonbreak_utf8_codepoint({b->data+a,n}) && utf8_char_class(utf8_decode_at(b->data+a,n,0))!=0){
+            if(group==1 && z==a){
                 if(prev.group==1 && !prev.removed && prev.start+prev.inserted==a && time>=prev.timestamp && time-prev.timestamp<0.75){
                     prev.inserted+=n;prev.after_cursor=edit->after_cursor;prev.after_anchor=edit->after_anchor;prev.timestamp=time;--b->undo_count;
                 }
@@ -966,7 +1188,7 @@ bool tb_replace_impl(TextBuffer* b,uint32_t a,uint32_t z,Str s,bool normalize_cr
         }
         b->undo_cursor=b->undo_count;
     }
-    ++b->version;std::free(alias);return true;
+    ++b->version;std::free(detached);return true;
 }
 }
 bool text_buffer_replace(TextBuffer* b,uint32_t a,uint32_t z,Str s,bool record,uint32_t bc,uint32_t ba,uint32_t ac,uint32_t aa,uint8_t group,double time) noexcept {
@@ -977,17 +1199,33 @@ bool text_buffer_replace(TextBuffer* b,uint32_t a,uint32_t z,Str s,bool record,u
     return true;
 }
 namespace {
-void tb_replay_batch(TextBuffer* b, const TextBufferEdit& op, bool forward) noexcept {
-    const char* data = b->undo_blob + op.blob;
-    for (uint32_t n = 0; n < op.batch_count; ++n) {
-        const uint32_t i = forward ? op.batch_count - n - 1u : n;
+bool tb_splice_batch(TextBuffer* b, const char* data, uint32_t count, bool forward, ChunkEdit* staged) noexcept {
+    for (uint32_t n = 0; n < count; ++n) {
+        const uint32_t i = forward ? count - n - 1u : n;
         BatchPart p;
         std::memcpy(&p, data + i * sizeof(p), sizeof(p));
         const char* bytes = data + p.offset;
-        if (forward) tb_splice(b, p.start, p.start + p.removed, {bytes + p.removed, p.inserted}, false);
-        else tb_splice(b, p.start, p.start + p.inserted, {bytes, p.removed}, false);
+        const uint32_t end = p.start + (forward ? p.removed : p.inserted);
+        const Str insert = forward ? Str{bytes + p.removed, p.inserted} : Str{bytes, p.removed};
+        if (staged) {
+            if (!text_chunks_replace(staged->chunks->store, staged->root, p.start, end, insert)) return false;
+        } else {
+            tb_splice(b, p.start, end, insert, false);
+        }
     }
+    return true;
+}
+
+bool tb_replay_batch(TextBuffer* b, const TextBufferEdit& op, bool forward) noexcept {
+    ChunkEdit staged = {};
+    if (tb_chunks(b) && !tb_stage_chunks(b, staged)) return false;
+    if (!tb_splice_batch(b, b->undo_blob + op.blob, op.batch_count, forward, staged.chunks ? &staged : nullptr)) {
+        tb_discard_chunks(b, staged);
+        return false;
+    }
+    if (staged.chunks) tb_commit_chunks(b, staged);
     ++b->version;
+    return true;
 }
 
 bool tb_measure_patch_text(Str text, uint32_t& added, uint32_t& lines) noexcept {
@@ -1036,22 +1274,35 @@ bool tb_apply_edits(TextBuffer* b, uint64_t revision, const void* edits, size_t 
         BatchPart p = {e.byte_start, e.byte_end - e.byte_start, 0u, offset};
         tb_copy(b, e.byte_start, e.byte_end, patch + offset);
         offset += p.removed;
-        for (uint32_t j = 0; j < e.text.length; ++j) {
-            const char c = e.text.chars[j];
-            if (c == '\r' && j + 1u < e.text.length && e.text.chars[j + 1u] == '\n') continue;
-            patch[offset++] = c;
-        }
+        offset += tb_copy_normalized(patch + offset, e.text);
         p.inserted = offset - p.offset - p.removed;
         std::memcpy(patch + i * sizeof(p), &p, sizeof(p));
     }
-    const uint32_t first = read(edits, 0).byte_start;
+    BatchPart first_part;
+    std::memcpy(&first_part, patch, sizeof(first_part));
+    const uint32_t first = first_part.start;
     const uint32_t after = previous_end - removed + added;
-    if (!tb_reserve(b, tb_len(b) + added + 64u, tb_lines(b) + lines + 1u) || !tb_prepare_undo(b, size)) {
+    const uint32_t length = tb_len(b);
+    const uint32_t parts = static_cast<uint32_t>(count);
+    ChunkEdit staged = {};
+    if (tb_uses_chunks(b, length - removed + added)) {
+        if (!tb_stage_chunks(b, staged)) { std::free(patch); return false; }
+        if (!tb_splice_batch(b, patch, parts, true, &staged)) {
+            tb_discard_chunks(b, staged);
+            std::free(patch);
+            return false;
+        }
+    } else if (!tb_reserve(b, length + added + 64u, tb_lines(b) + lines + 1u)) {
+        std::free(patch);
+        return false;
+    }
+    if (!tb_prepare_undo(b, size)) {
+        if (staged.chunks) tb_discard_chunks(b, staged);
         std::free(patch);
         return false;
     }
     auto& op = b->undo_ops[b->undo_count++];
-    op = {first, removed, added, b->undo_blob_used, first, first, after, after, 0.0, 0u, static_cast<uint32_t>(count)};
+    op = {first, removed, added, b->undo_blob_used, first, first, after, after, 0.0, 0u, parts};
     char* dest = b->undo_blob + op.blob;
     std::memcpy(dest, patch, offset);
     std::free(patch);
@@ -1070,7 +1321,9 @@ bool tb_apply_edits(TextBuffer* b, uint64_t revision, const void* edits, size_t 
     }
     b->undo_blob_used += size;
     b->undo_cursor = b->undo_count;
-    tb_replay_batch(b, op, true);
+    if (staged.chunks) tb_commit_chunks(b, staged);
+    else tb_splice_batch(b, dest, parts, true, nullptr);
+    ++b->version;
     return true;
 }
 TextEdit tb_read_edit(const void* data, size_t i) noexcept {
@@ -1085,13 +1338,13 @@ bool text_buffer_apply_edits(TextBuffer* b, uint64_t revision, std::span<const T
 }
 bool text_buffer_undo(TextBuffer* b,uint32_t* c,uint32_t* a) noexcept {
     if(!b || !b->data || !b->undo_cursor) { return false; } const auto e=b->undo_ops[b->undo_cursor-1];
-    if (e.batch_count) tb_replay_batch(b, e, false);
+    if (e.batch_count) { if (!tb_replay_batch(b, e, false)) return false; }
     else if(!tb_replace_impl(b,e.start,e.start+e.inserted,{b->undo_blob+e.blob,e.removed},false,false,0,0,0,0,0,0))return false;
     --b->undo_cursor;if(c)*c=e.before_cursor;if(a)*a=e.before_anchor;return true;
 }
 bool text_buffer_redo(TextBuffer* b,uint32_t* c,uint32_t* a) noexcept {
     if(!b || !b->data || b->undo_cursor==b->undo_count) { return false; } const auto e=b->undo_ops[b->undo_cursor];
-    if (e.batch_count) tb_replay_batch(b, e, true);
+    if (e.batch_count) { if (!tb_replay_batch(b, e, true)) return false; }
     else if(!tb_replace_impl(b,e.start,e.start+e.removed,{b->undo_blob+(e.blob+e.removed),e.inserted},false,false,0,0,0,0,0,0))return false;
     ++b->undo_cursor;if(c)*c=e.after_cursor;if(a)*a=e.after_anchor;return true;
 }
@@ -1440,10 +1693,13 @@ bool editor_lex_range_may_change(const TextBuffer* buffer, uint32_t first, uint3
                                  EditorLexDelimiters chars) noexcept {
     const uint32_t start_byte = tb_start(buffer, first);
     const uint32_t end_byte = end < tb_lines(buffer) ? tb_start(buffer, end) : tb_len(buffer);
-    const uint32_t split = std::clamp(buffer->gap_start, start_byte, end_byte);
-    const uint32_t gap = buffer->gap_end - buffer->gap_start;
-    return editor_lex_may_change(buffer->data + start_byte, split - start_byte, chars) ||
-           editor_lex_may_change(buffer->data + split + gap, end_byte - split, chars);
+    for (uint32_t pos = start_byte; pos < end_byte;) {
+        const Str span = tb_span(buffer, pos);
+        const uint32_t count = std::min(span.length, end_byte - pos);
+        if (editor_lex_may_change(span.chars, count, chars)) return true;
+        pos += count;
+    }
+    return false;
 }
 
 constexpr Theme kEditorLexNoPaint = {};

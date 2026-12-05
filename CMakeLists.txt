@@ -368,6 +368,7 @@ set(_etch_modular_core_sources
     src/etch_widgets.cpp
     src/etch_workbench.cpp
     src/etch_editor.cpp
+    src/etch_text_chunks.cpp
     src/etch_a11y.cpp
     src/etch_window_chrome.cpp
     src/etch_a11y_win32.cpp

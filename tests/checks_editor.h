@@ -1693,6 +1693,13 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                       rm[0].byte_start == 0u && rm[0].byte_end == 7u &&
                       rm[1].byte_start == 15u && rm[1].byte_end == 23u, __LINE__);
                 check(text_buffer_find_all_ex(&rbuf, str_lit("(foo|bar)"), re_opts, rm, 8u) == 2u, __LINE__);
+                check(text_buffer_replace(&rbuf, 27u, 27u, {}, false), __LINE__);
+                check(text_buffer_find_ex(&rbuf, str_lit("b.r"), 0u, re_opts, &rm[0]) &&
+                      rm[0].byte_start == 26u && rm[0].byte_end == 29u, __LINE__);
+                check(!text_buffer_find_ex(&rbuf, str_lit("zoo"), 0u, re_opts, &rm[0]), __LINE__);
+                check(text_buffer_find_ex(&rbuf, str_lit("z?foo"), 0u, re_opts, &rm[0]) && rm[0].byte_start == 10u, __LINE__);
+                check(text_buffer_find_ex(&rbuf, str_lit("z*foo"), 0u, re_opts, &rm[0]) && rm[0].byte_start == 10u, __LINE__);
+                check(text_buffer_find_ex(&rbuf, str_lit("zoo|foo"), 0u, re_opts, &rm[0]) && rm[0].byte_start == 10u, __LINE__);
                 const uint32_t rep_n = text_buffer_replace_all(&rbuf, str_lit("item_\\d+"), str_lit("val"), re_opts);
                 check(rep_n == 2u, __LINE__);
                 char rstr[128] = {};

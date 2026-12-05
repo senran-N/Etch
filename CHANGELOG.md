@@ -34,6 +34,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Use segmented storage for large opaque C text buffers so distant edits keep untouched text and line indexes in place.
 - Reuse sparse syntax checkpoints when scrolling and editing large documents.
 - Keep the editor text and line-index gaps stationary for same-length, single-span replacements without line breaks.
 - Skip unchanged accessibility bounds and interaction states when replaying cached layout ranges.

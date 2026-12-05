@@ -386,6 +386,157 @@ static bool test_text_buffer_and_code_editor(EtchContext* ctx) {
     return ok;
 }
 
+static bool c_text_range_is(EtchTextBuffer* tb, uint32_t start, EtchStr expected) {
+    char bytes[16];
+    return expected.length <= sizeof(bytes) &&
+           etch_text_buffer_copy_range(tb, start, start + expected.length, bytes, sizeof(bytes)) == expected.length &&
+           memcmp(bytes, expected.chars, expected.length) == 0;
+}
+
+static bool exercise_large_text_buffer(
+    EtchContext* ctx, EtchTextBuffer* tb, uint32_t body, uint32_t near_word, uint32_t query_length, uint32_t editor_id)
+{
+    const uint32_t tail = 2u * (body + 1u);
+    const uint32_t last = tail + 10u;
+    const uint32_t end = last + 5u;
+    const EtchStr word = ETCH_STR_LIT("markerword");
+    const uint32_t right = body + 1u;
+    EtchTextSearchMatch match;
+    const EtchTextUtf16Position utf16 = etch_text_buffer_utf16_position(tb, tail + 6u);
+    if (etch_text_buffer_byte_length(tb) != end || etch_text_buffer_line_count(tb) != 5u ||
+        etch_text_buffer_line_start(tb, 1u) != right || etch_text_buffer_line_end(tb, 1u) != tail - 1u ||
+        etch_text_buffer_line_start(tb, 3u) != last ||
+        !c_text_range_is(tb, tail, ETCH_STR_LIT("A😀中z\nlast\n")) ||
+        utf16.line != 2u || utf16.character != 3u ||
+        etch_text_buffer_byte_from_utf16(tb, (EtchTextUtf16Position){2u, 2u}) != tail + 1u ||
+        !etch_text_buffer_find(tb, word, 0u, true, true, &match) ||
+        match.byte_start != near_word || match.byte_end != near_word + word.length ||
+        etch_text_buffer_find(tb, word, match.byte_end, false, true, NULL)) {
+        fprintf(stderr, "large text buffer initial coordinates or search failed\n");
+        return false;
+    }
+
+    etch_set_current_context(NULL);
+    const EtchStr borrowed = etch_text_buffer_line(tb, 0u, NULL);
+    const EtchStr second = etch_text_buffer_line(tb, 1u, NULL);
+    etch_set_current_context(ctx);
+    const uint32_t dest = right + 3u;
+    if (!borrowed.chars || borrowed.length != body || !second.chars || second.length != body ||
+        second.chars[0] != 'y' || second.chars[body - 1u] != 'y' ||
+        memcmp(borrowed.chars + near_word, word.chars, word.length) != 0 ||
+        !etch_text_buffer_find(tb, etch_str_n(borrowed.chars + near_word, query_length, false),
+            0u, true, true, &match) || match.byte_start != near_word || match.byte_end != near_word + query_length ||
+        !etch_text_buffer_replace(tb, dest, dest + word.length,
+            etch_str_n(borrowed.chars + near_word, word.length, false),
+            true, 0u, 0u, dest + word.length, dest, 0u, 0.0) ||
+        !c_text_range_is(tb, dest, word) ||
+        !etch_text_buffer_undo(tb, NULL, NULL) || !c_text_range_is(tb, dest, ETCH_STR_LIT("yyyyyyyyyy")) ||
+        !etch_text_buffer_redo(tb, NULL, NULL) || !c_text_range_is(tb, dest, word) ||
+        !etch_text_buffer_undo(tb, NULL, NULL)) {
+        fprintf(stderr, "large text buffer borrowed line or overwrite history failed\n");
+        return false;
+    }
+
+    const EtchTextEdit patch[] = {
+        {0u, 0u, ETCH_STR_LIT("X")},
+        {0u, 0u, ETCH_STR_LIT("Y")},
+        {last, last + 4u, ETCH_STR_LIT("done")},
+    };
+    const uint64_t revision = etch_text_buffer_revision(tb);
+    uint32_t cursor = 0u, anchor = 0u;
+    if (!etch_text_buffer_apply_edits(tb, revision, patch, 3u) ||
+        etch_text_buffer_revision(tb) != revision + 1u ||
+        etch_text_buffer_apply_edits(tb, revision, patch, 3u) ||
+        !c_text_range_is(tb, 0u, ETCH_STR_LIT("XY")) ||
+        !c_text_range_is(tb, last + 2u, ETCH_STR_LIT("done\n")) ||
+        etch_text_buffer_line_start(tb, 2u) != tail + 2u ||
+        !etch_text_buffer_undo(tb, &cursor, &anchor) || cursor != 0u || anchor != 0u ||
+        !c_text_range_is(tb, last, ETCH_STR_LIT("last\n")) ||
+        etch_text_buffer_byte_length(tb) != end ||
+        !etch_text_buffer_redo(tb, &cursor, &anchor) || cursor != last + 6u || anchor != cursor ||
+        !c_text_range_is(tb, 0u, ETCH_STR_LIT("XY")) ||
+        !etch_text_buffer_undo(tb, NULL, NULL)) {
+        fprintf(stderr, "large text buffer batch order, revision or history failed\n");
+        return false;
+    }
+
+    if (!etch_text_buffer_replace(tb, end, end, ETCH_STR_LIT("Q"), true, end, end, end + 1u, end + 1u, 1u, 1.0) ||
+        etch_text_buffer_redo(tb, NULL, NULL) ||
+        !etch_text_buffer_replace(tb, end + 1u, end + 1u, ETCH_STR_LIT("R"), true,
+            end + 1u, end + 1u, end + 2u, end + 2u, 1u, 1.1) ||
+        !etch_text_buffer_undo(tb, &cursor, &anchor) || cursor != end || anchor != end ||
+        etch_text_buffer_byte_length(tb) != end ||
+        !etch_text_buffer_redo(tb, &cursor, &anchor) || cursor != end + 2u || anchor != cursor ||
+        !c_text_range_is(tb, end, ETCH_STR_LIT("QR")) ||
+        !etch_text_buffer_undo(tb, NULL, NULL)) {
+        fprintf(stderr, "large text buffer grouped undo or history branch failed\n");
+        return false;
+    }
+
+    const EtchTextEdit invalid[] = {{0u, 0u, ETCH_STR_LIT("X")}, {end, end, ETCH_STR_LIT("\xff")}};
+    const uint64_t before_invalid = etch_text_buffer_revision(tb);
+    if (etch_text_buffer_apply_edits(tb, before_invalid, invalid, 2u) ||
+        etch_text_buffer_revision(tb) != before_invalid || !c_text_range_is(tb, 0u, ETCH_STR_LIT("x")) ||
+        !etch_text_buffer_replace(tb, end, end, invalid[1].text, true, end, end, end + 1u, end + 1u, 0u, 0.0) ||
+        !c_text_range_is(tb, end, invalid[1].text) || !etch_text_buffer_undo(tb, NULL, NULL) ||
+        !etch_text_buffer_replace(tb, 0u, 0u, ETCH_STR_LIT("\r\n"), true, 0u, 0u, 1u, 1u, 0u, 0.0) ||
+        etch_text_buffer_line_count(tb) != 6u || !c_text_range_is(tb, 0u, ETCH_STR_LIT("\nx")) ||
+        !etch_text_buffer_undo(tb, NULL, NULL)) {
+        fprintf(stderr, "large text buffer malformed input or CRLF edit failed\n");
+        return false;
+    }
+
+    EtchFrameDesc frame = etch_frame_desc_default();
+    frame.viewport_w = 640u;
+    frame.viewport_h = 120u;
+    etch_begin_frame(ctx, &frame);
+    etch_code_editor_set_cursor(editor_id, tail + 5u, tail + 5u, true);
+    etch_code_editor_scroll_to_line(editor_id, 2u, ETCH_ALIGN_Y_TOP);
+    EtchCodeEditorDesc editor = etch_code_editor_desc_default();
+    editor.id = editor_id;
+    editor.buffer = tb;
+    editor.width = etch_sizing_fixed(600.0f);
+    editor.height = etch_sizing_fixed(44.0f);
+    editor.language = ETCH_STR_LIT("cpp");
+    const EtchCodeEditorResult result = etch_code_editor(&editor);
+    etch_end_frame(ctx);
+    return result.total_lines == 5u && result.first_visible_line == 2u &&
+           result.cursor_line == 2u && result.cursor_col_byte == 5u;
+}
+
+static bool test_large_text_buffer(EtchContext* ctx) {
+    const uint32_t body = 192u * 1024u;
+    const uint32_t near_word = 64u * 1024u - 3u;
+    const uint32_t query_length = 32u * 1024u;
+    const EtchStr tail = ETCH_STR_LIT("A😀中z\r\nlast\r\n");
+    const uint32_t size = 2u * (body + 2u) + tail.length;
+    EtchArena fixture = etch_arena_create(size);
+    char* bytes = (char*)etch_arena_alloc_bytes(&fixture, size, 1u);
+    if (!bytes) {
+        etch_arena_destroy(&fixture);
+        return false;
+    }
+    memset(bytes, 'x', body);
+    memcpy(bytes + 120u, "markerword", 10u);
+    memcpy(bytes + near_word - 1u, " markerword ", 12u);
+    bytes[near_word + query_length] = ' ';
+    memcpy(bytes + body, "\r\n", 2u);
+    memset(bytes + body + 2u, 'y', body);
+    memcpy(bytes + 2u * body + 2u, "\r\n", 2u);
+    memcpy(bytes + 2u * (body + 2u), tail.chars, tail.length);
+    const EtchStr input = etch_str_n(bytes, size, false);
+    EtchTextBuffer* tb = etch_create_text_buffer(input, 0u);
+    const bool created = tb &&
+        exercise_large_text_buffer(ctx, tb, body, near_word, query_length, etch_id("c_ed_large_create"));
+    etch_destroy_text_buffer(tb);
+    tb = etch_create_text_buffer(ETCH_STR_LIT("small"), 0u);
+    const bool loaded = tb && etch_text_buffer_set(tb, input) &&
+        exercise_large_text_buffer(ctx, tb, body, near_word, query_length, etch_id("c_ed_large_set"));
+    etch_destroy_text_buffer(tb);
+    etch_arena_destroy(&fixture);
+    return created && loaded;
+}
+
 static bool test_containers_and_canvas(EtchContext* ctx) {
     const uint32_t vlist_id = etch_id("c_vlist");
     CustomMeasureState mstate = { 0u };
@@ -2025,7 +2176,7 @@ int main(void) {
     const bool ok_release = ok_desktop_tooling && test_release_api(ctx);
     if (!ok_release) fprintf(stderr, "c99_abi_smoke: Etch %s public API failed\n", ETCH_VERSION_STRING);
     const bool ok_layout = ok_release && ok_material_defaults && ok_closure && ok_numerals && test_layout_widgets_and_a11y(ctx);
-    const bool ok_editor = test_text_buffer_and_code_editor(ctx);
+    const bool ok_editor = test_text_buffer_and_code_editor(ctx) && test_large_text_buffer(ctx);
     const bool ok_containers = test_containers_and_canvas(ctx);
     const bool ok_audit = test_kernel_audit_c_abi(ctx);
     bool ok_ade_c99 = false;
