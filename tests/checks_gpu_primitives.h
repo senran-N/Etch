@@ -161,6 +161,37 @@ inline bool verify_gpu_primitives() noexcept {
         check(frame_stats(c).draw_call_count <= 4u, __LINE__);
     }
 
+    // A trailing rounded quad must cover earlier text if their bounds overlap.
+    {
+        for (const bool cover_text : {false, true}) {
+            begin_frame(c, {.viewport_w = 128, .viewport_h = 64});
+            begin_box({.width = Sizing::fixed(128), .height = Sizing::fixed(64), .background = Color::black()});
+            const auto card = [&] {
+                draw_rect({.rect = {8, 8, 112, 48}, .fill = Color::rgb_hex(0xD00000),
+                           .radius = Corners::all(8)});
+            };
+            if (!cover_text) card();
+            draw_text({.text = str_lit("Etch 123"), .pos = {24, 21}, .size = 14, .color = Color::white()});
+            if (cover_text) card();
+            end_box();
+            end_frame(c);
+            check(render_headless_png(c, 128, 64, path, Color::black()), __LINE__);
+            if (SDL_Surface* surf = SDL_LoadPNG(path)) {
+                uint32_t light_pixels = 0u;
+                for (int y = 16; y < 44; ++y) {
+                    for (int x = 20; x < 104; ++x) {
+                        Uint8 r = 0, g = 0, b = 0, a = 0;
+                        if (SDL_ReadSurfacePixel(surf, x, y, &r, &g, &b, &a) && g > 128u && b > 128u) ++light_pixels;
+                    }
+                }
+                check(cover_text ? light_pixels == 0u : light_pixels >= 12u, __LINE__);
+                SDL_DestroySurface(surf);
+            } else {
+                check(false, __LINE__);
+            }
+        }
+    }
+
     // 4. Non-overlapping BlurGlass cards WITH text inside share 1 BlurSplit; overlapping modal triggers 2.
     {
         for (int overlap = 0; overlap < 2; ++overlap) {

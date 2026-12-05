@@ -33,6 +33,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Skip the spatial grid when ordinary quads, images, and grayscale text can batch without changing paint order.
 - Reuse the retained geometry index when cached scopes stay in the same order.
 - Skip unchanged Windows UI Automation notification work and check provider lifetime against the published snapshot.
 - Keep filtered and reordered layout scopes reusable by stable ID, with small captures sized to their contents.

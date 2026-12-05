@@ -2594,6 +2594,57 @@ bool append_gpu_opt_prim(
     return true;
 }
 
+bool try_emit_single_spatial_layer(
+    Context* ctx,
+    const OptPrimItem* items,
+    uint32_t count,
+    uint32_t* out_prim_cursor,
+    bool force_first_new_batch) noexcept
+{
+    constexpr uint32_t kNormalRankCount = 3u;
+    struct Extent { float x0, y0, x1, y1; };
+    Extent extents[kNormalRankCount] = {};
+    uint32_t ranks = 0u;
+    // Test a trailing quad first so an overlapping foreground overlay can fail the proof early.
+    const bool reverse = items[count - 1u].rank == 0u;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const OptPrimItem& item = items[reverse ? count - 1u - i : i];
+        if (item.rank >= kNormalRankCount) return false;
+        const uint32_t bit = 1u << item.rank;
+        // A stable rank sort only crosses earlier higher ranks or later lower ranks.
+        uint32_t crossed = ranks & (reverse ? (bit - 1u) : ~((bit << 1u) - 1u));
+        while (crossed) {
+            const auto& extent = extents[std::countr_zero(crossed)];
+            if (!(item.x1 <= extent.x0 || item.x0 >= extent.x1 || item.y1 <= extent.y0 || item.y0 >= extent.y1)) {
+                return false;
+            }
+            crossed &= crossed - 1u;
+        }
+
+        auto& extent = extents[item.rank];
+        if ((ranks & bit) == 0u) {
+            extent = {item.x0, item.y0, item.x1, item.y1};
+            ranks |= bit;
+        } else {
+            extent.x0 = std::min(extent.x0, item.x0);
+            extent.y0 = std::min(extent.y0, item.y0);
+            extent.x1 = std::max(extent.x1, item.x1);
+            extent.y1 = std::max(extent.y1, item.y1);
+        }
+    }
+
+    while (ranks) {
+        const int rank = std::countr_zero(ranks);
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (items[i].rank != rank) continue;
+            (void)append_gpu_opt_prim(ctx, out_prim_cursor, items[i], force_first_new_batch);
+            force_first_new_batch = false;
+        }
+        ranks &= ranks - 1u;
+    }
+    return true;
+}
+
 void emit_spatial_segment(
     Context* ctx,
     Arena* scratch,
@@ -2607,6 +2658,7 @@ void emit_spatial_segment(
         (void)append_gpu_opt_prim(ctx, out_prim_cursor, items[0], force_first_new_batch);
         return;
     }
+    if (try_emit_single_spatial_layer(ctx, items, count, out_prim_cursor, force_first_new_batch)) return;
 
     const size_t seg_mark = scratch->mark();
     constexpr uint32_t kGridDim = 32u;
