@@ -153,6 +153,106 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
     check(text_buffer_undo(&b) && text_buffer_line_count(&b)==lines,__LINE__);
     Context* test=create_context({.headless=true});if(!test){free_text_buffer(&b);return false;}set_current_context(test);
     {
+        constexpr uint32_t rows = 36064u;
+        constexpr Str sample = str_lit("ordinary text\n");
+        constexpr uint32_t opener_row = 5u;
+        constexpr uint32_t closing_row = rows - 30u;
+        constexpr uint32_t far_row = rows - 60u;
+        TextBuffer syntax = {};
+        auto* document = static_cast<char*>(std::malloc(rows * sample.length));
+        if (document) {
+            for (uint32_t i = 0u; i < rows; ++i) std::memcpy(document + i * sample.length, sample.chars, sample.length);
+            const Str plain{document, rows * sample.length};
+            const uint32_t editor = id("editor_syntax_far_rows");
+            const auto render_syntax = [&](Str language, uint32_t row, uint32_t color, uint32_t key = 0u,
+                                           uint16_t mods = 0u) noexcept {
+                code_editor_scroll_to_line(editor, row, AlignY::Top);
+                begin_frame(test, {.viewport_w = 740, .viewport_h = 220, .pointer_pos = {-1,-1},
+                                   .key_mods = mods, .key_pressed_code = key});
+                const auto result = code_editor({.id = editor, .buffer = &syntax, .width = Sizing::fixed(740),
+                    .height = Sizing::fixed(220), .show_line_numbers = false, .language = language});
+                end_frame(test);
+                bool colored = false;
+                for (const Prim& prim : frame_prims(test)) {
+                    const auto kind = static_cast<PrimKind>(prim.style.x & 15u);
+                    if ((kind == PrimKind::Glyph || kind == PrimKind::SlugGlyph) && prim.style.y == color) colored = true;
+                }
+                return result.first_visible_line == row ? (colored ? 1 : 0) : -1;
+            };
+            const auto comment = theme(test).syntax_comment.pack_rgba8();
+            const auto string = theme(test).syntax_string.pack_rgba8();
+            const auto cpp = str_lit("cpp");
+            struct SyntaxCase { Str language, opener, closer; uint32_t color; };
+            const SyntaxCase cases[] = {
+                {cpp, str_lit("/*"), str_lit("*/"), comment},
+                {str_lit("rust"), str_lit("/* /* */"), str_lit("*/"), comment},
+                {str_lit("sql"), str_lit("/*"), str_lit("*/"), comment},
+                {str_lit("typescript"), str_lit("`"), str_lit("`"), string},
+                {str_lit("go"), str_lit("`"), str_lit("`"), string},
+                {str_lit("python"), str_lit("\"\"\""), str_lit("\"\"\""), string},
+                {str_lit("py"), str_lit("'''"), str_lit("'''"), string},
+            };
+            for (const auto& fixture : cases) {
+                char* opener = document + opener_row * sample.length;
+                char* closer = document + closing_row * sample.length;
+                std::memcpy(opener, fixture.opener.chars, fixture.opener.length);
+                std::memcpy(closer, fixture.closer.chars, fixture.closer.length);
+                const bool ready = init_text_buffer(&syntax, plain);
+                std::memcpy(opener, sample.chars, sample.length);
+                std::memcpy(closer, sample.chars, sample.length);
+                check(ready, __LINE__);
+                if (!ready) break;
+                check(render_syntax(fixture.language, far_row, fixture.color) == 1, __LINE__);
+                check(render_syntax(fixture.language, closing_row + 1u, fixture.color) == 0, __LINE__);
+                check(render_syntax(fixture.language, 100u, fixture.color) == 1, __LINE__);
+                free_text_buffer(&syntax);
+                check(init_text_buffer(&syntax, plain), __LINE__);
+                if (syntax.data) {
+                    check(render_syntax(fixture.language, far_row, fixture.color) == 0, __LINE__);
+                    free_text_buffer(&syntax);
+                }
+            }
+            const bool ready = init_text_buffer(&syntax, plain);
+            check(ready, __LINE__);
+            if (ready) {
+                constexpr uint32_t preceding = rows - 230u;
+                const uint32_t marker = preceding * sample.length;
+                const uint32_t quoted = (preceding + 1u) * sample.length;
+                const TextEdit delimiters[] = {{marker, marker + 2u, str_lit("/*")},
+                    {quoted, quoted + 7u, str_lit("\"*/ /*\"")}};
+                check(text_buffer_apply_edits(&syntax, text_buffer_revision(&syntax), delimiters), __LINE__);
+                check(render_syntax(cpp, far_row, comment) == 1, __LINE__);
+                check(text_buffer_replace(&syntax, marker, marker + 2u, str_lit("/**/")), __LINE__);
+                check(render_syntax(cpp, far_row, comment) == 0, __LINE__);
+                check(text_buffer_set(&syntax, plain), __LINE__);
+                check(render_syntax(cpp, far_row, comment) == 0, __LINE__);
+                request_focus(editor);
+                const uint32_t opener_byte = opener_row * sample.length;
+                code_editor_set_cursor(editor, opener_byte, opener_byte);
+                SDL_Event input = {};
+                input.type = SDL_EVENT_TEXT_INPUT;
+                input.text.text = "/*";
+                process_event(test, input);
+                render_syntax(cpp, 0u, comment);
+                check(render_syntax(cpp, far_row, comment) == 1, __LINE__);
+                check(code_editor_set_fold(editor, 1u, 12u, true), __LINE__);
+                check(render_syntax(str_lit("python"), far_row, comment) == 0, __LINE__);
+                check(render_syntax(cpp, far_row, comment) == 1, __LINE__);
+                render_syntax(cpp, far_row, comment, SDLK_Z, Mod_Ctrl);
+                check(render_syntax(cpp, far_row, comment) == 0, __LINE__);
+                render_syntax(cpp, far_row, comment, SDLK_Z, static_cast<uint16_t>(Mod_Ctrl | Mod_Shift));
+                check(render_syntax(cpp, far_row, comment) == 1, __LINE__);
+                const TextEdit patch[] = {{opener_byte, opener_byte + 2u, {}}};
+                check(text_buffer_apply_edits(&syntax, text_buffer_revision(&syntax), patch), __LINE__);
+                check(render_syntax(cpp, far_row, comment) == 0, __LINE__);
+                free_text_buffer(&syntax);
+            }
+            std::free(document);
+        } else {
+            check(false, __LINE__);
+        }
+    }
+    {
         const uint32_t input_id = id("queued_text_input");
         char buffer[4096] = {};
         char commit[1537] = {};

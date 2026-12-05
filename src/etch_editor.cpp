@@ -2,6 +2,7 @@
 #include "etch_internal.h"
 
 #include <algorithm>
+#include <atomic>
 
 namespace etch {
 struct EditorCursor {
@@ -29,6 +30,16 @@ struct StoredInlayHint {
     Color background = {};
     Color border_color = {};
     float radius_px = 4.0f;
+};
+enum class EditorLanguage : uint8_t {
+    Generic, Diff, Python, Shell, Config, Json, Sql, JavaScript, Rust, Go, Markup, Css, Markdown
+};
+struct EditorLexCache {
+    uint64_t document_id = 0u;
+    uint64_t revision = 0u;
+    EditorLanguage language = EditorLanguage::Generic;
+    uint8_t* checkpoints = nullptr;
+    uint32_t capacity = 0u;
 };
 struct EditorExtEntry {
     uint32_t editor_id = 0u;
@@ -84,14 +95,24 @@ struct EditorExtEntry {
     uint32_t box_sel_anchor_line = 0u;
     float box_sel_anchor_x = 0.0f;
     bool minimap_dragging = false;
-    uint8_t* lex_states = nullptr;
-    uint32_t lex_state_cap = 0u;
-    uint32_t lex_state_valid = 0u;
-    uint64_t lex_state_version = 0u;
-    uint64_t lex_lang_hash = 0u;
+    EditorLexCache lex;
 };
 bool text_buffer_set_diagnostics(TextBuffer*, uint64_t, std::span<const TextDiagnostic>) noexcept;
 namespace {
+// The allocation trailer survives gap growth and distinguishes recycled TextBuffer addresses.
+uint64_t tb_document_id(const TextBuffer* buffer) noexcept {
+    uint64_t result;
+    std::memcpy(&result, buffer->data + buffer->cap, sizeof(result));
+    return result;
+}
+char* tb_allocate_bytes(uint32_t capacity, uint64_t document_id) noexcept {
+    if constexpr (sizeof(size_t) == sizeof(uint32_t)) {
+        if (capacity > SIZE_MAX - sizeof(document_id)) return nullptr;
+    }
+    auto* data = static_cast<char*>(std::malloc(size_t(capacity) + sizeof(document_id)));
+    if (data) std::memcpy(data + capacity, &document_id, sizeof(document_id));
+    return data;
+}
 uint32_t tb_len(const TextBuffer* b) noexcept { return b->cap - (b->gap_end - b->gap_start); }
 uint32_t tb_lines(const TextBuffer* b) noexcept { return b->line_cap - (b->line_gap_end - b->line_gap_start); }
 char tb_byte(const TextBuffer* b, uint32_t pos) noexcept {
@@ -298,7 +319,7 @@ void tb_copy(const TextBuffer* b, uint32_t a, uint32_t z, char* out) noexcept {
 bool tb_reserve(TextBuffer* b, uint32_t bytes, uint32_t lines) noexcept {
     if(bytes > b->cap) {
         const uint32_t cap = bytes > b->cap*2 ? bytes : b->cap*2;
-        char* p = static_cast<char*>(std::malloc(cap)); if(!p) return false;
+        char* p = tb_allocate_bytes(cap, tb_document_id(b)); if(!p) return false;
         std::memcpy(p,b->data,b->gap_start);
         const uint32_t tail=b->cap-b->gap_end;
         std::memcpy(p+(cap-tail),b->data+b->gap_end,tail);
@@ -388,7 +409,8 @@ bool init_text_buffer(TextBuffer* b, Str s, uint32_t cap) noexcept {
     if(!b || b->data || (!s.chars && s.length) || s.length>0x7FFFFFFFu) return false;
     TextBuffer v={}; v.cap=cap>4096?cap:4096; v.gap_end=v.cap;
     v.line_cap=64; v.line_gap_end=64;
-    v.data=static_cast<char*>(std::malloc(v.cap));
+    static std::atomic<uint64_t> next_document_id{1u};
+    v.data = tb_allocate_bytes(v.cap, next_document_id.fetch_add(1u, std::memory_order_relaxed));
     v.line_data=static_cast<uint32_t*>(std::malloc(size_t(v.line_cap)*sizeof(uint32_t)));
     if(!v.data || !v.line_data) { free_text_buffer(&v); return false; }
     v.line_data[0]=0; v.line_gap_start=1; *b=v;
@@ -1124,8 +1146,28 @@ bool word_in_list(const char* s, uint32_t n, const char* const* list, size_t cou
     }
     return false;
 }
+EditorLanguage editor_language(Str language) noexcept {
+    using enum EditorLanguage;
+    if (lang_ieq(language, "diff") || lang_ieq(language, "patch")) return Diff;
+    if (lang_ieq(language, "py") || lang_ieq(language, "python")) return Python;
+    if (lang_ieq(language, "sh") || lang_ieq(language, "bash") || lang_ieq(language, "zsh") ||
+        lang_ieq(language, "shell") || lang_ieq(language, "ps1") || lang_ieq(language, "powershell")) return Shell;
+    if (lang_ieq(language, "yaml") || lang_ieq(language, "yml") || lang_ieq(language, "toml")) return Config;
+    if (lang_ieq(language, "json") || lang_ieq(language, "jsonc")) return Json;
+    if (lang_ieq(language, "sql")) return Sql;
+    if (lang_ieq(language, "js") || lang_ieq(language, "jsx") || lang_ieq(language, "ts") ||
+        lang_ieq(language, "tsx") || lang_ieq(language, "javascript") || lang_ieq(language, "typescript"))
+        return JavaScript;
+    if (lang_ieq(language, "rs") || lang_ieq(language, "rust")) return Rust;
+    if (lang_ieq(language, "go") || lang_ieq(language, "golang")) return Go;
+    if (lang_ieq(language, "html") || lang_ieq(language, "xml") || lang_ieq(language, "svg")) return Markup;
+    if (lang_ieq(language, "css") || lang_ieq(language, "scss")) return Css;
+    if (lang_ieq(language, "md") || lang_ieq(language, "markdown")) return Markdown;
+    return Generic;
+}
+
 uint32_t tokenize_language_emit_stateful(
-    Str language, Str s, uint8_t in_state, uint8_t* out_state,
+    EditorLanguage language, Str s, uint8_t in_state, uint8_t* out_state,
     void* out, uint32_t cap, const Theme& thm, TokenEmitFn emit) noexcept
 {
     if (out_state) *out_state = in_state;
@@ -1136,7 +1178,7 @@ uint32_t tokenize_language_emit_stateful(
             ++count;
         }
     };
-    if (lang_ieq(language, "diff") || lang_ieq(language, "patch")) {
+    if (language == EditorLanguage::Diff) {
         if (out_state) *out_state = 0u;
         Color col = thm.text_code;
         if (s.chars[0] == '+') col = thm.syntax_string;
@@ -1146,19 +1188,17 @@ uint32_t tokenize_language_emit_stateful(
         safe_emit(count, 0u, s.length, col);
         return count;
     }
-    const bool is_py = lang_ieq(language, "py") || lang_ieq(language, "python");
-    const bool is_sh = lang_ieq(language, "sh") || lang_ieq(language, "bash") || lang_ieq(language, "zsh") ||
-                       lang_ieq(language, "shell") || lang_ieq(language, "ps1") || lang_ieq(language, "powershell");
-    const bool is_yaml = lang_ieq(language, "yaml") || lang_ieq(language, "yml") || lang_ieq(language, "toml");
-    const bool is_json = lang_ieq(language, "json") || lang_ieq(language, "jsonc");
-    const bool is_sql = lang_ieq(language, "sql");
-    const bool is_js = lang_ieq(language, "js") || lang_ieq(language, "jsx") || lang_ieq(language, "ts") ||
-                       lang_ieq(language, "tsx") || lang_ieq(language, "javascript") || lang_ieq(language, "typescript");
-    const bool is_rust = lang_ieq(language, "rs") || lang_ieq(language, "rust");
-    const bool is_go = lang_ieq(language, "go") || lang_ieq(language, "golang");
-    const bool is_markup = lang_ieq(language, "html") || lang_ieq(language, "xml") || lang_ieq(language, "svg");
-    const bool is_css = lang_ieq(language, "css") || lang_ieq(language, "scss");
-    const bool is_md = lang_ieq(language, "md") || lang_ieq(language, "markdown");
+    const bool is_py = language == EditorLanguage::Python;
+    const bool is_sh = language == EditorLanguage::Shell;
+    const bool is_yaml = language == EditorLanguage::Config;
+    const bool is_json = language == EditorLanguage::Json;
+    const bool is_sql = language == EditorLanguage::Sql;
+    const bool is_js = language == EditorLanguage::JavaScript;
+    const bool is_rust = language == EditorLanguage::Rust;
+    const bool is_go = language == EditorLanguage::Go;
+    const bool is_markup = language == EditorLanguage::Markup;
+    const bool is_css = language == EditorLanguage::Css;
+    const bool is_md = language == EditorLanguage::Markdown;
     const bool hash_comment = is_py || is_sh || is_yaml;
     const bool slash_comment = !is_py && !is_sh && !is_yaml && !is_sql && !is_markup && !is_md;
     const bool block_comment_ok = slash_comment || is_css || is_sql;
@@ -1337,6 +1377,7 @@ uint32_t tokenize_language_emit_stateful(
         } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (is_sh && c == '$')) {
             ++p;
             while (p < s.length && (ed_is_ident_byte(s.chars[p]) || ((is_yaml || is_css) && s.chars[p] == '-'))) ++p;
+            if (!out) continue;
             const uint32_t n = p - a;
             if (is_sh && c == '$') {
                 col = type_col;
@@ -1371,11 +1412,134 @@ uint32_t tokenize_language_emit_stateful(
     if (out_state) *out_state = st;
     return count;
 }
+struct EditorLexDelimiters {
+    char first = 0;
+    char second = 0;
+};
+EditorLexDelimiters editor_lex_delimiters(EditorLanguage language, uint8_t state) noexcept {
+    using enum EditorLanguage;
+    if (state >= 5u) return {'*'};
+    if (state == 4u) return {'\''};
+    if (state == 3u) return {'"'};
+    if (state == 2u) return {'`'};
+    if (state == 1u) return {'*'};
+    switch (language) {
+    case Diff: case Shell: case Config: case Markup: case Markdown: return {};
+    case Python: return {'"', '\''};
+    case JavaScript: case Go: return {'/', '`'};
+    default: return {'*'};
+    }
+}
+
+bool editor_lex_may_change(const char* bytes, uint32_t length, EditorLexDelimiters chars) noexcept {
+    return length && ((chars.first && std::memchr(bytes, chars.first, length)) ||
+                      (chars.second && std::memchr(bytes, chars.second, length)));
+}
+
+bool editor_lex_range_may_change(const TextBuffer* buffer, uint32_t first, uint32_t end,
+                                 EditorLexDelimiters chars) noexcept {
+    const uint32_t start_byte = tb_start(buffer, first);
+    const uint32_t end_byte = end < tb_lines(buffer) ? tb_start(buffer, end) : tb_len(buffer);
+    const uint32_t split = std::clamp(buffer->gap_start, start_byte, end_byte);
+    const uint32_t gap = buffer->gap_end - buffer->gap_start;
+    return editor_lex_may_change(buffer->data + start_byte, split - start_byte, chars) ||
+           editor_lex_may_change(buffer->data + split + gap, end_byte - split, chars);
+}
+
+constexpr Theme kEditorLexNoPaint = {};
+constexpr uint8_t kEditorLexUnknown = UINT8_MAX;
+
+bool editor_lex_advance(Arena& arena, const TextBuffer* buffer, EditorLanguage language,
+                        uint32_t first, uint32_t end, uint8_t& state) noexcept {
+    if (first == end || !editor_lex_range_may_change(buffer, first, end, editor_lex_delimiters(language, state))) return true;
+    for (uint32_t line = first; line < end; ++line) {
+        const size_t mark = arena.mark();
+        const Str text = text_buffer_line(buffer, line, &arena);
+        if (!text.chars) {
+            arena.rewind(mark);
+            return false;
+        }
+        if (editor_lex_may_change(text.chars, text.length, editor_lex_delimiters(language, state)))
+            tokenize_language_emit_stateful(language, text, state, &state, nullptr, 0u, kEditorLexNoPaint, nullptr);
+        arena.rewind(mark);
+    }
+    return true;
+}
+
+bool editor_lex_restart(Arena& arena, const TextBuffer* buffer, EditorLanguage language,
+                        uint32_t target, uint8_t& state) noexcept {
+    if (language != EditorLanguage::Generic && language != EditorLanguage::Css &&
+        language != EditorLanguage::Sql && language != EditorLanguage::Json) return false;
+    const uint32_t first = target - kEditorLexBlockLines;
+    if (!editor_lex_range_may_change(buffer, first, target, {'*'})) return false;
+    // Both possible incoming states must agree before the earlier source can be skipped.
+    for (uint32_t cursor = target; cursor > first; --cursor) {
+        const size_t mark = arena.mark();
+        const Str text = text_buffer_line(buffer, cursor - 1u, &arena);
+        const bool candidate = text.chars && editor_lex_may_change(text.chars, text.length, {'*'});
+        uint8_t ordinary = 0u, comment = 1u;
+        if (candidate) {
+            tokenize_language_emit_stateful(language, text, 0u, &ordinary, nullptr, 0u, kEditorLexNoPaint, nullptr);
+            tokenize_language_emit_stateful(language, text, 1u, &comment, nullptr, 0u, kEditorLexNoPaint, nullptr);
+        }
+        arena.rewind(mark);
+        if (ordinary == comment) {
+            state = ordinary;
+            return editor_lex_advance(arena, buffer, language, cursor, target, state);
+        }
+    }
+    return false;
+}
+
+bool editor_lex_prepare(EditorLexCache& cache, Arena& arena, const TextBuffer* buffer,
+                        EditorLanguage language, uint32_t first, uint32_t end,
+                        uint64_t previous_revision, uint32_t earliest_edit) noexcept {
+    const uint32_t first_block = first / kEditorLexBlockLines;
+    const uint32_t last_block = (end - 1u) / kEditorLexBlockLines;
+    if (cache.capacity <= last_block) {
+        const uint32_t capacity = std::max(last_block + 1u, std::max(kEditorLexInitialCheckpoints, cache.capacity * 2u));
+        auto* mem = static_cast<uint8_t*>(std::realloc(cache.checkpoints, capacity));
+        if (!mem) return false;
+        std::memset(mem + cache.capacity, kEditorLexUnknown, capacity - cache.capacity);
+        cache.checkpoints = mem;
+        cache.capacity = capacity;
+    }
+
+    const uint64_t document_id = tb_document_id(buffer);
+    const bool same_document = cache.document_id == document_id && cache.language == language;
+    if (!same_document || cache.revision != buffer->version) {
+        const uint32_t keep = same_document && cache.revision == previous_revision && earliest_edit != UINT32_MAX
+            ? earliest_edit / kEditorLexBlockLines + 1u : 0u;
+        if (keep < cache.capacity) std::memset(cache.checkpoints + keep, kEditorLexUnknown, cache.capacity - keep);
+        cache.checkpoints[0] = 0u;
+        cache.document_id = document_id;
+        cache.revision = buffer->version;
+        cache.language = language;
+    }
+
+    uint32_t known = first_block;
+    while (cache.checkpoints[known] == kEditorLexUnknown) --known;
+    uint8_t state = 0u;
+    if (first_block - known > 1u &&
+        editor_lex_restart(arena, buffer, language, first_block * kEditorLexBlockLines, state)) {
+        known = first_block;
+        cache.checkpoints[known] = state;
+    }
+    for (uint32_t block = known; block < last_block; ++block) {
+        if (cache.checkpoints[block + 1u] != kEditorLexUnknown) continue;
+        const uint32_t start = block * kEditorLexBlockLines;
+        state = cache.checkpoints[block];
+        if (!editor_lex_advance(arena, buffer, language, start, start + kEditorLexBlockLines, state)) return false;
+        cache.checkpoints[block + 1u] = state;
+    }
+    return true;
+}
+
 uint32_t tokenize_language_with_theme_stateful(
     Str language, Str s, uint8_t in_state, uint8_t* out_state,
     SyntaxToken* out, uint32_t cap, const Theme& thm) noexcept
 {
-    return tokenize_language_emit_stateful(language, s, in_state, out_state, out, cap, thm,
+    return tokenize_language_emit_stateful(editor_language(language), s, in_state, out_state, out, cap, thm,
         [](void* ptr, uint32_t i, uint32_t a, uint32_t z, Color color) noexcept {
             static_cast<SyntaxToken*>(ptr)[i] = { a, z, color, kFontMono };
         });
@@ -1741,7 +1905,7 @@ void free_editor_ext_entries(WindowUiState* ui) noexcept {
         std::free(ui->editor_exts[i].inlay_text_blob);
         std::free(ui->editor_exts[i].inline_highlights);
         std::free(ui->editor_exts[i].overview_markers);
-        std::free(ui->editor_exts[i].lex_states);
+        std::free(ui->editor_exts[i].lex.checkpoints);
     }
     std::free(ui->editor_exts);
     ui->editor_exts = nullptr;
@@ -2550,6 +2714,13 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         }
     }
 
+    const bool built_in_language = d.language.chars && d.language.length > 0u &&
+        (d.tokenizer == nullptr || d.tokenizer == tokenize_cpp_hlsl);
+    const EditorLanguage lex_language = built_in_language ? editor_language(d.language) : EditorLanguage::Generic;
+    const bool cache_lex = built_in_language && editor_lex_delimiters(lex_language, 0u).first != 0;
+    const uint64_t pre_edit_revision = b->version;
+    uint32_t earliest_lex_edit = UINT32_MAX;
+    uint32_t lex_only_edit_count = 0;
     bool force_wrap_reset = false;
     uint32_t splice_line = UINT32_MAX;
     uint32_t splice_old_span = 0u;
@@ -2577,12 +2748,17 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         uint32_t l_lo = 0u;
         uint32_t l_hi = 0u;
         uint32_t pre_rep_lines = 0u;
-        if (wrap_w > 0.0f && !force_wrap_reset) {
-            l_lo = text_buffer_line_col(b, lo).line;
+        const bool update_wrap = wrap_w > 0.0f && !force_wrap_reset;
+        if (update_wrap || cache_lex) l_lo = text_buffer_line_col(b, lo).line;
+        if (update_wrap) {
             l_hi = text_buffer_line_col(b, hi).line;
             pre_rep_lines = tb_lines(b);
         }
         if (text_buffer_replace(b, lo, hi, ins, true, c, a, nc, na, group, ui.elapsed_seconds)) {
+            if (cache_lex) {
+                earliest_lex_edit = std::min(earliest_lex_edit, l_lo);
+                ++lex_only_edit_count;
+            }
             c = nc;
             a = na;
             changed = true;
@@ -3392,62 +3568,32 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         }
         return best_sev;
     };
-    const bool use_stateful_lang = d.language.chars && d.language.length > 0u &&
-        (d.tokenizer == nullptr || d.tokenizer == tokenize_cpp_hlsl);
-    uint8_t* cached_lex_states = nullptr;
-    uint32_t cached_lex_valid = 0u;
-    if (use_stateful_lang && post_lines > 0u) {
+    EditorLexCache* lex = nullptr;
+    if (cache_lex) {
         ext = ensure_editor_ext(&ui, d.id);
         if (ext) {
-            uint64_t lhash = 14695981039346656037ull;
-            for (uint32_t k = 0u; k < d.language.length; ++k) {
-                lhash ^= uint64_t(uint8_t(ed_ascii_lower(d.language.chars[k])));
-                lhash *= 1099511628211ull;
-            }
-            if (ext->lex_state_version != b->version || ext->lex_lang_hash != lhash) {
-                ext->lex_state_valid = 0u;
-                ext->lex_state_version = b->version;
-                ext->lex_lang_hash = lhash;
-            }
-            const uint32_t want_lines = (end <= post_lines ? end : post_lines);
-            const uint32_t scan_limit = want_lines <= 32768u ? want_lines : 32768u;
-            if (scan_limit > ext->lex_state_cap) {
-                uint32_t ncap = ext->lex_state_cap ? ext->lex_state_cap : 256u;
-                while (ncap < scan_limit) ncap *= 2u;
-                if (auto* mem = static_cast<uint8_t*>(std::realloc(ext->lex_states, ncap))) {
-                    ext->lex_states = mem;
-                    ext->lex_state_cap = ncap;
-                }
-            }
-            if (ext->lex_states && ext->lex_state_cap >= scan_limit) {
-                uint8_t cur_st = 0u;
-                if (ext->lex_state_valid > 0u && ext->lex_state_valid <= scan_limit) {
-                    const uint32_t prev_l = ext->lex_state_valid - 1u;
-                    const size_t mk = ctx->frame_arena.mark();
-                    const Str pl = text_buffer_line(b, prev_l, &ctx->frame_arena);
-                    (void)tokenize_language_emit_stateful(d.language, pl, ext->lex_states[prev_l], &cur_st, nullptr, 0u, thm, nullptr);
-                    ctx->frame_arena.rewind(mk);
-                } else {
-                    ext->lex_state_valid = 0u;
-                }
-                while (ext->lex_state_valid < scan_limit) {
-                    const uint32_t li = ext->lex_state_valid;
-                    ext->lex_states[li] = cur_st;
-                    const size_t mk = ctx->frame_arena.mark();
-                    const Str ll = text_buffer_line(b, li, &ctx->frame_arena);
-                    uint8_t next_st = cur_st;
-                    (void)tokenize_language_emit_stateful(d.language, ll, cur_st, &next_st, nullptr, 0u, thm, nullptr);
-                    ctx->frame_arena.rewind(mk);
-                    cur_st = next_st;
-                    ++ext->lex_state_valid;
-                }
-                cached_lex_states = ext->lex_states;
-                cached_lex_valid = ext->lex_state_valid;
-            }
+            if (b->version != pre_edit_revision + lex_only_edit_count) earliest_lex_edit = UINT32_MAX;
+            if (editor_lex_prepare(ext->lex, ctx->frame_arena, b, lex_language, first, end,
+                                   pre_edit_revision, earliest_lex_edit)) lex = &ext->lex;
         }
     }
-    const auto line_lex_state = [&](uint32_t line_idx) noexcept -> uint8_t {
-        return (cached_lex_states && line_idx < cached_lex_valid) ? cached_lex_states[line_idx] : 0u;
+    uint32_t lex_checkpoint = UINT32_MAX;
+    uint32_t lex_line = 0u;
+    uint8_t lex_state = 0u;
+    const auto line_lex_state = [&](uint32_t line) noexcept -> uint8_t {
+        if (!lex) return 0u;
+        const uint32_t checkpoint = line / kEditorLexBlockLines;
+        if (checkpoint != lex_checkpoint) {
+            lex_checkpoint = checkpoint;
+            lex_line = checkpoint * kEditorLexBlockLines;
+            lex_state = lex->checkpoints[checkpoint];
+        }
+        if (!editor_lex_advance(ctx->frame_arena, b, lex_language, lex_line, line, lex_state)) {
+            lex = nullptr;
+            return 0u;
+        }
+        lex_line = line;
+        return lex_state;
     };
     for (uint32_t row = first_row; row < end_row; ++row) {
         const uint32_t line = ed_document_line(ext, row);
@@ -4575,10 +4721,10 @@ uint32_t c_bridge_tokenize_cpp_hlsl(Str line, void* out, uint32_t cap, CTokenEmi
 }
 
 uint32_t c_bridge_tokenize_language(Str language, Str line, void* out, uint32_t cap, CTokenEmitFn emit) noexcept {
-    return tokenize_language_emit_stateful(language, line, 0u, nullptr, out, cap, active_theme(current_context()), emit);
+    return tokenize_language_emit_stateful(editor_language(language), line, 0u, nullptr, out, cap, active_theme(current_context()), emit);
 }
 
 uint32_t c_bridge_tokenize_language_stateful(Str language, Str line, uint8_t in_state, uint8_t* out_state, void* out, uint32_t cap, CTokenEmitFn emit) noexcept {
-    return tokenize_language_emit_stateful(language, line, in_state, out_state, out, cap, active_theme(current_context()), emit);
+    return tokenize_language_emit_stateful(editor_language(language), line, in_state, out_state, out, cap, active_theme(current_context()), emit);
 }
 } // namespace etch

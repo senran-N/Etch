@@ -13,6 +13,7 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Preserve multiline syntax highlighting beyond the editor's viewport and across document changes.
 - Keep large layouts, hit geometry, and accessibility trees complete on the first frame when frame memory grows.
 - Update glyph and sprite atlas coordinates only in the draw lists that own them.
 - Preserve layout bounds and floating anchors through cached subtree replay.
@@ -33,6 +34,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Reuse sparse syntax checkpoints when scrolling and editing large documents.
 - Keep the editor text and line-index gaps stationary for same-length, single-span replacements without line breaks.
 - Skip unchanged accessibility bounds and interaction states when replaying cached layout ranges.
 - Skip the spatial grid when ordinary quads, images, and grayscale text can batch without changing paint order.
