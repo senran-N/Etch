@@ -36,6 +36,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Build non-overlapping rectangle and grayscale glyph batches directly from the source draw list.
 - Verify Windows UI Automation providers at their last snapshot positions before rebuilding a membership index.
 - Append stationary cached primitives directly to compatible draw batches and shrink cached primitive records.
 - Draw an opaque backdrop without allocating or clearing a depth target when it already comes first.

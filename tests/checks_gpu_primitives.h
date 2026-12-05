@@ -161,6 +161,24 @@ inline bool verify_gpu_primitives() noexcept {
         end_box();
         end_frame(c);
         check(frame_stats(c).draw_call_count <= 4u, __LINE__);
+        check(render_headless_png(c, 640, 260, path, Color::black()), __LINE__);
+        if (SDL_Surface* surf = SDL_LoadPNG(path)) {
+            for (int i = 0; i < 10; ++i) {
+                const int x = 28 + (i % 5) * 122;
+                const int y = 30 + (i / 5) * 116;
+                uint32_t ink = 0u;
+                for (int py = y - 4; py < y + 20; ++py) {
+                    for (int px = x; px < x + 44; ++px) {
+                        Uint8 r = 0, g = 0, b = 0, a = 0;
+                        if (SDL_ReadSurfacePixel(surf, px, py, &r, &g, &b, &a) && r > 128u && g > 128u && b > 128u) ++ink;
+                    }
+                }
+                check(ink >= 12u, __LINE__);
+            }
+            SDL_DestroySurface(surf);
+        } else {
+            check(false, __LINE__);
+        }
     }
 
     // A trailing rounded quad must cover earlier text if their bounds overlap.

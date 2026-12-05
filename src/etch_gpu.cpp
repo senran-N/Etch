@@ -2503,6 +2503,81 @@ GpuPipelineKind classify_prim_pipeline(
     }
 }
 
+bool try_emit_rect_and_grayscale(Context* ctx, bool allow_opaque) noexcept {
+    if (ctx->batch_count != 1u || ctx->blur_split_count || !ctx->atlas.subpixel_is_r8) return false;
+    const DrawBatch& source_batch = ctx->batches[0];
+    if (source_batch.first_prim || source_batch.prim_count != ctx->prim_count ||
+        source_batch.is_punch_hole || source_batch.blend_mode || source_batch.mask_tex || source_batch.ext_count) return false;
+
+    const Prim* const prims = ctx->prims;
+    const uint32_t count = ctx->prim_count;
+    const auto kind_of = [](const Prim& prim) noexcept {
+        return static_cast<PrimKind>(prim.style.x & 0xFu);
+    };
+    const PrimKind first_kind = kind_of(prims[0]);
+    const PrimKind last_kind = kind_of(prims[count - 1u]);
+    if ((first_kind != PrimKind::Rect && first_kind != PrimKind::Glyph) ||
+        (last_kind != PrimKind::Rect && last_kind != PrimKind::Glyph)) return false;
+    const uint32_t first = first_kind == PrimKind::Rect &&
+        classify_prim_pipeline(prims[0], false, 0u, allow_opaque, false) ==
+        GpuPipelineKind::QuadOpaque ? 1u : 0u;
+    const bool reverse = last_kind == PrimKind::Rect;
+    uint32_t quad_count = 0u;
+    bool has_extent = false;
+    Vec4 extent = {};
+    for (uint32_t at = first; at < count; ++at) {
+        const Prim& prim = prims[reverse ? count - 1u - (at - first) : at];
+        const PrimKind kind = kind_of(prim);
+        const bool glyph = kind == PrimKind::Glyph;
+        if (!glyph) {
+            if (kind != PrimKind::Rect ||
+                (allow_opaque && classify_prim_pipeline(prim, false, 0u, true, false) == GpuPipelineKind::QuadOpaque))
+                return false;
+            ++quad_count;
+        }
+
+        // A stable pipeline sort only crosses previous glyphs or, in reverse, later rects.
+        const bool extend = glyph != reverse;
+        if (!extend && !has_extent) continue;
+        Vec4 bounds;
+        compute_prim_screen_aabb(prim, &bounds.x, &bounds.y, &bounds.z, &bounds.w);
+        if (extend) {
+            extent = has_extent ? Vec4{std::min(extent.x, bounds.x), std::min(extent.y, bounds.y),
+                                       std::max(extent.z, bounds.z), std::max(extent.w, bounds.w)} : bounds;
+            has_extent = true;
+        } else if (!(bounds.z <= extent.x || bounds.x >= extent.z || bounds.w <= extent.y || bounds.y >= extent.w)) {
+            return false;
+        }
+    }
+
+    const uint32_t glyph_first = first + quad_count;
+    const uint32_t glyph_count = count - glyph_first;
+    const uint32_t batch_count = first + (quad_count ? 1u : 0u) + (glyph_count ? 1u : 0u);
+    if (!ensure_batch_cap_array(&ctx->gpu_batches, &ctx->gpu_batch_cap, batch_count - 1u)) return false;
+    const auto emit_batch = [&](uint32_t offset, uint32_t size, GpuPipelineKind pipeline) noexcept {
+        ctx->gpu_batches[ctx->gpu_batch_count++] = {.first_prim = offset, .prim_count = size, .pipeline = pipeline};
+    };
+    if (first) {
+        ctx->gpu_prims[0] = prims[0];
+        ctx->gpu_prim_depths[0] = 0u;
+        emit_batch(0u, first, GpuPipelineKind::QuadOpaque);
+    }
+    if (quad_count) emit_batch(first, quad_count, GpuPipelineKind::QuadAlpha);
+    if (glyph_count) emit_batch(glyph_first, glyph_count, GpuPipelineKind::GrayscaleText);
+
+    uint32_t quad_cursor = first;
+    uint32_t glyph_cursor = glyph_first;
+    for (uint32_t pos = first; pos < count;) {
+        const PrimKind kind = kind_of(prims[pos]);
+        uint32_t end = pos + 1u;
+        while (end < count && kind_of(prims[end]) == kind) ++end;
+        uint32_t& cursor = kind == PrimKind::Glyph ? glyph_cursor : quad_cursor;
+        std::memcpy(ctx->gpu_prims + cursor, prims + pos, size_t(end - pos) * sizeof(Prim));
+        while (pos < end) ctx->gpu_prim_depths[cursor++] = pos++;
+    }
+    return true;
+}
+
 bool append_gpu_opt_prim(
     Context* ctx,
     uint32_t* out_prim_cursor,
@@ -3188,6 +3263,11 @@ void optimize_render_batches(Context* ctx) noexcept {
                                     !seg0_has_punch_hole &&
                                     seg0_barrier_prim > 0u &&
                                     ctx->prim_count <= 4000000u;
+
+    if (try_emit_rect_and_grayscale(ctx, allow_seg0_early_z)) {
+        record_opt_us();
+        return;
+    }
 
     const size_t node_bytes_per_prim = (ctx->prim_count <= 65536u)
         ? (8u * sizeof(SpatialGridNode)) : (2u * sizeof(SpatialGridNode));
