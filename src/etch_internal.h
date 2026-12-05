@@ -1654,10 +1654,17 @@ struct PendingA11yAction { uint32_t id = 0; A11yAction action = {}; bool consume
 inline constexpr uint32_t kA11yIndexInitialCapacity = 32u;
 struct A11yBuild { A11yNode node = {}; A11yBuild* next = nullptr; A11yBuild* parent = nullptr; uint32_t index = 0, elem_id = 0; bool has_explicit_bounds = false; bool is_cached_range = false; };
 struct A11yCachedRange { A11yBuild marker = {}; const SubtreeMeta* meta = nullptr; A11yBuild* edits = nullptr; };
+struct A11yIdMask {
+    uint64_t low = 0u;
+    uint64_t high = 0u;
+};
 struct A11ySnapshotRange {
     uint64_t capture_serial = 0u;
     uint32_t first = 0u;
     uint32_t parent = UINT32_MAX;
+    Vec2 delta = {};
+    A11yIdMask members = {};
+    bool has_interaction_state = false;
 };
 
 struct A11ySnapshotReuse {

@@ -133,18 +133,56 @@ bool a11y_can_reuse_snapshot(const Context& ctx, const WindowUiState& ui) noexce
     return next_range == ui.a11y_snapshot_range_count;
 }
 
-A11ySnapshotReuse a11y_refresh_snapshot(const Context& ctx, WindowUiState& ui) noexcept {
+A11yIdMask a11y_id_mask(uint32_t id) noexcept {
+    const uint32_t hash = hash_u32(id);
+    return {uint64_t{1} << (hash & 63u), uint64_t{1} << ((hash >> 16u) & 63u)};
+}
+
+A11ySnapshotReuse a11y_refresh_snapshot(Context& ctx, WindowUiState& ui) noexcept {
     A11ySnapshotReuse reuse{.order = true, .roles = true, .properties = true};
     constexpr uint32_t pointer_states = A11yState_Hovered | A11yState_Pressed;
+    const size_t mark = ctx.frame_arena.mark();
+    const auto& under_pointer = ui.pointer_over_ids;
+    auto* masks = ctx.frame_arena.alloc_uninit<A11yIdMask>(3u + under_pointer.count);
+    size_t mask_count = 0u;
+    if (masks) {
+        masks[mask_count++] = a11y_id_mask(ui.focus_id);
+        if (ui.active_id) {
+            if (ui.active_id != ui.focus_id) masks[mask_count++] = a11y_id_mask(ui.active_id);
+        } else {
+            if (ui.hovered_span_id && ui.hovered_span_id != ui.focus_id) {
+                masks[mask_count++] = a11y_id_mask(ui.hovered_span_id);
+            }
+            for (const uint32_t id : std::span(under_pointer.data, under_pointer.count)) {
+                if (id != ui.focus_id && id != ui.hovered_span_id) masks[mask_count++] = a11y_id_mask(id);
+            }
+        }
+    }
+    uint32_t range_index = 0u;
     for (auto* b = ctx.a11y_first; b; b = b->next) {
         if (b->is_cached_range) {
             const auto& meta = *reinterpret_cast<const A11yCachedRange*>(b)->meta;
+            auto& previous = ui.a11y_snapshot_ranges[range_index++];
+            const bool geometry_dirty = previous.delta.x != meta.a11y_delta.x || previous.delta.y != meta.a11y_delta.y;
+            // Every matching ID contributes both bits, including IDs shared by multiple ranges.
+            bool state_dirty = previous.has_interaction_state || !masks;
+            for (size_t i = 0u; !state_dirty && i < mask_count; ++i) {
+                state_dirty = (previous.members.low & masks[i].low) && (previous.members.high & masks[i].high);
+            }
+            if (!geometry_dirty && !state_dirty) continue;
+            previous.delta = meta.a11y_delta;
+            previous.has_interaction_state = false;
             for (uint32_t i = 0u; i < meta.a11y_records.size(); ++i) {
                 A11yNode& n = ui.a11y_nodes[b->index + i];
                 const A11yNode& cached = meta.a11y_records[i].node;
-                n.bounds.x = cached.bounds.x + meta.a11y_delta.x;
-                n.bounds.y = cached.bounds.y + meta.a11y_delta.y;
-                n.state_flags = cached.state_flags | a11y_interaction_states(ui, n.id);
+                if (geometry_dirty) {
+                    n.bounds.x = cached.bounds.x + meta.a11y_delta.x;
+                    n.bounds.y = cached.bounds.y + meta.a11y_delta.y;
+                }
+                if (state_dirty) {
+                    n.state_flags = cached.state_flags | a11y_interaction_states(ui, n.id);
+                    previous.has_interaction_state |= n.state_flags != cached.state_flags;
+                }
             }
         } else {
             A11yNode& n = ui.a11y_nodes[b->index];
@@ -164,6 +202,7 @@ A11ySnapshotReuse a11y_refresh_snapshot(const Context& ctx, WindowUiState& ui) n
     }
     // For retained ranges, capture identity guarantees equal text and properties.
     // Window focus is checked by the bridge because it also affects tracking priority.
+    ctx.frame_arena.rewind(mark);
     return reuse;
 }
 
@@ -371,10 +410,12 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
         if (b->is_cached_range) {
             const auto& range = *reinterpret_cast<const A11yCachedRange*>(b);
             const SubtreeMeta& meta = *range.meta;
-            ui.a11y_snapshot_ranges[ui.a11y_snapshot_range_count++] = {
+            auto& saved = ui.a11y_snapshot_ranges[ui.a11y_snapshot_range_count++];
+            saved = {
                 .capture_serial = range.edits ? 0u : meta.a11y_capture_serial,
                 .first = b->index,
                 .parent = parent,
+                .delta = meta.a11y_delta,
             };
             const char* strings = nullptr;
             if (!range.edits) {
@@ -391,6 +432,10 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
                     node.bounds.y += meta.a11y_delta.y;
                 }
                 publish(b->index + i, node, record.parent_rel == UINT32_MAX ? parent : b->index + record.parent_rel);
+                const A11yIdMask mask = a11y_id_mask(node.id);
+                saved.members.low |= mask.low;
+                saved.members.high |= mask.high;
+                saved.has_interaction_state |= ui.a11y_nodes[b->index + i].state_flags != node.state_flags;
             }
         } else {
             A11yNode node = b->node;

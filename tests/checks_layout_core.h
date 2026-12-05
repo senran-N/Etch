@@ -667,6 +667,45 @@ inline bool verify_cached_subtree_gpu() noexcept {
     }
 
     {
+        const uint32_t shared = id("retained_semantic_duplicate");
+        const uint32_t other = id("retained_semantic_other");
+        const uint32_t cache = id("retained_semantic_duplicate_scope");
+        constexpr uint32_t interaction = A11yState_Hovered | A11yState_Pressed | A11yState_Focused;
+        struct Step { Vec2 pointer; uint32_t focus, active, expected; };
+        const Step steps[] = {
+            {{5, 5}, 0u, 0u, 0u},
+            {{5, 5}, shared, 0u, A11yState_Focused | A11yState_Hovered},
+            {{5, 5}, 0u, other, 0u},
+            {{195, 115}, shared, shared, A11yState_Focused | A11yState_Pressed},
+            {{195, 115}, 0u, 0u, 0u},
+        };
+        for (const Step& step : steps) {
+            begin_frame(ctx, {.viewport_w=200u, .viewport_h=120u, .pointer_pos=step.pointer});
+            request_focus(step.focus);
+            set_active(step.active);
+            begin_box({.axis=Axis::Col});
+            for (uint32_t i = 0u; i < 2u; ++i) {
+                if (!begin_cached_layout(id_index(cache, i), 1u)) continue;
+                begin_box({.id=shared, .width=Sizing::fixed(120), .height=Sizing::fixed(40),
+                           .background=Color::black(), .hover_background=Color::white()});
+                text("Shared semantic identifier");
+                end_box();
+                end_cached_subtree();
+            }
+            end_box();
+            end_frame(ctx);
+            uint32_t copies = 0u;
+            for (const auto& node : frame_a11y_nodes(ctx)) {
+                if (node.id != shared) continue;
+                ++copies;
+                check((node.state_flags & interaction) == step.expected, __LINE__);
+            }
+            check(copies == 2u, __LINE__);
+            if (&step != steps) check(frame_stats(ctx).cached_subtree_hits == 2u, __LINE__);
+        }
+    }
+
+    {
         const uint32_t first = id("retained_bounds_first");
         const uint32_t second = id("retained_bounds_second");
         const uint32_t shared = id("retained_bounds_shared");
