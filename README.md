@@ -105,6 +105,20 @@ ctest --test-dir build --output-on-failure
 build\etch_showcase.exe
 ```
 
+To try the D3D12 startup improvement, build the patched SDL 3.4.22 package
+and select it with `SDL3_DIR` in a fresh Etch build. The package uses Git and
+downloads the pinned SDL source. Use the same HarfBuzz setup as above.
+
+```bat
+cmake -S tools/windows-sdl3 -B .ci/windows-sdl3 -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build .ci/windows-sdl3 --parallel
+cmake -S . -B .ci/etch-d3d12 -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  -DSDL3_DIR="%CD%/.ci/windows-sdl3/install/cmake" ^
+  -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake" ^
+  -DVCPKG_TARGET_TRIPLET=x64-windows
+cmake --build .ci/etch-d3d12 --parallel
+```
+
 ### Linux (Debian / Ubuntu)
 
 ```sh

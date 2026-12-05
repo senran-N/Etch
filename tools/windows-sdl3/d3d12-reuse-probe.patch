@@ -1,0 +1,284 @@
+--- a/src/gpu/SDL_sysgpu.h
++++ b/src/gpu/SDL_sysgpu.h
+@@ -1203,6 +1203,18 @@
+ extern "C" {
+ #endif
+
++typedef struct SDL_D3D12Probe
++{
++    void *device;
++    SDL_SharedObject *d3d12;
++    SDL_SharedObject *dxgi;
++} SDL_D3D12Probe;
++
++#if defined(SDL_GPU_D3D12) && defined(SDL_PLATFORM_WIN32)
++bool SDL_D3D12PrepareWithProbe(SDL_VideoDevice *video, SDL_PropertiesID props, SDL_D3D12Probe *probe);
++SDL_GPUDevice *SDL_D3D12CreateWithProbe(bool debugMode, bool preferLowPower, SDL_PropertiesID props, SDL_D3D12Probe *probe);
++#endif
++
+ extern SDL_GPUBootstrap VulkanDriver;
+ extern SDL_GPUBootstrap D3D12Driver;
+ extern SDL_GPUBootstrap MetalDriver;
+--- a/src/gpu/SDL_gpu.c
++++ b/src/gpu/SDL_gpu.c
+@@ -596,7 +596,20 @@
+ // Driver Functions
+
+ #ifndef SDL_GPU_DISABLED
+-static const SDL_GPUBootstrap * SDL_GPUSelectBackend(SDL_PropertiesID props)
++static bool SDL_GPUPrepareBackend(const SDL_GPUBootstrap *backend, SDL_VideoDevice *video,
++                                  SDL_PropertiesID props, SDL_D3D12Probe *probe)
++{
++#if defined(SDL_GPU_D3D12) && defined(SDL_PLATFORM_WIN32)
++    if (probe && backend == &D3D12Driver) {
++        return SDL_D3D12PrepareWithProbe(video, props, probe);
++    }
++#else
++    (void)probe;
++#endif
++    return backend->PrepareDriver(video, props);
++}
++
++static const SDL_GPUBootstrap * SDL_GPUSelectBackend(SDL_PropertiesID props, SDL_D3D12Probe *probe)
+ {
+     Uint32 i;
+     const char *gpudriver;
+@@ -616,7 +629,7 @@
+     if (gpudriver != NULL) {
+         for (i = 0; backends[i]; i += 1) {
+             if (SDL_strcasecmp(gpudriver, backends[i]->name) == 0) {
+-                if (backends[i]->PrepareDriver(_this, props)) {
++                if (SDL_GPUPrepareBackend(backends[i], _this, props, probe)) {
+                     return backends[i];
+                 }
+             }
+@@ -627,7 +640,7 @@
+     }
+
+     for (i = 0; backends[i]; i += 1) {
+-        if (backends[i]->PrepareDriver(_this, props)) {
++        if (SDL_GPUPrepareBackend(backends[i], _this, props, probe)) {
+             return backends[i];
+         }
+     }
+@@ -685,7 +698,7 @@
+ bool SDL_GPUSupportsProperties(SDL_PropertiesID props)
+ {
+ #ifndef SDL_GPU_DISABLED
+-    return (SDL_GPUSelectBackend(props) != NULL);
++    return (SDL_GPUSelectBackend(props, NULL) != NULL);
+ #else
+     SDL_SetError("SDL not built with GPU support");
+     return false;
+@@ -718,13 +731,21 @@
+     SDL_GPUDevice *result = NULL;
+     const SDL_GPUBootstrap *selectedBackend;
+
+-    selectedBackend = SDL_GPUSelectBackend(props);
++    SDL_D3D12Probe probe = { 0 };
++    selectedBackend = SDL_GPUSelectBackend(props, &probe);
+     if (selectedBackend != NULL) {
+         SDL_DebugLogBackend("gpu", selectedBackend->name);
+         debug_mode = SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, true);
+         preferLowPower = SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN, false);
+
+-        result = selectedBackend->CreateDevice(debug_mode, preferLowPower, props);
++#if defined(SDL_GPU_D3D12) && defined(SDL_PLATFORM_WIN32)
++        if (probe.device) {
++            result = SDL_D3D12CreateWithProbe(debug_mode, preferLowPower, props, &probe);
++        } else
++#endif
++        {
++            result = selectedBackend->CreateDevice(debug_mode, preferLowPower, props);
++        }
+         if (result != NULL) {
+             result->backend = selectedBackend->name;
+             result->debug_mode = debug_mode;
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -8555,7 +8555,7 @@
+     }
+ }
+
+-static bool D3D12_PrepareDriver(SDL_VideoDevice *_this, SDL_PropertiesID props)
++static bool D3D12_PrepareDriverInternal(SDL_VideoDevice *_this, SDL_PropertiesID props, SDL_D3D12Probe *probe)
+ {
+ #if defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES)
+     return true;
+@@ -8722,14 +8722,22 @@
+             }
+         }
+
+-        ID3D12Device_Release(device);
++        if (probe && SUCCEEDED(res) && (supports_64UAVs || !needs_64UAVs) && (supports_dxil || has_dxbc)) {
++            probe->device = device;
++            probe->d3d12 = d3d12Dll;
++            probe->dxgi = dxgiDll;
++        } else {
++            ID3D12Device_Release(device);
++        }
+     }
+
+     IDXGIAdapter1_Release(adapter);
+     IDXGIFactory1_Release(factory);
+
+-    SDL_UnloadObject(d3d12Dll);
+-    SDL_UnloadObject(dxgiDll);
++    if (!probe || !probe->device) {
++        SDL_UnloadObject(d3d12Dll);
++        SDL_UnloadObject(dxgiDll);
++    }
+
+     if (!supports_64UAVs && needs_64UAVs) {
+         SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "D3D12: Tier 2 Resource Binding is not supported");
+@@ -8999,7 +9007,44 @@
+ }
+ #endif
+
+-static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SDL_PropertiesID props)
++#if defined(SDL_PLATFORM_WIN32)
++static void D3D12_ReleaseProbe(SDL_D3D12Probe *probe)
++{
++    if (probe->device) {
++        ID3D12Device_Release((ID3D12Device *)probe->device);
++        SDL_UnloadObject(probe->d3d12);
++        SDL_UnloadObject(probe->dxgi);
++        SDL_zero(*probe);
++    }
++}
++
++static bool D3D12_ProbeDeviceRemoved(const SDL_D3D12Probe *probe)
++{
++    return FAILED(ID3D12Device_GetDeviceRemovedReason((ID3D12Device *)probe->device));
++}
++
++static HRESULT D3D12_CreateNativeDevice(PFN_D3D12_CREATE_DEVICE createDevice, IDXGIAdapter1 *adapter,
++                                        ID3D12Device **device, SDL_D3D12Probe *probe)
++{
++    if (probe->device && D3D12_ProbeDeviceRemoved(probe)) {
++        D3D12_ReleaseProbe(probe);
++    }
++
++    HRESULT res = createDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_CHOICE,
++                               D3D_GUID(D3D_IID_ID3D12Device), (void **)device);
++    const bool removed = FAILED(res) && probe->device && D3D12_ProbeDeviceRemoved(probe);
++    D3D12_ReleaseProbe(probe);
++    if (removed) {
++        // The probe device was removed between the check and D3D12CreateDevice.
++        res = createDevice((IUnknown *)adapter, D3D_FEATURE_LEVEL_CHOICE,
++                           D3D_GUID(D3D_IID_ID3D12Device), (void **)device);
++    }
++    return res;
++}
++#endif
++
++static SDL_GPUDevice *D3D12_CreateDeviceInternal(bool debugMode, bool preferLowPower, SDL_PropertiesID props,
++                                                SDL_D3D12Probe *probe)
+ {
+     SDL_GPUDevice *result;
+     D3D12Renderer *renderer;
+@@ -9026,6 +9071,13 @@
+         SDL_PROP_GPU_DEVICE_CREATE_VERBOSE_BOOLEAN,
+         true);
+
++#if defined(SDL_PLATFORM_WIN32)
++    if (probe && debugMode) {
++        D3D12_ReleaseProbe(probe);
++    }
++#else
++    (void)probe;
++#endif
+     renderer = (D3D12Renderer *)SDL_calloc(1, sizeof(D3D12Renderer));
+
+     bool hasDxgiDebug = false;
+@@ -9149,6 +9201,17 @@
+         D3D12_INTERNAL_DestroyRenderer(renderer);
+         CHECK_D3D12_ERROR_AND_RETURN("Could not get adapter description", NULL);
+     }
++#if defined(SDL_PLATFORM_WIN32)
++    if (probe && probe->device) {
++        // Only devices for the same adapter LUID share the process singleton.
++        LUID probeLuid;
++        ID3D12Device_GetAdapterLuid((ID3D12Device *)probe->device, &probeLuid);
++        if (adapterDesc.AdapterLuid.HighPart != probeLuid.HighPart ||
++            adapterDesc.AdapterLuid.LowPart != probeLuid.LowPart) {
++            D3D12_ReleaseProbe(probe);
++        }
++    }
++#endif
+     res = IDXGIAdapter1_CheckInterfaceSupport(renderer->adapter, D3D_GUID(D3D_IID_IDXGIDevice), &umdVersion);
+     if (FAILED(res)) {
+         D3D12_INTERNAL_DestroyRenderer(renderer);
+@@ -9229,6 +9292,11 @@
+     ID3D12DeviceFactory *factory = NULL;
+
+     if (SDL_HasProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_PATH_STRING) && SDL_HasProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_VERSION_NUMBER)) {
++#if defined(SDL_PLATFORM_WIN32)
++        if (probe) {
++            D3D12_ReleaseProbe(probe);
++        }
++#endif
+         int d3d12SDKVersion = SDL_GetNumberProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_VERSION_NUMBER, 0);
+         const char *d3d12SDKPath = SDL_GetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_PATH_STRING, ".\\D3D12\\");
+         ID3D12SDKConfiguration *sdk_config = NULL;
+@@ -9334,11 +9402,18 @@
+             CHECK_D3D12_ERROR_AND_RETURN("Could not create D3D12Device", NULL);
+         }
+     } else {
+-        res = pD3D12CreateDevice(
+-            (IUnknown *)renderer->adapter,
+-            D3D_FEATURE_LEVEL_CHOICE,
+-            D3D_GUID(D3D_IID_ID3D12Device),
+-            (void **)&renderer->device);
++#if defined(SDL_PLATFORM_WIN32)
++        if (probe && probe->device) {
++            res = D3D12_CreateNativeDevice(pD3D12CreateDevice, renderer->adapter, &renderer->device, probe);
++        } else
++#endif
++        {
++            res = pD3D12CreateDevice(
++                (IUnknown *)renderer->adapter,
++                D3D_FEATURE_LEVEL_CHOICE,
++                D3D_GUID(D3D_IID_ID3D12Device),
++                (void **)&renderer->device);
++        }
+
+         if (FAILED(res)) {
+             D3D12_INTERNAL_DestroyRenderer(renderer);
+@@ -9668,6 +9743,36 @@
+     return result;
+ }
+
++static bool D3D12_PrepareDriver(SDL_VideoDevice *_this, SDL_PropertiesID props)
++{
++    return D3D12_PrepareDriverInternal(_this, props, NULL);
++}
++
++static SDL_GPUDevice *D3D12_CreateDevice(bool debugMode, bool preferLowPower, SDL_PropertiesID props)
++{
++    return D3D12_CreateDeviceInternal(debugMode, preferLowPower, props, NULL);
++}
++
++#if defined(SDL_PLATFORM_WIN32)
++bool SDL_D3D12PrepareWithProbe(SDL_VideoDevice *video, SDL_PropertiesID props, SDL_D3D12Probe *probe)
++{
++    // Debug layers and a custom SDK must precede device creation.
++    if (SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, true) ||
++        SDL_HasProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_VERSION_NUMBER) ||
++        SDL_HasProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_PATH_STRING)) {
++        return D3D12_PrepareDriver(video, props);
++    }
++    return D3D12_PrepareDriverInternal(video, props, probe);
++}
++
++SDL_GPUDevice *SDL_D3D12CreateWithProbe(bool debugMode, bool preferLowPower, SDL_PropertiesID props, SDL_D3D12Probe *probe)
++{
++    SDL_GPUDevice *device = D3D12_CreateDeviceInternal(debugMode, preferLowPower, props, probe);
++    D3D12_ReleaseProbe(probe);
++    return device;
++}
++#endif
++
+ SDL_GPUBootstrap D3D12Driver = {
+     "direct3d12",
+     D3D12_PrepareDriver,

@@ -13,6 +13,10 @@ Commercial use, modification, and redistribution are permitted. Do not
 misrepresent origin; mark altered source versions and preserve the notice in
 source distributions.
 
+The optional [Windows SDL3 build](tools/windows-sdl3) downloads SDL 3.4.22
+and applies Etch's D3D12 adapter-probe patch. Its installed binaries are built
+from modified SDL source under the same zlib license.
+
 ## HarfBuzz
 
 [third_party/harfbuzz/COPYING](third_party/harfbuzz/COPYING) identifies the

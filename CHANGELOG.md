@@ -34,6 +34,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Add an opt-in Windows SDL3 build that reuses the D3D12 adapter probe for the renderer when both select the same adapter.
 - Cache line offsets after repeated distant lookups in a stable document, and reuse the current chunk when traversing nearby lines.
 - Scan for literal matches in one pass across text chunks, with byte-parallel ASCII case folding.
 - Use segmented storage for large opaque C text buffers so distant edits keep untouched text and line indexes in place.
