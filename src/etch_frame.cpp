@@ -530,9 +530,18 @@ void end_frame(Context* ctx_arg) noexcept {
                     (!retain_layout && cur_clip.shape != 0u);
                 const Rect outer_clip = cap.render_capture.outer_clip;
                 const uint32_t p_end = ctx->prim_count;
-                if (!tainted && !retain_layout && p_end >= cap.prim_start) {
-                    uint32_t bi = cap.batch_start;
-                    for (uint32_t pi = cap.prim_start; pi < p_end; ++pi) {
+                bool has_prim_textures = false;
+                uint8_t prim_aux_union = 0u;
+                if (!tainted && !retain_layout && p_end > cap.prim_start) {
+                    for (uint32_t bi = cap.batch_start; bi < ctx->batch_count; ++bi) {
+                        const DrawBatch& batch = ctx->batches[bi];
+                        if (batch.first_prim >= p_end) break;
+                        if (batch.prim_count && batch.first_prim + batch.prim_count > cap.prim_start && (batch.is_punch_hole || batch.mask_tex)) {
+                            tainted = true;
+                            break;
+                        }
+                    }
+                    for (uint32_t pi = cap.prim_start; !tainted && pi < p_end; ++pi) {
                         const Prim& p = ctx->prims[pi];
                         const PrimKind pk = static_cast<PrimKind>(p.style.x & 0xFu);
                         cap.viewport_clip_only = cap.viewport_clip_only &&
@@ -548,13 +557,8 @@ void end_frame(Context* ctx_arg) noexcept {
                             tainted = true;
                             break;
                         }
-                        while (bi < ctx->batch_count && pi >= ctx->batches[bi].first_prim + ctx->batches[bi].prim_count) {
-                            ++bi;
-                        }
-                        if (bi < ctx->batch_count && (ctx->batches[bi].is_punch_hole || ctx->batches[bi].mask_tex != nullptr)) {
-                            tainted = true;
-                            break;
-                        }
+                        has_prim_textures |= ((p.style.x >> 10u) & 0xFu) != 0u;
+                        prim_aux_union |= ctx->prim_aux_flags[pi];
                     }
                 }
                 if (!tainted && !retain_layout && !cap.viewport_clip_only) {
@@ -651,35 +655,35 @@ void end_frame(Context* ctx_arg) noexcept {
                 }
                 const uint32_t p_cnt = retain_layout ? 0u : p_end - cap.prim_start;
                 if (p_cnt > entry->prim_cap) {
-                    auto* fresh = static_cast<CachedPrimRecord*>(std::realloc(entry->prims, size_t(p_cnt) * sizeof(CachedPrimRecord)));
+                    auto* fresh = static_cast<Prim*>(std::realloc(entry->prims, size_t(p_cnt) * (sizeof(Prim) + sizeof(uint8_t))));
                     if (!fresh) { subtree_cache_evict(subtree_cache, *entry); break; }
                     entry->prims = fresh;
                     entry->prim_cap = p_cnt;
                 }
-                uint32_t bi = cap.batch_start;
-                bool copy_root_prims = cap.viewport_clip_only;
-                for (uint32_t k = 0; k < p_cnt; ++k) {
-                    const uint32_t pi = cap.prim_start + k;
-                    while (bi < ctx->batch_count && pi >= ctx->batches[bi].first_prim + ctx->batches[bi].prim_count) {
-                        ++bi;
+                if (p_cnt) {
+                    std::memcpy(entry->prims, ctx->prims + cap.prim_start, size_t(p_cnt) * sizeof(Prim));
+                    std::memcpy(entry->prim_flags(), ctx->prim_aux_flags + cap.prim_start, p_cnt);
+                }
+                if (has_prim_textures) {
+                    auto& textures = entry->prim_textures;
+                    if (!textures.reserve(p_cnt, p_cnt)) {
+                        subtree_cache_evict(subtree_cache, *entry);
+                        break;
                     }
-                    const Prim& p = ctx->prims[pi];
-                    const uint32_t tex_slot = (p.style.x >> 10) & 0xFu;
-                    SDL_GPUTexture* texture = nullptr;
-                    if (bi < ctx->batch_count) {
-                        const DrawBatch& b = ctx->batches[bi];
-                        if (tex_slot >= 1u && tex_slot <= b.ext_count) texture = b.ext_textures[tex_slot - 1u];
+                    textures.count = p_cnt;
+                    uint32_t bi = cap.batch_start;
+                    for (uint32_t k = 0u; k < p_cnt; ++k) {
+                        const uint32_t pi = cap.prim_start + k;
+                        while (bi < ctx->batch_count && pi >= ctx->batches[bi].first_prim + ctx->batches[bi].prim_count) ++bi;
+                        const uint32_t tex_slot = (entry->prims[k].style.x >> 10u) & 0xFu;
+                        textures.data[k] = (tex_slot && bi < ctx->batch_count && tex_slot <= ctx->batches[bi].ext_count)
+                            ? ctx->batches[bi].ext_textures[tex_slot - 1u] : nullptr;
                     }
-                    const uint8_t aux_flags = ctx->prim_aux_flags[pi];
-                    copy_root_prims &= tex_slot == 0u && (aux_flags & kPrimAuxBlendMask) == 0u;
-                    entry->prims[k] = CachedPrimRecord{
-                        .prim = p,
-                        .texture = texture,
-                        .aux_flags = aux_flags,
-                    };
+                } else {
+                    entry->prim_textures.destroy();
                 }
                 entry->prim_count = p_cnt;
-                entry->copy_root_prims = copy_root_prims;
+                entry->copy_root_prims = cap.viewport_clip_only && !has_prim_textures && !(prim_aux_union & kPrimAuxBlendMask);
                 entry->pixel_snap = ctx->active_ui->pixel_snap;
 
                 if (hb_cnt > entry->hitbox_cap) {
@@ -806,16 +810,13 @@ void end_frame(Context* ctx_arg) noexcept {
                     prim_end + ctx->filter_prim_count <= kMaxPrimHardCap &&
                     batch && !batch->is_punch_hole && !batch->blend_mode && !batch->mask_tex;
                 if (append_direct) {
-                    for (uint32_t k = 0u; k < entry->prim_count; ++k) {
-                        ctx->prims[ctx->prim_count + k] = entry->prims[k].prim;
-                        ctx->prim_aux_flags[ctx->prim_count + k] = entry->prims[k].aux_flags;
-                    }
+                    std::memcpy(ctx->prims + ctx->prim_count, entry->prims, size_t(entry->prim_count) * sizeof(Prim));
+                    std::memcpy(ctx->prim_aux_flags + ctx->prim_count, entry->prim_flags(), entry->prim_count);
                     batch->prim_count += entry->prim_count;
                     ctx->prim_count = prim_end;
                 } else {
                     for (uint32_t k = 0; k < entry->prim_count; ++k) {
-                        const CachedPrimRecord& rec = entry->prims[k];
-                        Prim p = rec.prim;
+                        Prim p = entry->prims[k];
                         p.bounds.x += dx_px;
                         p.bounds.y += dy_px;
                         p.clip = entry->viewport_clip_only ? Vec4{c_x0, c_y0, c_x1, c_y1} : Vec4{
@@ -828,9 +829,10 @@ void end_frame(Context* ctx_arg) noexcept {
                             p.style.z = std::bit_cast<uint32_t>(std::bit_cast<float>(p.style.z) + dx_px);
                             p.style.w = std::bit_cast<uint32_t>(std::bit_cast<float>(p.style.w) + dx_px);
                         }
-                        push_prim(ctx, p, rec.texture, 2.0f, nullptr,
-                                  static_cast<BlendMode>(rec.aux_flags & kPrimAuxBlendMask),
-                                  (rec.aux_flags & kPrimAuxHollowBorder) != 0u);
+                        const uint8_t aux_flags = entry->prim_flags()[k];
+                        push_prim(ctx, p, entry->prim_textures.count ? entry->prim_textures.data[k] : nullptr, 2.0f, nullptr,
+                                  static_cast<BlendMode>(aux_flags & kPrimAuxBlendMask),
+                                  (aux_flags & kPrimAuxHollowBorder) != 0u);
                     }
                 }
                 const uint32_t outer_parent_hb = find_parent_hitbox_for_node(ctx, cmd->node_idx);

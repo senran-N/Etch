@@ -561,12 +561,6 @@ struct HitboxEntry {
     bool window_drag_passthrough = false;
 };
 
-struct CachedPrimRecord {
-    Prim prim = {};
-    SDL_GPUTexture* texture = nullptr;
-    uint8_t aux_flags = 0;
-};
-
 struct CachedA11yRecord {
     A11yNode node = {};
     uint32_t parent_rel = UINT32_MAX;
@@ -642,9 +636,10 @@ struct SubtreeCacheEntry {
     PodBuf<CachedSubtreeBox> box_paint = {};
     PodBuf<CachedSubtreeText> text_paint = {};
     PodBuf<char> paint_text = {};
-    CachedPrimRecord* prims = nullptr;
+    Prim* prims = nullptr;
     uint32_t prim_count = 0;
     uint32_t prim_cap = 0;
+    PodBuf<SDL_GPUTexture*> prim_textures = {};
     HitboxEntry* hitboxes = nullptr;
     uint32_t hitbox_count = 0;
     uint32_t hitbox_cap = 0;
@@ -668,6 +663,9 @@ struct SubtreeCacheEntry {
     bool copy_root_prims = false;
     bool pixel_snap = true;
     bool valid = false;
+
+    // Auxiliary flags are stored immediately after the aligned primitive array.
+    uint8_t* prim_flags() noexcept { return reinterpret_cast<uint8_t*>(prims + prim_cap); }
 };
 
 struct SubtreeCacheKey {

@@ -36,6 +36,7 @@ only when an explicit release is cut.
 
 ### Performance
 
+- Store cached render primitives and auxiliary flags contiguously for bulk replay, allocating texture mappings only for subtrees that need them.
 - Process per-frame widget bounds and transient input state without scanning hidden widgets.
 - Recycle the layout bounds tables without clearing their retained capacity every frame.
 - Preserve accessibility snapshot topology across text updates and changing cached subtree boundaries.

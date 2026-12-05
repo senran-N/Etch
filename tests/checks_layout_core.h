@@ -431,14 +431,19 @@ inline bool verify_cached_subtree_gpu() noexcept {
         auto cached_texture = create_texture_rgba(ctx, {.rgba_pixels=blue, .width=1u, .height=1u});
         auto preceding_texture = create_texture_rgba(ctx, {.rgba_pixels=green, .width=1u, .height=1u});
         check(cached_texture.texture && preceding_texture.texture, __LINE__);
-        const auto run = [&](bool cached, bool preceding) noexcept {
+        const auto run = [&](bool cached, bool preceding, bool textured) noexcept {
             begin_frame(ctx, {.viewport_w=96u, .viewport_h=72u});
             begin_box({.width=Sizing::fixed(96),.height=Sizing::fixed(72),.background=Color::rgb_hex(0x301818)});
             if (preceding) draw_image({.texture=preceding_texture.texture,.rect={12, 12, 20, 20}});
-            if (!cached || begin_cached_subtree(id("render_cache_texture_and_blend"), 1u)) {
+            if (!cached || begin_cached_subtree(id("render_cache_texture_and_blend"), textured ? 1u : 2u)) {
                 begin_box({.width=Sizing::fixed(56),.height=Sizing::fixed(48),.background=Color::rgb_hex(0x201008),
-                           .blend_mode=BlendMode::Additive});
-                draw_image({.texture=cached_texture.texture,.rect={26, 22, 24, 24}});
+                           .blend_mode=textured ? BlendMode::Additive : BlendMode::Normal});
+                if (textured) {
+                    draw_image({.texture=cached_texture.texture,.rect={26, 22, 24, 24}});
+                } else {
+                    draw_rect({.rect={26, 22, 24, 24},.fill=Color::rgb_hex(0xc03c10)});
+                    draw_rect({.rect={30, 26, 16, 16},.fill=Color::rgb_hex(0x315070)});
+                }
                 end_box();
                 if (cached) end_cached_subtree();
             }
@@ -456,10 +461,19 @@ inline bool verify_cached_subtree_gpu() noexcept {
                 },.user_data=&hash}), __LINE__);
             return hash;
         };
-        run(true, false);
-        const uint64_t replayed = run(true, true);
+        run(true, false, true);
+        const uint64_t replayed = run(true, true, true);
         check(frame_stats(ctx).cached_subtree_hits == 1u, __LINE__);
-        check(replayed == run(false, true), __LINE__);
+        check(replayed == run(false, true, true), __LINE__);
+        const uint64_t recaptured = run(true, false, false);
+        check(frame_stats(ctx).cached_subtree_hits == 0u, __LINE__);
+        check(recaptured == run(true, false, false), __LINE__);
+        check(frame_stats(ctx).cached_subtree_hits == 1u, __LINE__);
+        check(recaptured == run(false, false, false), __LINE__);
+        run(true, false, true);
+        check(frame_stats(ctx).cached_subtree_hits == 0u, __LINE__);
+        check(replayed == run(true, true, true), __LINE__);
+        check(frame_stats(ctx).cached_subtree_hits == 1u, __LINE__);
         destroy_texture(ctx, &cached_texture);
         destroy_texture(ctx, &preceding_texture);
     }

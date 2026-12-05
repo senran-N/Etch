@@ -2931,6 +2931,7 @@ bool hitbox_point_reaches_id(
 
 static void subtree_cache_entry_destroy(SubtreeCacheEntry* e) noexcept {
     std::free(e->prims);
+    e->prim_textures.destroy();
     std::free(e->hitboxes);
     std::free(e->a11y_nodes);
     std::free(e->a11y_strings);
