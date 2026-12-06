@@ -572,5 +572,41 @@ static bool verify_a11y_checks(etch::Context* restore) noexcept {
               !has_clipboard_mime(str_lit("application/x-etch-node")), __LINE__);
     }
 
+    // Audit regression (Finding 14): an A11y action accepted by perform_a11y_action (return true)
+    // MUST NEVER be silently discarded at end_frame when unconsumed retries are re-inserted!
+    {
+        const uint32_t retry_btn = id("w4b_a11y_retry_btn");
+        uint32_t retry_hits = 0u;
+        auto draw_retry_btn = [&]() noexcept {
+            begin_box({.width = Sizing::fixed(200), .height = Sizing::fixed(60)});
+            if (button({.id = retry_btn, .label = str_lit("RetryBtn")})) ++retry_hits;
+            end_box();
+        };
+        begin_frame(ctx, {.viewport_w = 320, .viewport_h = 120});
+        draw_retry_btn();
+        end_frame(ctx);
+        // Enqueue 2 Press actions before frame 1: frame 1 consumes #1 and keeps #2 as a retry.
+        check(perform_a11y_action(retry_btn, A11yAction::Press, 0.0f, {}, ctx), __LINE__);
+        check(perform_a11y_action(retry_btn, A11yAction::Press, 0.0f, {}, ctx), __LINE__);
+        begin_frame(ctx, {.viewport_w = 320, .viewport_h = 120});
+        draw_retry_btn();
+        check(retry_hits == 1u, __LINE__);
+        // While STILL inside the frame (1 unconsumed retry in flight), attempt to enqueue 20 more actions.
+        uint32_t accepted_extra = 0u;
+        for (uint32_t i = 0u; i < 20u; ++i) {
+            if (perform_a11y_action(retry_btn, A11yAction::Press, 0.0f, {}, ctx)) {
+                ++accepted_extra;
+            }
+        }
+        check(accepted_extra == 15u, __LINE__);
+        end_frame(ctx);
+        for (uint32_t f = 0u; f < 16u; ++f) {
+            begin_frame(ctx, {.viewport_w = 320, .viewport_h = 120});
+            draw_retry_btn();
+            end_frame(ctx);
+        }
+        check(retry_hits == 2u + accepted_extra, __LINE__);
+    }
+
     free_text_buffer(&document);destroy_context(ctx);set_current_context(restore);return ok;
 }

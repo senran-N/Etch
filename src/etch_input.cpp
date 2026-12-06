@@ -450,7 +450,10 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                 ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
                     ctx, SDL_GetWindowFromID(event.button.windowID), event.button.x, event.button.y);
                 ctx->active_ui->has_event_pointer = true;
-                ctx->active_ui->event_middle_down = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                const bool mdown = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                ctx->active_ui->event_middle_down = mdown;
+                if (mdown) ctx->active_ui->event_middle_pressed_edge = true;
+                else ctx->active_ui->event_middle_released_edge = true;
                 request_redraw(ctx);
             } else if (event.button.button == SDL_BUTTON_RIGHT) {
                 ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
@@ -970,9 +973,15 @@ bool begin_drag_payload(
         void* p = std::realloc(drag.heap_buf, cap); if (!p) return false;
         drag.heap_buf = static_cast<uint8_t*>(p); drag.heap_cap = cap;
     }
+    const bool same_active_drag = drag.active && !drag.drop_pending &&
+        drag.source_id == source_id &&
+        drag.source_window == ctx->active_window &&
+        drag.kind_hash == kind_hash;
     drag.source_id = source_id;
     drag.source_window = ctx->active_window;
-    drag.hover_ui = ctx->active_ui;
+    if (!same_active_drag) {
+        drag.hover_ui = ctx->active_ui;
+    }
     drag.drop_owner_ui = nullptr;
     drag.drop_owner_resolved = false;
     drag.drop_outside_windows = false;

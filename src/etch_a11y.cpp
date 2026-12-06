@@ -855,7 +855,17 @@ const A11yNode* find_a11y_node(uint32_t id,const Context* ctx,SDL_Window* window
 bool perform_a11y_action(uint32_t id,A11yAction action,float number,Str text,Context* ctx,SDL_Window* window) noexcept {
     if(!ctx) { ctx=current_context(); } if(!ctx || !id || static_cast<uint8_t>(action)>static_cast<uint8_t>(A11yAction::ScrollDown) || !std::isfinite(number) || (text.length && !text.chars)) { return false; }
     auto* ui=(!window && ctx->headless)?ctx->headless_ui:window_ui(ctx,window);const auto* n=find_a11y_node(id,ctx,window);
-    if(!ui || !n || (n->state_flags&A11yState_Disabled) || !(n->actions_mask&a11y_action_bit(action)) || ui->a11y_action_count==WindowUiState::kMaxPendingA11yActions || !ensure_a11y_actions(ui))return false;
+    uint32_t retry_bound = 0u;
+    if (ui && ui->frame_a11y_actions) {
+        for (uint32_t i = 0u; i < ui->frame_a11y_action_count; ++i) {
+            if (!ui->frame_a11y_actions[i].consumed && ui->frame_a11y_actions[i].id != 0u) {
+                ++retry_bound;
+            }
+        }
+    }
+    if(!ui || !n || (n->state_flags&A11yState_Disabled) || !(n->actions_mask&a11y_action_bit(action)) ||
+       (ui->a11y_action_count + retry_bound) >= WindowUiState::kMaxPendingA11yActions ||
+       !ensure_a11y_actions(ui) || !ensure_frame_a11y_actions(ui)) return false;
     char* heap_copy = nullptr;
     if (text.length >= sizeof(PendingA11yAction::text)) {
         heap_copy = static_cast<char*>(std::malloc(size_t(text.length) + 1u));

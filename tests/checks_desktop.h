@@ -697,6 +697,144 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
                     end_window_frame(test);
                 }
 
+                // 7. Cross-window DockSpace audit regressions (Findings 2, 3, 4):
+                //    (a) Cross-window pane ID collision rejects drop instead of moving destination's own pane.
+                //    (b) Stale hidden DockSpace in target window does NOT suppress tear-off.
+                //    (c) Rendering source window while dragging preserves cross-window hover_ui.
+                {
+                    // (a) Pane ID collision across windows: win_a drags kCollId over win_b's tab kOtherId
+                    //     while win_b ALREADY owns kCollId on a different leaf!
+                    const uint32_t col_dk_a = id("w4b_col_dk_a");
+                    const uint32_t col_dk_b = id("w4b_col_dk_b");
+                    const uint32_t kCollId  = id("w4b_col_shared_pane");
+                    const uint32_t kOtherId = id("w4b_col_dst_other");
+                    uint32_t lb1 = 0u, lb2 = 0u;
+                    auto run_col_dk = [&](SDL_Window* w, uint32_t dk_id, uint32_t q_pane = 0u, Rect* out_r = nullptr) noexcept {
+                        begin_window_frame(test, w, 0.0f);
+                        begin_dock_space({.id = dk_id, .width = Sizing::fixed(260), .height = Sizing::fixed(160)});
+                        while (next_dock_pane() != 0u) {
+                            box({.width = Sizing::grow(), .height = Sizing::grow()});
+                        }
+                        end_dock_space();
+                        if (q_pane != 0u && out_r) {
+                            *out_r = element_bounds(id_index(q_pane, 0xD300u));
+                        }
+                        end_window_frame(test);
+                    };
+                    begin_window_frame(test, win_a, 0.0f);
+                    const uint32_t cra = dock_reset_root(col_dk_a);
+                    check(cra != 0u && dock_add_pane(col_dk_a, cra, {.id = kCollId, .title = str_lit("SrcColl")}), __LINE__);
+                    end_window_frame(test);
+                    begin_window_frame(test, win_b, 0.0f);
+                    const uint32_t crb = dock_reset_root(col_dk_b);
+                    check(crb != 0u && dock_split_node(col_dk_b, crb, Axis::Row, 0.5f, &lb1, &lb2) &&
+                          dock_add_pane(col_dk_b, lb1, {.id = kCollId, .title = str_lit("DstColl")}) &&
+                          dock_add_pane(col_dk_b, lb2, {.id = kOtherId, .title = str_lit("DstOther")}), __LINE__);
+                    end_window_frame(test);
+                    Rect src_tab_r = {}, dst_other_r = {};
+                    run_col_dk(win_a, col_dk_a);
+                    run_col_dk(win_a, col_dk_a, kCollId, &src_tab_r);
+                    run_col_dk(win_b, col_dk_b);
+                    run_col_dk(win_b, col_dk_b, kOtherId, &dst_other_r);
+                    check(src_tab_r.w > 0.0f && dst_other_r.w > 0.0f, __LINE__);
+
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_DOWN, src_tab_r.x + 8.0f, src_tab_r.y + 8.0f);
+                    run_col_dk(win_a, col_dk_a);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_MOTION, src_tab_r.x + 24.0f, src_tab_r.y + 24.0f);
+                    run_col_dk(win_a, col_dk_a);
+                    send_mouse(id_b, SDL_EVENT_MOUSE_MOTION, dst_other_r.x + 8.0f, dst_other_r.y + 8.0f);
+                    run_col_dk(win_b, col_dk_b);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_UP, src_tab_r.x + 24.0f, src_tab_r.y + 24.0f);
+                    run_col_dk(win_b, col_dk_b);
+                    run_col_dk(win_a, col_dk_a);
+                    begin_window_frame(test, win_b, 0.0f);
+                    check(dock_find_pane_leaf(col_dk_b, kCollId) == lb1 &&
+                          dock_find_pane_leaf(col_dk_b, kOtherId) == lb2, __LINE__);
+                    end_window_frame(test);
+                    begin_window_frame(test, win_a, 0.0f);
+                    check(dock_find_pane_leaf(col_dk_a, kCollId) != 0u, __LINE__);
+                    end_window_frame(test);
+                    // Expire unaccepted drop cleanly before next check.
+                    run_col_dk(win_b, col_dk_b);
+                    run_col_dk(win_a, col_dk_a);
+
+                    // (b) Stale hidden DockSpace on win_b MUST NOT suppress tear-off when dropping over win_b!
+                    const uint32_t st_dk_a = id("w4b_stale_dk_a");
+                    const uint32_t st_dk_b = id("w4b_stale_dk_b");
+                    const uint32_t st_p1   = id("w4b_stale_p1");
+                    const uint32_t st_pb   = id("w4b_stale_pb");
+                    begin_window_frame(test, win_a, 0.0f);
+                    const uint32_t sra = dock_reset_root(st_dk_a);
+                    check(sra != 0u && dock_add_pane(st_dk_a, sra, {.id = st_p1, .title = str_lit("TearMe")}), __LINE__);
+                    end_window_frame(test);
+                    begin_window_frame(test, win_b, 0.0f);
+                    const uint32_t srb = dock_reset_root(st_dk_b);
+                    check(srb != 0u && dock_add_pane(st_dk_b, srb, {.id = st_pb, .title = str_lit("WillHide")}), __LINE__);
+                    end_window_frame(test);
+                    // Render st_dk_b once on win_b, then hide it on the next frame!
+                    run_col_dk(win_b, st_dk_b);
+                    begin_window_frame(test, win_b, 0.0f);
+                    box({.width = Sizing::fixed(260), .height = Sizing::fixed(160)});
+                    end_window_frame(test);
+                    Rect st_r = {};
+                    run_col_dk(win_a, st_dk_a);
+                    run_col_dk(win_a, st_dk_a, st_p1, &st_r);
+                    check(st_r.w > 0.0f && st_r.h > 0.0f, __LINE__);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_DOWN, st_r.x + 8.0f, st_r.y + 8.0f);
+                    run_col_dk(win_a, st_dk_a);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_MOTION, 560.0f, 380.0f);
+                    run_col_dk(win_a, st_dk_a);
+                    send_mouse(id_b, SDL_EVENT_MOUSE_MOTION, 100.0f, 80.0f);
+                    begin_window_frame(test, win_b, 0.0f);
+                    box({.width = Sizing::fixed(260), .height = Sizing::fixed(160)});
+                    end_window_frame(test);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_UP, 560.0f, 380.0f);
+                    run_col_dk(win_a, st_dk_a);
+                    begin_window_frame(test, win_a, 0.0f);
+                    DockTearOffEvent stale_tear = {};
+                    check(dock_poll_tear_off(&stale_tear) && stale_tear.pane_id == st_p1 &&
+                          dock_find_pane_leaf(st_dk_a, st_p1) == 0u, __LINE__);
+                    end_window_frame(test);
+
+                    // (c) Rendering source window AGAIN while dragging over win_b MUST preserve hover_ui on win_b!
+                    const uint32_t hv_dk_a = id("w4b_hover_dk_a");
+                    const uint32_t hv_dk_b = id("w4b_hover_dk_b");
+                    const uint32_t hv_p1   = id("w4b_hover_p1");
+                    const uint32_t hv_pb   = id("w4b_hover_pb");
+                    begin_window_frame(test, win_a, 0.0f);
+                    const uint32_t hra = dock_reset_root(hv_dk_a);
+                    check(hra != 0u && dock_add_pane(hv_dk_a, hra, {.id = hv_p1, .title = str_lit("HoverSrc")}), __LINE__);
+                    end_window_frame(test);
+                    begin_window_frame(test, win_b, 0.0f);
+                    const uint32_t hrb = dock_reset_root(hv_dk_b);
+                    check(hrb != 0u && dock_add_pane(hv_dk_b, hrb, {.id = hv_pb, .title = str_lit("HoverDst")}), __LINE__);
+                    end_window_frame(test);
+                    Rect hv_r = {};
+                    run_col_dk(win_a, hv_dk_a);
+                    run_col_dk(win_a, hv_dk_a, hv_p1, &hv_r);
+                    run_col_dk(win_b, hv_dk_b);
+                    check(hv_r.w > 0.0f && hv_r.h > 0.0f, __LINE__);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_DOWN, hv_r.x + 8.0f, hv_r.y + 8.0f);
+                    run_col_dk(win_a, hv_dk_a);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_MOTION, hv_r.x + 24.0f, hv_r.y + 24.0f);
+                    run_col_dk(win_a, hv_dk_a);
+                    // Pointer hovers over win_b while button stays down.
+                    send_mouse(id_b, SDL_EVENT_MOUSE_MOTION, 130.0f, 80.0f);
+                    run_col_dk(win_b, hv_dk_b);
+                    // Source window win_a renders ANOTHER frame while button is still held: must NOT reset hover_ui!
+                    run_col_dk(win_a, hv_dk_a);
+                    // Now release on win_a: drop_owner_ui must still be win_b, transferring hv_p1 -> hv_dk_b!
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_UP, hv_r.x + 24.0f, hv_r.y + 24.0f);
+                    run_col_dk(win_a, hv_dk_a);
+                    run_col_dk(win_b, hv_dk_b);
+                    begin_window_frame(test, win_a, 0.0f);
+                    check(dock_find_pane_leaf(hv_dk_a, hv_p1) == 0u, __LINE__);
+                    end_window_frame(test);
+                    begin_window_frame(test, win_b, 0.0f);
+                    check(dock_find_pane_leaf(hv_dk_b, hv_p1) != 0u && dock_find_pane_leaf(hv_dk_b, hv_pb) != 0u, __LINE__);
+                    end_window_frame(test);
+                }
+
                 release_window(test, win_b);
                 release_window(test, win_a);
             } else {
@@ -736,6 +874,28 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
               std::strstr(djson2, "\"pinned\":true") != nullptr &&
               std::strstr(djson2, "\"dirty\":true") != nullptr &&
               std::strstr(djson2, "\"badge_color\":") != nullptr, __LINE__);
+
+        // Audit regression (Finding 1): dock_transfer_pane Center drop when destination tab array is at full
+        // capacity (32 -> realloc to 64) must NOT dereference freed dst_target->leaf!
+        {
+            const uint32_t grow_src = id("w4b_grow_dk_src");
+            const uint32_t grow_dst = id("w4b_grow_dk_dst");
+            const uint32_t g_rs = dock_reset_root(grow_src);
+            const uint32_t g_rd = dock_reset_root(grow_dst);
+            check(g_rs != 0u && g_rd != 0u, __LINE__);
+            uint32_t last_dst_pane = 0u;
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                last_dst_pane = id_index(id("w4b_grow_dst_tab"), i);
+                check(dock_add_pane(grow_dst, g_rd, {.id = last_dst_pane, .title = str_lit("Fill")}), __LINE__);
+            }
+            const uint32_t xfer_pane = id("w4b_grow_xfer_tab");
+            check(dock_add_pane(grow_src, g_rs, {.id = xfer_pane, .title = str_lit("Xfer33"), .pinned = true, .dirty = true}), __LINE__);
+            check(dock_transfer_pane(grow_src, grow_dst, xfer_pane, last_dst_pane, DockZone::Center), __LINE__);
+            check(dock_find_pane_leaf(grow_src, xfer_pane) == 0u &&
+                  dock_find_pane_leaf(grow_dst, xfer_pane) == g_rd &&
+                  dock_active_pane(grow_dst, g_rd) == xfer_pane &&
+                  dock_is_pane_pinned(grow_dst, xfer_pane), __LINE__);
+        }
         end_frame(test);
 
         // Desktop reduced-motion sync honors set_system_preferences_override when respect_reduced_motion = true,

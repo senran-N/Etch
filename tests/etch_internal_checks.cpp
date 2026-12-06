@@ -1687,13 +1687,143 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
                             fail("win32_native_menu_clear");
                         }
                     }
+
+                    // Audit regression (Finding 5): two contexts sharing the same explicit HWND transfer
+                    // ownership cleanly; clearing/destroying context A MUST NOT remove context B's menu/subclass!
+                    SDL_Window* menu_win_b = SDL_CreateWindow("Etch Menu32 B", 240, 160, SDL_WINDOW_HIDDEN);
+                    Context* ctx_b = menu_win_b ? create_context({.window = menu_win_b, .headless = false}) : nullptr;
+                    if (!ctx_b) {
+                        fail("win32_native_menu_ctx_b");
+                    } else {
+                        const uint32_t kCmdA = id("w4b_menu_owner_a");
+                        const uint32_t kCmdB = id("w4b_menu_owner_b");
+                        const MenuBarItemDesc sub_a[1] = {{.id = kCmdA, .label = str_lit("ActA")}};
+                        const MenuBarItemDesc top_a[1] = {{.id = id("w4b_top_a"), .label = str_lit("FileA"), .children = sub_a}};
+                        const MenuBarItemDesc sub_b[1] = {{.id = kCmdB, .label = str_lit("ActB")}};
+                        const MenuBarItemDesc top_b[1] = {{.id = id("w4b_top_b"), .label = str_lit("FileB"), .children = sub_b}};
+                        HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+                            SDL_GetWindowProperties(menu_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+                        if (!set_native_menu_bar(live_ctx, menu_win, top_a) ||
+                            !set_native_menu_bar(ctx_b, menu_win, top_b))
+                        {
+                            fail("win32_native_menu_transfer_install");
+                        } else {
+                            // Over-depth menu on live_ctx must fail without touching ctx_b's installed menu!
+                            MenuBarItemDesc bad_chain[18] = {};
+                            for (int d = 17; d >= 0; --d) {
+                                bad_chain[d] = {.id = 9000u + static_cast<uint32_t>(d), .label = str_lit("Over")};
+                                if (d < 17) bad_chain[d].children = std::span<const MenuBarItemDesc>(&bad_chain[d + 1], 1u);
+                            }
+                            if (set_native_menu_bar(live_ctx, menu_win, std::span<const MenuBarItemDesc>(&bad_chain[0], 1u))) {
+                                fail("win32_native_menu_overdepth_reject");
+                            }
+                            // Clear live_ctx: MUST NOT disturb ctx_b's menu or subclass on menu_win!
+                            if (!set_native_menu_bar(live_ctx, menu_win, {})) {
+                                fail("win32_native_menu_clear_old_owner");
+                            }
+                            HMENU hbar_b = hwnd ? GetMenu(hwnd) : nullptr;
+                            HMENU hsub_b = hbar_b ? GetSubMenu(hbar_b, 0) : nullptr;
+                            const UINT slot_b = hsub_b ? GetMenuItemID(hsub_b, 0) : 0u;
+                            if (!hbar_b || !hsub_b || slot_b == 0u || slot_b >= 0xFFFFu) {
+                                fail("win32_native_menu_owner_b_clobbered");
+                            } else {
+                                SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(slot_b, 0), 0);
+                                if (poll_native_menu_item(ctx_b) != kCmdB || poll_native_menu_item(live_ctx) != 0u) {
+                                    fail("win32_native_menu_owner_b_dispatch");
+                                }
+                            }
+                            // Clearing ctx_b removes its menu cleanly.
+                            if (!set_native_menu_bar(ctx_b, menu_win, {}) || (hwnd && GetMenu(hwnd) != nullptr)) {
+                                fail("win32_native_menu_owner_b_cleanup");
+                            }
+                        }
+                        destroy_context(ctx_b);
+                    }
+                    if (menu_win_b) SDL_DestroyWindow(menu_win_b);
                     destroy_context(live_ctx);
                     set_current_context(ctx);
                 }
                 SDL_DestroyWindow(menu_win);
             }
         }
+
+        // Audit regression (Finding 11): Win32 notification shell ID allocator separates untagged from tag 0x4348
+        // (which previously collided with 'ETCH' = 0x45544348) and tag 0x45540000 (which XORed to 0)!
+        {
+            uint32_t id_untagged = 0u, id_4348 = 0u, id_zero_xor = 0u, id_4349 = 0u;
+            bool ex0 = true, ex1 = true, ex2 = true, ex3 = true;
+            if (!win32_notify_resolve_slot(ctx, 0u, &id_untagged, &ex0) || ex0 || id_untagged == 0u) {
+                fail("win32_notify_untagged_alloc");
+            } else {
+                win32_notify_commit_slot(ctx, 0u, id_untagged);
+            }
+            if (!win32_notify_resolve_slot(ctx, 0x4348u, &id_4348, &ex1) || ex1 || id_4348 == 0u || id_4348 == id_untagged) {
+                fail("win32_notify_tag_4348_collision", id_4348);
+            } else {
+                win32_notify_commit_slot(ctx, 0x4348u, id_4348);
+            }
+            if (!win32_notify_resolve_slot(ctx, 0x45540000u, &id_zero_xor, &ex2) || ex2 ||
+                id_zero_xor == 0u || id_zero_xor == id_untagged || id_zero_xor == id_4348)
+            {
+                fail("win32_notify_tag_zero_xor_collision", id_zero_xor);
+            } else {
+                win32_notify_commit_slot(ctx, 0x45540000u, id_zero_xor);
+            }
+            if (!win32_notify_resolve_slot(ctx, 0x4349u, &id_4349, &ex3) || ex3 ||
+                id_4349 == 0u || id_4349 == id_untagged || id_4349 == id_4348 || id_4349 == id_zero_xor)
+            {
+                fail("win32_notify_tag_4349_collision", id_4349);
+            } else {
+                win32_notify_commit_slot(ctx, 0x4349u, id_4349);
+            }
+            uint32_t re0 = 0u, re1 = 0u;
+            bool rex0 = false, rex1 = false;
+            if (!win32_notify_resolve_slot(ctx, 0u, &re0, &rex0) || !rex0 || re0 != id_untagged ||
+                !win32_notify_resolve_slot(ctx, 0x4348u, &re1, &rex1) || !rex1 || re1 != id_4348)
+            {
+                fail("win32_notify_repeat_lookup");
+            }
+        }
 #endif
+
+        // Audit regression (Finding 7): wrapped inline hint keeps committed text & caret inside viewport on subline 1+!
+        {
+            TextBuffer icb = {};
+            if (!init_text_buffer(&icb, str_lit("alpha beta"))) {
+                fail("wrap_inlay_caret_init");
+            } else {
+                const uint32_t iced = id("w4b_internal_wrap_inlay_caret");
+                const float kStride = 20.0f;
+                auto ic_step = [&]() noexcept {
+                    begin_frame(ctx, {.viewport_w = 320, .viewport_h = 200, .dt_seconds = 1.f/60.f});
+                    (void)code_editor({.id = iced, .buffer = &icb, .width = Sizing::fixed(160.0f),
+                                       .height = Sizing::fixed(120.0f), .line_height_px = kStride,
+                                       .show_line_numbers = false, .show_scrollbar = false, .word_wrap = true});
+                    end_frame(ctx);
+                };
+                ic_step();
+                request_focus(iced);
+                code_editor_set_cursor(iced, 10u, 10u, false);
+                ic_step();
+                const Rect ed_r = element_bounds(iced);
+                const Rect caret_no_hint = ctx->active_ui->ime_cursor_logical;
+                const CodeInlayHint wh[1] = {{
+                    .line_index = 0u, .col_byte = 5u,
+                    .text = str_lit(": VeryLongWrappedTypeAnnotation"),
+                    .background = Color::rgba8(50, 60, 80, 180),
+                }};
+                code_editor_set_inlay_hints(iced, wh);
+                ic_step();
+                const Rect caret_with_hint = ctx->active_ui->ime_cursor_logical;
+                if (caret_with_hint.y < caret_no_hint.y + kStride - 1.0f ||
+                    caret_with_hint.x >= ed_r.x + ed_r.w)
+                {
+                    fail("wrap_inlay_caret_viewport", static_cast<uint32_t>(caret_with_hint.y));
+                }
+                code_editor_clear_inlay_hints(iced);
+                free_text_buffer(&icb);
+            }
+        }
 
         // Wave 4A P1 internal checks:
         // 1. TextureDesc::premultiplied_alpha & debug_name -> PrimFlag_Premultiplied emitted on draw_image.

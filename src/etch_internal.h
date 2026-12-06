@@ -2115,8 +2115,7 @@ struct WindowUiState {
     uint32_t focus_scope = 0;
     uint32_t focus_scopes[32] = {};
     uint32_t focus_scope_depth = 0;
-    uint32_t command_scopes[32] = {};
-    uint32_t command_scope_depth = 0;
+    PodBuf<uint32_t> command_scopes = {};
     uint32_t command_scope_overflow = 0;
     uint32_t focus_restore_stack[16] = {};
     uint32_t focus_restore_depth = 0;
@@ -2150,6 +2149,8 @@ struct WindowUiState {
     bool       event_middle_down = false;
     bool       event_left_pressed_edge = false;
     bool       event_left_released_edge = false;
+    bool       event_middle_pressed_edge = false;
+    bool       event_middle_released_edge = false;
     bool       event_right_pressed_edge = false;
     bool       event_right_released_edge = false;
     Vec2       event_scroll_delta = {};
@@ -2181,10 +2182,13 @@ struct WindowUiState {
     bool        mouse_captured = false;
     Vec2        pointer_pos = {-1.0f, -1.0f};
     bool        left_pressed_this_frame = false;
+    bool        left_released_this_frame = false;
     bool        middle_pressed_this_frame = false;
+    bool        middle_released_this_frame = false;
     Vec2        left_press_origin = {-1.0f, -1.0f};
     float       left_max_drag_dist_sq = 0.0f;
     bool        right_pressed_this_frame = false;
+    bool        right_released_this_frame = false;
     bool        right_clicked_any_this_frame = false;
     bool        right_drag_exceeded = false;
     uint32_t    right_active_id = 0;
@@ -2655,15 +2659,19 @@ struct Context {
     uint32_t      multi_clip_chunk_cap = 0u;
     struct DialogSharedQueue* dialog_queue = nullptr;
     uint32_t      desktop_notification_count = 0u;
-    bool          win32_notify_icon_added = false;
-    void*         win32_notify_hwnd = nullptr;
-    uint32_t*     win32_notify_ids = nullptr;
-    uint32_t      win32_notify_id_count = 0u;
-    uint32_t      win32_notify_id_cap = 0u;
+    struct Win32NotifyTagEntry {
+        uint32_t tag = 0u;
+        uint32_t shell_id = 0u;
+    };
+    bool                 win32_notify_untagged_added = false;
+    void*                win32_notify_hwnd = nullptr;
+    Win32NotifyTagEntry* win32_notify_tags = nullptr;
+    uint32_t             win32_notify_tag_count = 0u;
+    uint32_t             win32_notify_tag_cap = 0u;
+    uint32_t             win32_notify_next_id = 0x45544349u;
     void*         native_menu_handle = nullptr;
     void*         native_menu_hwnd = nullptr;
     void*         native_menu_target = nullptr;
-    void*         native_menu_prev = nullptr;
     uint32_t*     native_menu_id_map = nullptr;
     uint32_t      native_menu_id_map_count = 0u;
     uint32_t      native_menu_id_map_cap = 0u;
@@ -3458,18 +3466,22 @@ void line_bounds_at(const char* s, uint32_t len, uint32_t pos, uint32_t* out_sta
 bool reserve_text_ops(PendingTextOp*& ops, uint32_t& capacity, uint32_t count) noexcept;
 void push_pending_text_op(Context* ctx, PendingTextOp op, Str utf8) noexcept;
 void cancel_ime_composition(Context* ctx) noexcept;
+struct WrappedInlineInset {
+    uint32_t byte_offset = 0u;
+    float    width_px = 0.0f;
+};
 using WrappedSublineVisitor = bool (*)(void* user_data, const WrappedSubline& sub) noexcept;
-void for_each_wrapped_subline_cb(Context* ctx, uint16_t font_id, const char* s, uint32_t len, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w, WrappedSublineVisitor emit, void* user_data) noexcept;
+void for_each_wrapped_subline_cb(Context* ctx, uint16_t font_id, const char* s, uint32_t len, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w, WrappedSublineVisitor emit, void* user_data, std::span<const WrappedInlineInset> insets = {}) noexcept;
 template <typename Fn>
-inline void for_each_wrapped_subline(Context* ctx, uint16_t font_id, const char* s, uint32_t len, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w, Fn&& emit) noexcept {
+inline void for_each_wrapped_subline(Context* ctx, uint16_t font_id, const char* s, uint32_t len, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w, Fn&& emit, std::span<const WrappedInlineInset> insets = {}) noexcept {
     auto* fn = &emit;
     auto thunk = [](void* ud, const WrappedSubline& sub) noexcept -> bool {
         return (*static_cast<decltype(fn)>(ud))(sub);
     };
-    for_each_wrapped_subline_cb(ctx, font_id, s, len, font_size_px, letter_spacing, password, tab_width, wrap_w, thunk, fn);
+    for_each_wrapped_subline_cb(ctx, font_id, s, len, font_size_px, letter_spacing, password, tab_width, wrap_w, thunk, fn, insets);
 }
-uint32_t count_wrapped_sublines( Context* ctx, uint16_t font_id, const char* s, uint32_t len, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w) noexcept;
-WrappedSubline locate_wrapped_offset( Context* ctx, uint16_t font_id, const char* s, uint32_t len, uint32_t rel_offset, bool wrap_affinity, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w, float* out_x = nullptr) noexcept;
+uint32_t count_wrapped_sublines( Context* ctx, uint16_t font_id, const char* s, uint32_t len, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w, std::span<const WrappedInlineInset> insets = {}) noexcept;
+WrappedSubline locate_wrapped_offset( Context* ctx, uint16_t font_id, const char* s, uint32_t len, uint32_t rel_offset, bool wrap_affinity, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w, float* out_x = nullptr, std::span<const WrappedInlineInset> insets = {}) noexcept;
 uint32_t hit_line_segment_x( Context* ctx, uint16_t font_id, const char* seg, uint32_t seg_len, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float local_x, bool* out_past_end = nullptr) noexcept;
 void emit_selection_bands( Context* ctx, uint16_t font_id, const char* seg, uint32_t seg_len, uint32_t sel_a, uint32_t sel_b, float base_px, float letter_spacing, bool mask_bullets, bool spacing_between_glyphs_only, uint32_t tab_width, float origin_x, float y_px, float h_px, float scroll_x, float dpi, const Rect& clip_rect, Color color, float radius_px, float nl_extra_logical) noexcept;
 void emit_text_input_command( Context* ctx, const TextInputExtra* ti, Rect bounds_logical, Rect box_px, const ClipEntry& outer_clip, float dpi) noexcept;
@@ -3492,6 +3504,10 @@ bool desktop_frame(uint32_t id) noexcept;
 void sync_desktop_window(SDL_Window* window, Context* ctx = nullptr) noexcept;
 void shutdown_dialog_queue(Context* ctx) noexcept;
 void shutdown_native_os_integration(Context* ctx) noexcept;
+#if defined(_WIN32)
+bool win32_notify_resolve_slot(Context* ctx, uint32_t tag, uint32_t* out_shell_id, bool* out_already_added) noexcept;
+void win32_notify_commit_slot(Context* ctx, uint32_t tag, uint32_t shell_id) noexcept;
+#endif
 void clear_local_clipboard_mime_store() noexcept;
 
 template <typename Fn>

@@ -1016,6 +1016,42 @@ inline bool verify_elastic_restraint_gpu() noexcept {
         end_frame(ctx);
         unregister_command(ctx, cmd_id);
 
+        // Audit regression (Finding 13): command scopes at depth 33+ stay ACTIVE for shortcut lookup!
+        {
+            const uint32_t sc_outer = id("w4b_deep_outer_sc");
+            const uint32_t sc_deep  = id("w4b_deep_inner_sc");
+            const uint32_t cmd_outer = id("w4b_deep_outer_cmd");
+            const uint32_t cmd_deep  = id("w4b_deep_inner_cmd");
+            check(register_command(ctx, {.id = cmd_outer, .name = str_lit("w4b.outer"), .title = str_lit("Outer"),
+                                         .shortcut_mods = Mod_Ctrl, .shortcut_keycode = SDLK_F10, .scope_id = sc_outer}), __LINE__);
+            check(register_command(ctx, {.id = cmd_deep, .name = str_lit("w4b.deep"), .title = str_lit("Deep"),
+                                         .shortcut_mods = Mod_Ctrl, .shortcut_keycode = SDLK_F10, .scope_id = sc_deep}), __LINE__);
+            // Push depth 35 (> 32): sc_deep MUST override sc_outer!
+            begin_frame(ctx, {.viewport_w = 200, .viewport_h = 100, .dt_seconds = 1.f/60.f,
+                              .key_mods = Mod_Ctrl, .key_pressed_code = SDLK_F10});
+            push_command_scope(sc_outer);
+            for (uint32_t k = 0u; k < 33u; ++k) push_command_scope(id_index(id("w4b_pad_sc"), k));
+            push_command_scope(sc_deep);
+            check(poll_triggered_command(ctx) == cmd_deep, __LINE__);
+            pop_command_scope();
+            for (uint32_t k = 0u; k < 33u; ++k) pop_command_scope();
+            pop_command_scope();
+            end_frame(ctx);
+            // Pop sc_deep before polling: outer scope wins cleanly.
+            begin_frame(ctx, {.viewport_w = 200, .viewport_h = 100, .dt_seconds = 1.f/60.f,
+                              .key_mods = Mod_Ctrl, .key_pressed_code = SDLK_F10});
+            push_command_scope(sc_outer);
+            for (uint32_t k = 0u; k < 33u; ++k) push_command_scope(id_index(id("w4b_pad_sc"), k));
+            push_command_scope(sc_deep);
+            pop_command_scope();
+            check(poll_triggered_command(ctx) == cmd_outer, __LINE__);
+            for (uint32_t k = 0u; k < 33u; ++k) pop_command_scope();
+            pop_command_scope();
+            end_frame(ctx);
+            unregister_command(ctx, cmd_deep);
+            unregister_command(ctx, cmd_outer);
+        }
+
         // (c) >1023-byte A11y SetValue text delivered losslessly (no 1023B truncation).
         {
             TextBuffer ab = {};
@@ -1056,6 +1092,42 @@ inline bool verify_elastic_restraint_gpu() noexcept {
 #else
             check(!set_native_menu_bar(ctx, nullptr, roots35), __LINE__);
 #endif
+
+            // Audit regression (Finding 15): depth-16 menu trees succeed, depth-17 (over-depth) trees are rejected!
+            {
+                MenuBarItemDesc ok_chain[17] = {};
+                for (int d = 16; d >= 0; --d) {
+                    ok_chain[d] = {.id = 5000u + static_cast<uint32_t>(d), .label = str_lit("Lvl")};
+                    if (d < 16) ok_chain[d].children = std::span<const MenuBarItemDesc>(&ok_chain[d + 1], 1u);
+                }
+                MenuBarItemDesc bad_chain[18] = {};
+                for (int d = 17; d >= 0; --d) {
+                    bad_chain[d] = {.id = 6000u + static_cast<uint32_t>(d), .label = str_lit("Deep")};
+                    if (d < 17) bad_chain[d].children = std::span<const MenuBarItemDesc>(&bad_chain[d + 1], 1u);
+                }
+                TrayItemDesc ok_tray[17] = {};
+                for (int d = 16; d >= 0; --d) {
+                    ok_tray[d] = {.id = 7000u + static_cast<uint32_t>(d), .label = str_lit("TLvl")};
+                    if (d < 16) ok_tray[d].submenu = std::span<const TrayItemDesc>(&ok_tray[d + 1], 1u);
+                }
+                TrayItemDesc bad_tray[18] = {};
+                for (int d = 17; d >= 0; --d) {
+                    bad_tray[d] = {.id = 8000u + static_cast<uint32_t>(d), .label = str_lit("TDeep")};
+                    if (d < 17) bad_tray[d].submenu = std::span<const TrayItemDesc>(&bad_tray[d + 1], 1u);
+                }
+                Tray* depth_tray = create_tray(ctx, str_lit("DepthTray"));
+                check(depth_tray != nullptr &&
+                      tray_set_menu(depth_tray, std::span<const TrayItemDesc>(&ok_tray[0], 1u)) &&
+                      !tray_set_menu(depth_tray, std::span<const TrayItemDesc>(&bad_tray[0], 1u)), __LINE__);
+                destroy_tray(depth_tray);
+#if defined(_WIN32) || (defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE)
+                check(set_native_menu_bar(ctx, nullptr, std::span<const MenuBarItemDesc>(&ok_chain[0], 1u)) &&
+                      !set_native_menu_bar(ctx, nullptr, std::span<const MenuBarItemDesc>(&bad_chain[0], 1u)) &&
+                      set_native_menu_bar(ctx, nullptr, {}), __LINE__);
+#else
+                check(!set_native_menu_bar(ctx, nullptr, std::span<const MenuBarItemDesc>(&bad_chain[0], 1u)), __LINE__);
+#endif
+            }
         }
     }
 

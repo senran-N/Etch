@@ -1080,6 +1080,7 @@ void destroy_window_ui_state(Context*, WindowUiState* ui) noexcept {
     ui->editor_borrow_ids.destroy();
     ui->tab_bar_items.destroy();
     ui->popup_menu_items.destroy();
+    ui->command_scopes.destroy();
     state_map_destroy(&ui->states);
 }
 
@@ -4288,16 +4289,19 @@ bool is_mipmapped_texture(const Context* ctx, SDL_GPUTexture* tex) noexcept {
     return false;
 }
 
-void track_mipmapped_texture(Context* ctx, SDL_GPUTexture* tex) noexcept {
-    if (is_mipmapped_texture(ctx, tex)) return;
+bool track_mipmapped_texture(Context* ctx, SDL_GPUTexture* tex) noexcept {
+    if (!ctx || !tex) return false;
+    if (is_mipmapped_texture(ctx, tex)) return true;
     if (ctx->mipmapped_texture_count == ctx->mipmapped_texture_cap) {
+        if (ctx->mipmapped_texture_cap >= (UINT32_MAX / 2u)) return false;
         const uint32_t next_cap = ctx->mipmapped_texture_cap ? (ctx->mipmapped_texture_cap * 2u) : 16u;
         void* p = std::realloc(ctx->mipmapped_textures, static_cast<size_t>(next_cap) * sizeof(SDL_GPUTexture*));
-        if (!p) return;
+        if (!p) return false;
         ctx->mipmapped_textures = static_cast<SDL_GPUTexture**>(p);
         ctx->mipmapped_texture_cap = next_cap;
     }
     ctx->mipmapped_textures[ctx->mipmapped_texture_count++] = tex;
+    return true;
 }
 
 void untrack_mipmapped_texture(Context* ctx, SDL_GPUTexture* tex) noexcept {
@@ -4309,16 +4313,19 @@ void untrack_mipmapped_texture(Context* ctx, SDL_GPUTexture* tex) noexcept {
     }
 }
 
-void track_premultiplied_texture(Context* ctx, SDL_GPUTexture* tex) noexcept {
-    if (!ctx || !tex || is_texture_premultiplied(ctx, tex)) return;
+bool track_premultiplied_texture(Context* ctx, SDL_GPUTexture* tex) noexcept {
+    if (!ctx || !tex) return false;
+    if (is_texture_premultiplied(ctx, tex)) return true;
     if (ctx->premultiplied_texture_count == ctx->premultiplied_texture_cap) {
+        if (ctx->premultiplied_texture_cap >= (UINT32_MAX / 2u)) return false;
         const uint32_t next_cap = ctx->premultiplied_texture_cap ? (ctx->premultiplied_texture_cap * 2u) : 16u;
         void* p = std::realloc(ctx->premultiplied_textures, static_cast<size_t>(next_cap) * sizeof(SDL_GPUTexture*));
-        if (!p) return;
+        if (!p) return false;
         ctx->premultiplied_textures = static_cast<SDL_GPUTexture**>(p);
         ctx->premultiplied_texture_cap = next_cap;
     }
     ctx->premultiplied_textures[ctx->premultiplied_texture_count++] = tex;
+    return true;
 }
 
 void untrack_premultiplied_texture(Context* ctx, SDL_GPUTexture* tex) noexcept {
@@ -4572,20 +4579,26 @@ LoadedTexture create_texture_rgba(Context* ctx, const TextureDesc& desc) noexcep
         return {};
     }
 
+    if (desc.premultiplied_alpha && !track_premultiplied_texture(ctx, tex)) {
+        SDL_ReleaseGPUTexture(ctx->device, tex);
+        return {};
+    }
+    if (num_levels > 1u && !track_mipmapped_texture(ctx, tex)) {
+        if (desc.premultiplied_alpha) untrack_premultiplied_texture(ctx, tex);
+        SDL_ReleaseGPUTexture(ctx->device, tex);
+        return {};
+    }
+
     if (desc.rgba_pixels != nullptr) {
         if (!upload_rgba_rows(ctx, tex, desc.width, desc.height, desc.rgba_pixels, desc.row_pitch_bytes, false)) {
+            if (num_levels > 1u) untrack_mipmapped_texture(ctx, tex);
+            if (desc.premultiplied_alpha) untrack_premultiplied_texture(ctx, tex);
             SDL_ReleaseGPUTexture(ctx->device, tex);
             return {};
         }
         if (num_levels > 1u) {
             SDL_GenerateMipmapsForGPUTexture(ctx->texture_upload_cmd, tex);
         }
-    }
-    if (num_levels > 1u) {
-        track_mipmapped_texture(ctx, tex);
-    }
-    if (desc.premultiplied_alpha) {
-        track_premultiplied_texture(ctx, tex);
     }
 
     return LoadedTexture{

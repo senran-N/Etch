@@ -5,7 +5,9 @@
 #include <commctrl.h>
 #elif defined(__linux__) && !defined(__ANDROID__)
 #include <cerrno>
+#include <fcntl.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #elif defined(__APPLE__) && defined(__MACH__)
 #include <TargetConditionals.h>
 #if !TARGET_OS_IPHONE
@@ -877,6 +879,64 @@ void utf8_to_wide_trunc(Str src, wchar_t* dst, size_t dst_cap) noexcept {
     }
     dst[0] = L'\0';
 }
+struct Win32MenuOwnerEntry {
+    HWND hwnd = nullptr;
+    Context* owner = nullptr;
+};
+SRWLOCK g_win32_menu_owner_lock = SRWLOCK_INIT;
+Win32MenuOwnerEntry* g_win32_menu_owners = nullptr;
+uint32_t g_win32_menu_owner_count = 0u;
+uint32_t g_win32_menu_owner_cap = 0u;
+
+bool win32_menu_owner_set(HWND hwnd, Context* owner, Context** out_prev) noexcept {
+    if (out_prev) *out_prev = nullptr;
+    if (!hwnd || !owner) return false;
+    AcquireSRWLockExclusive(&g_win32_menu_owner_lock);
+    for (uint32_t i = 0u; i < g_win32_menu_owner_count; ++i) {
+        if (g_win32_menu_owners[i].hwnd == hwnd) {
+            if (out_prev) *out_prev = g_win32_menu_owners[i].owner;
+            g_win32_menu_owners[i].owner = owner;
+            ReleaseSRWLockExclusive(&g_win32_menu_owner_lock);
+            return true;
+        }
+    }
+    if (g_win32_menu_owner_count == g_win32_menu_owner_cap) {
+        const uint32_t next_cap = g_win32_menu_owner_cap ? (g_win32_menu_owner_cap * 2u) : 8u;
+        void* p = std::realloc(g_win32_menu_owners, size_t(next_cap) * sizeof(Win32MenuOwnerEntry));
+        if (!p) {
+            ReleaseSRWLockExclusive(&g_win32_menu_owner_lock);
+            return false;
+        }
+        g_win32_menu_owners = static_cast<Win32MenuOwnerEntry*>(p);
+        g_win32_menu_owner_cap = next_cap;
+    }
+    g_win32_menu_owners[g_win32_menu_owner_count++] = { hwnd, owner };
+    ReleaseSRWLockExclusive(&g_win32_menu_owner_lock);
+    return true;
+}
+
+bool win32_menu_owner_clear_if(HWND hwnd, Context* expected_owner) noexcept {
+    if (!hwnd) return false;
+    AcquireSRWLockExclusive(&g_win32_menu_owner_lock);
+    bool removed = false;
+    for (uint32_t i = 0u; i < g_win32_menu_owner_count; ++i) {
+        if (g_win32_menu_owners[i].hwnd == hwnd &&
+            (!expected_owner || g_win32_menu_owners[i].owner == expected_owner))
+        {
+            g_win32_menu_owners[i] = g_win32_menu_owners[--g_win32_menu_owner_count];
+            removed = true;
+            if (g_win32_menu_owner_count == 0u) {
+                std::free(g_win32_menu_owners);
+                g_win32_menu_owners = nullptr;
+                g_win32_menu_owner_cap = 0u;
+            }
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_win32_menu_owner_lock);
+    return removed;
+}
+
 LRESULT CALLBACK win32_native_menu_subclass_proc(
     HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) noexcept
 {
@@ -897,6 +957,7 @@ LRESULT CALLBACK win32_native_menu_subclass_proc(
             }
         }
     } else if (msg == WM_NCDESTROY) {
+        win32_menu_owner_clear_if(hwnd, nullptr);
         if (ctx && ctx->native_menu_hwnd == hwnd) {
             ctx->native_menu_subclass_attached = false;
             ctx->native_menu_hwnd = nullptr;
@@ -908,37 +969,48 @@ LRESULT CALLBACK win32_native_menu_subclass_proc(
 void win32_detach_native_menu(Context* ctx, bool redraw_bar) noexcept {
     if (!ctx) return;
     HWND hwnd = static_cast<HWND>(ctx->native_menu_hwnd);
-    if (ctx->native_menu_subclass_attached && hwnd && IsWindow(hwnd)) {
-        RemoveWindowSubclass(hwnd, win32_native_menu_subclass_proc, kWin32NativeMenuSubclassId);
-    }
-    ctx->native_menu_subclass_attached = false;
-    if (ctx->native_menu_handle) {
-        if (hwnd && IsWindow(hwnd)) {
+    const bool owns_hwnd = hwnd && win32_menu_owner_clear_if(hwnd, ctx);
+    if (owns_hwnd) {
+        if (ctx->native_menu_subclass_attached && IsWindow(hwnd)) {
+            RemoveWindowSubclass(hwnd, win32_native_menu_subclass_proc, kWin32NativeMenuSubclassId);
+        }
+        if (ctx->native_menu_handle && IsWindow(hwnd) && GetMenu(hwnd) == static_cast<HMENU>(ctx->native_menu_handle)) {
             SetMenu(hwnd, nullptr);
             if (redraw_bar) DrawMenuBar(hwnd);
         }
+    }
+    ctx->native_menu_subclass_attached = false;
+    if (ctx->native_menu_handle) {
         DestroyMenu(static_cast<HMENU>(ctx->native_menu_handle));
         ctx->native_menu_handle = nullptr;
     }
     ctx->native_menu_hwnd = nullptr;
     ctx->native_menu_id_map_count = 0u;
 }
-uint16_t win32_register_menu_slot(Context* ctx, uint32_t etch_id) noexcept {
-    if (!ctx || etch_id == 0u || ctx->native_menu_id_map_count >= 0xFFFEu) return 0u;
-    if (ctx->native_menu_id_map_count >= ctx->native_menu_id_map_cap) {
-        const uint32_t next_cap = ctx->native_menu_id_map_cap ? (ctx->native_menu_id_map_cap * 2u) : 32u;
-        auto* grown = static_cast<uint32_t*>(std::realloc(ctx->native_menu_id_map, size_t(next_cap) * sizeof(uint32_t)));
+struct Win32MenuIdMap {
+    uint32_t* ids = nullptr;
+    uint32_t count = 0u;
+    uint32_t cap = 0u;
+};
+uint16_t win32_register_menu_slot(Win32MenuIdMap* map, uint32_t etch_id) noexcept {
+    if (!map || etch_id == 0u || map->count >= 0xFFFEu) return 0u;
+    if (map->count >= map->cap) {
+        const uint32_t next_cap = map->cap ? (map->cap * 2u) : 32u;
+        auto* grown = static_cast<uint32_t*>(std::realloc(map->ids, size_t(next_cap) * sizeof(uint32_t)));
         if (!grown) return 0u;
-        ctx->native_menu_id_map = grown;
-        ctx->native_menu_id_map_cap = next_cap;
+        map->ids = grown;
+        map->cap = next_cap;
     }
-    ctx->native_menu_id_map[ctx->native_menu_id_map_count++] = etch_id;
-    return static_cast<uint16_t>(ctx->native_menu_id_map_count);
+    map->ids[map->count++] = etch_id;
+    return static_cast<uint16_t>(map->count);
 }
 HMENU build_win32_menu_recursive(
-    Context* ctx, std::span<const MenuBarItemDesc> items, bool top_level, uint32_t depth, bool* out_ok) noexcept
+    Win32MenuIdMap* map, std::span<const MenuBarItemDesc> items, bool top_level, uint32_t depth, bool* out_ok) noexcept
 {
-    if (depth > 16u) return nullptr;
+    if (depth > 16u) {
+        if (out_ok) *out_ok = false;
+        return nullptr;
+    }
     HMENU menu = top_level ? CreateMenu() : CreatePopupMenu();
     if (!menu) {
         if (out_ok) *out_ok = false;
@@ -962,12 +1034,15 @@ HMENU build_win32_menu_recursive(
         if (it.disabled) flags |= MF_GRAYED;
         if (it.checked) flags |= MF_CHECKED;
         if (!it.children.empty()) {
-            HMENU sub = build_win32_menu_recursive(ctx, it.children, false, depth + 1u, out_ok);
-            if (sub) {
-                AppendMenuW(menu, flags | MF_POPUP, reinterpret_cast<UINT_PTR>(sub), label_w);
+            HMENU sub = build_win32_menu_recursive(map, it.children, false, depth + 1u, out_ok);
+            if (!sub) {
+                if (out_ok) *out_ok = false;
+                DestroyMenu(menu);
+                return nullptr;
             }
+            AppendMenuW(menu, flags | MF_POPUP, reinterpret_cast<UINT_PTR>(sub), label_w);
         } else {
-            const uint16_t slot_id = (it.id != 0u) ? win32_register_menu_slot(ctx, it.id) : 0u;
+            const uint16_t slot_id = (it.id != 0u) ? win32_register_menu_slot(map, it.id) : 0u;
             if (it.id != 0u && slot_id == 0u) {
                 if (out_ok) *out_ok = false;
                 DestroyMenu(menu);
@@ -978,7 +1053,68 @@ HMENU build_win32_menu_recursive(
     }
     return menu;
 }
+constexpr uint32_t kWin32NotifyUntaggedId = 0x45544348u; // 'ETCH'
+constexpr uint32_t kWin32NotifyFirstTaggedId = 0x45544349u;
 } // namespace
+
+bool win32_notify_resolve_slot(Context* ctx, uint32_t tag, uint32_t* out_shell_id, bool* out_already_added) noexcept {
+    if (!ctx || !out_shell_id || !out_already_added) return false;
+    if (tag == 0u) {
+        *out_shell_id = kWin32NotifyUntaggedId;
+        *out_already_added = ctx->win32_notify_untagged_added;
+        return true;
+    }
+    for (uint32_t i = 0u; i < ctx->win32_notify_tag_count; ++i) {
+        if (ctx->win32_notify_tags[i].tag == tag) {
+            *out_shell_id = ctx->win32_notify_tags[i].shell_id;
+            *out_already_added = true;
+            return true;
+        }
+    }
+    if (ctx->win32_notify_tag_count == ctx->win32_notify_tag_cap) {
+        const uint32_t next_cap = ctx->win32_notify_tag_cap ? (ctx->win32_notify_tag_cap * 2u) : 8u;
+        void* p = std::realloc(ctx->win32_notify_tags, size_t(next_cap) * sizeof(Context::Win32NotifyTagEntry));
+        if (!p) return false;
+        ctx->win32_notify_tags = static_cast<Context::Win32NotifyTagEntry*>(p);
+        ctx->win32_notify_tag_cap = next_cap;
+    }
+    uint32_t candidate = ctx->win32_notify_next_id;
+    for (;;) {
+        if (candidate == 0u || candidate == kWin32NotifyUntaggedId) {
+            candidate = kWin32NotifyFirstTaggedId;
+        }
+        bool used = false;
+        for (uint32_t i = 0u; i < ctx->win32_notify_tag_count; ++i) {
+            if (ctx->win32_notify_tags[i].shell_id == candidate) {
+                used = true;
+                break;
+            }
+        }
+        if (!used) break;
+        ++candidate;
+    }
+    ctx->win32_notify_next_id = (candidate == UINT32_MAX) ? kWin32NotifyFirstTaggedId : (candidate + 1u);
+    *out_shell_id = candidate;
+    *out_already_added = false;
+    return true;
+}
+
+void win32_notify_commit_slot(Context* ctx, uint32_t tag, uint32_t shell_id) noexcept {
+    if (!ctx) return;
+    if (tag == 0u) {
+        ctx->win32_notify_untagged_added = true;
+        return;
+    }
+    for (uint32_t i = 0u; i < ctx->win32_notify_tag_count; ++i) {
+        if (ctx->win32_notify_tags[i].tag == tag) {
+            ctx->win32_notify_tags[i].shell_id = shell_id;
+            return;
+        }
+    }
+    if (ctx->win32_notify_tags && ctx->win32_notify_tag_count < ctx->win32_notify_tag_cap) {
+        ctx->win32_notify_tags[ctx->win32_notify_tag_count++] = { tag, shell_id };
+    }
+}
 #elif defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE
 namespace {
 const char kMacOsNativeMenuCtxKey = 0;
@@ -1149,10 +1285,14 @@ void parse_macos_menu_shortcut(Str shortcut, char (&out_key)[8], unsigned long* 
         if (!item) continue;
         reinterpret_cast<SetBoolFn>(objc_msgSend)(item, sel_set_enabled, it.disabled ? static_cast<signed char>(0) : static_cast<signed char>(1));
         if (!it.children.empty()) {
-            if (::id sub = build_macos_menu_recursive(it.children, it.label, target_obj, depth + 1u)) {
-                reinterpret_cast<SetIdFn>(objc_msgSend)(item, sel_set_submenu, sub);
-                reinterpret_cast<VoidFn>(objc_msgSend)(sub, sel_rel);
+            ::id sub = build_macos_menu_recursive(it.children, it.label, target_obj, depth + 1u);
+            if (!sub) {
+                reinterpret_cast<VoidFn>(objc_msgSend)(item, sel_rel);
+                reinterpret_cast<VoidFn>(objc_msgSend)(menu, sel_rel);
+                return nullptr;
             }
+            reinterpret_cast<SetIdFn>(objc_msgSend)(item, sel_set_submenu, sub);
+            reinterpret_cast<VoidFn>(objc_msgSend)(sub, sel_rel);
         } else {
             reinterpret_cast<SetIdFn>(objc_msgSend)(item, sel_set_target, target_obj);
             reinterpret_cast<SetLongFn>(objc_msgSend)(item, sel_set_tag, static_cast<long>(it.id));
@@ -1167,37 +1307,134 @@ void parse_macos_menu_shortcut(Str shortcut, char (&out_key)[8], unsigned long* 
     return menu;
 }
 
-void macos_cleanup_native_menu(Context* ctx, bool restore_prev) noexcept {
+struct MacOsMenuOwnerEntry {
+    Context* ctx = nullptr;
+    ::id     menu = nullptr;
+    ::id     target = nullptr;
+};
+struct MacOsMenuOwnershipStack {
+    ::id                   original_non_etch_menu = nullptr;
+    bool                   has_original = false;
+    MacOsMenuOwnerEntry*   entries = nullptr;
+    uint32_t               count = 0u;
+    uint32_t               cap = 0u;
+};
+MacOsMenuOwnershipStack g_macos_menu_stack = {};
+
+bool macos_install_native_menu(Context* ctx, ::id app, ::id main_menu, ::id tgt) noexcept {
+    if (!ctx || !app || !main_menu || !tgt) return false;
+    using GetIdFn = ::id (*)(::id, SEL);
+    using RetainFn = ::id (*)(::id, SEL);
+    using SetIdFn = void (*)(::id, SEL, ::id);
+    using VoidFn = void (*)(::id, SEL);
+
+    uint32_t existing_idx = UINT32_MAX;
+    for (uint32_t i = 0u; i < g_macos_menu_stack.count; ++i) {
+        if (g_macos_menu_stack.entries[i].ctx == ctx) {
+            existing_idx = i;
+            break;
+        }
+    }
+    if (existing_idx == UINT32_MAX) {
+        if (g_macos_menu_stack.count == g_macos_menu_stack.cap) {
+            const uint32_t next_cap = g_macos_menu_stack.cap ? (g_macos_menu_stack.cap * 2u) : 4u;
+            void* p = std::realloc(g_macos_menu_stack.entries, size_t(next_cap) * sizeof(MacOsMenuOwnerEntry));
+            if (!p) return false;
+            g_macos_menu_stack.entries = static_cast<MacOsMenuOwnerEntry*>(p);
+            g_macos_menu_stack.cap = next_cap;
+        }
+        if (g_macos_menu_stack.count == 0u && !g_macos_menu_stack.has_original) {
+            ::id prev = reinterpret_cast<GetIdFn>(objc_msgSend)(app, sel_registerName("mainMenu"));
+            g_macos_menu_stack.original_non_etch_menu = prev
+                ? reinterpret_cast<RetainFn>(objc_msgSend)(prev, sel_registerName("retain"))
+                : nullptr;
+            g_macos_menu_stack.has_original = true;
+        }
+        g_macos_menu_stack.entries[g_macos_menu_stack.count++] = { ctx, main_menu, tgt };
+        reinterpret_cast<SetIdFn>(objc_msgSend)(app, sel_registerName("setMainMenu:"), main_menu);
+        ctx->native_menu_handle = main_menu;
+        ctx->native_menu_target = tgt;
+        return true;
+    }
+
+    const MacOsMenuOwnerEntry prev_entry = g_macos_menu_stack.entries[existing_idx];
+    if (existing_idx + 1u < g_macos_menu_stack.count) {
+        std::memmove(
+            g_macos_menu_stack.entries + existing_idx,
+            g_macos_menu_stack.entries + existing_idx + 1u,
+            size_t(g_macos_menu_stack.count - existing_idx - 1u) * sizeof(MacOsMenuOwnerEntry));
+    }
+    g_macos_menu_stack.entries[g_macos_menu_stack.count - 1u] = { ctx, main_menu, tgt };
+    reinterpret_cast<SetIdFn>(objc_msgSend)(app, sel_registerName("setMainMenu:"), main_menu);
+    ctx->native_menu_handle = main_menu;
+    ctx->native_menu_target = tgt;
+    if (prev_entry.target) {
+        objc_setAssociatedObject(prev_entry.target, &kMacOsNativeMenuCtxKey, nullptr, OBJC_ASSOCIATION_ASSIGN);
+        reinterpret_cast<VoidFn>(objc_msgSend)(prev_entry.target, sel_registerName("release"));
+    }
+    if (prev_entry.menu) {
+        reinterpret_cast<VoidFn>(objc_msgSend)(prev_entry.menu, sel_registerName("release"));
+    }
+    return true;
+}
+
+void macos_cleanup_native_menu(Context* ctx) noexcept {
     if (!ctx) return;
     using GetClsFn = ::id (*)(Class, SEL);
     using GetIdFn = ::id (*)(::id, SEL);
     using SetIdFn = void (*)(::id, SEL, ::id);
     using VoidFn = void (*)(::id, SEL);
-    if (ctx->native_menu_handle) {
-        if (restore_prev) {
-            if (Class app_cls = objc_getClass("NSApplication")) {
-                if (::id app = reinterpret_cast<GetClsFn>(objc_msgSend)(app_cls, sel_registerName("sharedApplication"))) {
-                    ::id cur = reinterpret_cast<GetIdFn>(objc_msgSend)(app, sel_registerName("mainMenu"));
-                    if (cur == reinterpret_cast<::id>(ctx->native_menu_handle)) {
-                        reinterpret_cast<SetIdFn>(objc_msgSend)(
-                            app, sel_registerName("setMainMenu:"), reinterpret_cast<::id>(ctx->native_menu_prev));
-                    }
+
+    ::id removed_menu = reinterpret_cast<::id>(ctx->native_menu_handle);
+    ::id removed_target = reinterpret_cast<::id>(ctx->native_menu_target);
+    bool was_stacked = false;
+    for (uint32_t i = 0u; i < g_macos_menu_stack.count; ++i) {
+        if (g_macos_menu_stack.entries[i].ctx == ctx) {
+            removed_menu = g_macos_menu_stack.entries[i].menu;
+            removed_target = g_macos_menu_stack.entries[i].target;
+            if (i + 1u < g_macos_menu_stack.count) {
+                std::memmove(
+                    g_macos_menu_stack.entries + i,
+                    g_macos_menu_stack.entries + i + 1u,
+                    size_t(g_macos_menu_stack.count - i - 1u) * sizeof(MacOsMenuOwnerEntry));
+            }
+            --g_macos_menu_stack.count;
+            was_stacked = true;
+            break;
+        }
+    }
+    if (was_stacked && removed_menu) {
+        if (Class app_cls = objc_getClass("NSApplication")) {
+            if (::id app = reinterpret_cast<GetClsFn>(objc_msgSend)(app_cls, sel_registerName("sharedApplication"))) {
+                ::id cur = reinterpret_cast<GetIdFn>(objc_msgSend)(app, sel_registerName("mainMenu"));
+                if (cur == removed_menu) {
+                    ::id restore = (g_macos_menu_stack.count > 0u)
+                        ? g_macos_menu_stack.entries[g_macos_menu_stack.count - 1u].menu
+                        : g_macos_menu_stack.original_non_etch_menu;
+                    reinterpret_cast<SetIdFn>(objc_msgSend)(app, sel_registerName("setMainMenu:"), restore);
                 }
             }
         }
-        reinterpret_cast<VoidFn>(objc_msgSend)(reinterpret_cast<::id>(ctx->native_menu_handle), sel_registerName("release"));
-        ctx->native_menu_handle = nullptr;
     }
-    if (restore_prev && ctx->native_menu_prev) {
-        reinterpret_cast<VoidFn>(objc_msgSend)(reinterpret_cast<::id>(ctx->native_menu_prev), sel_registerName("release"));
-        ctx->native_menu_prev = nullptr;
+    if (g_macos_menu_stack.count == 0u) {
+        if (g_macos_menu_stack.original_non_etch_menu) {
+            reinterpret_cast<VoidFn>(objc_msgSend)(g_macos_menu_stack.original_non_etch_menu, sel_registerName("release"));
+            g_macos_menu_stack.original_non_etch_menu = nullptr;
+        }
+        g_macos_menu_stack.has_original = false;
+        std::free(g_macos_menu_stack.entries);
+        g_macos_menu_stack.entries = nullptr;
+        g_macos_menu_stack.cap = 0u;
     }
-    if (ctx->native_menu_target) {
-        ::id tgt = reinterpret_cast<::id>(ctx->native_menu_target);
-        objc_setAssociatedObject(tgt, &kMacOsNativeMenuCtxKey, nullptr, OBJC_ASSOCIATION_ASSIGN);
-        reinterpret_cast<VoidFn>(objc_msgSend)(tgt, sel_registerName("release"));
-        ctx->native_menu_target = nullptr;
+    if (removed_target) {
+        objc_setAssociatedObject(removed_target, &kMacOsNativeMenuCtxKey, nullptr, OBJC_ASSOCIATION_ASSIGN);
+        reinterpret_cast<VoidFn>(objc_msgSend)(removed_target, sel_registerName("release"));
     }
+    if (removed_menu) {
+        reinterpret_cast<VoidFn>(objc_msgSend)(removed_menu, sel_registerName("release"));
+    }
+    ctx->native_menu_handle = nullptr;
+    ctx->native_menu_target = nullptr;
 }
 } // namespace
 #endif
@@ -1216,55 +1453,47 @@ bool notify_desktop(Context* ctx, const DesktopNotificationDesc& desc) noexcept 
             ? static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(target->window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr))
             : nullptr;
         if (hwnd) {
-            uint32_t nid_uid = (desc.tag != 0u) ? (0x45540000u ^ desc.tag) : 0x45544348u; // 'ETCH'
-            if (nid_uid == 0u) nid_uid = 0x45544349u;
             if (target->win32_notify_hwnd && target->win32_notify_hwnd != hwnd) {
-                for (uint32_t i = 0u; i < target->win32_notify_id_count; ++i) {
+                if (target->win32_notify_untagged_added) {
                     NOTIFYICONDATAW del_nid = {};
                     del_nid.cbSize = sizeof(del_nid);
                     del_nid.hWnd = static_cast<HWND>(target->win32_notify_hwnd);
-                    del_nid.uID = target->win32_notify_ids[i];
+                    del_nid.uID = kWin32NotifyUntaggedId;
                     (void)Shell_NotifyIconW(NIM_DELETE, &del_nid);
                 }
-                target->win32_notify_id_count = 0u;
-                target->win32_notify_icon_added = false;
+                for (uint32_t i = 0u; i < target->win32_notify_tag_count; ++i) {
+                    NOTIFYICONDATAW del_nid = {};
+                    del_nid.cbSize = sizeof(del_nid);
+                    del_nid.hWnd = static_cast<HWND>(target->win32_notify_hwnd);
+                    del_nid.uID = target->win32_notify_tags[i].shell_id;
+                    (void)Shell_NotifyIconW(NIM_DELETE, &del_nid);
+                }
+                target->win32_notify_untagged_added = false;
+                target->win32_notify_tag_count = 0u;
                 target->win32_notify_hwnd = nullptr;
             }
+            uint32_t nid_uid = 0u;
             bool already_added = false;
-            for (uint32_t i = 0u; i < target->win32_notify_id_count; ++i) {
-                if (target->win32_notify_ids[i] == nid_uid) {
-                    already_added = true;
-                    break;
-                }
-            }
-            NOTIFYICONDATAW nid = {};
-            nid.cbSize = sizeof(nid);
-            nid.hWnd = hwnd;
-            nid.uID = nid_uid;
-            nid.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
-            nid.hIcon = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_INFORMATION));
-            nid.dwInfoFlags = NIIF_INFO | (desc.silent ? NIIF_NOSOUND : 0u);
-            utf8_to_wide_trunc(desc.title.length ? desc.title : str_lit("Notification"), nid.szInfoTitle, 64u);
-            utf8_to_wide_trunc(desc.body.length ? desc.body : desc.title, nid.szInfo, 256u);
-            utf8_to_wide_trunc(desc.title.length ? desc.title : str_lit("Etch"), nid.szTip, 128u);
-            if (!already_added) {
-                if (Shell_NotifyIconW(NIM_ADD, &nid)) {
-                    native_delivered = true;
-                    target->win32_notify_icon_added = true;
-                    target->win32_notify_hwnd = hwnd;
-                    if (target->win32_notify_id_count == target->win32_notify_id_cap) {
-                        const uint32_t next_cap = target->win32_notify_id_cap ? (target->win32_notify_id_cap * 2u) : 8u;
-                        if (void* p = std::realloc(target->win32_notify_ids, size_t(next_cap) * sizeof(uint32_t))) {
-                            target->win32_notify_ids = static_cast<uint32_t*>(p);
-                            target->win32_notify_id_cap = next_cap;
-                        }
+            if (win32_notify_resolve_slot(target, desc.tag, &nid_uid, &already_added)) {
+                NOTIFYICONDATAW nid = {};
+                nid.cbSize = sizeof(nid);
+                nid.hWnd = hwnd;
+                nid.uID = nid_uid;
+                nid.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
+                nid.hIcon = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_INFORMATION));
+                nid.dwInfoFlags = NIIF_INFO | (desc.silent ? NIIF_NOSOUND : 0u);
+                utf8_to_wide_trunc(desc.title.length ? desc.title : str_lit("Notification"), nid.szInfoTitle, 64u);
+                utf8_to_wide_trunc(desc.body.length ? desc.body : desc.title, nid.szInfo, 256u);
+                utf8_to_wide_trunc(desc.title.length ? desc.title : str_lit("Etch"), nid.szTip, 128u);
+                if (!already_added) {
+                    if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+                        native_delivered = true;
+                        target->win32_notify_hwnd = hwnd;
+                        win32_notify_commit_slot(target, desc.tag, nid_uid);
                     }
-                    if (target->win32_notify_ids && target->win32_notify_id_count < target->win32_notify_id_cap) {
-                        target->win32_notify_ids[target->win32_notify_id_count++] = nid_uid;
-                    }
+                } else {
+                    native_delivered = Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
                 }
-            } else {
-                native_delivered = Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
             }
         }
 #elif defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE
@@ -1321,38 +1550,71 @@ bool notify_desktop(Context* ctx, const DesktopNotificationDesc& desc) noexcept 
             has_tag = true;
         }
         bool spawn_ok = false;
-        const pid_t pid1 = fork();
-        if (pid1 == 0) {
-            const pid_t pid2 = fork();
-            if (pid2 == 0) {
-                char* argv[10] = {};
-                int argc = 0;
-                argv[argc++] = const_cast<char*>("notify-send");
-                if (desc.silent) {
-                    argv[argc++] = const_cast<char*>("-h");
-                    argv[argc++] = const_cast<char*>("boolean:suppress-sound:true");
+        int exec_pipe[2] = { -1, -1 };
+        const bool pipe_ready = (pipe(exec_pipe) == 0) &&
+            (fcntl(exec_pipe[0], F_SETFD, FD_CLOEXEC) == 0) &&
+            (fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC) == 0);
+        if (!pipe_ready) {
+            if (exec_pipe[0] >= 0) close(exec_pipe[0]);
+            if (exec_pipe[1] >= 0) close(exec_pipe[1]);
+        } else {
+            const pid_t pid1 = fork();
+            if (pid1 == 0) {
+                close(exec_pipe[0]);
+                const pid_t pid2 = fork();
+                if (pid2 == 0) {
+                    char* argv[10] = {};
+                    int argc = 0;
+                    argv[argc++] = const_cast<char*>("notify-send");
+                    if (desc.silent) {
+                        argv[argc++] = const_cast<char*>("-h");
+                        argv[argc++] = const_cast<char*>("boolean:suppress-sound:true");
+                    }
+                    if (has_tag) {
+                        argv[argc++] = const_cast<char*>("-h");
+                        argv[argc++] = tag_hint;
+                    }
+                    argv[argc++] = const_cast<char*>("--");
+                    argv[argc++] = tn > 0u ? title_z : const_cast<char*>("Notification");
+                    argv[argc++] = bn > 0u ? body_z : const_cast<char*>("");
+                    argv[argc] = nullptr;
+                    execvp("notify-send", argv);
+                    const int err = errno ? errno : ENOENT;
+                    const ssize_t wr = write(exec_pipe[1], &err, sizeof(err));
+                    (void)wr;
+                    close(exec_pipe[1]);
+                    _exit(127);
                 }
-                if (has_tag) {
-                    argv[argc++] = const_cast<char*>("-h");
-                    argv[argc++] = tag_hint;
+                if (pid2 < 0) {
+                    const int err = errno ? errno : EAGAIN;
+                    const ssize_t wr = write(exec_pipe[1], &err, sizeof(err));
+                    (void)wr;
                 }
-                argv[argc++] = const_cast<char*>("--");
-                argv[argc++] = tn > 0u ? title_z : const_cast<char*>("Notification");
-                argv[argc++] = bn > 0u ? body_z : const_cast<char*>("");
-                argv[argc] = nullptr;
-                execvp("notify-send", argv);
-                _exit(127);
+                close(exec_pipe[1]);
+                _exit(pid2 < 0 ? 127 : 0);
+            } else if (pid1 > 0) {
+                close(exec_pipe[1]);
+                int status = 0;
+                pid_t waited = -1;
+                do {
+                    waited = waitpid(pid1, &status, 0);
+                } while (waited < 0 && errno == EINTR);
+                int exec_err = 0;
+                ssize_t nread = -1;
+                do {
+                    nread = read(exec_pipe[0], &exec_err, sizeof(exec_err));
+                } while (nread < 0 && errno == EINTR);
+                close(exec_pipe[0]);
+                spawn_ok = (waited == pid1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && nread == 0);
+            } else {
+                close(exec_pipe[0]);
+                close(exec_pipe[1]);
             }
-            _exit(pid2 < 0 ? 127 : 0);
-        } else if (pid1 > 0) {
-            int status = 0;
-            pid_t waited = -1;
-            do {
-                waited = waitpid(pid1, &status, 0);
-            } while (waited < 0 && errno == EINTR);
-            spawn_ok = (waited == pid1 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
         }
         if (!spawn_ok) {
+            if (!desc.silent) {
+                (void)system_beep();
+            }
             --target->desktop_notification_count;
             return false;
         }
@@ -1377,35 +1639,34 @@ void shutdown_native_os_integration(Context* ctx) noexcept {
     if (!ctx) return;
 #if defined(_WIN32)
     if (ctx->win32_notify_hwnd) {
-        if (ctx->win32_notify_id_count > 0u && ctx->win32_notify_ids) {
-            for (uint32_t i = 0u; i < ctx->win32_notify_id_count; ++i) {
-                NOTIFYICONDATAW nid = {};
-                nid.cbSize = sizeof(nid);
-                nid.hWnd = static_cast<HWND>(ctx->win32_notify_hwnd);
-                nid.uID = ctx->win32_notify_ids[i];
-                (void)Shell_NotifyIconW(NIM_DELETE, &nid);
-            }
-        } else if (ctx->win32_notify_icon_added) {
+        if (ctx->win32_notify_untagged_added) {
             NOTIFYICONDATAW nid = {};
             nid.cbSize = sizeof(nid);
             nid.hWnd = static_cast<HWND>(ctx->win32_notify_hwnd);
-            nid.uID = 0x45544348u;
+            nid.uID = kWin32NotifyUntaggedId;
             (void)Shell_NotifyIconW(NIM_DELETE, &nid);
         }
-        ctx->win32_notify_icon_added = false;
+        for (uint32_t i = 0u; i < ctx->win32_notify_tag_count; ++i) {
+            NOTIFYICONDATAW nid = {};
+            nid.cbSize = sizeof(nid);
+            nid.hWnd = static_cast<HWND>(ctx->win32_notify_hwnd);
+            nid.uID = ctx->win32_notify_tags[i].shell_id;
+            (void)Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        ctx->win32_notify_untagged_added = false;
         ctx->win32_notify_hwnd = nullptr;
     }
-    std::free(ctx->win32_notify_ids);
-    ctx->win32_notify_ids = nullptr;
-    ctx->win32_notify_id_count = 0u;
-    ctx->win32_notify_id_cap = 0u;
+    std::free(ctx->win32_notify_tags);
+    ctx->win32_notify_tags = nullptr;
+    ctx->win32_notify_tag_count = 0u;
+    ctx->win32_notify_tag_cap = 0u;
     win32_detach_native_menu(ctx, false);
     std::free(ctx->native_menu_id_map);
     ctx->native_menu_id_map = nullptr;
     ctx->native_menu_id_map_count = 0u;
     ctx->native_menu_id_map_cap = 0u;
 #elif defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE
-    macos_cleanup_native_menu(ctx, true);
+    macos_cleanup_native_menu(ctx);
 #endif
     ctx->native_menu_item_count = 0u;
     ctx->native_menu_head = 0u;
@@ -1444,9 +1705,10 @@ void SDLCALL tray_entry_cb(void* userdata, SDL_TrayEntry* entry) {
     if (t->mutex) SDL_UnlockMutex(t->mutex);
     if (t->ctx) wake_up(t->ctx);
 }
+constexpr uint32_t kMaxMenuTreeDepth = 16u;
 constexpr uint32_t kMaxMenuTreeItems = 65534u;
 uint32_t count_tray_tree_items(std::span<const TrayItemDesc> items, uint32_t depth) noexcept {
-    if (depth > 16u) return 0u;
+    if (depth > kMaxMenuTreeDepth) return kMaxMenuTreeItems + 1u;
     if (items.size() > kMaxMenuTreeItems) return kMaxMenuTreeItems + 1u;
     uint32_t n = static_cast<uint32_t>(items.size());
     for (const TrayItemDesc& it : items) {
@@ -1500,7 +1762,7 @@ void populate_tray_menu_recursive(
     }
 }
 uint32_t count_menu_bar_items(std::span<const MenuBarItemDesc> items, uint32_t depth) noexcept {
-    if (depth > 16u) return 0u;
+    if (depth > kMaxMenuTreeDepth) return kMaxMenuTreeItems + 1u;
     if (items.size() > kMaxMenuTreeItems) return kMaxMenuTreeItems + 1u;
     uint32_t total = static_cast<uint32_t>(items.size());
     for (const MenuBarItemDesc& it : items) {
@@ -1626,43 +1888,94 @@ bool set_native_menu_bar(Context* ctx, SDL_Window* window, std::span<const MenuB
     if (!target) return false;
     const uint32_t total = count_menu_bar_items(menus, 0u);
     if (total > kMaxMenuTreeItems) return false;
-    target->native_menu_item_count = total;
-    target->native_menu_head = 0u;
-    target->native_menu_count = 0u;
 #if defined(_WIN32)
-    win32_detach_native_menu(target, true);
+    if (menus.empty()) {
+        win32_detach_native_menu(target, true);
+        target->native_menu_item_count = 0u;
+        target->native_menu_head = 0u;
+        target->native_menu_count = 0u;
+        return true;
+    }
     SDL_Window* target_win = window ? window : target->window;
-    if (!target->headless && target_win && !menus.empty() && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
+    if (!target->headless && target_win && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
         HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(target_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
         if (hwnd) {
+            Win32MenuIdMap next_map = {};
             bool build_ok = true;
-            HMENU hmenu = build_win32_menu_recursive(target, menus, true, 0u, &build_ok);
+            HMENU hmenu = build_win32_menu_recursive(&next_map, menus, true, 0u, &build_ok);
             if (!hmenu || !build_ok) {
                 if (hmenu) DestroyMenu(hmenu);
-                target->native_menu_id_map_count = 0u;
+                std::free(next_map.ids);
+                return false;
+            }
+            Context* prev_owner = nullptr;
+            if (!win32_menu_owner_set(hwnd, target, &prev_owner)) {
+                DestroyMenu(hmenu);
+                std::free(next_map.ids);
                 return false;
             }
             if (!SetMenu(hwnd, hmenu)) {
+                if (prev_owner) {
+                    (void)win32_menu_owner_set(hwnd, prev_owner, nullptr);
+                } else {
+                    (void)win32_menu_owner_clear_if(hwnd, target);
+                }
                 DestroyMenu(hmenu);
-                target->native_menu_id_map_count = 0u;
+                std::free(next_map.ids);
                 return false;
             }
             if (!SetWindowSubclass(hwnd, win32_native_menu_subclass_proc, kWin32NativeMenuSubclassId, reinterpret_cast<DWORD_PTR>(target))) {
-                SetMenu(hwnd, nullptr);
+                SetMenu(hwnd, prev_owner ? static_cast<HMENU>(prev_owner->native_menu_handle) : nullptr);
+                if (prev_owner) {
+                    (void)win32_menu_owner_set(hwnd, prev_owner, nullptr);
+                } else {
+                    (void)win32_menu_owner_clear_if(hwnd, target);
+                }
                 DestroyMenu(hmenu);
-                target->native_menu_id_map_count = 0u;
+                std::free(next_map.ids);
                 return false;
             }
-            DrawMenuBar(hwnd);
+            if (target->native_menu_hwnd && target->native_menu_hwnd != hwnd) {
+                win32_detach_native_menu(target, true);
+            } else if (target->native_menu_handle) {
+                DestroyMenu(static_cast<HMENU>(target->native_menu_handle));
+                target->native_menu_handle = nullptr;
+            }
+            if (prev_owner && prev_owner != target) {
+                prev_owner->native_menu_subclass_attached = false;
+                prev_owner->native_menu_hwnd = nullptr;
+                prev_owner->native_menu_id_map_count = 0u;
+                prev_owner->native_menu_item_count = 0u;
+                if (prev_owner->native_menu_handle) {
+                    DestroyMenu(static_cast<HMENU>(prev_owner->native_menu_handle));
+                    prev_owner->native_menu_handle = nullptr;
+                }
+            }
+            std::free(target->native_menu_id_map);
+            target->native_menu_id_map = next_map.ids;
+            target->native_menu_id_map_count = next_map.count;
+            target->native_menu_id_map_cap = next_map.cap;
             target->native_menu_handle = hmenu;
             target->native_menu_hwnd = hwnd;
             target->native_menu_subclass_attached = true;
+            target->native_menu_item_count = total;
+            target->native_menu_head = 0u;
+            target->native_menu_count = 0u;
+            DrawMenuBar(hwnd);
+            return true;
         }
     }
+    win32_detach_native_menu(target, true);
+    target->native_menu_item_count = total;
+    target->native_menu_head = 0u;
+    target->native_menu_count = 0u;
 #elif defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE
     (void)window;
     if (menus.empty()) {
-        macos_cleanup_native_menu(target, true);
+        macos_cleanup_native_menu(target);
+        target->native_menu_item_count = 0u;
+        target->native_menu_head = 0u;
+        target->native_menu_count = 0u;
         return true;
     }
     if (!target->headless && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
@@ -1670,28 +1983,21 @@ bool set_native_menu_bar(Context* ctx, SDL_Window* window, std::span<const MenuB
         Class tgt_cls = ensure_macos_menu_target_class();
         if (app_cls && tgt_cls) {
             using GetClsFn = ::id (*)(Class, SEL);
-            using GetIdFn = ::id (*)(::id, SEL);
             using AllocFn = ::id (*)(Class, SEL);
             using InitFn = ::id (*)(::id, SEL);
-            using RetainFn = ::id (*)(::id, SEL);
-            using SetIdFn = void (*)(::id, SEL, ::id);
             using VoidFn = void (*)(::id, SEL);
             ::id app = reinterpret_cast<GetClsFn>(objc_msgSend)(app_cls, sel_registerName("sharedApplication"));
             ::id tgt = reinterpret_cast<AllocFn>(objc_msgSend)(tgt_cls, sel_registerName("alloc"));
             if (tgt) tgt = reinterpret_cast<InitFn>(objc_msgSend)(tgt, sel_registerName("init"));
             if (app && tgt) {
-                if (!target->native_menu_handle && !target->native_menu_prev) {
-                    ::id prev = reinterpret_cast<GetIdFn>(objc_msgSend)(app, sel_registerName("mainMenu"));
-                    if (prev) {
-                        target->native_menu_prev = reinterpret_cast<RetainFn>(objc_msgSend)(prev, sel_registerName("retain"));
-                    }
-                }
                 objc_setAssociatedObject(tgt, &kMacOsNativeMenuCtxKey, reinterpret_cast<::id>(target), OBJC_ASSOCIATION_ASSIGN);
                 if (::id main_menu = build_macos_menu_recursive(menus, str_lit("MainMenu"), tgt, 0u)) {
-                    macos_cleanup_native_menu(target, false);
-                    reinterpret_cast<SetIdFn>(objc_msgSend)(app, sel_registerName("setMainMenu:"), main_menu);
-                    target->native_menu_handle = main_menu;
-                    target->native_menu_target = tgt;
+                    if (!macos_install_native_menu(target, app, main_menu, tgt)) {
+                        objc_setAssociatedObject(tgt, &kMacOsNativeMenuCtxKey, nullptr, OBJC_ASSOCIATION_ASSIGN);
+                        reinterpret_cast<VoidFn>(objc_msgSend)(tgt, sel_registerName("release"));
+                        reinterpret_cast<VoidFn>(objc_msgSend)(main_menu, sel_registerName("release"));
+                        return false;
+                    }
                 } else {
                     objc_setAssociatedObject(tgt, &kMacOsNativeMenuCtxKey, nullptr, OBJC_ASSOCIATION_ASSIGN);
                     reinterpret_cast<VoidFn>(objc_msgSend)(tgt, sel_registerName("release"));
@@ -1702,6 +2008,9 @@ bool set_native_menu_bar(Context* ctx, SDL_Window* window, std::span<const MenuB
             }
         }
     }
+    target->native_menu_item_count = total;
+    target->native_menu_head = 0u;
+    target->native_menu_count = 0u;
 #else
     (void)window;
     target->native_menu_item_count = 0u;

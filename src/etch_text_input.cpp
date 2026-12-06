@@ -475,17 +475,24 @@ void for_each_wrapped_subline_cb(
     uint32_t tab_width,
     float wrap_w,
     WrappedSublineVisitor emit,
-    void* user_data) noexcept
+    void* user_data,
+    std::span<const WrappedInlineInset> insets) noexcept
 {
     if (!s || len == 0u) {
         (void)emit(user_data, WrappedSubline{ 0u, 0u, 0u, 0.0f });
         return;
     }
+    const uint32_t inset_count = static_cast<uint32_t>(insets.size());
     if (wrap_w <= 0.0f) {
         float total_w = 0.0f;
         measure_line_segment_x(
             ctx, font_id, s, len, 0u, 0u,
             font_size_px, letter_spacing, password, false, nullptr, nullptr, &total_w, tab_width);
+        for (uint32_t i = 0u; i < inset_count; ++i) {
+            if (insets[i].byte_offset < len && insets[i].width_px > 0.0f) {
+                total_w += insets[i].width_px;
+            }
+        }
         (void)emit(user_data, WrappedSubline{ 0u, len, 0u, total_w });
         return;
     }
@@ -502,8 +509,24 @@ void for_each_wrapped_subline_cb(
 
     uint32_t sub_start = 0u;
     uint32_t sub_idx = 0u;
+    uint32_t sub_ins_start = 0u;
 
     while (sub_start < len) {
+        while (sub_ins_start < inset_count && insets[sub_ins_start].byte_offset < sub_start) {
+            ++sub_ins_start;
+        }
+        uint32_t ins_idx = sub_ins_start;
+        auto consume_insets = [&](uint32_t g_start, uint32_t g_end) noexcept -> float {
+            float extra = 0.0f;
+            while (ins_idx < inset_count && insets[ins_idx].byte_offset < g_end) {
+                if (insets[ins_idx].byte_offset >= g_start && insets[ins_idx].width_px > 0.0f) {
+                    extra += insets[ins_idx].width_px;
+                }
+                ++ins_idx;
+            }
+            return extra;
+        };
+
         uint32_t pos = sub_start;
         float pen_x = 0.0f;
         uint32_t last_break_off = sub_start;
@@ -514,8 +537,10 @@ void for_each_wrapped_subline_cb(
         while (pos < len) {
             if (s[pos] == '\t') {
                 const uint32_t g_end = pos + 1u;
-                if (pos > sub_start && pen_x + tab_w_px > wrap_w + 0.01f) {
-                    if (!prev_was_ws && pen_x <= wrap_w + 0.01f) {
+                const float ins_adv = consume_insets(pos, g_end);
+                const float step_w = ins_adv + tab_w_px;
+                if (pos > sub_start && pen_x + step_w > wrap_w + 0.01f) {
+                    if (ins_adv == 0.0f && !prev_was_ws && pen_x <= wrap_w + 0.01f) {
                         pen_x += tab_w_px;
                         last_break_off = g_end;
                         last_break_w = pen_x;
@@ -532,7 +557,7 @@ void for_each_wrapped_subline_cb(
                     broken = true;
                     break;
                 }
-                pen_x += tab_w_px;
+                pen_x += step_w;
                 last_break_off = g_end;
                 last_break_w = pen_x;
                 prev_was_ws = true;
@@ -544,11 +569,13 @@ void for_each_wrapped_subline_cb(
                 const uint32_t g_end = password
                     ? utf8_next_boundary(s, len, pos)
                     : utf8_next_grapheme(s, len, pos);
+                const float ins_adv = consume_insets(pos, g_end);
                 const float g_adv = cp_adv + letter_spacing;
+                const float step_w = ins_adv + g_adv;
                 const uint32_t cp = utf8_decode_at(s, len, pos);
                 const bool is_ws = (cp == ' ');
-                if (pos > sub_start && pen_x + g_adv > wrap_w + 0.01f) {
-                    if (is_ws && !prev_was_ws && pen_x <= wrap_w + 0.01f) {
+                if (pos > sub_start && pen_x + step_w > wrap_w + 0.01f) {
+                    if (ins_adv == 0.0f && is_ws && !prev_was_ws && pen_x <= wrap_w + 0.01f) {
                         pen_x += g_adv;
                         last_break_off = g_end;
                         last_break_w = pen_x;
@@ -565,7 +592,7 @@ void for_each_wrapped_subline_cb(
                     broken = true;
                     break;
                 }
-                pen_x += g_adv;
+                pen_x += step_w;
                 prev_was_ws = is_ws;
                 const uint32_t next_cp = (g_end < len) ? utf8_decode_at(s, len, g_end) : 0u;
                 const bool next_no_start = (g_end < len) && is_kinsoku_no_start(next_cp);
@@ -582,9 +609,17 @@ void for_each_wrapped_subline_cb(
 
             constexpr uint32_t kRunSoftLimit = 2048u;
             constexpr uint32_t kRunHardLimit = 16384u;
+            uint32_t run_limit = len;
+            if (ins_idx < inset_count) {
+                uint32_t next_ins = ins_idx;
+                while (next_ins < inset_count && insets[next_ins].byte_offset <= pos) ++next_ins;
+                if (next_ins < inset_count && insets[next_ins].byte_offset < run_limit) {
+                    run_limit = insets[next_ins].byte_offset;
+                }
+            }
             uint32_t chunk_end = pos;
             uint32_t last_ws_end = 0u;
-            while (chunk_end < len && s[chunk_end] != '\t') {
+            while (chunk_end < run_limit && s[chunk_end] != '\t') {
                 const uint32_t g_next = utf8_next_grapheme(s, len, chunk_end);
                 if (g_next <= chunk_end) {
                     ++chunk_end;
@@ -672,11 +707,13 @@ void for_each_wrapped_subline_cb(
             for (uint32_t k = 0u; k < ng; ++k) {
                 const uint32_t g_start = pos + ((k > 0u) ? grp_end[k - 1u] : 0u);
                 const uint32_t g_end = pos + grp_end[k];
+                const float ins_adv = consume_insets(g_start, g_end);
                 const float g_adv = grp_adv[k];
+                const float step_w = ins_adv + g_adv;
                 const uint32_t cp = utf8_decode_at(s, len, g_start);
                 const bool is_ws = (cp == ' ');
-                if (g_start > sub_start && pen_x + g_adv > wrap_w + 0.01f) {
-                    if (is_ws && !prev_was_ws && pen_x <= wrap_w + 0.01f) {
+                if (g_start > sub_start && pen_x + step_w > wrap_w + 0.01f) {
+                    if (ins_adv == 0.0f && is_ws && !prev_was_ws && pen_x <= wrap_w + 0.01f) {
                         pen_x += g_adv;
                         last_break_off = g_end;
                         last_break_w = pen_x;
@@ -693,7 +730,7 @@ void for_each_wrapped_subline_cb(
                     broken = true;
                     break;
                 }
-                pen_x += g_adv;
+                pen_x += step_w;
                 prev_was_ws = is_ws;
                 const uint32_t next_cp = (g_end < len) ? utf8_decode_at(s, len, g_end) : 0u;
                 const bool next_no_start = (g_end < len) && is_kinsoku_no_start(next_cp);
@@ -728,14 +765,15 @@ uint32_t count_wrapped_sublines(
     float letter_spacing,
     bool password,
     uint32_t tab_width,
-    float wrap_w) noexcept
+    float wrap_w,
+    std::span<const WrappedInlineInset> insets) noexcept
 {
     uint32_t count = 0u;
     for_each_wrapped_subline(ctx, font_id, s, len, font_size_px, letter_spacing, password, tab_width, wrap_w,
         [&](const WrappedSubline&) noexcept {
             ++count;
             return true;
-        });
+        }, insets);
     return (count > 0u) ? count : 1u;
 }
 
@@ -751,7 +789,8 @@ WrappedSubline locate_wrapped_offset(
     bool password,
     uint32_t tab_width,
     float wrap_w,
-    float* out_x) noexcept {
+    float* out_x,
+    std::span<const WrappedInlineInset> insets) noexcept {
     const uint32_t clamped = (rel_offset <= len) ? rel_offset : len;
     WrappedSubline found = {};
     bool matched = false;
@@ -765,7 +804,7 @@ WrappedSubline locate_wrapped_offset(
             }
             found = sub;
             return true;
-        });
+        }, insets);
     if (out_x) {
         if (!matched) {
             *out_x = found.width_px;

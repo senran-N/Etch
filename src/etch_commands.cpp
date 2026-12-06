@@ -282,13 +282,15 @@ uint32_t poll_triggered_command(Context* ctx) noexcept {
                                 focus_scope_contains(*ui, ui->modal_scope) ||
                                 (focused_ws != nullptr && focused_ws->focus_scope == ui->modal_scope);
 
-    // Specificity rank: -1 = no match, 0 = global, 1..N = outer-to-inner command/focus scope, 1000 = direct focus_id match.
+    // Specificity rank: -1 = no match, 0 = global, 1..N = outer-to-inner command/focus scope, INT32_MAX = direct focus_id match.
     const auto scope_rank = [&](uint32_t scope_id) noexcept -> int32_t {
         if (scope_id == 0u) return modal_in_scope ? 0 : -1;
         if (ui->modal_scope != 0u && scope_id != ui->modal_scope && !modal_in_scope) return -1;
-        if (ui->focus_id == scope_id) return 1000;
-        for (int32_t d = static_cast<int32_t>(ui->command_scope_depth) - 1; d >= 0; --d) {
-            if (ui->command_scopes[d] == scope_id) return 100 + d;
+        if (ui->focus_id == scope_id) return INT32_MAX;
+        for (int32_t d = static_cast<int32_t>(ui->command_scopes.count) - 1; d >= 0; --d) {
+            if (ui->command_scopes.data[d] == scope_id) {
+                return (d < (INT32_MAX - 101)) ? (100 + d) : (INT32_MAX - 1);
+            }
         }
         if (ui->focus_scope == scope_id) return 50 + static_cast<int32_t>(ui->focus_scope_depth);
         for (int32_t d = static_cast<int32_t>(ui->focus_scope_depth) - 1; d >= 0; --d) {
@@ -416,22 +418,30 @@ bool get_command(const Context* ctx, uint32_t index, CommandDesc* out_desc) noex
 void push_command_scope(uint32_t scope_id) noexcept {
     Context* c = current_context();
     if (!c || !c->active_ui || scope_id == 0u) return;
-    if (c->active_ui->command_scope_depth >= 32u) {
-        ++c->active_ui->command_scope_overflow;
+    auto& ui = *c->active_ui;
+    if (ui.command_scope_overflow > 0u) {
+        ++ui.command_scope_overflow;
         return;
     }
-    c->active_ui->command_scopes[c->active_ui->command_scope_depth++] = scope_id;
+    if (ui.command_scopes.count >= ui.command_scopes.cap &&
+        !ui.command_scopes.reserve(ui.command_scopes.count + 1u, 16u))
+    {
+        ++ui.command_scope_overflow;
+        return;
+    }
+    ui.command_scopes.data[ui.command_scopes.count++] = scope_id;
 }
 
 void pop_command_scope() noexcept {
     Context* c = current_context();
     if (!c || !c->active_ui) return;
-    if (c->active_ui->command_scope_overflow > 0u) {
-        --c->active_ui->command_scope_overflow;
+    auto& ui = *c->active_ui;
+    if (ui.command_scope_overflow > 0u) {
+        --ui.command_scope_overflow;
         return;
     }
-    if (c->active_ui->command_scope_depth == 0u) return;
-    --c->active_ui->command_scope_depth;
+    if (ui.command_scopes.count == 0u) return;
+    --ui.command_scopes.count;
 }
 
 bool push_focus_restore_point(Context* ctx) noexcept {

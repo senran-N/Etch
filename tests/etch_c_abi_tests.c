@@ -2909,6 +2909,59 @@ int main(void) {
             c_img.mime_type.length == 9u && memcmp(c_img.mime_type.chars, "image/png", 9u) == 0 &&
             c_img.bytes[0] == 0x89u && c_img.bytes[1] == 'P' && c_img.bytes[2] == 'N' && c_img.bytes[3] == 'G';
         etch_end_frame(ctx);
+
+        /* Audit regression (Finding 15): C99 ABI rejects over-depth (>16) and null-child menu/tray trees. */
+        {
+            EtchMenuBarItemDesc c_ok_m[17];
+            EtchMenuBarItemDesc c_bad_m[18];
+            EtchTrayItemDesc c_ok_t[17];
+            EtchTrayItemDesc c_bad_t[18];
+            memset(c_ok_m, 0, sizeof(c_ok_m));
+            memset(c_bad_m, 0, sizeof(c_bad_m));
+            memset(c_ok_t, 0, sizeof(c_ok_t));
+            memset(c_bad_t, 0, sizeof(c_bad_t));
+            for (int d = 16; d >= 0; --d) {
+                c_ok_m[d].id = 100u + (uint32_t)d;
+                c_ok_m[d].label = ETCH_STR_LIT("M");
+                if (d < 16) { c_ok_m[d].children = &c_ok_m[d + 1]; c_ok_m[d].child_count = 1u; }
+                c_ok_t[d].id = 200u + (uint32_t)d;
+                c_ok_t[d].label = ETCH_STR_LIT("T");
+                if (d < 16) { c_ok_t[d].submenu_items = &c_ok_t[d + 1]; c_ok_t[d].submenu_count = 1u; }
+            }
+            for (int d = 17; d >= 0; --d) {
+                c_bad_m[d].id = 300u + (uint32_t)d;
+                c_bad_m[d].label = ETCH_STR_LIT("BM");
+                if (d < 17) { c_bad_m[d].children = &c_bad_m[d + 1]; c_bad_m[d].child_count = 1u; }
+                c_bad_t[d].id = 400u + (uint32_t)d;
+                c_bad_t[d].label = ETCH_STR_LIT("BT");
+                if (d < 17) { c_bad_t[d].submenu_items = &c_bad_t[d + 1]; c_bad_t[d].submenu_count = 1u; }
+            }
+            EtchMenuBarItemDesc c_null_child = { 0 };
+            c_null_child.id = 500u;
+            c_null_child.label = ETCH_STR_LIT("NullChild");
+            c_null_child.children = NULL;
+            c_null_child.child_count = 1u;
+            EtchTrayItemDesc c_null_sub = { 0 };
+            c_null_sub.id = 501u;
+            c_null_sub.label = ETCH_STR_LIT("NullSub");
+            c_null_sub.submenu_items = NULL;
+            c_null_sub.submenu_count = 1u;
+            EtchTray* c_tray = etch_tray_create(ctx, ETCH_STR_LIT("CDepth"));
+            ok_i18n_c99 = ok_i18n_c99 &&
+                c_tray != NULL &&
+                etch_tray_set_menu(c_tray, &c_ok_t[0], 1u) &&
+                !etch_tray_set_menu(c_tray, &c_bad_t[0], 1u) &&
+                !etch_tray_set_menu(c_tray, &c_null_sub, 1u);
+            etch_tray_destroy(c_tray);
+            ok_i18n_c99 = ok_i18n_c99 &&
+                !etch_set_native_menu_bar(ctx, NULL, &c_bad_m[0], 1u) &&
+                !etch_set_native_menu_bar(ctx, NULL, &c_null_child, 1u);
+#if defined(_WIN32) || (defined(__APPLE__) && defined(__MACH__))
+            ok_i18n_c99 = ok_i18n_c99 &&
+                etch_set_native_menu_bar(ctx, NULL, &c_ok_m[0], 1u) &&
+                etch_set_native_menu_bar(ctx, NULL, NULL, 0u);
+#endif
+        }
     }
 
     etch_destroy_context(ctx);

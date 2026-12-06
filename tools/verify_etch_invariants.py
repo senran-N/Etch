@@ -365,7 +365,7 @@ def verify_avl_balance_exhaustive(break_double_rot: bool = False) -> tuple[bool,
     return True, checked, f"VERIFIED {checked} AVL join pairs (heights 1..4)"
 
 
-def verify_hinted_reprobe_exhaustive(use_fixed_loop: bool) -> tuple[bool, int, str]:
+def verify_hinted_reprobe_exhaustive(use_fixed_loop: bool, update_moved: bool = True) -> tuple[bool, int, str]:
     """Exhaustive model of hinted_reprobe_table (src/etch_emoji.cpp:583-601).
 
     For cap=6, tests all valid open-addressing table states after arbitrary
@@ -407,7 +407,7 @@ def verify_hinted_reprobe_exhaustive(use_fixed_loop: bool) -> tuple[bool, int, s
                 while t[j] is not None:
                     j = (j + 1) % cap
                 t[j] = e
-                if j != k:
+                if update_moved and j != k:
                     moved = True
         return t
 
@@ -447,7 +447,7 @@ def verify_hinted_reprobe_exhaustive(use_fixed_loop: bool) -> tuple[bool, int, s
     return True, checked, f"VERIFIED all {checked} multi-eviction table states (cap={cap})"
 
 
-def verify_emoji_reprobe_exhaustive(use_fixed_loop: bool) -> tuple[bool, int, str]:
+def verify_emoji_reprobe_exhaustive(use_fixed_loop: bool, update_moved: bool = True) -> tuple[bool, int, str]:
     """Exhaustive model of evict_coldest_emoji_bitmaps + emoji_reprobe_table (src/etch_emoji.cpp).
 
     Models post-deletion open-addressing reprobe across all 4-key home placements and
@@ -486,7 +486,7 @@ def verify_emoji_reprobe_exhaustive(use_fixed_loop: bool) -> tuple[bool, int, st
                 while t[j] is not None:
                     j = (j + 1) % cap
                 t[j] = e
-                if j != k:
+                if update_moved and j != k:
                     moved = True
         return t
 
@@ -553,22 +553,42 @@ def check_source_matches_fixed_splice(repo_root: pathlib.Path) -> bool:
     return not has_old_bug
 
 
-def check_source_matches_fixed_reprobe(repo_root: pathlib.Path) -> bool:
+def strip_cpp_comments(code: str) -> str:
+    code = re.sub(r"/\*[\s\S]*?\*/", " ", code)
+    code = re.sub(r"//[^\n]*", "", code)
+    return code
+
+
+def reprobe_body_matches_fixed_loop(body: str) -> bool:
+    code = strip_cpp_comments(body)
+    has_init = re.search(r"\bbool\s+moved\s*=\s*true\s*;", code) is not None
+    has_while = re.search(r"\bwhile\s*\(\s*moved\s*\)", code) is not None
+    has_reset = re.search(r"\bmoved\s*=\s*false\s*;", code) is not None
+    has_step0 = re.search(
+        r"\bfor\s*\(\s*uint32_t\s+step\s*=\s*0u\s*;\s*step\s*<\s*cap\s*;\s*\+\+step\s*\)", code
+    ) is not None
+    has_moved_update = (
+        re.search(r"\bif\s*\(\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)\s*\{?\s*moved\s*=\s*true\s*;", code) is not None
+        or re.search(r"\bmoved\s*\|=\s*\(?\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)?\s*;", code) is not None
+        or re.search(r"\bmoved\s*=\s*moved\s*\|\|\s*\(?\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)?\s*;", code) is not None
+    )
+    return has_init and has_while and has_reset and has_step0 and has_moved_update
+
+
+def extract_emoji_reprobe_body(repo_root: pathlib.Path, fn_name: str) -> str:
     src = (repo_root / "src" / "etch_emoji.cpp").read_text(encoding="utf-8")
-    m = re.search(r"void hinted_reprobe_table\([\s\S]*?\n\}", src)
+    m = re.search(rf"void {fn_name}\([\s\S]*?\n\}}", src)
     if not m:
-        raise RuntimeError("hinted_reprobe_table not found in src/etch_emoji.cpp")
-    body = m.group(0)
-    return "while (moved)" in body and "step = 0u" in body
+        raise RuntimeError(f"{fn_name} not found in src/etch_emoji.cpp")
+    return m.group(0)
+
+
+def check_source_matches_fixed_reprobe(repo_root: pathlib.Path) -> bool:
+    return reprobe_body_matches_fixed_loop(extract_emoji_reprobe_body(repo_root, "hinted_reprobe_table"))
 
 
 def check_source_matches_fixed_emoji_reprobe(repo_root: pathlib.Path) -> bool:
-    src = (repo_root / "src" / "etch_emoji.cpp").read_text(encoding="utf-8")
-    m = re.search(r"void emoji_reprobe_table\([\s\S]*?\n\}", src)
-    if not m:
-        raise RuntimeError("emoji_reprobe_table not found in src/etch_emoji.cpp")
-    body = m.group(0)
-    return "while (moved)" in body and "step = 0u" in body
+    return reprobe_body_matches_fixed_loop(extract_emoji_reprobe_body(repo_root, "emoji_reprobe_table"))
 
 
 def main() -> int:
@@ -584,12 +604,22 @@ def main() -> int:
         ok3, _, msg3 = verify_statemap_bfs(drop_seen_on_rehash=True)
         ok4, _, msg4 = verify_avl_balance_exhaustive(break_double_rot=True)
         ok5, _, msg5 = verify_emoji_reprobe_exhaustive(use_fixed_loop=False)
-        print(f"  [splice-bug]        caught={not ok1} :: {msg1}")
-        print(f"  [reprobe-bug]       caught={not ok2} :: {msg2}")
-        print(f"  [statemap-bug]      caught={not ok3} :: {msg3}")
-        print(f"  [avl-bug]           caught={not ok4} :: {msg4}")
-        print(f"  [emoji-reprobe-bug] caught={not ok5} :: {msg5}")
-        return 0 if (not ok1 and not ok2 and not ok3 and not ok4 and not ok5) else 1
+        ok6, _, msg6 = verify_emoji_reprobe_exhaustive(use_fixed_loop=True, update_moved=False)
+        emoji_body = extract_emoji_reprobe_body(repo_root, "emoji_reprobe_table")
+        emoji_no_moved = re.sub(r"\bif\s*\(\s*j\s*!=\s*k\s*\)\s*moved\s*=\s*true\s*;", "", emoji_body)
+        ok7 = (emoji_no_moved == emoji_body) or reprobe_body_matches_fixed_loop(emoji_no_moved)
+        hinted_body = extract_emoji_reprobe_body(repo_root, "hinted_reprobe_table")
+        hinted_no_moved = re.sub(r"\bif\s*\(\s*j\s*!=\s*k\s*\)\s*moved\s*=\s*true\s*;", "", hinted_body)
+        ok8 = (hinted_no_moved == hinted_body) or reprobe_body_matches_fixed_loop(hinted_no_moved)
+        print(f"  [splice-bug]                  caught={not ok1} :: {msg1}")
+        print(f"  [reprobe-bug]                 caught={not ok2} :: {msg2}")
+        print(f"  [statemap-bug]                caught={not ok3} :: {msg3}")
+        print(f"  [avl-bug]                     caught={not ok4} :: {msg4}")
+        print(f"  [emoji-reprobe-bug]           caught={not ok5} :: {msg5}")
+        print(f"  [emoji-reprobe-no-moved-mdl]  caught={not ok6} :: {msg6}")
+        print(f"  [emoji-reprobe-no-moved-src]  caught={not ok7} :: deleted 'if (j != k) moved = true;' rejected by source gate")
+        print(f"  [hinted-reprobe-no-moved-src] caught={not ok8} :: deleted 'if (j != k) moved = true;' rejected by source gate")
+        return 0 if (not ok1 and not ok2 and not ok3 and not ok4 and not ok5 and not ok6 and not ok7 and not ok8) else 1
 
     splice_fixed = check_source_matches_fixed_splice(repo_root)
     reprobe_fixed = check_source_matches_fixed_reprobe(repo_root)

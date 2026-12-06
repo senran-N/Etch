@@ -2423,6 +2423,132 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                         send_term_btn(SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_MIDDLE, tr.x + 24.0f, tr.y + 18.0f);
                         t_step(0u, 0u, {tr.x + 24.0f, tr.y + 18.0f});
                         check(w4a_tres.mouse_released && w4a_tres.mouse_button == 2u, __LINE__);
+
+                        // Audit regression (Finding 8): fast same-frame middle down + up MUST report BOTH edges!
+                        send_term_btn(SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_MIDDLE, tr.x + 36.0f, tr.y + 18.0f);
+                        send_term_btn(SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_MIDDLE, tr.x + 36.0f, tr.y + 18.0f);
+                        t_step(0u, 0u, {tr.x + 36.0f, tr.y + 18.0f});
+                        check(w4a_tres.mouse_down && w4a_tres.mouse_released && w4a_tres.mouse_button == 2u, __LINE__);
+                        t_step(0u, 0u, {tr.x + 36.0f, tr.y + 18.0f});
+                        check(!w4a_tres.mouse_down && !w4a_tres.mouse_released && w4a_tres.mouse_button == 0u, __LINE__);
+                    }
+
+                    // 8. Audit regression (Finding 7): wrapped inline hints invalidate cached row heights and use
+                    //    consistent hint-aware wrap breaks for row height, caret, visual nav, and hit-testing!
+                    {
+                        TextBuffer whb = {};
+                        check(init_text_buffer(&whb, str_lit("alpha beta")), __LINE__);
+                        const uint32_t whed = id("w4b_wrap_inlay_ed");
+                        CodeEditorResult whr = {};
+                        const float kStride = 20.0f;
+                        auto wh_step = [&](Vec2 ptr = {-1.0f, -1.0f}, bool down = false, uint32_t key = 0u) noexcept {
+                            begin_frame(test, {.viewport_w = 320, .viewport_h = 200, .dt_seconds = 1.f/60.f,
+                                               .pointer_pos = ptr, .pointer_down = down, .key_pressed_code = key});
+                            whr = code_editor({.id = whed, .buffer = &whb, .width = Sizing::fixed(180.0f),
+                                               .height = Sizing::fixed(120.0f), .line_height_px = kStride,
+                                               .show_line_numbers = false, .show_scrollbar = false,
+                                               .word_wrap = true, .auto_height = true});
+                            end_frame(test);
+                        };
+                        wh_step();
+                        wh_step();
+                        const Rect r_no_hint = element_bounds(whed);
+                        // Without hints, "alpha beta" fits on a single subline.
+                        check(r_no_hint.h > 0.0f && r_no_hint.h < kStride * 2.0f + 16.0f, __LINE__);
+
+                        // Insert an inline hint at col 5 (between "alpha" and " beta"): must invalidate
+                        // cached wrap row height and push "beta" onto subline 1!
+                        const CodeInlayHint wide_h[1] = {{
+                            .line_index = 0u,
+                            .col_byte = 5u,
+                            .text = str_lit(": TypeName"),
+                            .background = Color::rgba8(50, 60, 80, 180),
+                        }};
+                        check(code_editor_set_inlay_hints(whed, wide_h), __LINE__);
+                        wh_step();
+                        wh_step();
+                        const Rect r_with_hint = element_bounds(whed);
+                        check(r_with_hint.h >= r_no_hint.h + kStride - 1.0f, __LINE__);
+
+                        // Click on subline 1 where wrapped "beta" sits: hit-test must land inside "beta" (col >= 6)!
+                        const float sub1_y = r_with_hint.y + 8.0f + kStride + kStride * 0.5f;
+                        wh_step({r_with_hint.x + 18.0f, sub1_y}, true);
+                        wh_step({r_with_hint.x + 18.0f, sub1_y}, false);
+                        check(whr.cursor_col_byte >= 6u && whr.cursor_col_byte <= 10u, __LINE__);
+                        // Up arrow from subline 1 moves back to subline 0 ("alpha", col < 5).
+                        wh_step({-1.0f, -1.0f}, false, SDLK_UP);
+                        check(whr.cursor_col_byte < 5u, __LINE__);
+                        // Down arrow moves back onto subline 1 ("beta", col >= 6).
+                        wh_step({-1.0f, -1.0f}, false, SDLK_DOWN);
+                        check(whr.cursor_col_byte >= 6u, __LINE__);
+
+                        // Clearing hints must invalidate cached row height back to 1 subline!
+                        code_editor_clear_inlay_hints(whed);
+                        wh_step();
+                        wh_step();
+                        const Rect r_cleared = element_bounds(whed);
+                        check(std::fabs(r_cleared.h - r_no_hint.h) < 1.0f, __LINE__);
+                        free_text_buffer(&whb);
+                    }
+
+                    // 9. Audit regression (Finding 9): external SDL_EVENT_CLIPBOARD_UPDATE (owner == false)
+                    //    invalidates multicursor clipboard signature even when plain text is identical!
+                    {
+                        TextBuffer ext_mcb = {};
+                        check(init_text_buffer(&ext_mcb, str_lit("a\nb\n---\nc\nd\n===\nX\nY")), __LINE__);
+                        const uint32_t mced = id("w4b_ext_clip_ed");
+                        auto ext_mc_step = [&](uint32_t key = 0u, uint16_t mods = 0u) noexcept {
+                            begin_frame(test, {.viewport_w = 400, .viewport_h = 200, .dt_seconds = 1.f/60.f,
+                                               .key_mods = mods, .key_pressed_code = key});
+                            (void)code_editor({.id = mced, .buffer = &ext_mcb, .width = Sizing::fixed(360.0f),
+                                               .height = Sizing::fixed(160.0f)});
+                            end_frame(test);
+                        };
+                        ext_mc_step();
+                        request_focus(mced);
+                        ext_mc_step();
+                        // Copy two 3-byte multiline cursors: "a\nb" (0..3) and "c\nd" (8..11) -> "a\nb\nc\nd".
+                        code_editor_set_cursor(mced, 0u, 0u, false);
+                        check(code_editor_add_cursor(mced, 8u), __LINE__);
+                        for (int k = 0; k < 3; ++k) ext_mc_step(SDLK_RIGHT, Mod_Shift);
+                        ext_mc_step(SDLK_C, Mod_Primary);
+                        // Internal clipboard update (owner == true) must preserve the {3, 3} signature!
+                        SDL_Event own_clip = {};
+                        own_clip.type = SDL_EVENT_CLIPBOARD_UPDATE;
+                        own_clip.clipboard.owner = true;
+                        process_event(test, own_clip);
+                        code_editor_clear_extra_cursors(mced);
+                        code_editor_set_cursor(mced, 16u, 16u, false); // "X"
+                        check(code_editor_add_cursor(mced, 18u), __LINE__); // "Y"
+                        ext_mc_step(SDLK_RIGHT, Mod_Shift);
+                        ext_mc_step(SDLK_V, Mod_Primary);
+                        char mc_out1[96] = {};
+                        const uint32_t mc_n1 = text_buffer_copy_range(&ext_mcb, 0u, UINT32_MAX, mc_out1, sizeof(mc_out1) - 1u);
+                        mc_out1[mc_n1] = '\0';
+                        check(std::strcmp(mc_out1, "a\nb\n---\nc\nd\n===\na\nb\nc\nd") == 0, __LINE__);
+
+                        // Reset buffer, re-copy {3, 3}, then simulate external clipboard write (owner == false)
+                        // with identical plain text "a\nb\nc\nd": 2-cursor paste MUST NOT reuse stale {3, 3}!
+                        check(text_buffer_set(&ext_mcb, str_lit("a\nb\n---\nc\nd\n===\nX\nY")), __LINE__);
+                        code_editor_clear_extra_cursors(mced);
+                        code_editor_set_cursor(mced, 0u, 0u, false);
+                        check(code_editor_add_cursor(mced, 8u), __LINE__);
+                        for (int k = 0; k < 3; ++k) ext_mc_step(SDLK_RIGHT, Mod_Shift);
+                        ext_mc_step(SDLK_C, Mod_Primary);
+                        SDL_Event ext_clip = {};
+                        ext_clip.type = SDL_EVENT_CLIPBOARD_UPDATE;
+                        ext_clip.clipboard.owner = false;
+                        process_event(test, ext_clip);
+                        code_editor_clear_extra_cursors(mced);
+                        code_editor_set_cursor(mced, 16u, 16u, false); // "X"
+                        check(code_editor_add_cursor(mced, 18u), __LINE__); // "Y"
+                        ext_mc_step(SDLK_RIGHT, Mod_Shift);
+                        ext_mc_step(SDLK_V, Mod_Primary);
+                        char mc_out2[96] = {};
+                        const uint32_t mc_n2 = text_buffer_copy_range(&ext_mcb, 0u, UINT32_MAX, mc_out2, sizeof(mc_out2) - 1u);
+                        mc_out2[mc_n2] = '\0';
+                        check(std::strcmp(mc_out2, "a\nb\n---\nc\nd\n===\na\nb\nc\nd\na\nb\nc\nd") == 0, __LINE__);
+                        free_text_buffer(&ext_mcb);
                     }
 
                     // 7. ComboBox publishes selected item label as A11y value_text + DesktopNotificationDesc tag/silent.

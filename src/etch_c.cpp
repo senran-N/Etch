@@ -2094,13 +2094,16 @@ ETCH_API bool etch_tray_set_icon_rgba(EtchTray* tray, const uint8_t* rgba_pixels
     return etch::tray_set_icon_rgba(reinterpret_cast<etch::Tray*>(tray), rgba_pixels, width, height);
 }
 namespace {
+constexpr uint32_t kMaxCMenuTreeDepth = 16u;
 constexpr uint32_t kMaxCMenuTreeItems = 65534u;
 uint32_t count_c_tray_items(const EtchTrayItemDesc* items, uint32_t count, uint32_t depth) noexcept {
-    if (!items || count == 0u || depth > 16u) return 0u;
+    if (!items || count == 0u) return 0u;
+    if (depth > kMaxCMenuTreeDepth) return kMaxCMenuTreeItems + 1u;
     if (count > kMaxCMenuTreeItems) return kMaxCMenuTreeItems + 1u;
     uint32_t total = count;
     for (uint32_t i = 0u; i < count; ++i) {
-        if (items[i].submenu_items && items[i].submenu_count > 0u) {
+        if (items[i].submenu_count > 0u) {
+            if (!items[i].submenu_items) return kMaxCMenuTreeItems + 1u;
             const uint32_t sub = count_c_tray_items(items[i].submenu_items, items[i].submenu_count, depth + 1u);
             if (sub > kMaxCMenuTreeItems - total) return kMaxCMenuTreeItems + 1u;
             total += sub;
@@ -2126,11 +2129,13 @@ std::span<const etch::TrayItemDesc> convert_c_tray_items(
     return std::span<const etch::TrayItemDesc>(pool + base, count);
 }
 uint32_t count_c_menu_items(const EtchMenuBarItemDesc* items, uint32_t count, uint32_t depth) noexcept {
-    if (!items || count == 0u || depth > 16u) return 0u;
+    if (!items || count == 0u) return 0u;
+    if (depth > kMaxCMenuTreeDepth) return kMaxCMenuTreeItems + 1u;
     if (count > kMaxCMenuTreeItems) return kMaxCMenuTreeItems + 1u;
     uint32_t total = count;
     for (uint32_t i = 0u; i < count; ++i) {
-        if (items[i].children && items[i].child_count > 0u) {
+        if (items[i].child_count > 0u) {
+            if (!items[i].children) return kMaxCMenuTreeItems + 1u;
             const uint32_t sub = count_c_menu_items(items[i].children, items[i].child_count, depth + 1u);
             if (sub > kMaxCMenuTreeItems - total) return kMaxCMenuTreeItems + 1u;
             total += sub;

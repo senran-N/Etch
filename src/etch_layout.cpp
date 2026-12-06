@@ -1451,6 +1451,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     const bool released_this_frame = (!pointer_down && ctx->active_ui->prev_pointer_down) || (had_left_press && had_left_release && !pointer_down);
     ctx->active_ui->prev_pointer_down = pointer_down;
     ctx->active_ui->left_pressed_this_frame = pressed_this_frame;
+    ctx->active_ui->left_released_this_frame = released_this_frame;
     if (std::isfinite(desc.pointer_pos.x) && std::isfinite(desc.pointer_pos.y)) {
         if (pressed_this_frame) {
             pointer_vel_reset(ctx->active_ui, pointer_pos, ctx->active_ui->pointer_clock_sec, false);
@@ -1472,11 +1473,17 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         }
     }
 
+    const bool had_middle_press = ctx->active_ui->event_middle_pressed_edge;
+    const bool had_middle_release = ctx->active_ui->event_middle_released_edge;
+    ctx->active_ui->event_middle_pressed_edge = false;
+    ctx->active_ui->event_middle_released_edge = false;
     const bool middle_down = ctx->active_ui->event_middle_down;
-    const bool middle_pressed_this_frame = middle_down && !ctx->active_ui->prev_pan_button_down;
+    const bool middle_pressed_this_frame = (middle_down && !ctx->active_ui->prev_pan_button_down) || (!ctx->active_ui->prev_pan_button_down && had_middle_press);
+    const bool middle_released_this_frame = (!middle_down && ctx->active_ui->prev_pan_button_down) || (had_middle_press && had_middle_release && !middle_down);
     ctx->active_ui->prev_pan_button_down = middle_down;
     ctx->active_ui->middle_pressed_this_frame = middle_pressed_this_frame;
-    ctx->active_ui->command_scope_depth = 0u;
+    ctx->active_ui->middle_released_this_frame = middle_released_this_frame;
+    ctx->active_ui->command_scopes.clear();
     ctx->active_ui->command_scope_overflow = 0u;
 
     const bool had_right_press = ctx->active_ui->event_right_pressed_edge;
@@ -1488,6 +1495,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     const bool right_released_this_frame = (!right_down && ctx->active_ui->prev_right_down) || (had_right_press && had_right_release && !right_down);
     ctx->active_ui->prev_right_down = right_down;
     ctx->active_ui->right_pressed_this_frame = right_pressed_this_frame;
+    ctx->active_ui->right_released_this_frame = right_released_this_frame;
     if (right_pressed_this_frame || middle_pressed_this_frame) ctx->active_ui->keyboard_focus_active = false;
     ctx->active_ui->right_clicked_any_this_frame = false;
 
@@ -1562,7 +1570,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     }
     bool pan_started_this_frame = false;
 
-    if (middle_pressed_this_frame) {
+    if (middle_pressed_this_frame && middle_down) {
         if (WidgetState* cws = resolve_canvas_owner(ctx, over)) {
             ctx->active_ui->pan_canvas_id = cws->key;
             pan_started_this_frame = true;

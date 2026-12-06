@@ -2411,6 +2411,13 @@ void request_window_redraw(Context* ctx, SDL_Window* window) noexcept {
 }
 void process_event(Context* ctx, const SDL_Event& event) noexcept {
     if (!ctx || handle_app_lifecycle_event(ctx, event, false)) return;
+    if (event.type == SDL_EVENT_CLIPBOARD_UPDATE) {
+        if (!event.clipboard.owner) {
+            ctx->multi_clip_hash = 0u;
+            ctx->multi_clip_chunk_count = 0u;
+        }
+        return;
+    }
     if (event.type == SDL_EVENT_SYSTEM_THEME_CHANGED ||
         event.type == SDL_EVENT_LOCALE_CHANGED ||
         event.type == ctx->wake_event_type)

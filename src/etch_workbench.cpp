@@ -426,8 +426,18 @@ TerminalGridResult terminal_grid_run(const TerminalGridDesc& d,const void* cells
         if (res.hovered && pressed_btn != 0u) {
             res.mouse_down = true;
             res.mouse_button = pressed_btn;
-            term_cold->term_mouse_down = true;
-            term_cold->term_mouse_btn = pressed_btn;
+            const bool released_same_frame =
+                (pressed_btn == 1u && ui.left_released_this_frame) ||
+                (pressed_btn == 2u && ui.middle_released_this_frame) ||
+                (pressed_btn == 3u && ui.right_released_this_frame);
+            if (released_same_frame) {
+                res.mouse_released = true;
+                term_cold->term_mouse_down = false;
+                term_cold->term_mouse_btn = 0u;
+            } else {
+                term_cold->term_mouse_down = true;
+                term_cold->term_mouse_btn = pressed_btn;
+            }
         } else if (term_cold->term_mouse_down && !active_still_down) {
             res.mouse_released = true;
             res.mouse_button = term_cold->term_mouse_btn;
