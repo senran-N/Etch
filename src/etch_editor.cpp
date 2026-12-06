@@ -2578,11 +2578,32 @@ bool code_editor_set_inline_highlights(uint32_t editor_id, std::span<const CodeI
     }
     ext->inline_highlight_count = out;
     if (out > 1u) {
-        std::sort(ext->inline_highlights, ext->inline_highlights + out, [](const CodeInlineHighlight& a, const CodeInlineHighlight& b_h) noexcept {
-            if (a.line_index != b_h.line_index) return a.line_index < b_h.line_index;
-            if (a.start_col_byte != b_h.start_col_byte) return a.start_col_byte < b_h.start_col_byte;
-            return a.end_col_byte < b_h.end_col_byte;
-        });
+        // Stable sort by line_index only so overlapping highlights on the same line keep exact caller paint order.
+        auto* order = static_cast<uint32_t*>(std::malloc(size_t(out) * sizeof(uint32_t)));
+        auto* tmp = order ? static_cast<CodeInlineHighlight*>(std::malloc(size_t(out) * sizeof(CodeInlineHighlight))) : nullptr;
+        if (order && tmp) {
+            for (uint32_t i = 0u; i < out; ++i) order[i] = i;
+            std::sort(order, order + out, [&](uint32_t a, uint32_t b_i) noexcept {
+                const uint32_t la = ext->inline_highlights[a].line_index;
+                const uint32_t lb = ext->inline_highlights[b_i].line_index;
+                return la != lb ? (la < lb) : (a < b_i);
+            });
+            for (uint32_t i = 0u; i < out; ++i) tmp[i] = ext->inline_highlights[order[i]];
+            std::memcpy(ext->inline_highlights, tmp, size_t(out) * sizeof(CodeInlineHighlight));
+        } else {
+            // Zero-allocation insertion sort fallback (stable on line_index).
+            for (uint32_t i = 1u; i < out; ++i) {
+                const CodeInlineHighlight key = ext->inline_highlights[i];
+                uint32_t j = i;
+                while (j > 0u && ext->inline_highlights[j - 1u].line_index > key.line_index) {
+                    ext->inline_highlights[j] = ext->inline_highlights[j - 1u];
+                    --j;
+                }
+                ext->inline_highlights[j] = key;
+            }
+        }
+        std::free(tmp);
+        std::free(order);
     }
     request_redraw(ctx);
     return true;
@@ -3873,7 +3894,8 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     };
     const bool has_live_diags = (b->diagnostics_revision == b->version && b->diagnostic_count > 0u && b->diagnostics != nullptr);
     const uint32_t* diag_sorted = has_live_diags
-        ? reinterpret_cast<const uint32_t*>(b->diagnostics + b->diagnostic_count)
+        ? reinterpret_cast<const uint32_t*>(
+              reinterpret_cast<const char*>(b->diagnostics) + size_t(b->diagnostic_count) * sizeof(TextDiagnostic))
         : nullptr;
     const uint32_t* diag_pmax = diag_sorted ? (diag_sorted + b->diagnostic_count) : nullptr;
     const auto compute_line_diag = [&](uint32_t st, uint32_t le) noexcept -> uint8_t {
