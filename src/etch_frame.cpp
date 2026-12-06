@@ -909,7 +909,7 @@ void end_frame(Context* ctx_arg) noexcept {
                     const Rect visual = layer_rect(ctx, raw_box_px);
                     const Rect visible = rect_intersect(visual, cur_clip.rect);
                     const auto* layer = ctx->active_render_layer;
-                    if (extra->kind != CustomCmdKind::CanvasWire || extra->id != 0u) {
+                    if ((extra->kind != CustomCmdKind::CanvasWire && extra->kind != CustomCmdKind::Icon) || extra->id != 0u) {
                         const LayoutNode& node = le->nodes.data[cmd->node_idx];
                         const bool is_wire = (extra->kind == CustomCmdKind::CanvasWire);
                         const bool has_cold_opaque = cold && (
@@ -954,7 +954,9 @@ void end_frame(Context* ctx_arg) noexcept {
                             hb_entry.affine_m[5] = layer->resolved_m[5] / dpi;
                         }
                         ctx->active_ui->hitboxes.push(hb_entry);
-                        if (extra->id != 0u && !is_wire && hb_entry.behavior != HitboxBehavior::Passthrough) {
+                        if (extra->id != 0u && !is_wire &&
+                            hb_entry.behavior != HitboxBehavior::Passthrough &&
+                            hb_entry.behavior != HitboxBehavior::Passive) {
                             if (WidgetState* hws = state_map_get_or_insert(*ctx->active_ui, extra->id)) {
                                 hws->is_user_element = true;
                                 hws->last_box_logical = cmd->bounds;
@@ -1427,7 +1429,8 @@ void end_frame(Context* ctx_arg) noexcept {
             const HitboxEntry& h = active_ui.hitboxes.data[i];
             if (h.behavior == HitboxBehavior::Passthrough || h.is_text_span || h.window_drag_passthrough) continue;
             const bool is_overlay = h.is_floating_root || h.behavior == HitboxBehavior::BlockMouse ||
-                (h.is_absolute && h.z_index >= 0 && (h.is_opaque_surface || h.id != 0u));
+                (h.is_absolute && h.z_index >= 0 &&
+                 (h.is_opaque_surface || (h.id != 0u && h.behavior != HitboxBehavior::Passive)));
             if (!is_overlay || h.visible_rect.w <= 0.0f || h.visible_rect.h <= 0.0f) continue;
             for (uint32_t d = 0u; d < active_ui.chrome_drag_rects.count; ++d) {
                 if (active_ui.chrome_drag_rects.data[d].intersects(h.visible_rect)) {

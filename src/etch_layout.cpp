@@ -1751,6 +1751,8 @@ void begin_box(const BoxDesc& desc_in) noexcept {
     const bool has_fade = eff_scroll_fade_px > 0.0f ||
         (has_edge_fade_raw && (eff_edge_fade.left > 0.0f || eff_edge_fade.right > 0.0f || eff_edge_fade.top > 0.0f || eff_edge_fade.bottom > 0.0f));
 
+    const HitboxBehavior eff_hitbox = desc_in.pointer_passthrough ? HitboxBehavior::Passthrough : desc_in.hitbox_behavior;
+    const bool captures_pointer = (eff_hitbox != HitboxBehavior::Passthrough && eff_hitbox != HitboxBehavior::Passive);
     WidgetState* box_ws = nullptr;
     const bool need_box_state = (desc_in.id != 0u) && (
         desc_in.scroll_x || desc_in.scroll_y || desc_in.focusable ||
@@ -1760,13 +1762,13 @@ void begin_box(const BoxDesc& desc_in) noexcept {
         eff_animate_layout || desc_in.hero_id != 0u ||
         ui.popup_depth > 0u || ui.canvas_depth > 0u ||
         ui.modal_scope != 0u || ui.focus_scope != 0u ||
-        ui.chrome_desc.enabled || ui.has_anim_handoffs ||
+        (captures_pointer && ui.chrome_desc.enabled) || ui.has_anim_handoffs ||
         desc_in.id == ui.focus_id || desc_in.id == ui.active_id || desc_in.id == ui.right_active_id ||
         !ui.layout->culling_enabled);
     if (need_box_state) {
         box_ws = state_map_get_or_insert(ui, desc_in.id);
         if (box_ws) {
-            box_ws->is_user_element = !desc_in.pointer_passthrough;
+            box_ws->is_user_element = captures_pointer;
             box_ws->window_drag_passthrough = desc_in.window_drag_passthrough;
             box_ws->popup_owner = ui.popup_depth ? ui.popup_build_ids[ui.popup_depth - 1u] : 0u;
             box_ws->is_focusable = desc_in.focusable;
@@ -1794,6 +1796,10 @@ void begin_box(const BoxDesc& desc_in) noexcept {
                 ui.modal_needs_focus = false;
                 clear_ime_composition(ctx);
             }
+        }
+    } else if (!captures_pointer && desc_in.id != 0u) {
+        if (WidgetState* prev_ws = state_map_find(&ui.states, desc_in.id)) {
+            prev_ws->is_user_element = false;
         }
     }
     const uint32_t node_idx = layout_open(ui.layout, desc_in.id);
@@ -1871,7 +1877,6 @@ void begin_box(const BoxDesc& desc_in) noexcept {
     }
 
     const bool any_clip = desc_in.clip_children || is_scroll || desc_in.shrink_width || desc_in.shrink_height;
-    const HitboxBehavior eff_hitbox = desc_in.pointer_passthrough ? HitboxBehavior::Passthrough : desc_in.hitbox_behavior;
     const bool is_floating_blocker =
         (desc_in.attach_to != AttachTo::None || desc_in.position_mode == PositionMode::Fixed) &&
         eff_hitbox != HitboxBehavior::Passthrough;

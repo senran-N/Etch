@@ -230,6 +230,105 @@ inline bool verify_layout_core_cpu() noexcept {
         check(clicked(back_id) && !clicked_without_drag(back_id, 4.0f), __LINE__);
     }
 
+    // HitboxBehavior::Passive observes hover/bounds and occludes siblings without stealing
+    // pointer clicks/presses/chrome dragging from interactive ancestors; HitboxBehavior::Passthrough
+    // and anonymous id=0 icons never claim pointer capture under custom window chrome.
+    {
+        const uint32_t parent_btn = id("passive_parent_btn");
+        const uint32_t passive_child = id("passive_inner_deco");
+        const uint32_t chrome_deco = id("passive_chrome_deco");
+        const uint32_t occluded_sib = id("passive_occluded_sib");
+        const uint32_t opaque_sib = id("passive_opaque_sib");
+        const uint32_t pass_over_sib = id("passthrough_over_sib");
+        const uint32_t icon_pass_wrap = id("icon_passthrough_wrap");
+        const uint16_t star_icon = builtin_icon(ctx, str_lit("star"));
+
+        for (bool chrome_on : {false, true}) {
+            set_window_chrome({.enabled = chrome_on, .resizable = true, .border_thickness = 4.0f});
+            const auto run_passive_frame = [&](Vec2 ptr, bool left_down, bool right_down = false) noexcept {
+                begin_frame(ctx, {
+                    .viewport_w = 400, .viewport_h = 260,
+                    .pointer_pos = ptr, .pointer_down = left_down, .right_pointer_down = right_down,
+                });
+                if (chrome_on) window_drag_region({0.0f, 0.0f, 400.0f, 40.0f});
+                begin_box({.axis = Axis::Col, .width = Sizing::fixed(400), .height = Sizing::fixed(260),
+                           .window_drag_passthrough = true});
+                // Row 1 (y: 0..40): titlebar drag band with passive deco + clickable button wrapping passive child.
+                begin_box({.axis = Axis::Row, .width = Sizing::fixed(400), .height = Sizing::fixed(40),
+                           .window_drag_passthrough = true});
+                box({.id = chrome_deco, .width = Sizing::fixed(100), .height = Sizing::fixed(32),
+                     .background = Color::rgb_hex(0x334155), .hitbox_behavior = HitboxBehavior::Passive});
+                begin_box({.id = parent_btn, .width = Sizing::fixed(120), .height = Sizing::fixed(36),
+                           .background = Color::rgb_hex(0x16A34A), .focusable = true});
+                begin_box({.id = passive_child, .width = Sizing::fixed(100), .height = Sizing::fixed(28),
+                           .background = Color::rgb_hex(0x22C55E), .hitbox_behavior = HitboxBehavior::Passive});
+                if (star_icon != kInvalidIcon) icon({.icon_id = star_icon, .size_px = 16.0f});
+                end_box();
+                end_box();
+                end_box();
+                // Row 2 (y: 40..160): sibling occlusion & passthrough checks.
+                begin_box({.axis = Axis::Row, .width = Sizing::fixed(400), .height = Sizing::fixed(120)});
+                box({.id = occluded_sib, .width = Sizing::fixed(160), .height = Sizing::fixed(80),
+                     .background = Color::rgb_hex(0x1E293B)});
+                // Opaque Passive sibling covering left half [0..60] of occluded_sib: must still occlude!
+                box({.id = opaque_sib, .width = Sizing::fixed(60), .height = Sizing::fixed(80),
+                     .background = Color::rgb_hex(0x475569),
+                     .attach_to = AttachTo::Parent, .anchor_element = Anchor::TopLeft, .anchor_parent = Anchor::TopLeft,
+                     .floating_offset = {0.0f, 0.0f}, .z_index = 4, .hitbox_behavior = HitboxBehavior::Passive});
+                // HitboxBehavior::Passthrough (without pointer_passthrough=true) covering [60..110]: must pass through!
+                box({.id = pass_over_sib, .width = Sizing::fixed(50), .height = Sizing::fixed(80),
+                     .background = Color::rgba8(255, 255, 255, 80),
+                     .attach_to = AttachTo::Parent, .anchor_element = Anchor::TopLeft, .anchor_parent = Anchor::TopLeft,
+                     .floating_offset = {60.0f, 0.0f}, .z_index = 5, .hitbox_behavior = HitboxBehavior::Passthrough});
+                // Passthrough wrapper with anonymous id=0 icon covering [110..150]: must pass through!
+                begin_box({.id = icon_pass_wrap, .width = Sizing::fixed(40), .height = Sizing::fixed(80),
+                           .attach_to = AttachTo::Parent, .anchor_element = Anchor::TopLeft, .anchor_parent = Anchor::TopLeft,
+                           .floating_offset = {110.0f, 0.0f}, .z_index = 6, .pointer_passthrough = true});
+                if (star_icon != kInvalidIcon) icon({.icon_id = star_icon, .size_px = 24.0f});
+                end_box();
+                end_box();
+                end_box();
+                end_frame(ctx);
+            };
+
+            run_passive_frame({-1, -1}, false);
+            if (chrome_on) {
+                check(evaluate_window_hit(ctx, {40.0f, 16.0f}) == WindowHit::Caption, __LINE__);
+                check(evaluate_window_hit(ctx, {140.0f, 16.0f}) == WindowHit::Client, __LINE__);
+            }
+            // Hover & click over passive_child (center at x=140, y=16): both hovered, parent gets press & click!
+            run_passive_frame({140.0f, 16.0f}, false);
+            check(hovered(passive_child) && hovered(parent_btn), __LINE__);
+            run_passive_frame({140.0f, 16.0f}, true);
+            check(pressed(parent_btn) && !pressed(passive_child) && hovered(parent_btn), __LINE__);
+            run_passive_frame({140.0f, 16.0f}, false);
+            check(clicked(parent_btn) && !clicked(passive_child), __LINE__);
+
+            // Right-click over passive_child also resolves to parent_btn!
+            run_passive_frame({140.0f, 16.0f}, false, true);
+            run_passive_frame({140.0f, 16.0f}, false, false);
+            check(right_clicked(parent_btn) && !right_clicked(passive_child), __LINE__);
+
+            // Opaque Passive sibling at (30, 80) still occludes occluded_sib behind it!
+            run_passive_frame({30.0f, 80.0f}, false);
+            check(hovered(opaque_sib) && !hovered(occluded_sib), __LINE__);
+            run_passive_frame({30.0f, 80.0f}, true);
+            run_passive_frame({30.0f, 80.0f}, false);
+            check(!clicked(occluded_sib) && !clicked(opaque_sib), __LINE__);
+
+            // HitboxBehavior::Passthrough (without pointer_passthrough=true) at (85, 80) passes through to occluded_sib!
+            run_passive_frame({85.0f, 80.0f}, true);
+            run_passive_frame({85.0f, 80.0f}, false);
+            check(clicked(occluded_sib) && !clicked(pass_over_sib), __LINE__);
+
+            // Passthrough wrapper with anonymous id=0 icon at (122, 52) passes through to occluded_sib!
+            run_passive_frame({122.0f, 52.0f}, true);
+            run_passive_frame({122.0f, 52.0f}, false);
+            check(clicked(occluded_sib), __LINE__);
+        }
+        set_window_chrome({.enabled = false});
+    }
+
     // Pointer and OS drag hover follow the same ancestry through a deep layout.
     {
         const uint32_t base_id = id("deep_hitbox_ancestor");

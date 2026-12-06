@@ -306,7 +306,8 @@ typedef enum EtchAlignSelf {
 typedef enum EtchHitboxBehavior {
     ETCH_HITBOX_NORMAL      = 0,
     ETCH_HITBOX_BLOCK_MOUSE = 1,
-    ETCH_HITBOX_PASSTHROUGH = 2
+    ETCH_HITBOX_PASSTHROUGH = 2,
+    ETCH_HITBOX_PASSIVE     = 3
 } EtchHitboxBehavior;
 
 typedef enum EtchCursor {

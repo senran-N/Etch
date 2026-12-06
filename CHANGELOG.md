@@ -11,6 +11,15 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- Add `HitboxBehavior::Passive` (`ETCH_HITBOX_PASSIVE`) so layout and decorative containers keep bounds, hover observation, and sibling occlusion without capturing pointer presses/clicks from interactive ancestors or blocking custom window chrome dragging.
+
+### Fixed
+
+- Honor `HitboxBehavior::Passthrough` consistently in `begin_box` state updates (including under custom window chrome, popups, and modals) so passthrough boxes never register as pointer-capturing elements.
+- Skip emitting opaque hitboxes for anonymous (`id == 0`) icons so decorative icons inside passthrough wrappers do not occlude siblings behind them.
+
 ## [0.1.1] - 2026-12-06
 
 Patch release (`ETCH_ABI_VERSION = 1`, binary-compatible with `0.1.0`).

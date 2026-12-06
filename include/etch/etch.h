@@ -1317,6 +1317,7 @@ enum class HitboxBehavior : uint8_t {
     Normal = 0,
     BlockMouse = 1,
     Passthrough = 2,
+    Passive = 3, // Occludes/observes hover & bounds without capturing pointer press/click or blocking chrome drag.
 };
 
 enum class Cursor : uint8_t {

@@ -414,7 +414,9 @@ inline etch::BoxDesc to_cpp(const EtchBoxDesc& d) noexcept {
     out.grid_row_tracks = convert_frame_span<etch::GridTrack, EtchGridTrack>(d.grid_row_tracks, d.grid_row_track_count, to_cpp);
     out.grid_row_span = d.grid_row_span ? d.grid_row_span : 1u;
     out.flip_on_overflow = d.flip_on_overflow;
-    out.hitbox_behavior = static_cast<etch::HitboxBehavior>(d.hitbox_behavior);
+    out.hitbox_behavior = (static_cast<uint32_t>(d.hitbox_behavior) <= static_cast<uint32_t>(ETCH_HITBOX_PASSIVE))
+        ? static_cast<etch::HitboxBehavior>(d.hitbox_behavior)
+        : etch::HitboxBehavior::Normal;
     out.stick_to_bottom = d.stick_to_bottom;
     for (uint32_t i = 0u; i < 4u; ++i) {
         out.shadows[i] = to_cpp(d.shadows[i]);
