@@ -892,7 +892,7 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
               recent_command_at(test, 1u) == 102u, __LINE__);
         check(unregister_command(test, 101u) && unregister_command(test, 102u) && command_count(test) == 0u, __LINE__);
 
-        // Automation semantic queries, deterministic clock, and input recording.
+        // Automation semantic queries and deterministic clock.
         const uint32_t save_btn = id("e3_auto_save");
         const uint32_t del_btn = id("e3_auto_del");
         begin_frame(test, {.viewport_w = 480, .viewport_h = 200});
@@ -913,18 +913,6 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
         check(time_scale(test) == 2.0f, __LINE__);
         set_time_scale(test, 1.0f);
         check(time_scale(test) == 1.0f, __LINE__);
-        automation_clear_recording(test);
-        automation_set_recording(test, true);
-        begin_frame(test, {.viewport_w = 400, .viewport_h = 200, .dt_seconds = 1.0f / 60.0f,
-                           .pointer_pos = {50.0f, 60.0f}, .pointer_down = true});
-        end_frame(test);
-        automation_set_recording(test, false);
-        if (automation_recorded_count(test) > 0u) {
-            RecordedFrameInput rec = {};
-            check(automation_get_recorded(test, 0u, &rec) && rec.pointer_down && rec.pointer_pos.x == 50.0f, __LINE__);
-        }
-        automation_clear_recording(test);
-        check(automation_recorded_count(test) == 0u, __LINE__);
 
         // Dock detach, transfer, and tear-off.
         const uint32_t dk_a = id("e3_dock_a");
@@ -1193,61 +1181,6 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
 
             check(unregister_command(test, 201u) && unregister_command(test, 202u) &&
                   unregister_command(test, 203u) && command_count(test) == 0u, __LINE__);
-        }
-
-        // Automation typed_utf8 capture, deterministic replay, and JSON failure report export.
-        {
-            const uint32_t rep_in = id("e3_e17_input");
-            const uint32_t rep_btn = id("e3_e17_btn");
-            char live_buf[64] = {};
-            char replay_buf[64] = {};
-            begin_frame(test, {.viewport_w = 480, .viewport_h = 200});
-            text_input({.id = rep_in, .buffer = live_buf, .capacity = sizeof(live_buf)});
-            button({.id = rep_btn, .label = str_lit("ReplayBtn")});
-            end_frame(test);
-            request_focus(rep_in);
-
-            automation_clear_recording(test);
-            automation_set_recording(test, true);
-            SDL_Event replay_tev = {};
-            replay_tev.type = SDL_EVENT_TEXT_INPUT;
-            replay_tev.text.text = "Hi!";
-            process_event(test, replay_tev);
-            begin_frame(test, {.viewport_w = 480, .viewport_h = 200, .dt_seconds = 1.0f / 60.0f,
-                               .pointer_pos = {42.0f, 24.0f}, .pointer_down = false});
-            text_input({.id = rep_in, .buffer = live_buf, .capacity = sizeof(live_buf)});
-            button({.id = rep_btn, .label = str_lit("ReplayBtn")});
-            end_frame(test);
-
-            RecordedFrameInput r0 = {};
-            check(automation_recorded_count(test) == 1u &&
-                  automation_get_recorded(test, 0u, &r0) &&
-                  r0.typed_utf8_len == 3u && std::memcmp(r0.typed_utf8, "Hi!", 3u) == 0, __LINE__);
-
-            // Replay while recording is still enabled must NOT self-append to the recording ring
-            request_focus(rep_in);
-            check(automation_replay_frame(test, 0u, 480u, 200u, 1.0f), __LINE__);
-            text_input({.id = rep_in, .buffer = replay_buf, .capacity = sizeof(replay_buf)});
-            button({.id = rep_btn, .label = str_lit("ReplayBtn")});
-            end_frame(test);
-            check(std::strcmp(replay_buf, "Hi!") == 0 && automation_recorded_count(test) == 1u, __LINE__);
-
-            const uint32_t rep_len = automation_export_failure_report_json(test, nullptr, 0u);
-            char report_json[4096] = {};
-            char truncated_report[] = "xxxx";
-            check(rep_len > 32u && rep_len < sizeof(report_json), __LINE__);
-            check(automation_export_failure_report_json(test, report_json, sizeof(report_json)) == rep_len &&
-                  report_json[rep_len] == '\0' &&
-                  std::strstr(report_json, "\"recorded_frames\"") != nullptr &&
-                  std::strstr(report_json, "\"a11y_nodes\"") != nullptr &&
-                  std::strstr(report_json, "ReplayBtn") != nullptr &&
-                  std::strstr(report_json, "Hi!") != nullptr, __LINE__);
-            check(automation_export_failure_report_json(test, truncated_report, sizeof(truncated_report)) == rep_len &&
-                  truncated_report[sizeof(truncated_report) - 1u] == '\0' &&
-                  std::memcmp(truncated_report, report_json, sizeof(truncated_report) - 1u) == 0, __LINE__);
-
-            automation_set_recording(test, false);
-            automation_clear_recording(test);
         }
 
         // ADE primitives: terminal_grid, code_editor ViewZones/InlayHints/ScrollSync,

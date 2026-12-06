@@ -2212,22 +2212,6 @@ void begin_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui = ctx->headless ? ensure_headless_ui(ctx) : window_ui(ctx, nullptr);
     if (!ctx->active_ui) return;
     begin_bound_frame(ctx, desc);
-    if (ctx->in_frame && ctx->automation_recording) {
-        const WindowUiState* ui = ctx->active_ui;
-        const uint32_t key_code = (desc.key_pressed_code != 0u)
-            ? desc.key_pressed_code
-            : ((ui->frame_key_count > 0u) ? ui->frame_keys[0].key : 0u);
-        const RecordedFrameInput rec = {
-            .dt_seconds = desc.dt_seconds,
-            .pointer_pos = ui->pointer_pos,
-            .pointer_down = ui->prev_pointer_down,
-            .right_pointer_down = ui->prev_right_down,
-            .scroll_delta = ui->frame_scroll_delta,
-            .key_mods = ui->frame_key_mods,
-            .key_pressed_code = key_code,
-        };
-        automation_record_frame_input(ctx, rec);
-    }
 }
 void begin_window_frame(Context* ctx, SDL_Window* window, float dt) noexcept {
     begin_window_frame(ctx, window, WindowFrameDesc{.dt = dt});
@@ -2245,19 +2229,6 @@ void begin_window_frame(Context* ctx, SDL_Window* window, const WindowFrameDesc&
     if (scale < ctx->active_ui->min_dpi_scale) scale = ctx->active_ui->min_dpi_scale;
     begin_bound_frame(ctx, FrameDesc{.viewport_w = static_cast<uint32_t>(w > 0 ? w : 1),
         .viewport_h = static_cast<uint32_t>(h > 0 ? h : 1), .dpi_scale = scale, .dt_seconds = desc.dt, .pixel_snap = desc.pixel_snap,.bloom_intensity=desc.bloom_intensity,.bloom_threshold=desc.bloom_threshold});
-    if (ctx->in_frame && ctx->automation_recording) {
-        const WindowUiState* ui = ctx->active_ui;
-        const RecordedFrameInput rec = {
-            .dt_seconds = desc.dt,
-            .pointer_pos = ui->pointer_pos,
-            .pointer_down = ui->prev_pointer_down,
-            .right_pointer_down = ui->prev_right_down,
-            .scroll_delta = ui->frame_scroll_delta,
-            .key_mods = ui->frame_key_mods,
-            .key_pressed_code = (ui->frame_key_count > 0u) ? ui->frame_keys[0].key : 0u,
-        };
-        automation_record_frame_input(ctx, rec);
-    }
 }
 void end_window_frame(Context* ctx) noexcept { end_frame(ctx); }
 void begin_focus_scope(uint32_t scope_id, bool trap_tab) noexcept {

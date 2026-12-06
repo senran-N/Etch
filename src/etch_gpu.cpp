@@ -3842,7 +3842,6 @@ void destroy_context(Context* ctx) noexcept {
 
     free_trace_ring(ctx);
     free_command_registry(ctx);
-    free_automation_recording(ctx);
     font_atlas_destroy(&ctx->atlas);
     for (uint32_t bi = 0u; bi < 2u; ++bi) {
         std::free(ctx->shape_cache.banks[bi].entries);

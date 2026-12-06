@@ -1,15 +1,8 @@
-// Semantic UI automation queries, deterministic clock, and frame input recording.
+// Semantic UI automation queries and deterministic clock scaling.
 
 #include "etch_internal.h"
 
 namespace etch {
-
-struct InputRecordRing {
-    static constexpr uint32_t kCapacity = 1024u;
-    RecordedFrameInput items[kCapacity] = {};
-    uint32_t head = 0u;
-    uint32_t count = 0u;
-};
 
 namespace {
 
@@ -45,46 +38,6 @@ bool auto_node_matches(const A11yNode& node, const AutomationQuery& query) noexc
 }
 
 } // namespace
-
-void free_automation_recording(Context* ctx) noexcept {
-    if (!ctx) return;
-    std::free(ctx->input_record_ring);
-    ctx->input_record_ring = nullptr;
-    ctx->automation_recording = false;
-}
-
-void automation_record_frame_input(Context* ctx, const RecordedFrameInput& input) noexcept {
-    if (!ctx || !ctx->automation_recording) return;
-    if (!ctx->input_record_ring) {
-        ctx->input_record_ring = static_cast<InputRecordRing*>(std::calloc(1u, sizeof(InputRecordRing)));
-        if (!ctx->input_record_ring) return;
-    }
-    RecordedFrameInput recorded = input;
-    if (ctx->active_ui && ctx->active_ui->frame_text_utf8 &&
-        ctx->active_ui->frame_text_utf8_len > 0u && recorded.typed_utf8_len == 0u) {
-        const WindowUiState* ui = ctx->active_ui;
-        const uint32_t raw_cap = (ui->frame_text_utf8_len < 63u) ? ui->frame_text_utf8_len : 63u;
-        const uint32_t copy_len = utf8_clamp_boundary(ui->frame_text_utf8, ui->frame_text_utf8_len, raw_cap);
-        if (copy_len > 0u) {
-            std::memcpy(recorded.typed_utf8, ui->frame_text_utf8, copy_len);
-        }
-        recorded.typed_utf8[copy_len] = '\0';
-        recorded.typed_utf8_len = copy_len;
-    } else {
-        const uint32_t clamped = (recorded.typed_utf8_len < 63u) ? recorded.typed_utf8_len : 63u;
-        recorded.typed_utf8[clamped] = '\0';
-        recorded.typed_utf8_len = clamped;
-    }
-    InputRecordRing* ring = ctx->input_record_ring;
-    if (ring->count < InputRecordRing::kCapacity) {
-        const uint32_t tail = (ring->head + ring->count) % InputRecordRing::kCapacity;
-        ring->items[tail] = recorded;
-        ++ring->count;
-    } else {
-        ring->items[ring->head] = recorded;
-        ring->head = (ring->head + 1u) % InputRecordRing::kCapacity;
-    }
-}
 
 uint32_t automation_find_nodes(
     const Context* ctx,
@@ -132,145 +85,6 @@ bool automation_assert_node(
 float time_scale(const Context* ctx) noexcept {
     const Context* c = ctx ? ctx : current_context();
     return c ? c->time_scale : 1.0f;
-}
-
-void automation_set_recording(Context* ctx, bool enabled) noexcept {
-    Context* c = ctx ? ctx : current_context();
-    if (!c) return;
-    c->automation_recording = enabled;
-}
-
-uint32_t automation_recorded_count(const Context* ctx) noexcept {
-    const Context* c = ctx ? ctx : current_context();
-    return (c && c->input_record_ring) ? c->input_record_ring->count : 0u;
-}
-
-bool automation_get_recorded(const Context* ctx, uint32_t index, RecordedFrameInput* out_input) noexcept {
-    const Context* c = ctx ? ctx : current_context();
-    if (!c || !c->input_record_ring || !out_input || index >= c->input_record_ring->count) return false;
-    const InputRecordRing* ring = c->input_record_ring;
-    *out_input = ring->items[(ring->head + index) % InputRecordRing::kCapacity];
-    return true;
-}
-
-void automation_clear_recording(Context* ctx) noexcept {
-    Context* c = ctx ? ctx : current_context();
-    if (!c || !c->input_record_ring) return;
-    c->input_record_ring->head = 0u;
-    c->input_record_ring->count = 0u;
-}
-
-// Opens a frame via begin_frame() populated from recorded sample `index` (and injects
-// any recorded typed_utf8 text via process_event). Recording is temporarily paused so
-// replay never self-appends. Caller builds its immediate-mode UI and calls end_frame().
-bool automation_replay_frame(
-    Context* ctx,
-    uint32_t index,
-    uint32_t viewport_w,
-    uint32_t viewport_h,
-    float dpi_scale) noexcept
-{
-    Context* c = ctx ? ctx : current_context();
-    if (!c || c->in_frame || !c->input_record_ring || index >= c->input_record_ring->count) return false;
-    const InputRecordRing* ring = c->input_record_ring;
-    const RecordedFrameInput rec = ring->items[(ring->head + index) % InputRecordRing::kCapacity];
-
-    const bool prev_recording = c->automation_recording;
-    c->automation_recording = false;
-
-    if (rec.typed_utf8_len > 0u) {
-        SDL_Event ev = {};
-        ev.type = SDL_EVENT_TEXT_INPUT;
-        ev.text.text = rec.typed_utf8;
-        process_event(c, ev);
-    }
-
-    FrameDesc desc = {};
-    desc.viewport_w = viewport_w > 0u ? viewport_w : 1u;
-    desc.viewport_h = viewport_h > 0u ? viewport_h : 1u;
-    desc.dpi_scale = (std::isfinite(dpi_scale) && dpi_scale > 0.0f) ? dpi_scale : 1.0f;
-    desc.dt_seconds = std::isfinite(rec.dt_seconds) ? rec.dt_seconds : 0.0f;
-    desc.pointer_pos = rec.pointer_pos;
-    desc.pointer_down = rec.pointer_down;
-    desc.right_pointer_down = rec.right_pointer_down;
-    desc.scroll_delta = rec.scroll_delta;
-    desc.key_mods = rec.key_mods;
-    desc.key_pressed_code = rec.key_pressed_code;
-
-    begin_frame(c, desc);
-    c->automation_recording = prev_recording;
-    return c->in_frame;
-}
-
-uint32_t automation_export_failure_report_json(
-    const Context* ctx,
-    char* out_buf,
-    uint32_t cap,
-    SDL_Window* window) noexcept
-{
-    const Context* c = ctx ? ctx : current_context();
-    if (!c) {
-        if (out_buf && cap > 0u) out_buf[0] = '\0';
-        return 0u;
-    }
-
-    JsonWriter w{out_buf, cap, 0u};
-    w.append_cstr("{\"recorded_frames\":[");
-    const uint32_t rec_count = automation_recorded_count(c);
-    for (uint32_t i = 0u; i < rec_count; ++i) {
-        RecordedFrameInput r = {};
-        if (!automation_get_recorded(c, i, &r)) continue;
-        if (i > 0u) w.append_char(',');
-        w.append_cstr("{\"dt\":");
-        w.append_float(r.dt_seconds, "%.6f");
-        w.append_cstr(",\"pointer\":[");
-        w.append_float(r.pointer_pos.x, "%.2f");
-        w.append_char(',');
-        w.append_float(r.pointer_pos.y, "%.2f");
-        w.append_cstr("],\"pointer_down\":");
-        w.append_cstr(r.pointer_down ? "true" : "false");
-        w.append_cstr(",\"right_pointer_down\":");
-        w.append_cstr(r.right_pointer_down ? "true" : "false");
-        w.append_cstr(",\"scroll\":[");
-        w.append_float(r.scroll_delta.x, "%.2f");
-        w.append_char(',');
-        w.append_float(r.scroll_delta.y, "%.2f");
-        w.append_cstr("],\"key_mods\":");
-        w.append_u32(static_cast<uint32_t>(r.key_mods));
-        w.append_cstr(",\"key\":");
-        w.append_u32(r.key_pressed_code);
-        w.append_cstr(",\"typed_utf8\":");
-        const uint32_t tlen = (r.typed_utf8_len < 63u) ? r.typed_utf8_len : 63u;
-        w.append_escaped({r.typed_utf8, tlen});
-        w.append_char('}');
-    }
-
-    w.append_cstr("],\"a11y_nodes\":[");
-    const std::span<const A11yNode> nodes = frame_a11y_nodes(c, window);
-    for (size_t i = 0u; i < nodes.size(); ++i) {
-        const A11yNode& n = nodes[i];
-        if (i > 0u) w.append_char(',');
-        w.append_cstr("{\"id\":");
-        w.append_u32(n.id);
-        w.append_cstr(",\"role\":");
-        w.append_escaped(str_cstr(a11y_role_name(n.role)));
-        w.append_cstr(",\"label\":");
-        w.append_escaped(n.label);
-        w.append_cstr(",\"bounds\":[");
-        w.append_float(n.bounds.x, "%.2f");
-        w.append_char(',');
-        w.append_float(n.bounds.y, "%.2f");
-        w.append_char(',');
-        w.append_float(n.bounds.w, "%.2f");
-        w.append_char(',');
-        w.append_float(n.bounds.h, "%.2f");
-        w.append_cstr("],\"states\":");
-        w.append_u32(n.state_flags);
-        w.append_char('}');
-    }
-    w.append_cstr("]}");
-    w.finish();
-    return w.total;
 }
 
 } // namespace etch

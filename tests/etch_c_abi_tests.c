@@ -883,16 +883,6 @@ static bool test_kernel_audit_c_abi(EtchContext* ctx) {
         etch_set_time_scale(ctx, 2.0f);
         ok = ok && etch_time_scale(ctx) == 2.0f;
         etch_set_time_scale(ctx, 1.0f);
-
-        etch_automation_set_recording(ctx, true);
-        etch_automation_set_recording(ctx, false);
-        EtchRecordedFrameInput rec;
-        memset(&rec, 0, sizeof(rec));
-        if (etch_automation_recorded_count(ctx) > 0u) {
-            ok = ok && etch_automation_get_recorded(ctx, 0u, &rec);
-        }
-        etch_automation_clear_recording(ctx);
-        ok = ok && etch_automation_recorded_count(ctx) == 0u;
     }
 
     /* Dock detach/transfer/tear-off & Multi-MIME drag */
@@ -1974,11 +1964,9 @@ static bool test_desktop_tooling_c_abi(EtchContext* ctx) {
         if (!etch_unregister_command(ctx, 9101u)) return false;
     }
 
-    /* Automation replay, failure JSON report & A11y scroll actions */
+    /* A11y scroll actions */
     {
         const uint32_t scroll_id = etch_id("c_dt_a11y_scroll");
-        etch_automation_clear_recording(ctx);
-        etch_automation_set_recording(ctx, true);
         EtchFrameDesc fd = etch_frame_desc_default();
         fd.viewport_w = 240u;
         fd.viewport_h = 120u;
@@ -1990,31 +1978,9 @@ static bool test_desktop_tooling_c_abi(EtchContext* ctx) {
             (1u << ETCH_A11Y_ACT_SCROLL_UP) | (1u << ETCH_A11Y_ACT_SCROLL_DOWN),
             0.0f, etch_rect(0.0f, 0.0f, 120.0f, 80.0f));
         etch_end_frame(ctx);
-        etch_automation_set_recording(ctx, false);
 
         if (!etch_perform_a11y_action(scroll_id, ETCH_A11Y_ACT_SCROLL_DOWN, 0.0f, etch_str_n(NULL, 0u, false), ctx, NULL) ||
             !etch_perform_a11y_action(scroll_id, ETCH_A11Y_ACT_SCROLL_UP, 0.0f, etch_str_n(NULL, 0u, false), ctx, NULL)) {
-            return false;
-        }
-
-        if (etch_automation_recorded_count(ctx) != 1u ||
-            !etch_automation_replay_frame(ctx, 0u, 240u, 120u, 1.0f)) {
-            return false;
-        }
-        etch_emit_a11y_node(scroll_id, ETCH_A11Y_SCROLL_AREA, ETCH_STR_LIT("A11yScroll"),
-            etch_str_n(NULL, 0u, false), 0u,
-            (1u << ETCH_A11Y_ACT_SCROLL_UP) | (1u << ETCH_A11Y_ACT_SCROLL_DOWN),
-            0.0f, etch_rect(0.0f, 0.0f, 120.0f, 80.0f));
-        etch_end_frame(ctx);
-
-        char rep_buf[4096];
-        const uint32_t rlen = etch_automation_export_failure_report_json(
-            ctx, rep_buf, (uint32_t)sizeof(rep_buf), NULL);
-        etch_automation_clear_recording(ctx);
-        if (rlen == 0u || rlen >= (uint32_t)sizeof(rep_buf) ||
-            strstr(rep_buf, "\"recorded_frames\"") == NULL ||
-            strstr(rep_buf, "\"a11y_nodes\"") == NULL ||
-            strstr(rep_buf, "A11yScroll") == NULL) {
             return false;
         }
     }

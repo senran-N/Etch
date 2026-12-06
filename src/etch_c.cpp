@@ -2927,32 +2927,6 @@ ETCH_API bool etch_automation_assert_node(const EtchContext* ctx, const EtchAuto
     return true;
 }
 ETCH_API float etch_time_scale(const EtchContext* ctx) { return etch::time_scale(to_ctx(ctx)); }
-ETCH_API void etch_automation_set_recording(EtchContext* ctx, bool enabled) { etch::automation_set_recording(to_ctx(ctx), enabled); }
-ETCH_API uint32_t etch_automation_recorded_count(const EtchContext* ctx) { return etch::automation_recorded_count(to_ctx(ctx)); }
-ETCH_API bool etch_automation_get_recorded(const EtchContext* ctx, uint32_t index, EtchRecordedFrameInput* out_input) {
-    if (!out_input) return false;
-    etch::RecordedFrameInput r = {};
-    if (!etch::automation_get_recorded(to_ctx(ctx), index, &r)) return false;
-    EtchRecordedFrameInput out = {};
-    out.dt_seconds = r.dt_seconds;
-    out.pointer_pos = from_cpp(r.pointer_pos);
-    out.pointer_down = r.pointer_down;
-    out.right_pointer_down = r.right_pointer_down;
-    out.scroll_delta = from_cpp(r.scroll_delta);
-    out.key_mods = r.key_mods;
-    out.key_pressed_code = r.key_pressed_code;
-    std::memcpy(out.typed_utf8, r.typed_utf8, sizeof(out.typed_utf8));
-    out.typed_utf8_len = r.typed_utf8_len;
-    *out_input = out;
-    return true;
-}
-ETCH_API void etch_automation_clear_recording(EtchContext* ctx) { etch::automation_clear_recording(to_ctx(ctx)); }
-ETCH_API bool etch_automation_replay_frame(EtchContext* ctx, uint32_t index, uint32_t viewport_w, uint32_t viewport_h, float dpi_scale) {
-    return etch::automation_replay_frame(to_ctx(ctx), index, viewport_w, viewport_h, dpi_scale);
-}
-ETCH_API uint32_t etch_automation_export_failure_report_json(const EtchContext* ctx, char* out_buf, uint32_t cap, struct SDL_Window* window) {
-    return etch::automation_export_failure_report_json(to_ctx(ctx), out_buf, cap, window);
-}
 
 ETCH_API bool etch_table_row_selected(const EtchTableSelection* s,uint32_t row) {
     return s && etch::table_row_selected({s->focused_row,s->anchor_row,s->selected_words,s->word_count},row);

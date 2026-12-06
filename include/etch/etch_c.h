@@ -3303,28 +3303,11 @@ typedef struct EtchAutomationQuery {
     uint32_t required_states;
     uint32_t forbidden_states;
 } EtchAutomationQuery;
-typedef struct EtchRecordedFrameInput {
-    float dt_seconds;
-    EtchVec2 pointer_pos;
-    bool pointer_down;
-    bool right_pointer_down;
-    EtchVec2 scroll_delta;
-    uint16_t key_mods;
-    uint32_t key_pressed_code;
-    char typed_utf8[64];
-    uint32_t typed_utf8_len;
-} EtchRecordedFrameInput;
 ETCH_API uint32_t etch_automation_find_nodes(const EtchContext* ctx, const EtchAutomationQuery* query,
     uint32_t* out_ids, uint32_t max_ids, struct SDL_Window* window);
 ETCH_API bool etch_automation_assert_node(const EtchContext* ctx, const EtchAutomationQuery* query,
     EtchA11yNode* out_node, struct SDL_Window* window);
 ETCH_API float etch_time_scale(const EtchContext* ctx);
-ETCH_API void etch_automation_set_recording(EtchContext* ctx, bool enabled);
-ETCH_API uint32_t etch_automation_recorded_count(const EtchContext* ctx);
-ETCH_API bool etch_automation_get_recorded(const EtchContext* ctx, uint32_t index, EtchRecordedFrameInput* out_input);
-ETCH_API void etch_automation_clear_recording(EtchContext* ctx);
-ETCH_API bool etch_automation_replay_frame(EtchContext* ctx, uint32_t index, uint32_t viewport_w, uint32_t viewport_h, float dpi_scale);
-ETCH_API uint32_t etch_automation_export_failure_report_json(const EtchContext* ctx, char* out_buf, uint32_t cap, struct SDL_Window* window);
 
 ETCH_API EtchTableResult etch_begin_table(const EtchTableDesc* desc);
 ETCH_API bool etch_table_next_row(uint32_t* out_row_index, EtchColor row_bg_override, EtchColor row_border_override);

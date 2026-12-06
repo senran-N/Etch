@@ -896,12 +896,10 @@ struct EditorExtEntry;
 struct MimeDragStorage;
 struct FrameTraceRing;
 struct CommandRegistry;
-struct InputRecordRing;
 void free_editor_ext_entries(struct WindowUiState* ui) noexcept;
 void free_mime_drag_storage(struct WindowUiState* ui) noexcept;
 void free_trace_ring(struct Context* ctx) noexcept;
 void free_command_registry(struct Context* ctx) noexcept;
-void free_automation_recording(struct Context* ctx) noexcept;
 
 
 inline constexpr uint32_t kMinPrimCap = 64u;
@@ -2693,10 +2691,8 @@ struct Context {
     uint32_t trace_filter_passes = 0u;
     uint32_t trace_ui_draw_calls = 0u;
 
-    // Application command registry & automation recording
+    // Application command registry
     CommandRegistry* commands = nullptr;
-    bool automation_recording = false;
-    InputRecordRing* input_record_ring = nullptr;
 };
 
 void init_frame_arena(Context* ctx, size_t initial_bytes) noexcept;
@@ -3196,9 +3192,6 @@ bool a11y_take_any(uint32_t id, uint32_t mask, PendingA11yAction* out = nullptr)
 bool a11y_take(uint32_t id, A11yAction action, PendingA11yAction* out = nullptr) noexcept;
 void a11y_toggle(uint32_t id, bool* open) noexcept;
 void a11y_semantic(uint32_t id, A11yRole role, Str label = {}, uint32_t states = 0, uint32_t actions = 0, float value = 0, float lo = 0, float hi = 0) noexcept;
-
-// Cross-TU internals (etch_automation.cpp)
-void automation_record_frame_input(Context* ctx, const RecordedFrameInput& input) noexcept;
 
 // Cross-TU internals (etch_containers.cpp)
 VarVirtualListCache* find_vlist(WindowUiState* ui, uint32_t id) noexcept;

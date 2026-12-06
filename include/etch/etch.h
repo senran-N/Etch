@@ -3445,33 +3445,16 @@ struct FuzzyMatchResult {
 };
 FuzzyMatchResult fuzzy_match(Str pattern, Str candidate, uint32_t* out_positions = nullptr, uint32_t max_positions = 0u) noexcept;
 
-// Pixel-free semantic UI automation, deterministic clock scaling, and input recording
+// Pixel-free semantic UI automation and deterministic clock scaling
 struct AutomationQuery {
     A11yRole role = A11yRole::None;
     Str label_contains = {};
     uint32_t required_states = 0u;
     uint32_t forbidden_states = 0u;
 };
-struct RecordedFrameInput {
-    float dt_seconds = 0.0f;
-    Vec2 pointer_pos = {NAN, NAN};
-    bool pointer_down = false;
-    bool right_pointer_down = false;
-    Vec2 scroll_delta = {};
-    uint16_t key_mods = 0u;
-    uint32_t key_pressed_code = 0u;
-    char typed_utf8[64] = {};
-    uint32_t typed_utf8_len = 0u;
-};
 uint32_t automation_find_nodes(const Context* ctx, const AutomationQuery& query, uint32_t* out_ids, uint32_t max_ids, SDL_Window* window = nullptr) noexcept;
 bool automation_assert_node(const Context* ctx, const AutomationQuery& query, A11yNode* out_node = nullptr, SDL_Window* window = nullptr) noexcept;
 float time_scale(const Context* ctx) noexcept;
-void automation_set_recording(Context* ctx, bool enabled) noexcept;
-uint32_t automation_recorded_count(const Context* ctx) noexcept;
-bool automation_get_recorded(const Context* ctx, uint32_t index, RecordedFrameInput* out_input) noexcept;
-void automation_clear_recording(Context* ctx) noexcept;
-bool automation_replay_frame(Context* ctx, uint32_t index, uint32_t viewport_w, uint32_t viewport_h, float dpi_scale = 1.0f) noexcept;
-uint32_t automation_export_failure_report_json(const Context* ctx, char* out_buf, uint32_t cap, SDL_Window* window = nullptr) noexcept;
 
 // Analytic damped spring animator, DPI/hairline metrics & inertial scroll container control
 float dpi_scale(const Context* ctx = nullptr) noexcept;
