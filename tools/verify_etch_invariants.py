@@ -147,8 +147,15 @@ def verify_statemap_bfs(drop_seen_on_rehash: bool = False) -> tuple[bool, int, s
     KEYS = (1, 2, 3, 4)
     TRANSIENT_AGE = 2
 
-    def h32(k: int) -> int:
-        return (k * 2654435761) & 0xFFFFFFFF
+    def h32(x: int) -> int:
+        # Exact production etch::hash_u32 (src/etch_internal.h:2713); maps keys 2, 3, 4 into the same bucket mod 4.
+        x &= 0xFFFFFFFF
+        x ^= x >> 16
+        x = (x * 0x7FEB352D) & 0xFFFFFFFF
+        x ^= x >> 15
+        x = (x * 0x846CA68B) & 0xFFFFFFFF
+        x ^= x >> 16
+        return x
 
     def alloc_table(cap: int, items: list[tuple[int, int, bool]], frame: int):
         entries: list[tuple[int, int, bool] | None] = [None] * cap
@@ -317,18 +324,18 @@ def verify_avl_balance_exhaustive(break_double_rot: bool = False) -> tuple[bool,
             return [t[3]]
         return leaves(t[1]) + leaves(t[2])
 
-    # Generate all distinct AVL tree shapes up to height 4.
-    shapes_by_h: dict[int, list] = {0: [None], 1: [(1, None, None, 0)]}
+    # Generate ALL exact full-binary AVL tree shapes up to height 4 (C++ collapses 1-child branches).
+    shapes_by_h: dict[int, list] = {1: [(1, None, None, 0)]}
     for target_h in range(2, 5):
         s = []
-        for lh, rh in ((target_h - 1, target_h - 1), (target_h - 1, target_h - 2), (target_h - 2, target_h - 1)):
+        pairs = [(target_h - 1, target_h - 1)]
+        if target_h - 2 >= 1:
+            pairs.append((target_h - 1, target_h - 2))
+            pairs.append((target_h - 2, target_h - 1))
+        for lh, rh in pairs:
             for lt in shapes_by_h[lh]:
                 for rt in shapes_by_h[rh]:
                     s.append((target_h, lt, rt))
-                    if len(s) >= 24:
-                        break
-                if len(s) >= 24:
-                    break
         shapes_by_h[target_h] = s
 
     def relabel(t, counter):

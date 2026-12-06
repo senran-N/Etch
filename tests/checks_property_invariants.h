@@ -159,7 +159,8 @@ inline bool verify_property_invariants() noexcept {
         Context* cached_ctx = create_context({.headless = true, .gpu_driver = "nonexistent_driver_xyz"});
         bool cache_ok = (ref_ctx != nullptr && cached_ctx != nullptr);
 
-        const auto run_scene = [](Context* c, bool use_cache, float pad_top, float scroll_y, uint32_t seed) noexcept {
+        uint32_t cached_replays = 0u;
+        const auto run_scene = [&](Context* c, bool use_cache, float pad_top, float scroll_y, uint32_t seed) noexcept {
             set_current_context(c);
             const uint32_t scroll_id = id("prop_sc_scroll");
             if (scroll_y > 0.0f) set_scroll_offset(scroll_id, {0.0f, scroll_y});
@@ -171,6 +172,7 @@ inline bool verify_property_invariants() noexcept {
                 const uint32_t item = id_index(id("prop_sc_item"), i);
                 const uint32_t fixed_id = id_index(id("prop_sc_fixed"), i);
                 const bool declare = !use_cache || begin_cached_layout(scope, seed);
+                if (use_cache && !declare) ++cached_replays;
                 if (declare) {
                     begin_box({.id = item, .axis = Axis::Row, .width = Sizing::fixed(200.0f), .height = Sizing::fixed(28.0f),
                                .background = Color::rgb_hex(0x334455),
@@ -230,6 +232,9 @@ inline bool verify_property_invariants() noexcept {
                 }
             }
         }
+        if (cached_replays < 50u) {
+            fail("subtree_cache_never_replayed", cached_replays);
+        }
         destroy_context(ref_ctx);
         destroy_context(cached_ctx);
         set_current_context(ctx);
@@ -260,13 +265,13 @@ inline bool verify_property_invariants() noexcept {
         };
         // Frame 1: capture at y=120..160 with pointer away.
         run_scrolled(0.0f, {230.0f, 190.0f});
-        // Frame 2: scroll by 100px so sc_btn replays at y=20..60 (cache hit).
+        // Frame 2: scroll by 100px so sc_btn replays at y=20..60 (MUST be a true cache hit!).
         run_scrolled(100.0f, {230.0f, 190.0f});
         const uint32_t decls_before_hover = decls;
         // Frame 3: move pointer onto replayed sc_btn at (40, 40) -> MUST mark interactive_hot & redeclare!
         run_scrolled(100.0f, {40.0f, 40.0f});
-        if (decls == decls_before_hover || !hovered(sc_btn)) {
-            fail("scrolled_cached_subtree_interactive_hot", decls);
+        if (decls_before_hover != 1u || decls == decls_before_hover || !hovered(sc_btn)) {
+            fail("scrolled_cached_subtree_interactive_hot", decls * 10u + decls_before_hover);
         }
     }
 
@@ -289,8 +294,8 @@ inline bool verify_property_invariants() noexcept {
         run_ps(true);
         const uint32_t after_hit = ps_decls;
         run_ps(false);
-        if (ps_decls == after_hit) {
-            fail("subtree_cache_pixel_snap_invalidation", ps_decls);
+        if (after_hit != 1u || ps_decls == after_hit) {
+            fail("subtree_cache_pixel_snap_invalidation", ps_decls * 10u + after_hit);
         }
     }
 
@@ -320,6 +325,23 @@ inline bool verify_property_invariants() noexcept {
             std::fprintf(stderr, "flex_fixed_grow CEX caught: nowrap=(%.1f, %.1f) wrap=%.1f\n",
                          static_cast<double>(ra.w), static_cast<double>(rb.w), static_cast<double>(wa.w));
             fail("flex_fixed_grow_consistency");
+        }
+        // Capped Fixed child with flex_grow > 0 MUST NOT distort water-fill of uncapped Grow siblings!
+        const uint32_t cap_fix = id("prop_flex_cap_fix");
+        const uint32_t cap_g1 = id("prop_flex_cap_g1");
+        const uint32_t cap_g2 = id("prop_flex_cap_g2");
+        begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 100u});
+        begin_box({.axis = Axis::Row, .width = Sizing::fixed(300.0f), .height = Sizing::fixed(40.0f)});
+        box({.id = cap_fix, .width = Sizing::fixed(50.0f), .height = Sizing::fixed(20.0f), .flex_grow = 1.0f});
+        box({.id = cap_g1, .width = Sizing::grow(50.0f), .height = Sizing::fixed(20.0f)});
+        box({.id = cap_g2, .width = Sizing::grow(100.0f), .height = Sizing::fixed(20.0f)});
+        end_box();
+        end_frame(ctx);
+        const float cw0 = element_bounds(cap_fix).w;
+        const float cw1 = element_bounds(cap_g1).w;
+        const float cw2 = element_bounds(cap_g2).w;
+        if (std::fabs(cw0 - 50.0f) > 0.5f || std::fabs(cw1 - 125.0f) > 0.5f || std::fabs(cw2 - 125.0f) > 0.5f) {
+            fail("flex_capped_fixed_distorted_grow_siblings", static_cast<uint32_t>(cw1));
         }
     }
 

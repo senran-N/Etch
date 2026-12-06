@@ -734,6 +734,7 @@ bool verify_vlist_splice_and_fenwick_property() noexcept {
         uint32_t ref_count = 600u;
         for (uint32_t i = 0u; i < ref_count; ++i) ref[i] = kDefH;
         VarVirtualListCache* vc = editor_vlist_prepare(ui, kListId, ref_count, kDefH, nullptr, nullptr);
+        if (!vc) fail("random splice prepare failed", 0u, ref_count);
         PropRng rng{0x9E3779B97F4A7C15ULL};
         for (uint32_t step = 0u; step < 80u && ok && vc; ++step) {
             const uint32_t op = rng.u32(10u);

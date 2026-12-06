@@ -1972,14 +1972,22 @@ inline void layout_size_axis_tree(LayoutEngine* le, uint32_t root_idx, bool x_ax
                     }
                 }
             } else if (size_to_distribute > kLayoutEpsilon) {
+                const auto grow_max = [](const Sizing& cs, float fg) noexcept -> float {
+                    if (cs.kind == SizingKind::Fixed && fg > 0.0f) {
+                        return cs.max > 0.0f ? cs.max : kLayoutMaxFloat;
+                    }
+                    return layout_sizing_max(cs);
+                };
                 uint32_t grow_cnt = 0;
                 bool has_explicit_weights = false;
                 for (uint32_t i = 0; i < le->scratch_children.count; ++i) {
                     const uint32_t ci = le->scratch_children.data[i];
                     const LayoutNode& ch = le->nodes.data[ci];
                     const Sizing& cs = x_axis ? ch.cfg.width : ch.cfg.height;
+                    const float cur = x_axis ? ch.width : ch.height;
                     const float fg = layout_flex_grow(le, ch);
-                    if (!ch.is_text && (cs.kind == SizingKind::Grow || fg > 0.0f)) {
+                    if (!ch.is_text && (cs.kind == SizingKind::Grow || fg > 0.0f) &&
+                        cur < grow_max(cs, fg) - kLayoutEpsilon) {
                         le->scratch_children.data[grow_cnt++] = ci;
                         if (fg > 0.0f) has_explicit_weights = true;
                     }
@@ -1987,12 +1995,6 @@ inline void layout_size_axis_tree(LayoutEngine* le, uint32_t root_idx, bool x_ax
                 le->scratch_children.count = grow_cnt;
 
                 if (has_explicit_weights) {
-                    const auto grow_max = [](const Sizing& cs, float fg) noexcept -> float {
-                        if (cs.kind == SizingKind::Fixed && fg > 0.0f) {
-                            return cs.max > 0.0f ? cs.max : kLayoutMaxFloat;
-                        }
-                        return layout_sizing_max(cs);
-                    };
                     for (uint32_t pass = 0; pass <= grow_cnt && size_to_distribute > kLayoutEpsilon; ++pass) {
                         float total_w = 0.0f;
                         for (uint32_t i = 0; i < grow_cnt; ++i) {

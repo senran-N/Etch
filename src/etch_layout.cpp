@@ -3513,13 +3513,14 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
                         const uint32_t hid = entry->hitboxes[i].id;
                         if (hid == 0u) continue;
                         if (hid == ui.active_id || hid == ui.focus_id || hid == ui.right_active_id ||
-                            hid == ui.hovered_span_id) {
+                            hid == ui.hovered_span_id || hovered(hid)) {
                             interactive_hot = true;
                             break;
                         }
                         if (const WidgetState* hws = state_map_find(&ui.states, hid)) {
-                            if ((hws->is_scroll_x || hws->is_scroll_y) &&
-                                (std::fabs(hws->scroll_vel.x) > 0.01f || std::fabs(hws->scroll_vel.y) > 0.01f))
+                            if (hws->hover_t > 0.001f || hws->press_t > 0.001f ||
+                                ((hws->is_scroll_x || hws->is_scroll_y) &&
+                                 (std::fabs(hws->scroll_vel.x) > 0.01f || std::fabs(hws->scroll_vel.y) > 0.01f)))
                             {
                                 interactive_hot = true;
                                 break;

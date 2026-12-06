@@ -487,9 +487,7 @@ VarVirtualListCache* prepare_vlist_raw(
                 float height = h;
                 if (row >= old_count) {
                     height = measure_fn ? measure_fn(row, user_data) : (c_measure_fn ? c_measure_fn(row, user_data) : h);
-                    height = std::isfinite(height)
-                        ? (c->uncapped_heights ? std::fmax(height, 1.0f) : clamp_range(height, 1.0f, 16384.0f))
-                        : h;
+                    height = std::isfinite(height) ? clamp_range(height, 1.0f, 16384.0f) : h;
                     chunks[chunk][row % 256] = height;
                 } else height = chunks[chunk][row % 256];
                 sum += double(height) + gap;
@@ -1091,7 +1089,7 @@ void set_virtual_list_scroll_offset(uint32_t list_id, double offset_y, bool stop
         if (WidgetCold* vc = ensure_widget_cold(ws)) {
             vc->vlist_pending_scroll = false;
             double clamped = (std::isfinite(offset_y) && offset_y > 0.0) ? offset_y : 0.0;
-            if (vc->vscroll_total_h > 0.0) {
+            if (vc->vscroll_total_h > 0.0 || ws->last_box_logical.h > 0.0f) {
                 clamped = clamp_double(clamped, 0.0, vc->vscroll_max_y);
             }
             vc->vscroll_pos_y = clamped;
