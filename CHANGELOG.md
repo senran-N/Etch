@@ -11,14 +11,16 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
-- Added touch pan scrolling, kinetic fling, elastic overscroll, two-finger Canvas zoom, and long-press recognition.
-- Added soft-keyboard input properties, caret avoidance, touch selection handles and edit actions, and Android Back dispatch.
-- Added native VoiceOver and TalkBack accessibility bridges and an optional Android SDK Java integration.
+## [0.1.2] - 2026-12-06
+
+Patch release (`ETCH_ABI_VERSION = 1`, binary-compatible with `0.1.0` and `0.1.1`).
 
 ### Added
 
 - Add Android and iOS window creation, lifecycle and memory-pressure callbacks, safe-area and keyboard insets, touch density, system text preferences, and haptic feedback.
-
+- Add touch pan scrolling, kinetic fling, elastic overscroll, two-finger Canvas zoom, and long-press recognition.
+- Add soft-keyboard input properties, caret avoidance, touch selection handles and edit actions, and Android Back dispatch.
+- Add native VoiceOver and TalkBack accessibility bridges and an optional Android SDK Java integration.
 - Add `HitboxBehavior::Passive` (`ETCH_HITBOX_PASSIVE`) so layout and decorative containers keep bounds, hover observation, and sibling occlusion without capturing pointer presses/clicks from interactive ancestors or blocking custom window chrome dragging.
 
 ### Fixed
