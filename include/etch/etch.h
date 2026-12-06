@@ -2425,6 +2425,9 @@ struct MenuItemDesc {
     uint32_t id = 0; Str label = {}; Str shortcut_hint = {}; uint16_t icon_id = kInvalidIcon;
     bool checked = false; bool disabled = false; bool separator_after = false;
 };
+struct SubMenuDesc {
+    uint32_t id = 0; Str label = {}; uint16_t icon_id = kInvalidIcon; bool disabled = false;
+};
 bool button(const ButtonDesc& desc) noexcept;
 bool checkbox(const CheckboxDesc& desc) noexcept;
 bool toggle_switch(const ToggleSwitchDesc& desc) noexcept;
@@ -2452,6 +2455,8 @@ bool begin_menu(const MenuDesc& desc) noexcept;
 void end_menu() noexcept;
 bool menu_item(const MenuItemDesc& desc) noexcept;
 void menu_separator() noexcept;
+bool begin_sub_menu(const SubMenuDesc& desc) noexcept;
+void end_sub_menu() noexcept;
 
 enum class SplitSizing : uint8_t { Ratio = 0, FirstFixedPx = 1, SecondFixedPx = 2 };
 

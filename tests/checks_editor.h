@@ -1904,6 +1904,139 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                     check(ce_sc.y > 40.0f && ce_sc.x > 40.0f && ce_res.cursor_line > 4u, __LINE__);
                     free_text_buffer(&ceb);
                 }
+
+                // 10h. Tier 2A: UTF-8 codepoint-safe regex + capture replacement + complete multi-cursor editing
+                {
+                    // UTF-8 regex: '.', quantifiers {m,n}, non-greedy *?/??/+?, (?:...) & (...) captures, \b, ReDoS guard
+                    TextBuffer re_buf = {};
+                    const char utf8_src[] = "foo123 bar456 \xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E=789 \xF0\x9F\x9A\x80x abc";
+                    check(init_text_buffer(&re_buf, {utf8_src, static_cast<uint32_t>(sizeof(utf8_src) - 1u)}), __LINE__);
+                    TextSearchMatch re_m = {};
+                    const TextSearchOptions re_cs = {.case_sensitive = true, .whole_word = false, .regex = true};
+                    // '.' must consume full 4-byte emoji 🚀 as 1 codepoint (never split UTF-8 bytes)
+                    check(text_buffer_find_ex(&re_buf, str_lit(".x"), 0u, re_cs, &re_m), __LINE__);
+                    check(re_m.byte_end - re_m.byte_start == 5u, __LINE__); // 4-byte 🚀 + 'x'
+                    // Quantifiers {2,3} and non-greedy +?
+                    check(text_buffer_find_ex(&re_buf, str_lit("[a-z]{3}[0-9]{2,3}"), 0u, re_cs, &re_m) && re_m.byte_start == 0u && re_m.byte_end == 6u, __LINE__);
+                    check(text_buffer_find_ex(&re_buf, str_lit("(.+?)(\\d+)"), 0u, re_cs, &re_m) && re_m.byte_start == 0u && re_m.byte_end == 6u, __LINE__);
+                    // Alternation backtracking across continuation: (a|ab)c must match "abc"
+                    check(text_buffer_find_ex(&re_buf, str_lit("(a|ab)c"), 0u, re_cs, &re_m) && re_m.byte_end - re_m.byte_start == 3u, __LINE__);
+                    // Word boundary \b on ASCII and CJK words + non-capturing (?:...)
+                    check(text_buffer_find_ex(&re_buf, str_lit("\\b(?:bar)\\d+\\b"), 0u, re_cs, &re_m) && re_m.byte_start == 7u && re_m.byte_end == 13u, __LINE__);
+                    check(text_buffer_find_ex(&re_buf, str_lit("\\b\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\\b"), 0u, re_cs, &re_m) && re_m.byte_end - re_m.byte_start == 9u, __LINE__);
+                    // Capture replacement ($1, $2, $0, $&, $$) on UTF-8 CJK + emoji text
+                    TextBuffer repb = {};
+                    const char rep_src[] = "\xE5\x90\x8D=\xE5\xA4\xAA\xE9\x83\x8E \xF0\x9F\x9A\x80=42";
+                    check(init_text_buffer(&repb, {rep_src, static_cast<uint32_t>(sizeof(rep_src) - 1u)}), __LINE__);
+                    const uint32_t re_rep_n = text_buffer_replace_all(&repb, str_lit("([^\\s=]+)=([^\\s=]+)"), str_lit("$2[$1]$$$0"), re_cs);
+                    check(re_rep_n == 2u, __LINE__);
+                    begin_frame(test, {.viewport_w = 400, .viewport_h = 200});
+                    const Str rep_out = text_buffer_line(&repb, 0u);
+                    const char rep_exp[] = "\xE5\xA4\xAA\xE9\x83\x8E[\xE5\x90\x8D]$\xE5\x90\x8D=\xE5\xA4\xAA\xE9\x83\x8E 42[\xF0\x9F\x9A\x80]$\xF0\x9F\x9A\x80=42";
+                    check(rep_out.length == sizeof(rep_exp) - 1u && std::memcmp(rep_out.chars, rep_exp, rep_out.length) == 0, __LINE__);
+                    end_frame(test);
+                    // Non-regex replace_all keeps literal "$1" verbatim
+                    TextBuffer litb = {};
+                    check(init_text_buffer(&litb, str_lit("abc abc")), __LINE__);
+                    check(text_buffer_replace_all(&litb, str_lit("abc"), str_lit("$1"), {.case_sensitive = true, .regex = false}) == 2u, __LINE__);
+                    begin_frame(test, {.viewport_w = 400, .viewport_h = 200});
+                    const Str lit_out = text_buffer_line(&litb, 0u);
+                    check(lit_out.length == 5u && std::memcmp(lit_out.chars, "$1 $1", 5u) == 0, __LINE__);
+                    end_frame(test);
+                    // ReDoS bounded termination
+                    TextBuffer redos_b = {};
+                    check(init_text_buffer(&redos_b, str_lit("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), __LINE__);
+                    check(!text_buffer_find_ex(&redos_b, str_lit("(a+)+b"), 0u, re_cs, &re_m), __LINE__);
+                    free_text_buffer(&re_buf);
+                    free_text_buffer(&repb);
+                    free_text_buffer(&litb);
+                    free_text_buffer(&redos_b);
+
+                    // Complete multi-cursor editing: Ctrl+C/X/V, Up/Down, Home/End, Ctrl+/, Alt+Up/Down, Tab/Shift+Tab
+                    TextBuffer mcb = {};
+                    check(init_text_buffer(&mcb, str_lit("foo alpha\nfoo beta\nfoo gamma\nlast line")), __LINE__);
+                    const uint32_t mce_id = id("tier2a_multicursor_ed");
+                    auto mc_step = [&](uint32_t key = 0u, uint16_t mods = 0u) noexcept {
+                        begin_frame(test, {.viewport_w = 500, .viewport_h = 300, .dt_seconds = 1.f/60.f,
+                                           .key_mods = mods, .key_pressed_code = key});
+                        (void)code_editor({.id = mce_id, .buffer = &mcb, .width = Sizing::fixed(400.0f),
+                                           .height = Sizing::fixed(200.0f), .tab_width = 2u, .language = str_lit("cpp")});
+                        end_frame(test);
+                    };
+                    auto mc_all_text = [&](char* dst, size_t cap) noexcept {
+                        const uint32_t total = text_buffer_byte_length(&mcb);
+                        const uint32_t want = (cap > 1u && total < cap - 1u) ? total : (cap > 1u ? static_cast<uint32_t>(cap - 1u) : 0u);
+                        const uint32_t n = want ? text_buffer_copy_range(&mcb, 0u, want, dst, want) : 0u;
+                        if (cap > 0u) dst[n] = '\0';
+                    };
+                    char txt[256] = {};
+                    mc_step();
+                    request_focus(mce_id);
+                    set_text_selection(mce_id, 0u, 3u); // "foo" on line 0
+                    mc_step(SDLK_D, Mod_Primary); // add line 1 "foo"
+                    mc_step(SDLK_D, Mod_Primary); // add line 2 "foo"
+                    // Ctrl+C joins all 3 selections with '\n'
+                    mc_step(SDLK_C, Mod_Primary);
+                    begin_frame(test, {.viewport_w = 500, .viewport_h = 300});
+                    const Str copied = get_clipboard_text();
+                    check(copied.length == 11u && std::memcmp(copied.chars, "foo\nfoo\nfoo", 11u) == 0, __LINE__);
+                    end_frame(test);
+                    // Ctrl+V with matching 3-line clipboard pastes per-cursor in document order
+                    set_clipboard_text("ONE\nTWO\nTHREE");
+                    mc_step(SDLK_V, Mod_Primary);
+                    mc_all_text(txt, sizeof(txt));
+                    check(std::strcmp(txt, "ONE alpha\nTWO beta\nTHREE gamma\nlast line") == 0, __LINE__);
+                    // Undo restores all 3 lines atomically
+                    mc_step(SDLK_Z, Mod_Primary);
+                    mc_all_text(txt, sizeof(txt));
+                    check(std::strcmp(txt, "foo alpha\nfoo beta\nfoo gamma\nlast line") == 0, __LINE__);
+                    // Ctrl+X cuts all 3 selections atomically
+                    mc_step(SDLK_X, Mod_Primary);
+                    mc_all_text(txt, sizeof(txt));
+                    check(std::strcmp(txt, " alpha\n beta\n gamma\nlast line") == 0, __LINE__);
+                    // Ctrl+V with 1-line clipboard pastes full clipboard at every cursor
+                    set_clipboard_text("bar");
+                    mc_step(SDLK_V, Mod_Primary);
+                    mc_all_text(txt, sizeof(txt));
+                    check(std::strcmp(txt, "bar alpha\nbar beta\nbar gamma\nlast line") == 0, __LINE__);
+                    // Ctrl+/ toggles comment across all 3 cursor lines atomically (and toggles back!)
+                    mc_step(SDLK_SLASH, Mod_Primary);
+                    mc_all_text(txt, sizeof(txt));
+                    check(std::strcmp(txt, "// bar alpha\n// bar beta\n// bar gamma\nlast line") == 0, __LINE__);
+                    mc_step(SDLK_SLASH, Mod_Primary);
+                    mc_all_text(txt, sizeof(txt));
+                    check(std::strcmp(txt, "bar alpha\nbar beta\nbar gamma\nlast line") == 0, __LINE__);
+                    // Home / End + Tab / Shift+Tab across all 3 cursors
+                    mc_step(SDLK_HOME, 0u);
+                    mc_step(SDLK_TAB, 0u);
+                    mc_all_text(txt, sizeof(txt));
+                    check(std::strcmp(txt, "  bar alpha\n  bar beta\n  bar gamma\nlast line") == 0, __LINE__);
+                    mc_step(SDLK_TAB, Mod_Shift);
+                    mc_all_text(txt, sizeof(txt));
+                    check(std::strcmp(txt, "bar alpha\nbar beta\nbar gamma\nlast line") == 0, __LINE__);
+                    // Alt+Down moves merged contiguous block [0..2] below line 3 atomically!
+                    mc_step(SDLK_DOWN, Mod_Alt);
+                    mc_all_text(txt, sizeof(txt));
+                    check(std::strcmp(txt, "last line\nbar alpha\nbar beta\nbar gamma") == 0, __LINE__);
+                    // Alt+Up moves it back!
+                    mc_step(SDLK_UP, Mod_Alt);
+                    mc_all_text(txt, sizeof(txt));
+                    check(std::strcmp(txt, "bar alpha\nbar beta\nbar gamma\nlast line") == 0, __LINE__);
+                    // Down moves all 3 cursors down 1 line (lines 0,1,2 -> 1,2,3), End moves to each line end
+                    mc_step(SDLK_DOWN, 0u);
+                    mc_step(SDLK_END, 0u);
+                    set_clipboard_text("!");
+                    mc_step(SDLK_V, Mod_Primary);
+                    mc_all_text(txt, sizeof(txt));
+                    check(std::strcmp(txt, "bar alpha\nbar beta!\nbar gamma!\nlast line!") == 0, __LINE__);
+                    // Ctrl+Home collapses all extra cursors to doc start (0)
+                    mc_step(SDLK_HOME, Mod_Primary);
+                    set_clipboard_text(">");
+                    mc_step(SDLK_V, Mod_Primary);
+                    mc_all_text(txt, sizeof(txt));
+                    check(std::strcmp(txt, ">bar alpha\nbar beta!\nbar gamma!\nlast line!") == 0, __LINE__);
+                    free_text_buffer(&mcb);
+                }
             }
         }
     }

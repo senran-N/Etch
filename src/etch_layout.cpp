@@ -474,11 +474,12 @@ void emit_vector_fill(Context* ctx, const FilledPathDesc& desc, Vec2 origin, flo
     const Vec2 base = origin + desc.offset * scale;
     if (desc.fill.a > 0u || desc.fill_end.a > 0u) {
         uint32_t count = 0u;
-        SlugRawCurve* raw = decode_vector_path(ctx, desc.svg_path_d, desc.commands, {}, &count);
-        if (count > 0u) {
-            if (desc.fill_rule == FillRule::EvenOdd) {
-                normalize_evenodd_contours(raw, count, &ctx->frame_arena);
-            }
+        SlugRawCurve* raw_mut = decode_vector_path(ctx, desc.svg_path_d, desc.commands, {}, &count);
+        const SlugRawCurve* raw = raw_mut;
+        if (raw_mut && count > 0u && desc.fill_rule == FillRule::EvenOdd) {
+            raw = normalize_evenodd_contours(raw_mut, &count, &ctx->frame_arena);
+        }
+        if (raw && count > 0u) {
             float min_x = raw[0].p1x, max_x = min_x, min_y = raw[0].p1y, max_y = min_y;
             for (uint32_t i = 0u; i < count; ++i) {
                 const SlugRawCurve& r = raw[i];
@@ -1350,6 +1351,8 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->tooltip_prev_winner = ctx->active_ui->tooltip_frame_winner;
     ctx->active_ui->tooltip_frame_winner = 0u;
     ctx->active_ui->tooltip_frame_rank = 0u;
+    ctx->active_ui->tab_bar_items.clear();
+    ctx->active_ui->popup_menu_items.clear();
     ctx->active_ui->prev_top_modal_id = ctx->active_ui->top_modal_id;
     ctx->active_ui->top_modal_id = 0u;
     ctx->active_ui->id_stack_depth = 0u;

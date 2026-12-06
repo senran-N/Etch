@@ -809,6 +809,107 @@ inline bool verify_elastic_restraint_gpu() noexcept {
         check(frame_stats(ctx).slug_glyph_count > 0u, __LINE__);
     }
 
+    // 4. Tier 2A: Single-contour 5-point star EvenOdd + intersecting circles EvenOdd GPU pixel readback.
+    {
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 200, .dpi_scale = 1.0f});
+        begin_box({.width = Sizing::fixed(400), .height = Sizing::fixed(200)});
+        // Single-contour self-intersecting 5-point pentagram: center pentagon is even-parity (MUST be white/unfilled),
+        // all 5 outer tips are odd-parity (MUST be red/filled)!
+        draw_filled_path({
+            .svg_path_d = str_lit("M100 20 L147 165 L24 75 L176 75 L53 165 Z"),
+            .fill = Color::rgba8(220, 30, 30, 255),
+            .fill_rule = FillRule::EvenOdd,
+        });
+        // Two overlapping circles with EvenOdd: overlap lens MUST be white/unfilled, both outer crescents blue/filled!
+        draw_filled_path({
+            .svg_path_d = str_lit("M230 100 A45 45 0 1 0 320 100 A45 45 0 1 0 230 100 Z "
+                                  "M270 100 A45 45 0 1 0 360 100 A45 45 0 1 0 270 100 Z"),
+            .fill = Color::rgba8(25, 90, 230, 255),
+            .fill_rule = FillRule::EvenOdd,
+        });
+        end_box();
+        end_frame(ctx);
+        struct StarCheck {
+            bool center_white = false;
+            bool tips_red = false;
+            bool lens_white = false;
+            bool crescents_blue = false;
+        } sc = {};
+        const bool star_ok = render_headless_pixels(ctx, {
+            .frame_width = 400,
+            .frame_height = 200,
+            .clear_color = Color::white(),
+            .receive = [](const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void* ud) noexcept -> bool {
+                if (!rgba || w < 400u || h < 200u) return false;
+                auto* out = static_cast<StarCheck*>(ud);
+                const auto at = [&](uint32_t x, uint32_t y) noexcept -> const uint8_t* {
+                    return rgba + size_t(y) * pitch + size_t(x) * 4u;
+                };
+                const auto is_white = [](const uint8_t* p) noexcept {
+                    return p[0] > 240u && p[1] > 240u && p[2] > 240u;
+                };
+                const auto is_red = [](const uint8_t* p) noexcept {
+                    return p[0] > 190u && p[1] < 70u && p[2] < 70u;
+                };
+                const auto is_blue = [](const uint8_t* p) noexcept {
+                    return p[2] > 190u && p[0] < 70u;
+                };
+                out->center_white = is_white(at(100u, 100u));
+                out->tips_red = is_red(at(100u, 42u)) && is_red(at(154u, 82u)) &&
+                                is_red(at(46u, 82u)) && is_red(at(136u, 148u)) && is_red(at(64u, 148u));
+                out->lens_white = is_white(at(295u, 100u));
+                out->crescents_blue = is_blue(at(245u, 100u)) && is_blue(at(345u, 100u));
+                return true;
+            },
+            .user_data = &sc,
+        });
+        check(star_ok && sc.center_white && sc.tips_red && sc.lens_white && sc.crescents_blue, __LINE__);
+    }
+
+    // 5. Tier 2A: Concurrent SVG rasterization + font registration thread-safety stress test.
+    {
+        struct SvgWorkerArg {
+            const char* svg;
+            size_t svg_len;
+            int ok_count;
+        };
+        static const char kStressSvg[] =
+            "<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64' viewBox='0 0 64 64'>"
+            "<rect x='4' y='4' width='56' height='56' rx='8' fill='#3B82F6'/>"
+            "<text x='32' y='38' font-size='16' text-anchor='middle' fill='#FFFFFF'>OK</text>"
+            "</svg>";
+        SvgWorkerArg args[4] = {};
+        SDL_Thread* threads[4] = {};
+        for (int ti = 0; ti < 4; ++ti) {
+            args[ti] = {kStressSvg, sizeof(kStressSvg) - 1u, 0};
+            threads[ti] = SDL_CreateThread([](void* ud) noexcept -> int {
+                auto* a = static_cast<SvgWorkerArg*>(ud);
+                for (int iter = 0; iter < 50; ++iter) {
+                    DecodedImage img = {};
+                    if (rasterize_svg_memory(a->svg, a->svg_len, {.width_px = 64u, .height_px = 64u}, &img)) {
+                        if (img.rgba && img.width == 64u && img.height == 64u) ++a->ok_count;
+                        free_decoded_image(&img);
+                    }
+                }
+                return 0;
+            }, "svg_stress", &args[ti]);
+        }
+        // Concurrently exercise register_svg_font_file / register_svg_font_memory on main thread.
+        for (int iter = 0; iter < 40; ++iter) {
+#if defined(_WIN32)
+            (void)register_svg_font_file("sans-serif", false, false, "C:\\Windows\\Fonts\\segoeui.ttf");
+#else
+            (void)register_svg_font_file("sans-serif", false, false, "/nonexistent_svg_font_probe.ttf");
+#endif
+        }
+        int total_ok = 0;
+        for (int ti = 0; ti < 4; ++ti) {
+            if (threads[ti]) SDL_WaitThread(threads[ti], nullptr);
+            total_ok += args[ti].ok_count;
+        }
+        check(total_ok == 200, __LINE__);
+    }
+
     destroy_context(ctx);
     set_current_context(nullptr);
     return ok;

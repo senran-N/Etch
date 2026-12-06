@@ -398,19 +398,23 @@ bool begin_tab_bar(const TabBarDesc& raw) noexcept {
     d.accent = resolve_theme_color(d.accent, thm.accent);
     d.text_color = resolve_theme_color(d.text_color, thm.text_muted);
     d.active_text_color = resolve_theme_color(d.active_text_color, thm.text_primary);
-    auto& ui=*current_context()->active_ui;ui.tab_bars[ui.tab_bar_depth++]=d;
+    auto& ui=*current_context()->active_ui;
+    ui.tab_bar_item_starts[ui.tab_bar_depth] = ui.tab_bar_items.count;
+    ui.tab_bars[ui.tab_bar_depth++]=d;
     begin_box({.id=d.id,.width=d.width,.height=Sizing::fixed(d.height_px),.background=d.background});a11y_semantic(d.id,A11yRole::TabList);return true;
 }
 TabItemResult tab_item(const TabItemDesc& d) noexcept {
     if (!desktop_frame(d.id) || !current_context()->active_ui->tab_bar_depth) return {};
-    const auto bar=current_context()->active_ui->tab_bars[current_context()->active_ui->tab_bar_depth-1];
+    auto& ui = *current_context()->active_ui;
+    const auto bar=ui.tab_bars[ui.tab_bar_depth-1];
+    if (!d.disabled) ui.tab_bar_items.push(d.id);
     const uint32_t close_id=id_index(d.id,0x2302);TabItemResult r={};
     r.closed=d.closable && !d.disabled && clicked(close_id); r.clicked=!r.closed && desktop_activate(d.id,d.disabled);
     if (r.clicked) *bar.active_tab=d.id;
     r.selected=*bar.active_tab==d.id;
     Color tab_bg=desktop_bg(d.id,r.selected ? bar.active_bg : Color{},d.disabled);
     if(!r.selected && !d.disabled) {
-        const auto* ws=state_map_find(&current_context()->active_ui->states,d.id);
+        const auto* ws=state_map_find(&ui.states,d.id);
         tab_bg=Color::lerp_oklab({},bar.hover_bg,ws ? ws->hover_t : 0.f);
     }
     begin_box({.id=d.id,.height=Sizing::grow(),.padding=Padding::xy(12,0),.gap=8,.align_y=AlignY::Center,.background=tab_bg,.focusable=!d.disabled});
@@ -431,7 +435,50 @@ TabItemResult tab_item(const TabItemDesc& d) noexcept {
     }
     end_box();return r;
 }
-void end_tab_bar() noexcept { if(current_context() && current_context()->active_ui->tab_bar_depth) {--current_context()->active_ui->tab_bar_depth;end_box();} }
+void end_tab_bar() noexcept {
+    Context* ctx = current_context();
+    if (!ctx || !ctx->active_ui || !ctx->active_ui->tab_bar_depth) return;
+    auto& ui = *ctx->active_ui;
+    const uint32_t depth = --ui.tab_bar_depth;
+    const TabBarDesc bar = ui.tab_bars[depth];
+    const uint32_t start = ui.tab_bar_item_starts[depth];
+    const uint32_t count = ui.tab_bar_items.count - start;
+    if (count > 0u && bar.active_tab && ui.focus_id != 0u && ui.ime_comp_len == 0u && !ui.frame_escape_consumed_by_ime) {
+        uint32_t focused_idx = count;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (ui.tab_bar_items.data[start + i] == ui.focus_id) {
+                focused_idx = i;
+                break;
+            }
+        }
+        if (focused_idx < count) {
+            const bool rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
+            uint32_t next_idx = focused_idx;
+            bool nav = false;
+            if (consume_key_pressed(SDLK_LEFT, true)) {
+                next_idx = rtl ? ((focused_idx + 1u) % count) : ((focused_idx + count - 1u) % count);
+                nav = true;
+            } else if (consume_key_pressed(SDLK_RIGHT, true)) {
+                next_idx = rtl ? ((focused_idx + count - 1u) % count) : ((focused_idx + 1u) % count);
+                nav = true;
+            } else if (consume_key_pressed(SDLK_HOME, false)) {
+                next_idx = 0u;
+                nav = true;
+            } else if (consume_key_pressed(SDLK_END, false)) {
+                next_idx = count - 1u;
+                nav = true;
+            }
+            if (nav) {
+                const uint32_t target_id = ui.tab_bar_items.data[start + next_idx];
+                *bar.active_tab = target_id;
+                request_focus(target_id);
+                ui.keyboard_focus_active = true;
+            }
+        }
+    }
+    ui.tab_bar_items.count = start;
+    end_box();
+}
 bool slider(const SliderDesc& d) noexcept {
     if(!desktop_frame(d.id) || !d.value || !std::isfinite(*d.value) || !std::isfinite(d.min_value) || !std::isfinite(d.max_value) || d.max_value<=d.min_value || !std::isfinite(d.step) || d.step<0) return false;
     if (d.style == SliderStyle::Track) {
@@ -450,6 +497,131 @@ bool drag_value(const DragValueDesc& d) noexcept {
     if(!desktop_frame(d.id) || !d.value || !std::isfinite(*d.value) || !std::isfinite(d.min_value) || !std::isfinite(d.max_value) || d.max_value<d.min_value || !std::isfinite(d.speed) || !std::isfinite(d.step) || d.step<0) return false;
     return desktop_number(d.id,d.label,d.value,d.min_value,d.max_value,d.step,d.speed,d.format,d.width,d.height_px,d.disabled,false,d.background,d.fill_color,d.text_color);
 }
+namespace {
+DesktopPopup* find_popup(WindowUiState& ui, uint32_t id) noexcept {
+    for (uint32_t i = 0u; i < ui.popup_count; ++i) {
+        if (ui.popups[i].id == id) return &ui.popups[i];
+    }
+    return nullptr;
+}
+void close_child_popups(WindowUiState& ui, uint32_t parent_id, uint32_t keep_id) noexcept {
+    for (uint32_t i = 0u; i < ui.popup_count; ) {
+        if (ui.popups[i].parent_id == parent_id && ui.popups[i].id != keep_id) {
+            close_popup(ui.popups[i].id);
+        } else {
+            ++i;
+        }
+    }
+}
+void close_popup_chain_from(WindowUiState& ui, uint32_t pop_id) noexcept {
+    uint32_t root = pop_id;
+    for (uint32_t hop = 0u; hop < 16u; ++hop) {
+        const DesktopPopup* p = find_popup(ui, root);
+        if (!p || p->parent_id == 0u) break;
+        root = p->parent_id;
+    }
+    close_popup(root);
+}
+bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Anchor attach_elem_anchor, Vec2 attach_offset) noexcept {
+    if (!desktop_frame(d.id) || !is_popup_open(d.id) || current_context()->active_ui->popup_depth >= 16u) return false;
+    if (a11y_take(d.id, A11yAction::Dismiss)) { close_popup(d.id); return false; }
+    Context* ctx = current_context();
+    auto& ui = *ctx->active_ui;
+    DesktopPopup* pop = find_popup(ui, d.id);
+    if (!pop) return false;
+    const bool is_top_popup = (ui.popup_count > 0u && ui.popups[ui.popup_count - 1u].id == d.id);
+    if (is_top_popup && consume_back_button()) { close_popup(d.id); return false; }
+    const bool ime_active = ui.ime_comp_len != 0u || ui.frame_escape_consumed_by_ime;
+    // Escape closes ONLY the topmost popup (restoring focus to parent submenu trigger when applicable).
+    if (is_top_popup && pop->opened_frame != ui.frame_index && !ime_active && consume_key_pressed(SDLK_ESCAPE)) {
+        if (pop->is_sub_menu && pop->parent_id != 0u && pop->trigger_id != 0u) {
+            if (DesktopPopup* par = find_popup(ui, pop->parent_id)) {
+                par->highlighted_id = pop->trigger_id;
+                par->kbd_active = true;
+            }
+            request_focus(pop->trigger_id);
+            ui.keyboard_focus_active = true;
+        }
+        close_popup(d.id);
+        return false;
+    }
+    const bool rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
+    const uint32_t open_sub_key = rtl ? SDLK_LEFT : SDLK_RIGHT;
+    const uint32_t close_sub_key = rtl ? SDLK_RIGHT : SDLK_LEFT;
+    if (is_top_popup && pop->is_sub_menu && !pop->is_combo && pop->opened_frame != ui.frame_index &&
+        !ime_active && consume_key_pressed(close_sub_key))
+    {
+        if (pop->parent_id != 0u && pop->trigger_id != 0u) {
+            if (DesktopPopup* par = find_popup(ui, pop->parent_id)) {
+                par->highlighted_id = pop->trigger_id;
+                par->kbd_active = true;
+            }
+            request_focus(pop->trigger_id);
+            ui.keyboard_focus_active = true;
+        }
+        close_popup(d.id);
+        return false;
+    }
+    bool over_child = false;
+    bool descendant = false;
+    for (uint32_t i = 0u; i < ui.popup_count; ++i) {
+        if (descendant && element_bounds(ui.popups[i].id).contains(pointer_pos())) over_child = true;
+        if (ui.popups[i].id == d.id) descendant = true;
+    }
+    const bool defer_esc_to_child = (!is_top_popup && !ime_active && key_pressed(SDLK_ESCAPE));
+    if (pop->opened_frame != ui.frame_index && !over_child && !back_button_pressed() && !defer_esc_to_child &&
+        should_close_popover(d.id, d.trigger_id))
+    {
+        close_popup(d.id);
+        return false;
+    }
+    pop->activate_highlighted = false;
+    pop->open_highlighted_sub = false;
+    if (is_top_popup && !pop->is_combo && pop->opened_frame != ui.frame_index && !ime_active) {
+        if (pop->highlighted_id != 0u &&
+            (consume_key_pressed(SDLK_RETURN) || consume_key_pressed(SDLK_KP_ENTER) || consume_key_pressed(SDLK_SPACE)))
+        {
+            pop->activate_highlighted = true;
+        } else if (pop->highlighted_id != 0u && key_pressed(open_sub_key)) {
+            pop->open_highlighted_sub = true;
+        }
+    }
+    const Theme& thm = active_theme(ctx);
+    const Color sh_col = resolve_theme_color(d.shadow_color, thm.shadow);
+    const float sh_blur = (std::isfinite(d.shadow_blur) && d.shadow_blur > 0.0f) ? d.shadow_blur : 0.0f;
+    const float b_blur = (std::isfinite(d.backdrop_blur) && d.backdrop_blur > 0.0f) ? d.backdrop_blur : 0.0f;
+    const bool attached = d.attach_to_trigger && d.trigger_id != 0u;
+    const bool use_elev = d.shadow_color.is_theme_auto() && sh_blur == 20.0f;
+    BoxDesc pop_box = {
+        .id = d.id, .axis = Axis::Col,
+        .width = d.match_trigger_width && d.trigger_id ? Sizing::percent(1) : d.width,
+        .height = d.height, .padding = d.padding, .gap = d.gap,
+        .background = resolve_theme_color(d.background, thm.bg_popup),
+        .border_color = resolve_theme_color(d.border_color, thm.border_control), .border_width = 1,
+        .radius = resolve_theme_corners(d.radius, Corners::all(thm.radius_control_px)),
+        .scroll_y = d.scroll_y && d.height.kind == SizingKind::Fixed,
+        .attach_to = attached ? AttachTo::Element : AttachTo::Root,
+        .attach_element_id = d.trigger_id,
+        .anchor_element = attached ? attach_elem_anchor : Anchor::TopLeft,
+        .anchor_parent = attached ? attach_parent_anchor : Anchor::TopLeft,
+        .floating_offset = attached ? attach_offset : pop->anchor,
+        .z_index = d.z_index,
+        .backdrop_blur = b_blur, .clamp_to_viewport = true, .top_rim_alpha = 0.08f,
+        .flip_on_overflow = d.flip_on_overflow,
+        .elevation = use_elev ? Elevation::Lg : Elevation::None,
+    };
+    if (!use_elev && sh_blur > 0.0f && sh_col.a > 0u) {
+        pop_box.shadows[0] = {.offset = {0.0f, 6.0f}, .blur_px = sh_blur, .color = sh_col};
+        pop_box.shadow_count = 1u;
+    }
+    begin_box(pop_box);
+    a11y_semantic(d.id, A11yRole::Menu, {}, 0, 64u);
+    ui.popup_menu_item_starts[ui.popup_depth] = ui.popup_menu_items.count;
+    ui.popup_build_ids[ui.popup_depth++] = d.id;
+    return true;
+}
+} // namespace
+
 void open_popup(uint32_t id, Vec2 anchor) noexcept {
     if(!current_context() || !id) return;
     auto& ui=*current_context()->active_ui;
@@ -459,7 +631,14 @@ void open_popup(uint32_t id, Vec2 anchor) noexcept {
     if(!std::isfinite(anchor.x) || !std::isfinite(anchor.y)) return;
     uint32_t parent=0;
     if(ui.popup_depth) parent=ui.popup_build_ids[ui.popup_depth-1];
-    ui.popups[ui.popup_count++]={id,anchor,ui.frame_index,0,parent};request_redraw(current_context());
+    DesktopPopup next = {};
+    next.id = id;
+    next.anchor = anchor;
+    next.opened_frame = ui.frame_index;
+    next.selection = -1;
+    next.parent_id = parent;
+    ui.popups[ui.popup_count++] = next;
+    request_redraw(current_context());
 }
 void close_popup(uint32_t id) noexcept {
     if(!current_context()) { return; } auto& ui=*current_context()->active_ui;
@@ -481,42 +660,64 @@ bool is_popup_open(uint32_t id) noexcept {
     for(uint32_t i=0;i<ui.popup_count;++i) { if(ui.popups[i].id==id) return true; } return false;
 }
 bool begin_popup(const PopupDesc& d) noexcept {
-    if(!desktop_frame(d.id) || !is_popup_open(d.id) || current_context()->active_ui->popup_depth >= 16u) return false;
-    if(a11y_take(d.id,A11yAction::Dismiss)){close_popup(d.id);return false;}
-    auto& ui=*current_context()->active_ui; DesktopPopup pop={};
-    for(uint32_t i=0;i<ui.popup_count;++i) if(ui.popups[i].id==d.id) pop=ui.popups[i];
-    if (ui.popups[ui.popup_count - 1u].id == d.id && consume_back_button()) {close_popup(d.id);return false;}
-    bool over_child = false;
-    bool descendant = false;
-    for (uint32_t i=0;i<ui.popup_count;++i) {
-        if (descendant && element_bounds(ui.popups[i].id).contains(pointer_pos())) over_child=true;
-        if (ui.popups[i].id==d.id) descendant=true;
-    }
-    if(pop.opened_frame != ui.frame_index && !over_child && !back_button_pressed() && should_close_popover(d.id,d.trigger_id)) {close_popup(d.id);return false;}
-    const Theme& thm = active_theme(current_context());
-    const Color sh_col = resolve_theme_color(d.shadow_color, thm.shadow);
-    const float sh_blur = (std::isfinite(d.shadow_blur) && d.shadow_blur > 0.0f) ? d.shadow_blur : 0.0f;
-    const float b_blur = (std::isfinite(d.backdrop_blur) && d.backdrop_blur > 0.0f) ? d.backdrop_blur : 0.0f;
-    const bool attached = d.attach_to_trigger && d.trigger_id != 0u;
-    const bool use_elev = d.shadow_color.is_theme_auto() && sh_blur == 20.0f;
-    BoxDesc pop_box = {.id=d.id,.axis=Axis::Col,.width=d.match_trigger_width && d.trigger_id ? Sizing::percent(1) : d.width,.height=d.height,.padding=d.padding,.gap=d.gap,
-        .background=resolve_theme_color(d.background, thm.bg_popup),
-        .border_color=resolve_theme_color(d.border_color, thm.border_control),.border_width=1,
-        .radius=resolve_theme_corners(d.radius, Corners::all(thm.radius_control_px)),
-        .scroll_y=d.scroll_y && d.height.kind==SizingKind::Fixed,
-        .attach_to=attached ? AttachTo::Element : AttachTo::Root,.attach_element_id=d.trigger_id,
-        .anchor_parent=attached ? Anchor::BottomLeft : Anchor::TopLeft,.floating_offset=attached ? Vec2{} : pop.anchor,.z_index=d.z_index,
-        .backdrop_blur=b_blur,.clamp_to_viewport=true,.top_rim_alpha=0.08f,.flip_on_overflow=d.flip_on_overflow,
-        .elevation=use_elev ? Elevation::Lg : Elevation::None};
-    if (!use_elev && sh_blur > 0.0f && sh_col.a > 0u) {
-        pop_box.shadows[0] = {.offset = {0.0f, 6.0f}, .blur_px = sh_blur, .color = sh_col};
-        pop_box.shadow_count = 1u;
-    }
-    begin_box(pop_box);
-    a11y_semantic(d.id,A11yRole::Menu,{},0,64u);
-    ui.popup_build_ids[ui.popup_depth++]=d.id;return true;
+    return begin_popup_internal(d, Anchor::BottomLeft, Anchor::TopLeft, Vec2{});
 }
-void end_popup() noexcept {if(current_context() && current_context()->active_ui->popup_depth) {--current_context()->active_ui->popup_depth;end_box();}}
+void end_popup() noexcept {
+    Context* ctx = current_context();
+    if (!ctx || !ctx->active_ui || !ctx->active_ui->popup_depth) return;
+    auto& ui = *ctx->active_ui;
+    const uint32_t depth = --ui.popup_depth;
+    const uint32_t pop_id = ui.popup_build_ids[depth];
+    const uint32_t start = ui.popup_menu_item_starts[depth];
+    const uint32_t count = ui.popup_menu_items.count - start;
+    DesktopPopup* pop = find_popup(ui, pop_id);
+    if (pop && !pop->is_combo && count > 0u) {
+        const bool is_top = (ui.popup_count > 0u && ui.popups[ui.popup_count - 1u].id == pop_id);
+        if (pop->kbd_active && pop->highlighted_id == 0u) {
+            const uint32_t first_id = ui.popup_menu_items.data[start];
+            pop->highlighted_id = first_id;
+            pop->selection = 0;
+            request_focus(first_id);
+            ui.keyboard_focus_active = true;
+            request_redraw(ctx);
+        }
+        if (is_top && ui.ime_comp_len == 0u && !ui.frame_escape_consumed_by_ime) {
+            int cur_idx = -1;
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (ui.popup_menu_items.data[start + i] == pop->highlighted_id) {
+                    cur_idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            int next_idx = cur_idx;
+            bool nav = false;
+            if (consume_key_pressed(SDLK_DOWN, true)) {
+                next_idx = (cur_idx < 0 || cur_idx + 1 >= static_cast<int>(count)) ? 0 : (cur_idx + 1);
+                nav = true;
+            } else if (consume_key_pressed(SDLK_UP, true)) {
+                next_idx = (cur_idx <= 0) ? (static_cast<int>(count) - 1) : (cur_idx - 1);
+                nav = true;
+            } else if (consume_key_pressed(SDLK_HOME, false)) {
+                next_idx = 0;
+                nav = true;
+            } else if (consume_key_pressed(SDLK_END, false)) {
+                next_idx = static_cast<int>(count) - 1;
+                nav = true;
+            }
+            if (nav) {
+                const uint32_t target_id = ui.popup_menu_items.data[start + static_cast<uint32_t>(next_idx)];
+                pop->highlighted_id = target_id;
+                pop->selection = next_idx;
+                pop->kbd_active = true;
+                request_focus(target_id);
+                ui.keyboard_focus_active = true;
+                request_redraw(ctx);
+            }
+        }
+    }
+    ui.popup_menu_items.count = start;
+    end_box();
+}
 bool begin_context_menu(uint32_t id, uint32_t target) noexcept {
     if(!desktop_frame(id)) return false;
     if(target ? right_clicked(target) : right_clicked_anywhere()) {close_popup();open_popup(id);}
@@ -542,11 +743,29 @@ bool begin_menu(const MenuDesc& d) noexcept {
 void end_menu() noexcept {end_popup();}
 bool menu_item(const MenuItemDesc& d) noexcept {
     if (!desktop_frame(d.id)) return false;
-    const bool hit=desktop_activate(d.id,d.disabled);
-    const Theme& thm = active_theme(current_context());
+    Context* ctx = current_context();
+    auto& ui = *ctx->active_ui;
+    DesktopPopup* cur_pop = ui.popup_depth ? find_popup(ui, ui.popup_build_ids[ui.popup_depth - 1u]) : nullptr;
+    const bool track_menu = (!d.disabled && cur_pop && !cur_pop->is_combo);
+    if (track_menu) {
+        ui.popup_menu_items.push(d.id);
+        const bool ptr_moved = (ui.pointer_delta.x != 0.0f || ui.pointer_delta.y != 0.0f);
+        if (hovered(d.id) && (ptr_moved || !cur_pop->kbd_active)) {
+            cur_pop->highlighted_id = d.id;
+            cur_pop->kbd_active = false;
+            close_child_popups(ui, cur_pop->id, 0u);
+        } else if (focused(d.id) && cur_pop->highlighted_id == 0u) {
+            cur_pop->highlighted_id = d.id;
+        }
+    }
+    const bool kbd_hit = track_menu && cur_pop->activate_highlighted && cur_pop->highlighted_id == d.id;
+    const bool hit = kbd_hit || desktop_activate(d.id, d.disabled);
+    const bool is_hl = track_menu && cur_pop->highlighted_id == d.id;
+    const Theme& thm = active_theme(ctx);
     const Color fg = d.disabled ? thm.text_disabled : thm.text_primary;
+    const Color base_bg = is_hl ? thm.surface_active : Color{};
     begin_box({.id=d.id,.width=Sizing::grow(),.height=Sizing::fixed(26),.padding=Padding::xy(8,0),.gap=8,.align_y=AlignY::Center,
-        .background=desktop_bg(d.id,Color{},d.disabled),.radius=Corners::all(thm.radius_small_px * 0.6f),.focusable=!d.disabled});
+        .background=desktop_bg(d.id,base_bg,d.disabled),.radius=Corners::all(thm.radius_small_px * 0.6f),.focusable=!d.disabled});
     a11y_semantic(d.id,A11yRole::MenuItem,d.label,(d.disabled?A11yState_Disabled:0u)|(d.checked?A11yState_Checked:0u),3u);
     if(d.checked) {
         begin_box({.width=Sizing::fixed(12),.height=Sizing::fixed(12)});
@@ -559,14 +778,88 @@ bool menu_item(const MenuItemDesc& d) noexcept {
     desktop_label(d.shortcut_hint,12,kFontSans,thm.text_muted);end_box();
     if(d.separator_after) menu_separator();
     if(hit) {
-        auto& ui=*current_context()->active_ui;
         if(ui.menu_open_id) close_popup(ui.menu_open_id);
-        else if(ui.popup_depth) close_popup(ui.popup_build_ids[ui.popup_depth-1u]);
+        else if(ui.popup_depth) close_popup_chain_from(ui, ui.popup_build_ids[ui.popup_depth-1u]);
         else close_popup();
     }
     return hit;
 }
 void menu_separator() noexcept {begin_box({.width=Sizing::grow(),.height=Sizing::fixed(1),.background=active_theme(current_context()).border_control});end_box();}
+bool begin_sub_menu(const SubMenuDesc& d) noexcept {
+    if (!desktop_frame(d.id)) return false;
+    Context* ctx = current_context();
+    auto& ui = *ctx->active_ui;
+    const uint32_t item_id = id_index(d.id, 0x230Bu);
+    const bool rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
+    const uint32_t open_sub_key = rtl ? SDLK_LEFT : SDLK_RIGHT;
+    DesktopPopup* parent_pop = ui.popup_depth ? find_popup(ui, ui.popup_build_ids[ui.popup_depth - 1u]) : nullptr;
+    const bool track_menu = (!d.disabled && parent_pop && !parent_pop->is_combo);
+    if (track_menu) {
+        ui.popup_menu_items.push(item_id);
+        const bool ptr_moved = (ui.pointer_delta.x != 0.0f || ui.pointer_delta.y != 0.0f);
+        if (hovered(item_id) && (ptr_moved || !parent_pop->kbd_active)) {
+            parent_pop->highlighted_id = item_id;
+            parent_pop->kbd_active = false;
+        } else if (focused(item_id) && parent_pop->highlighted_id == 0u) {
+            parent_pop->highlighted_id = item_id;
+        }
+    }
+    bool sub_open = !d.disabled && is_popup_open(d.id);
+    const bool kbd_open = track_menu && parent_pop->highlighted_id == item_id &&
+        (parent_pop->activate_highlighted || parent_pop->open_highlighted_sub);
+    const bool hover_open = !d.disabled && hovered(item_id) && !sub_open;
+    const bool click_open = !d.disabled && clicked(item_id);
+    if (kbd_open || hover_open || click_open) {
+        if (kbd_open && parent_pop->open_highlighted_sub) {
+            (void)consume_key_pressed(open_sub_key, false);
+        }
+        if (parent_pop) close_child_popups(ui, parent_pop->id, d.id);
+        if (!sub_open) {
+            open_popup(d.id, {0.0f, 0.0f});
+            if (DesktopPopup* sp = find_popup(ui, d.id)) {
+                sp->is_sub_menu = true;
+                sp->trigger_id = item_id;
+                sp->kbd_active = kbd_open;
+            }
+            sub_open = is_popup_open(d.id);
+        }
+    }
+    const bool is_hl = !d.disabled && (sub_open || (track_menu && parent_pop->highlighted_id == item_id));
+    const Theme& thm = active_theme(ctx);
+    const Color fg = d.disabled ? thm.text_disabled : thm.text_primary;
+    const Color base_bg = is_hl ? thm.surface_active : Color{};
+    begin_box({
+        .id = item_id, .width = Sizing::grow(), .height = Sizing::fixed(26),
+        .padding = Padding::xy(8, 0), .gap = 8, .align_y = AlignY::Center,
+        .background = desktop_bg(item_id, base_bg, d.disabled),
+        .radius = Corners::all(thm.radius_small_px * 0.6f), .focusable = !d.disabled,
+    });
+    a11y_semantic(item_id, A11yRole::MenuItem, d.label,
+        (d.disabled ? A11yState_Disabled : 0u) | (sub_open ? A11yState_Expanded : 0u), 51u);
+    if (d.icon_id != kInvalidIcon) icon({.icon_id = d.icon_id, .size_px = 14, .color = fg});
+    desktop_label(d.label, 13, kFontSans, fg);
+    begin_box({.width = Sizing::grow()}); end_box();
+    begin_box({.width = Sizing::fixed(10), .height = Sizing::fixed(10)});
+    const Color chev_col = d.disabled ? thm.text_disabled : thm.text_muted;
+    if (rtl) {
+        draw_line({.from = {7.0f, 1.5f}, .to = {3.0f, 5.0f}, .color = chev_col, .thickness = 1.4f});
+        draw_line({.from = {3.0f, 5.0f}, .to = {7.0f, 8.5f}, .color = chev_col, .thickness = 1.4f});
+    } else {
+        draw_line({.from = {3.0f, 1.5f}, .to = {7.0f, 5.0f}, .color = chev_col, .thickness = 1.4f});
+        draw_line({.from = {7.0f, 5.0f}, .to = {3.0f, 8.5f}, .color = chev_col, .thickness = 1.4f});
+    }
+    end_box();
+    end_box();
+    if (!sub_open) return false;
+    const int16_t sub_z = static_cast<int16_t>(200 + static_cast<int16_t>(ui.popup_depth * 2u));
+    const Anchor par_anc = rtl ? Anchor::TopLeft : Anchor::TopRight;
+    const Anchor elm_anc = rtl ? Anchor::TopRight : Anchor::TopLeft;
+    const Vec2 off = rtl ? Vec2{-8.0f, -6.0f} : Vec2{8.0f, -6.0f};
+    return begin_popup_internal(
+        {.id = d.id, .trigger_id = item_id, .z_index = sub_z, .attach_to_trigger = true, .flip_on_overflow = true},
+        par_anc, elm_anc, off);
+}
+void end_sub_menu() noexcept { end_popup(); }
 bool combo_box(const ComboBoxDesc& d) noexcept {
     if(!desktop_frame(d.id) || !d.selected_index || d.items.empty() || d.items.size()>uint32_t(INT32_MAX) || !std::isfinite(d.max_popup_height_px) || d.max_popup_height_px<40 || d.max_popup_height_px>16384) return false;
     Context* ctx = current_context();
@@ -616,7 +909,11 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
     PendingA11yAction cb_act={};const bool got_cb=a11y_take_any(d.id,50u,&cb_act);
     bool expanded=is_popup_open(pop);
     if(got_cb && cb_act.action!=A11yAction::Press)expanded=(cb_act.action==A11yAction::Expand);
-    if(expanded && !is_popup_open(pop)){const Rect r=element_bounds(d.id);open_popup(pop,{r.x,r.y+r.h});request_focus(d.id);}
+    if(expanded && !is_popup_open(pop)){
+        const Rect r=element_bounds(d.id);open_popup(pop,{r.x,r.y+r.h});
+        if (DesktopPopup* cp = find_popup(*ctx->active_ui, pop)) { cp->is_combo = true; cp->selection = *d.selected_index; }
+        request_focus(d.id);
+    }
     if(!expanded && is_popup_open(pop))close_popup(pop);
     auto& ui=*current_context()->active_ui;int index=*d.selected_index;
     const WidgetState* focus=state_map_find(&current_context()->active_ui->states,ui.focus_id);
@@ -651,7 +948,7 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
         if(is_popup_open(pop)) close_popup(pop);else {
             const Rect r=element_bounds(d.id);open_popup(pop,{r.x,r.y+r.h});
             request_focus(d.id);
-            if(ui.popup_count > 0 && ui.popups[ui.popup_count-1].id == pop) ui.popups[ui.popup_count-1].selection=*d.selected_index;
+            if (DesktopPopup* cp = find_popup(ui, pop)) { cp->is_combo = true; cp->selection = *d.selected_index; }
             index=*d.selected_index;
         }
     }
@@ -683,12 +980,26 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
     return changed;
 }
 void set_tooltip(uint32_t target, const TooltipDesc& d) noexcept {
-    if(!desktop_frame(target) || !d.text.chars || !std::isfinite(d.delay_seconds) || !std::isfinite(d.max_width_px) || d.max_width_px<=0) return;
+    if (!desktop_frame(target) || !d.text.chars || !std::isfinite(d.delay_seconds) || !std::isfinite(d.max_width_px) || d.max_width_px <= 0.0f) return;
     Context* ctx = current_context();
     auto& ui = *ctx->active_ui;
-    if(!hovered(target)) {if(ui.tooltip_target==target) {ui.tooltip_target=0;ui.tooltip_wake_tick=0;} return;}
+    const uint32_t tip_id = id_index(target, 0x2305u);
+    const bool by_hover = hovered(target);
+    const bool by_tip_hover = (ui.tooltip_target == target) && hovered(tip_id);
+    const bool by_focus = keyboard_focus_visible(target);
+    const bool active = by_hover || by_tip_hover || by_focus;
+    if (!active) {
+        if (ui.tooltip_target == target) { ui.tooltip_target = 0u; ui.tooltip_wake_tick = 0u; }
+        if (ui.tooltip_dismissed_target == target) ui.tooltip_dismissed_target = 0u;
+        return;
+    }
+    if (ui.tooltip_dismissed_target == target) return;
     uint32_t rank = 0u;
-    if (const WidgetState* ws = state_map_find(&ui.states, target); ws && ws->is_text_span && ws->span_hovered) {
+    if (by_focus) {
+        rank = ui.pointer_over_ids.count + 2u;
+    } else if (by_tip_hover) {
+        rank = ui.pointer_over_ids.count + 1u;
+    } else if (const WidgetState* ws = state_map_find(&ui.states, target); ws && ws->is_text_span && ws->span_hovered) {
         rank = ui.pointer_over_ids.count + 1u;
     } else {
         for (uint32_t i = ui.pointer_over_ids.count; i > 0u; --i) {
@@ -697,28 +1008,53 @@ void set_tooltip(uint32_t target, const TooltipDesc& d) noexcept {
     }
     if (rank > ui.tooltip_frame_rank) { ui.tooltip_frame_rank = rank; ui.tooltip_frame_winner = target; }
     if ((ui.tooltip_prev_winner != 0u && ui.tooltip_prev_winner != target) || ui.tooltip_frame_winner != target) return;
-    if(ui.tooltip_target!=target) {
-        ui.tooltip_target=target;
-        ui.tooltip_start=ui.elapsed_seconds;
-        ui.tooltip_start_tick=SDL_GetTicks();
-        ui.tooltip_wake_tick=0;
+    if (ui.tooltip_target != target) {
+        ui.tooltip_target = target;
+        ui.tooltip_start = ui.elapsed_seconds;
+        ui.tooltip_start_tick = SDL_GetTicks();
+        ui.tooltip_wake_tick = 0u;
     }
+    const float eff_delay = (by_focus || by_tip_hover) ? 0.0f : d.delay_seconds;
     const float frame_elapsed = ui.elapsed_seconds - ui.tooltip_start;
     const float elapsed = ctx->headless
         ? frame_elapsed
         : std::fmax(frame_elapsed, static_cast<float>(SDL_GetTicks() - ui.tooltip_start_tick) * 0.001f);
-    if(elapsed < d.delay_seconds) {
-        const uint64_t rem_ms = static_cast<uint64_t>(std::ceil((d.delay_seconds - elapsed) * 1000.0f));
+    if (elapsed < eff_delay) {
+        const uint64_t rem_ms = static_cast<uint64_t>(std::ceil((eff_delay - elapsed) * 1000.0f));
         ui.tooltip_wake_tick = SDL_GetTicks() + (rem_ms > 0u ? rem_ms : 1u);
         return;
     }
-    ui.tooltip_wake_tick = 0;
+    ui.tooltip_wake_tick = 0u;
+    if (!ui.frame_escape_consumed_by_ime && ui.popup_count == 0u && ui.modal_depth == 0u && consume_key_pressed(SDLK_ESCAPE)) {
+        ui.tooltip_dismissed_target = target;
+        ui.tooltip_target = 0u;
+        ui.tooltip_wake_tick = 0u;
+        ui.tooltip_frame_winner = 0u;
+        ui.tooltip_frame_rank = 0u;
+        request_redraw(ctx);
+        return;
+    }
     const Theme& thm = active_theme(ctx);
-    const uint32_t id=id_index(target,0x2305);const Vec2 p=pointer_pos();
-    begin_box({.id=id,.width=Sizing::fit(0,d.max_width_px),.padding=Padding::all(8),.background=thm.bg_tooltip,.border_color=thm.border_tooltip,.border_width=1,.radius=Corners::all(thm.radius_small_px),
-        .attach_to=AttachTo::Root,.anchor_parent=Anchor::TopLeft,.floating_offset={p.x+12,p.y+18},.z_index=d.z_index,.pointer_passthrough=true,.clamp_to_viewport=true});
-    a11y_semantic(id,A11yRole::Tooltip,d.text);
-    text(d.text,{.color=thm.text_primary,.font_size_px=d.font_size_px});end_box();
+    begin_box({
+        .id = tip_id,
+        .width = Sizing::fit(0.0f, d.max_width_px),
+        .padding = Padding::all(8.0f),
+        .background = thm.bg_tooltip,
+        .border_color = thm.border_tooltip,
+        .border_width = 1.0f,
+        .radius = Corners::all(thm.radius_small_px),
+        .attach_to = AttachTo::Element,
+        .attach_element_id = target,
+        .anchor_element = Anchor::TopCenter,
+        .anchor_parent = Anchor::BottomCenter,
+        .floating_offset = {0.0f, 6.0f},
+        .z_index = d.z_index,
+        .clamp_to_viewport = true,
+        .flip_on_overflow = true,
+    });
+    a11y_semantic(tip_id, A11yRole::Tooltip, d.text);
+    text(d.text, {.color = thm.text_primary, .font_size_px = d.font_size_px});
+    end_box();
 }
 void set_tooltip(uint32_t target, Str text_value) noexcept {set_tooltip(target,TooltipDesc{.text=text_value});}
 bool begin_modal(const ModalDesc& d) noexcept {

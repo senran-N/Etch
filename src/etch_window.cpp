@@ -422,6 +422,7 @@ struct OwnedMimeBundle {
     bool* sync_cleaned = nullptr;
 };
 
+SDL_SpinLock g_clipboard_mime_lock = 0;
 OwnedMimeBundle g_clipboard_mime_store = {};
 bool g_clipboard_mime_atexit_registered = false;
 
@@ -436,7 +437,12 @@ void free_mime_bundle_contents(OwnedMimeBundle* b) noexcept {
 }
 
 void cleanup_global_clipboard_mime_store() noexcept {
-    free_mime_bundle_contents(&g_clipboard_mime_store);
+    OwnedMimeBundle old = {};
+    SDL_LockSpinlock(&g_clipboard_mime_lock);
+    old = g_clipboard_mime_store;
+    g_clipboard_mime_store = {};
+    SDL_UnlockSpinlock(&g_clipboard_mime_lock);
+    free_mime_bundle_contents(&old);
 }
 
 bool clone_mime_bundle(std::span<const MimeDragEntry> src, OwnedMimeBundle* dst) noexcept {
@@ -545,7 +551,12 @@ ClipboardMimeData copy_bytes_to_arena(const void* raw, size_t sz, Arena* dst_are
 bool set_clipboard_mime(std::span<const MimeDragEntry> entries) noexcept {
     Context* ctx = current_context();
     if (entries.empty()) {
-        free_mime_bundle_contents(&g_clipboard_mime_store);
+        OwnedMimeBundle old = {};
+        SDL_LockSpinlock(&g_clipboard_mime_lock);
+        old = g_clipboard_mime_store;
+        g_clipboard_mime_store = {};
+        SDL_UnlockSpinlock(&g_clipboard_mime_lock);
+        free_mime_bundle_contents(&old);
         if ((!ctx || !ctx->headless) && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
             return SDL_ClearClipboardData();
         }
@@ -556,12 +567,20 @@ bool set_clipboard_mime(std::span<const MimeDragEntry> entries) noexcept {
     if (!clone_mime_bundle(entries, &next_local)) {
         return false;
     }
+    OwnedMimeBundle old = {};
+    bool register_atexit = false;
+    SDL_LockSpinlock(&g_clipboard_mime_lock);
     if (!g_clipboard_mime_atexit_registered) {
         g_clipboard_mime_atexit_registered = true;
+        register_atexit = true;
+    }
+    old = g_clipboard_mime_store;
+    g_clipboard_mime_store = next_local;
+    SDL_UnlockSpinlock(&g_clipboard_mime_lock);
+    if (register_atexit) {
         std::atexit(cleanup_global_clipboard_mime_store);
     }
-    free_mime_bundle_contents(&g_clipboard_mime_store);
-    g_clipboard_mime_store = next_local;
+    free_mime_bundle_contents(&old);
 
     if ((!ctx || !ctx->headless) && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
         auto* sdl_bundle = static_cast<OwnedMimeBundle*>(SDL_calloc(1u, sizeof(OwnedMimeBundle)));
@@ -605,7 +624,10 @@ bool has_clipboard_mime(Str mime_type) noexcept {
         }
         return SDL_HasClipboardData(mime_cstr);
     }
-    return find_local_mime_entry(mime_type) != nullptr;
+    SDL_LockSpinlock(&g_clipboard_mime_lock);
+    const bool found = (find_local_mime_entry(mime_type) != nullptr);
+    SDL_UnlockSpinlock(&g_clipboard_mime_lock);
+    return found;
 }
 
 ClipboardMimeData get_clipboard_mime(Str mime_type, Arena* arena) noexcept {
@@ -631,11 +653,13 @@ ClipboardMimeData get_clipboard_mime(Str mime_type, Arena* arena) noexcept {
         SDL_free(raw);
         return out;
     }
+    SDL_LockSpinlock(&g_clipboard_mime_lock);
     const OwnedMimeEntry* e = find_local_mime_entry(mime_type);
-    if (!e) {
-        return ClipboardMimeData{};
-    }
-    return copy_bytes_to_arena(e->bytes, static_cast<size_t>(e->size), dst_arena);
+    const ClipboardMimeData out = e
+        ? copy_bytes_to_arena(e->bytes, static_cast<size_t>(e->size), dst_arena)
+        : ClipboardMimeData{};
+    SDL_UnlockSpinlock(&g_clipboard_mime_lock);
+    return out;
 }
 
 // ============================================================================

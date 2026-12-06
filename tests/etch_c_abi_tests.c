@@ -2850,6 +2850,42 @@ int main(void) {
         mq.label_contains = ETCH_STR_LIT("Cut");
         ok_i18n_c99 = ok_i18n_c99 && etch_automation_assert_node(ctx, &mq, NULL, NULL);
         etch_close_popup(0u);
+
+        /* Tier 2A C99 ABI: cascading submenu (etch_sub_menu_desc_default / etch_begin_sub_menu / etch_end_sub_menu). */
+        EtchSubMenuDesc smd = etch_sub_menu_desc_default();
+        ok_i18n_c99 = ok_i18n_c99 && smd.struct_size == (uint32_t)sizeof(EtchSubMenuDesc);
+        const uint32_t c_pop = etch_id("c_t2a_pop");
+        const uint32_t c_sub = etch_id("c_t2a_sub");
+        const uint32_t c_leaf = etch_id("c_t2a_leaf");
+        smd.id = c_sub;
+        smd.label = ETCH_STR_LIT("More");
+        EtchPopupDesc pd = etch_popup_desc_default();
+        pd.id = c_pop;
+        EtchMenuItemDesc leaf_d = etch_menu_item_desc_default();
+        leaf_d.id = c_leaf;
+        leaf_d.label = ETCH_STR_LIT("Deep Action");
+        EtchSubMenuDesc bad_smd = smd;
+        bad_smd.struct_size = 2u;
+
+        etch_open_popup(c_pop, etch_vec2(20.0f, 20.0f));
+        bool leaf_hit = false;
+        EtchFrameDesc mfd = etch_frame_desc_default();
+        mfd.viewport_w = 500u;
+        mfd.viewport_h = 300u;
+        for (int step_i = 0; step_i < 5; ++step_i) {
+            mfd.key_pressed_code = (step_i == 1) ? SDLK_DOWN : ((step_i == 2) ? SDLK_RIGHT : ((step_i == 4) ? SDLK_RETURN : 0u));
+            etch_begin_frame(ctx, &mfd);
+            if (etch_begin_popup(&pd)) {
+                ok_i18n_c99 = ok_i18n_c99 && !etch_begin_sub_menu(&bad_smd);
+                if (etch_begin_sub_menu(&smd)) {
+                    leaf_hit = leaf_hit || etch_menu_item(&leaf_d);
+                    etch_end_sub_menu();
+                }
+                etch_end_popup();
+            }
+            etch_end_frame(ctx);
+        }
+        ok_i18n_c99 = ok_i18n_c99 && leaf_hit && !etch_is_popup_open(c_pop) && !etch_is_popup_open(c_sub);
     }
 
     etch_destroy_context(ctx);

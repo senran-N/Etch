@@ -23,6 +23,7 @@ struct SurfaceCpuEntry {
     SurfaceCodeCopy msl = {};
 };
 
+SDL_SpinLock     g_surface_cpu_lock = 0;
 SurfaceCpuEntry* g_surface_cpu_entries = nullptr;
 uint32_t         g_surface_cpu_count = 0u;
 uint32_t         g_surface_cpu_cap = 0u;
@@ -30,6 +31,13 @@ uint32_t         g_surface_cpu_cap = 0u;
 void free_surface_code_copy(SurfaceCodeCopy* copy) noexcept {
     std::free(copy->bytes);
     *copy = {};
+}
+
+void free_surface_cpu_entry(SurfaceCpuEntry* entry) noexcept {
+    free_surface_code_copy(&entry->spirv);
+    free_surface_code_copy(&entry->dxil);
+    free_surface_code_copy(&entry->msl);
+    *entry = {};
 }
 
 bool copy_surface_code(const ShaderSurfaceCode& src, SurfaceCodeCopy* dst) noexcept {
@@ -52,41 +60,66 @@ bool copy_surface_code(const ShaderSurfaceCode& src, SurfaceCodeCopy* dst) noexc
     return true;
 }
 
-SurfaceCpuEntry* find_surface_cpu(const Context* ctx, uint32_t slot_index) noexcept {
+bool has_surface_cpu(const Context* ctx, uint32_t slot_index) noexcept {
+    SDL_LockSpinlock(&g_surface_cpu_lock);
+    bool found = false;
     for (uint32_t i = 0u; i < g_surface_cpu_count; ++i) {
         if (g_surface_cpu_entries[i].ctx == ctx && g_surface_cpu_entries[i].slot_index == slot_index) {
-            return &g_surface_cpu_entries[i];
+            found = true;
+            break;
         }
     }
-    return nullptr;
+    SDL_UnlockSpinlock(&g_surface_cpu_lock);
+    return found;
+}
+
+bool clone_surface_cpu(const Context* ctx, uint32_t slot_index, SurfaceCpuEntry* out) noexcept {
+    *out = {};
+    SDL_LockSpinlock(&g_surface_cpu_lock);
+    bool copied = false;
+    for (uint32_t i = 0u; i < g_surface_cpu_count; ++i) {
+        const SurfaceCpuEntry& e = g_surface_cpu_entries[i];
+        if (e.ctx == ctx && e.slot_index == slot_index) {
+            out->ctx = e.ctx;
+            out->slot_index = e.slot_index;
+            const ShaderSurfaceCode spirv = {e.spirv.bytes, e.spirv.size, e.spirv.entrypoint};
+            const ShaderSurfaceCode dxil = {e.dxil.bytes, e.dxil.size, e.dxil.entrypoint};
+            const ShaderSurfaceCode msl = {e.msl.bytes, e.msl.size, e.msl.entrypoint};
+            copied = copy_surface_code(spirv, &out->spirv) &&
+                     copy_surface_code(dxil, &out->dxil) &&
+                     copy_surface_code(msl, &out->msl);
+            break;
+        }
+    }
+    SDL_UnlockSpinlock(&g_surface_cpu_lock);
+    if (!copied) free_surface_cpu_entry(out);
+    return copied;
 }
 
 void remove_surface_cpu(const Context* ctx, uint32_t slot_index) noexcept {
+    SurfaceCpuEntry removed = {};
+    bool found = false;
+    SurfaceCpuEntry* free_array = nullptr;
+    SDL_LockSpinlock(&g_surface_cpu_lock);
     for (uint32_t i = 0u; i < g_surface_cpu_count; ++i) {
         if (g_surface_cpu_entries[i].ctx == ctx && g_surface_cpu_entries[i].slot_index == slot_index) {
-            free_surface_code_copy(&g_surface_cpu_entries[i].spirv);
-            free_surface_code_copy(&g_surface_cpu_entries[i].dxil);
-            free_surface_code_copy(&g_surface_cpu_entries[i].msl);
+            removed = g_surface_cpu_entries[i];
+            found = true;
             g_surface_cpu_entries[i] = g_surface_cpu_entries[--g_surface_cpu_count];
             if (g_surface_cpu_count == 0u) {
-                std::free(g_surface_cpu_entries);
+                free_array = g_surface_cpu_entries;
                 g_surface_cpu_entries = nullptr;
                 g_surface_cpu_cap = 0u;
             }
-            return;
+            break;
         }
     }
+    SDL_UnlockSpinlock(&g_surface_cpu_lock);
+    if (found) free_surface_cpu_entry(&removed);
+    if (free_array) std::free(free_array);
 }
 
 bool store_surface_cpu(const Context* ctx, uint32_t slot_index, const ShaderSurfaceCreateDesc& desc) noexcept {
-    remove_surface_cpu(ctx, slot_index);
-    if (g_surface_cpu_count == g_surface_cpu_cap) {
-        const uint32_t next_cap = g_surface_cpu_cap ? (g_surface_cpu_cap * 2u) : 8u;
-        void* p = std::realloc(g_surface_cpu_entries, size_t(next_cap) * sizeof(SurfaceCpuEntry));
-        if (!p) return false;
-        g_surface_cpu_entries = static_cast<SurfaceCpuEntry*>(p);
-        g_surface_cpu_cap = next_cap;
-    }
     SurfaceCpuEntry entry = {};
     entry.ctx = ctx;
     entry.slot_index = slot_index;
@@ -94,17 +127,44 @@ bool store_surface_cpu(const Context* ctx, uint32_t slot_index, const ShaderSurf
         !copy_surface_code(desc.dxil, &entry.dxil) ||
         !copy_surface_code(desc.msl, &entry.msl))
     {
-        free_surface_code_copy(&entry.spirv);
-        free_surface_code_copy(&entry.dxil);
-        free_surface_code_copy(&entry.msl);
+        free_surface_cpu_entry(&entry);
         return false;
     }
-    g_surface_cpu_entries[g_surface_cpu_count++] = entry;
-    return true;
+    SurfaceCpuEntry replaced = {};
+    bool had_replaced = false;
+    bool stored = false;
+    SDL_LockSpinlock(&g_surface_cpu_lock);
+    for (uint32_t i = 0u; i < g_surface_cpu_count; ++i) {
+        if (g_surface_cpu_entries[i].ctx == ctx && g_surface_cpu_entries[i].slot_index == slot_index) {
+            replaced = g_surface_cpu_entries[i];
+            g_surface_cpu_entries[i] = entry;
+            had_replaced = true;
+            stored = true;
+            break;
+        }
+    }
+    if (!stored) {
+        if (g_surface_cpu_count == g_surface_cpu_cap) {
+            const uint32_t next_cap = g_surface_cpu_cap ? (g_surface_cpu_cap * 2u) : 8u;
+            void* p = std::realloc(g_surface_cpu_entries, size_t(next_cap) * sizeof(SurfaceCpuEntry));
+            if (p) {
+                g_surface_cpu_entries = static_cast<SurfaceCpuEntry*>(p);
+                g_surface_cpu_cap = next_cap;
+            }
+        }
+        if (g_surface_cpu_count < g_surface_cpu_cap) {
+            g_surface_cpu_entries[g_surface_cpu_count++] = entry;
+            stored = true;
+        }
+    }
+    SDL_UnlockSpinlock(&g_surface_cpu_lock);
+    if (had_replaced) free_surface_cpu_entry(&replaced);
+    if (!stored) free_surface_cpu_entry(&entry);
+    return stored;
 }
 
 bool surface_slot_live(const Context* ctx, uint32_t index) noexcept {
-    return ctx->shader_surfaces[index].shader != nullptr || find_surface_cpu(ctx, index) != nullptr;
+    return ctx->shader_surfaces[index].shader != nullptr || has_surface_cpu(ctx, index);
 }
 
 bool create_surface_shader_and_pipeline(
@@ -140,14 +200,16 @@ bool ensure_surface_gpu_pipeline(Context* ctx, uint32_t index) noexcept {
     ShaderSurfaceSlot& s = ctx->shader_surfaces[index];
     if (s.shader && s.pipeline) return true;
     if (!ensure_gpu_device(ctx)) return false;
-    const SurfaceCpuEntry* cpu = find_surface_cpu(ctx, index);
-    if (!cpu) return false;
-    const ShaderSurfaceCode spirv = {cpu->spirv.bytes, cpu->spirv.size, cpu->spirv.entrypoint};
-    const ShaderSurfaceCode dxil = {cpu->dxil.bytes, cpu->dxil.size, cpu->dxil.entrypoint};
-    const ShaderSurfaceCode msl = {cpu->msl.bytes, cpu->msl.size, cpu->msl.entrypoint};
+    SurfaceCpuEntry cpu = {};
+    if (!clone_surface_cpu(ctx, index, &cpu)) return false;
+    const ShaderSurfaceCode spirv = {cpu.spirv.bytes, cpu.spirv.size, cpu.spirv.entrypoint};
+    const ShaderSurfaceCode dxil = {cpu.dxil.bytes, cpu.dxil.size, cpu.dxil.entrypoint};
+    const ShaderSurfaceCode msl = {cpu.msl.bytes, cpu.msl.size, cpu.msl.entrypoint};
     SDL_GPUShader* shader = nullptr;
     SDL_GPUGraphicsPipeline* pipe = nullptr;
-    if (!create_surface_shader_and_pipeline(ctx, spirv, dxil, msl, s.num_samplers, &shader, &pipe)) {
+    const bool ok = create_surface_shader_and_pipeline(ctx, spirv, dxil, msl, s.num_samplers, &shader, &pipe);
+    free_surface_cpu_entry(&cpu);
+    if (!ok) {
         return false;
     }
     s.shader = shader;

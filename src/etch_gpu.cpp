@@ -1079,6 +1079,8 @@ void destroy_window_ui_state(Context*, WindowUiState* ui) noexcept {
     ui->scroll_inertia_ids.destroy();
     ui->input_edge_ids.destroy();
     ui->editor_borrow_ids.destroy();
+    ui->tab_bar_items.destroy();
+    ui->popup_menu_items.destroy();
     state_map_destroy(&ui->states);
 }
 
@@ -3919,6 +3921,9 @@ bool render_window(Context* ctx, Color clear_color, SDL_Window* window_override)
         ? SDL_AcquireGPUSwapchainTexture(cmd, target_win, &swap_tex, &swap_w, &swap_h)
         : SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target_win, &swap_tex, &swap_w, &swap_h);
     if (!acquired) {
+        if (!is_secondary) {
+            ctx->gpu_device_lost = true;
+        }
         SDL_CancelGPUCommandBuffer(cmd);
         return false;
     }

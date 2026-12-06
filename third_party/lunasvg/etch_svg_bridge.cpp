@@ -5,14 +5,17 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace {
 constexpr uint32_t kMaxSvgRasterDim = 4096u;
+std::mutex g_lunasvg_mutex;
 
 } // namespace
 
 extern "C" bool etch_svg_register_font_file(const char* family, bool bold, bool italic, const char* path) {
     if (!path || !path[0]) return false;
+    std::lock_guard<std::mutex> lock(g_lunasvg_mutex);
     return lunasvg_add_font_face_from_file(family ? family : "", bold, italic, path);
 }
 
@@ -22,6 +25,7 @@ extern "C" bool etch_svg_register_font_memory(const char* family, bool bold, boo
     if (!copy) return false;
     std::memcpy(copy, data, size);
     // PlutoVG takes ownership on both acceptance and rejection.
+    std::lock_guard<std::mutex> lock(g_lunasvg_mutex);
     return lunasvg_add_font_face_from_data(family ? family : "", bold, italic, copy, size, std::free, copy);
 }
 
@@ -43,6 +47,7 @@ extern "C" bool etch_svg_rasterize_memory(
     if (out_intrinsic_h) *out_intrinsic_h = 0.0f;
     if (!data || size == 0u || !out_rgba || !out_w || !out_h) return false;
 
+    std::lock_guard<std::mutex> lock(g_lunasvg_mutex);
     auto doc = lunasvg::Document::loadFromData(static_cast<const char*>(data), size);
     if (!doc) return false;
 

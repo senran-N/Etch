@@ -916,6 +916,11 @@ ETCH_API EtchMenuItemDesc etch_menu_item_desc_default(void) {
             d.disabled, d.separator_after};
 }
 
+ETCH_API EtchSubMenuDesc etch_sub_menu_desc_default(void) {
+    const etch::SubMenuDesc d{};
+    return {static_cast<uint32_t>(sizeof(EtchSubMenuDesc)), d.id, from_cpp(d.label), d.icon_id, d.disabled};
+}
+
 ETCH_API EtchSplitDesc etch_split_desc_default(void) {
     const etch::SplitDesc d{};
     return {static_cast<uint32_t>(sizeof(EtchSplitDesc)),
@@ -2602,6 +2607,14 @@ ETCH_API bool etch_menu_item(const EtchMenuItemDesc* desc) {
                             desc->icon_id, desc->checked, desc->disabled, desc->separator_after});
 }
 ETCH_API void etch_menu_separator(void) { etch::menu_separator(); }
+ETCH_API bool etch_begin_sub_menu(const EtchSubMenuDesc* desc) {
+    if (!desc) return false;
+    EtchSubMenuDesc scratch = {};
+    const EtchSubMenuDesc* d = resolve_c_desc(desc, &scratch, etch_sub_menu_desc_default);
+    if (!d) return false;
+    return etch::begin_sub_menu({.id = d->id, .label = to_cpp(d->label), .icon_id = d->icon_id, .disabled = d->disabled});
+}
+ETCH_API void etch_end_sub_menu(void) { etch::end_sub_menu(); }
 
 /* ============================================================================
  * Interaction, Input, OS Drops, Drag Payload, Springs & Containers

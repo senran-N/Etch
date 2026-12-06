@@ -4223,10 +4223,408 @@ bool evenodd_point_in_contour(const SlugRawCurve* curves, uint32_t begin, uint32
     return inside;
 }
 
+bool evenodd_point_in_curves_f64(const SlugRawCurve* curves, uint32_t count, double qx, double qy) noexcept {
+    bool inside = false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const SlugRawCurve& c = curves[i];
+        const double y1 = double(c.p1y) - qy;
+        const double y2 = double(c.p2y) - qy;
+        const double y3 = double(c.p3y) - qy;
+        const uint32_t i1 = (y1 < 0.0) ? 1u : 0u;
+        const uint32_t i2 = (y2 < 0.0) ? 2u : 0u;
+        const uint32_t i3 = (y3 < 0.0) ? 4u : 0u;
+        const uint32_t code = (0x2E74u >> (i1 | i2 | i3)) & 0x0101u;
+        if (code == 0u) continue;
+        const double x1 = double(c.p1x) - qx;
+        const double x2 = double(c.p2x) - qx;
+        const double x3 = double(c.p3x) - qx;
+        const double ay = y1 - 2.0 * y2 + y3;
+        const double by = y1 - y2;
+        double t1 = 0.0, t2 = 0.0;
+        if (std::fabs(ay) < 1e-12) {
+            const double t = (std::fabs(by) > 1e-12) ? std::fmax(-1e6, std::fmin(1e6, y1 * (0.5 / by))) : 0.5;
+            t1 = t;
+            t2 = t;
+        } else {
+            const double ra = 1.0 / ay;
+            const double d = std::sqrt(std::fmax(by * by - ay * y1, 0.0));
+            t1 = (by - d) * ra;
+            t2 = (by + d) * ra;
+        }
+        const double ax = x1 - 2.0 * x2 + x3;
+        const double bx = x1 - x2;
+        if ((code & 1u) != 0u) {
+            const double rx1 = (ax * t1 - 2.0 * bx) * t1 + x1;
+            if (rx1 > 0.0) inside = !inside;
+        }
+        if ((code & 0x0100u) != 0u) {
+            const double rx2 = (ax * t2 - 2.0 * bx) * t2 + x1;
+            if (rx2 > 0.0) inside = !inside;
+        }
+    }
+    return inside;
+}
+
+struct EoSeg {
+    double x0, y0, x1, y1;
+    uint32_t contour_id;
+    uint32_t local_idx;
+    uint32_t contour_seg_count;
+};
+
+void eo_flatten_quad(
+    double x0, double y0, double x1, double y1, double x2, double y2,
+    double tol_sq, uint32_t depth, uint32_t contour_id, PodBuf<EoSeg>& out) noexcept
+{
+    const double mx = 0.5 * (x0 + x2);
+    const double my = 0.5 * (y0 + y2);
+    const double dx = x1 - mx;
+    const double dy = y1 - my;
+    if (depth >= 6u || dx * dx + dy * dy <= tol_sq) {
+        if ((x2 - x0) * (x2 - x0) + (y2 - y0) * (y2 - y0) > 1e-16) {
+            out.push(EoSeg{x0, y0, x2, y2, contour_id, 0u, 0u});
+        }
+        return;
+    }
+    const double x01 = 0.5 * (x0 + x1), y01 = 0.5 * (y0 + y1);
+    const double x12 = 0.5 * (x1 + x2), y12 = 0.5 * (y1 + y2);
+    const double x012 = 0.5 * (x01 + x12), y012 = 0.5 * (y01 + y12);
+    eo_flatten_quad(x0, y0, x01, y01, x012, y012, tol_sq, depth + 1u, contour_id, out);
+    eo_flatten_quad(x012, y012, x12, y12, x2, y2, tol_sq, depth + 1u, contour_id, out);
+}
+
+double eo_point_seg_dist_sq(double px, double py, double ax, double ay, double bx, double by) noexcept {
+    const double dx = bx - ax, dy = by - ay;
+    const double len2 = dx * dx + dy * dy;
+    if (len2 <= 1e-20) return (px - ax) * (px - ax) + (py - ay) * (py - ay);
+    double t = ((px - ax) * dx + (py - ay) * dy) / len2;
+    if (t < 0.0) t = 0.0;
+    else if (t > 1.0) t = 1.0;
+    const double cx = ax + t * dx - px;
+    const double cy = ay + t * dy - py;
+    return cx * cx + cy * cy;
+}
+
+bool eo_segs_adjacent(const EoSeg& a, const EoSeg& b) noexcept {
+    if (a.contour_id != b.contour_id || a.contour_seg_count < 2u) return false;
+    const uint32_t n = a.contour_seg_count;
+    return ((a.local_idx + 1u) % n == b.local_idx) || ((b.local_idx + 1u) % n == a.local_idx);
+}
+
+bool eo_segs_intersect(const EoSeg& a, const EoSeg& b, double eps, double* out_ta, double* out_tb, bool* out_collinear) noexcept {
+    *out_collinear = false;
+    const double a_minx = std::fmin(a.x0, a.x1) - eps, a_maxx = std::fmax(a.x0, a.x1) + eps;
+    const double b_minx = std::fmin(b.x0, b.x1) - eps, b_maxx = std::fmax(b.x0, b.x1) + eps;
+    if (a_maxx < b_minx || b_maxx < a_minx) return false;
+    const double a_miny = std::fmin(a.y0, a.y1) - eps, a_maxy = std::fmax(a.y0, a.y1) + eps;
+    const double b_miny = std::fmin(b.y0, b.y1) - eps, b_maxy = std::fmax(b.y0, b.y1) + eps;
+    if (a_maxy < b_miny || b_maxy < a_miny) return false;
+
+    const double dax = a.x1 - a.x0, day = a.y1 - a.y0;
+    const double dbx = b.x1 - b.x0, dby = b.y1 - b.y0;
+    const double denom = dax * dby - day * dbx;
+    const double la2 = dax * dax + day * day;
+    const double lb2 = dbx * dbx + dby * dby;
+    if (la2 <= 1e-20 || lb2 <= 1e-20) return false;
+
+    const double qpx = b.x0 - a.x0, qpy = b.y0 - a.y0;
+    const bool adj = eo_segs_adjacent(a, b);
+    if (std::fabs(denom) <= 1e-10 * std::sqrt(la2 * lb2)) {
+        // Parallel / collinear check: distance from b.0 to line a must be <= eps.
+        const double cross_qp = qpx * day - qpy * dax;
+        if (cross_qp * cross_qp > eps * eps * la2) return false;
+        const double t0 = (qpx * dax + qpy * day) / la2;
+        const double t1 = ((b.x1 - a.x0) * dax + (b.y1 - a.y0) * day) / la2;
+        const double tlo = std::fmin(t0, t1), thi = std::fmax(t0, t1);
+        const double teps = eps / std::sqrt(la2);
+        if (thi < -teps || tlo > 1.0 + teps) return false;
+        if (adj) {
+            // Consecutive collinear segments only self-intersect if they fold back over each other.
+            if (dax * dbx + day * dby >= 0.0) return false;
+        }
+        *out_collinear = true;
+        return true;
+    }
+
+    const double ta = (qpx * dby - qpy * dbx) / denom;
+    const double tb = (qpx * day - qpy * dax) / denom;
+    const double ta_eps = eps / std::sqrt(la2);
+    const double tb_eps = eps / std::sqrt(lb2);
+    if (ta < -ta_eps || ta > 1.0 + ta_eps || tb < -tb_eps || tb > 1.0 + tb_eps) return false;
+    if (adj) {
+        // Adjacent edges naturally meet at their shared endpoint; ignore that shared endpoint only.
+        const bool a_end = (ta <= ta_eps || ta >= 1.0 - ta_eps);
+        const bool b_end = (tb <= tb_eps || tb >= 1.0 - tb_eps);
+        if (a_end && b_end) return false;
+    }
+    *out_ta = std::fmax(0.0, std::fmin(1.0, ta));
+    *out_tb = std::fmax(0.0, std::fmin(1.0, tb));
+    return true;
+}
+
+bool decompose_evenodd_planar(
+    const SlugRawCurve* raw,
+    uint32_t raw_count,
+    const EoSeg* segs,
+    uint32_t seg_count,
+    double eps,
+    Arena* arena,
+    const SlugRawCurve** out_curves_ptr,
+    uint32_t* out_count) noexcept
+{
+    constexpr uint32_t kMaxPlanarSegs = 4096u;
+    if (!segs || seg_count == 0u || seg_count > kMaxPlanarSegs) return false;
+
+    struct SplitEntry { uint32_t seg_idx; double t; };
+    struct Vert { double x, y; };
+    struct UEdge { uint32_t u, v; };
+    struct HalfEdge {
+        uint32_t from, to, twin;
+        double angle;
+        uint32_t next;
+        int32_t face;
+    };
+
+    PodBuf<SplitEntry> splits = {};
+    PodBuf<Vert> verts = {};
+    PodBuf<UEdge> uedges = {};
+    PodBuf<HalfEdge> hedges = {};
+    PodBuf<uint32_t> adj_head = {};
+    PodBuf<uint32_t> adj_cnt = {};
+    PodBuf<uint32_t> adj_list = {};
+    PodBuf<uint8_t> face_fill = {};
+    auto cleanup = [&]() noexcept {
+        splits.destroy();
+        verts.destroy();
+        uedges.destroy();
+        hedges.destroy();
+        adj_head.destroy();
+        adj_cnt.destroy();
+        adj_list.destroy();
+        face_fill.destroy();
+    };
+
+    // 1. Collect all split parameters along every segment.
+    for (uint32_t i = 0u; i < seg_count; ++i) {
+        if (!splits.push({i, 0.0}) || !splits.push({i, 1.0})) { cleanup(); return false; }
+    }
+    for (uint32_t i = 0u; i < seg_count; ++i) {
+        const EoSeg& a = segs[i];
+        const double dax = a.x1 - a.x0, day = a.y1 - a.y0;
+        const double la2 = dax * dax + day * day;
+        if (la2 <= 1e-20) continue;
+        for (uint32_t j = i + 1u; j < seg_count; ++j) {
+            const EoSeg& b = segs[j];
+            double ta = 0.0, tb = 0.0;
+            bool col = false;
+            if (!eo_segs_intersect(a, b, eps, &ta, &tb, &col)) continue;
+            if (col) {
+                const double dbx = b.x1 - b.x0, dby = b.y1 - b.y0;
+                const double lb2 = dbx * dbx + dby * dby;
+                if (lb2 <= 1e-20) continue;
+                const double ta0 = ((b.x0 - a.x0) * dax + (b.y0 - a.y0) * day) / la2;
+                const double ta1 = ((b.x1 - a.x0) * dax + (b.y1 - a.y0) * day) / la2;
+                const double tb0 = ((a.x0 - b.x0) * dbx + (a.y0 - b.y0) * dby) / lb2;
+                const double tb1 = ((a.x1 - b.x0) * dbx + (a.y1 - b.y0) * dby) / lb2;
+                if (ta0 > 0.0 && ta0 < 1.0 && !splits.push({i, ta0})) { cleanup(); return false; }
+                if (ta1 > 0.0 && ta1 < 1.0 && !splits.push({i, ta1})) { cleanup(); return false; }
+                if (tb0 > 0.0 && tb0 < 1.0 && !splits.push({j, tb0})) { cleanup(); return false; }
+                if (tb1 > 0.0 && tb1 < 1.0 && !splits.push({j, tb1})) { cleanup(); return false; }
+            } else {
+                if (!splits.push({i, ta}) || !splits.push({j, tb})) { cleanup(); return false; }
+            }
+        }
+    }
+
+    std::sort(splits.data, splits.data + splits.count, [](const SplitEntry& a, const SplitEntry& b) noexcept {
+        return a.seg_idx < b.seg_idx || (a.seg_idx == b.seg_idx && a.t < b.t);
+    });
+
+    // 2. Weld vertices within eps and collect deduplicated undirected elementary edges.
+    const double eps2 = eps * eps;
+    auto weld_vertex = [&](double x, double y) noexcept -> uint32_t {
+        for (uint32_t k = 0u; k < verts.count; ++k) {
+            const double dx = verts.data[k].x - x;
+            const double dy = verts.data[k].y - y;
+            if (dx * dx + dy * dy <= eps2) return k;
+        }
+        const uint32_t id = verts.count;
+        if (!verts.push({x, y})) return UINT32_MAX;
+        return id;
+    };
+
+    uint32_t s_pos = 0u;
+    while (s_pos < splits.count) {
+        const uint32_t si = splits.data[s_pos].seg_idx;
+        uint32_t s_end = s_pos + 1u;
+        while (s_end < splits.count && splits.data[s_end].seg_idx == si) ++s_end;
+        const EoSeg& s = segs[si];
+        const double dx = s.x1 - s.x0, dy = s.y1 - s.y0;
+        const double len = std::hypot(dx, dy);
+        if (len > eps) {
+            const double teps = eps / len;
+            double prev_t = splits.data[s_pos].t;
+            uint32_t prev_v = weld_vertex(s.x0 + prev_t * dx, s.y0 + prev_t * dy);
+            if (prev_v == UINT32_MAX) { cleanup(); return false; }
+            for (uint32_t k = s_pos + 1u; k < s_end; ++k) {
+                const double cur_t = splits.data[k].t;
+                if (cur_t - prev_t <= teps) continue;
+                const uint32_t cur_v = weld_vertex(s.x0 + cur_t * dx, s.y0 + cur_t * dy);
+                if (cur_v == UINT32_MAX) { cleanup(); return false; }
+                if (cur_v != prev_v) {
+                    const uint32_t lo = prev_v < cur_v ? prev_v : cur_v;
+                    const uint32_t hi = prev_v < cur_v ? cur_v : prev_v;
+                    if (!uedges.push({lo, hi})) { cleanup(); return false; }
+                }
+                prev_t = cur_t;
+                prev_v = cur_v;
+            }
+        }
+        s_pos = s_end;
+    }
+
+    if (uedges.count < 3u || verts.count < 3u) { cleanup(); return false; }
+
+    std::sort(uedges.data, uedges.data + uedges.count, [](const UEdge& a, const UEdge& b) noexcept {
+        return a.u < b.u || (a.u == b.u && a.v < b.v);
+    });
+    uint32_t unique_e = 0u;
+    for (uint32_t i = 0u; i < uedges.count; ++i) {
+        if (unique_e == 0u || uedges.data[i].u != uedges.data[unique_e - 1u].u ||
+            uedges.data[i].v != uedges.data[unique_e - 1u].v)
+        {
+            uedges.data[unique_e++] = uedges.data[i];
+        }
+    }
+    uedges.count = unique_e;
+
+    // 3. Build planar half-edge graph with CCW angle-sorted outgoing lists per vertex.
+    const uint32_t n_verts = verts.count;
+    const uint32_t n_he = unique_e * 2u;
+    if (!hedges.reserve(n_he) || !adj_head.reserve(n_verts) || !adj_cnt.reserve(n_verts) || !adj_list.reserve(n_he)) {
+        cleanup();
+        return false;
+    }
+    adj_head.count = n_verts;
+    adj_cnt.count = n_verts;
+    std::memset(adj_cnt.data, 0, size_t(n_verts) * sizeof(uint32_t));
+    for (uint32_t i = 0u; i < unique_e; ++i) {
+        const uint32_t u = uedges.data[i].u, v = uedges.data[i].v;
+        const double ux = verts.data[u].x, uy = verts.data[u].y;
+        const double vx = verts.data[v].x, vy = verts.data[v].y;
+        const uint32_t h0 = i * 2u, h1 = i * 2u + 1u;
+        hedges.push({u, v, h1, std::atan2(vy - uy, vx - ux), UINT32_MAX, -1});
+        hedges.push({v, u, h0, std::atan2(uy - vy, ux - vx), UINT32_MAX, -1});
+        ++adj_cnt.data[u];
+        ++adj_cnt.data[v];
+    }
+    uint32_t total_adj = 0u;
+    for (uint32_t v = 0u; v < n_verts; ++v) {
+        adj_head.data[v] = total_adj;
+        total_adj += adj_cnt.data[v];
+        adj_cnt.data[v] = 0u;
+    }
+    adj_list.count = total_adj;
+    for (uint32_t h = 0u; h < n_he; ++h) {
+        const uint32_t v = hedges.data[h].from;
+        adj_list.data[adj_head.data[v] + adj_cnt.data[v]++] = h;
+    }
+    for (uint32_t v = 0u; v < n_verts; ++v) {
+        uint32_t* begin = adj_list.data + adj_head.data[v];
+        const uint32_t deg = adj_cnt.data[v];
+        std::sort(begin, begin + deg, [&](uint32_t a, uint32_t b) noexcept {
+            return hedges.data[a].angle < hedges.data[b].angle;
+        });
+    }
+    // For each incoming half-edge e = (u -> v), find twin (v -> u) in v's CCW list;
+    // the next half-edge around the face to the LEFT of e is the clockwise-next outgoing edge at v.
+    for (uint32_t v = 0u; v < n_verts; ++v) {
+        const uint32_t* list = adj_list.data + adj_head.data[v];
+        const uint32_t deg = adj_cnt.data[v];
+        for (uint32_t k = 0u; k < deg; ++k) {
+            const uint32_t twin_h = list[k];
+            const uint32_t in_h = hedges.data[twin_h].twin;
+            const uint32_t next_h = list[(k + deg - 1u) % deg];
+            hedges.data[in_h].next = next_h;
+        }
+    }
+
+    // 4. Trace every planar face cycle and evaluate its exact EvenOdd parity against raw[0..raw_count).
+    int32_t face_count = 0;
+    for (uint32_t h0 = 0u; h0 < n_he; ++h0) {
+        if (hedges.data[h0].face >= 0) continue;
+        const int32_t fid = face_count++;
+        uint32_t cur = h0;
+        uint32_t guard = 0u;
+        // Choose the half-edge on this face with maximum clearance to all other edges of G.
+        double best_clear_sq = -1.0;
+        double best_qx = 0.0, best_qy = 0.0;
+        while (cur < n_he && hedges.data[cur].face < 0 && guard <= n_he) {
+            hedges.data[cur].face = fid;
+            const Vert& a = verts.data[hedges.data[cur].from];
+            const Vert& b = verts.data[hedges.data[cur].to];
+            const double dx = b.x - a.x, dy = b.y - a.y;
+            const double len = std::hypot(dx, dy);
+            if (len > eps) {
+                const double mx = 0.5 * (a.x + b.x);
+                const double my = 0.5 * (a.y + b.y);
+                double min_d2 = len * len;
+                const uint32_t edge_id = cur >> 1u;
+                for (uint32_t ei = 0u; ei < unique_e; ++ei) {
+                    if (ei == edge_id) continue;
+                    const Vert& ea = verts.data[uedges.data[ei].u];
+                    const Vert& eb = verts.data[uedges.data[ei].v];
+                    const double d2 = eo_point_seg_dist_sq(mx, my, ea.x, ea.y, eb.x, eb.y);
+                    if (d2 < min_d2) min_d2 = d2;
+                }
+                if (min_d2 > best_clear_sq) {
+                    best_clear_sq = min_d2;
+                    const double step = std::fmin(std::sqrt(min_d2) * 0.25, len * 0.1);
+                    best_qx = mx + (-dy / len) * step;
+                    best_qy = my + (dx / len) * step;
+                }
+            }
+            cur = hedges.data[cur].next;
+            ++guard;
+        }
+        const uint8_t filled = (best_clear_sq > 0.0 && evenodd_point_in_curves_f64(raw, raw_count, best_qx, best_qy)) ? 1u : 0u;
+        if (!face_fill.push(filled)) { cleanup(); return false; }
+    }
+
+    // 5. Emit every boundary half-edge separating a filled face (LEFT=1) from an unfilled face (RIGHT=0).
+    uint32_t emit_cnt = 0u;
+    for (uint32_t h = 0u; h < n_he; ++h) {
+        const int32_t fl = hedges.data[h].face;
+        const int32_t fr = hedges.data[hedges.data[h].twin].face;
+        if (fl >= 0 && fr >= 0 && face_fill.data[fl] == 1u && face_fill.data[fr] == 0u) {
+            ++emit_cnt;
+        }
+    }
+    SlugRawCurve* out_curves = emit_cnt > 0u ? arena->alloc_uninit<SlugRawCurve>(emit_cnt) : nullptr;
+    if (emit_cnt > 0u && !out_curves) { cleanup(); return false; }
+    uint32_t wi = 0u;
+    for (uint32_t h = 0u; h < n_he; ++h) {
+        const int32_t fl = hedges.data[h].face;
+        const int32_t fr = hedges.data[hedges.data[h].twin].face;
+        if (fl >= 0 && fr >= 0 && face_fill.data[fl] == 1u && face_fill.data[fr] == 0u) {
+            const Vert& a = verts.data[hedges.data[h].from];
+            const Vert& b = verts.data[hedges.data[h].to];
+            const float ax = static_cast<float>(a.x), ay = static_cast<float>(a.y);
+            const float bx = static_cast<float>(b.x), by = static_cast<float>(b.y);
+            out_curves[wi++] = SlugRawCurve{ ax, ay, 0.5f * (ax + bx), 0.5f * (ay + by), bx, by };
+        }
+    }
+    cleanup();
+    *out_curves_ptr = out_curves;
+    *out_count = wi;
+    return true;
+}
+
 } // namespace
 
-void normalize_evenodd_contours(SlugRawCurve* raw, uint32_t count, Arena* arena) noexcept {
-    if (!raw || count < 2u || !arena) return;
+const SlugRawCurve* normalize_evenodd_contours(SlugRawCurve* raw, uint32_t* io_count, Arena* arena) noexcept {
+    if (!raw || !io_count || *io_count < 2u || !arena) return raw;
+    const uint32_t count = *io_count;
     struct ContourSpan {
         uint32_t begin;
         uint32_t end;
@@ -4238,7 +4636,10 @@ void normalize_evenodd_contours(SlugRawCurve* raw, uint32_t count, Arena* arena)
     uint32_t span_cap = 16u;
     uint32_t span_cnt = 0u;
     auto* spans = arena->alloc_uninit<ContourSpan>(span_cap);
-    if (!spans) return;
+    if (!spans) return raw;
+
+    float all_minx = raw[0].p1x, all_maxx = raw[0].p1x;
+    float all_miny = raw[0].p1y, all_maxy = raw[0].p1y;
 
     auto push_span = [&](uint32_t b, uint32_t e) noexcept -> bool {
         if (e <= b) return true;
@@ -4277,6 +4678,10 @@ void normalize_evenodd_contours(SlugRawCurve* raw, uint32_t count, Arena* arena)
                 };
             }
         }
+        all_minx = std::fmin(all_minx, mnx);
+        all_maxx = std::fmax(all_maxx, mxx);
+        all_miny = std::fmin(all_miny, mny);
+        all_maxy = std::fmax(all_maxy, mxy);
         spans[span_cnt++] = {b, e, mnx, mny, mxx, mxy, static_cast<float>(area2), sample};
         return true;
     };
@@ -4291,13 +4696,63 @@ void normalize_evenodd_contours(SlugRawCurve* raw, uint32_t count, Arena* arena)
         const float close_dx = prev.p3x - start_pt.x;
         const float close_dy = prev.p3y - start_pt.y;
         if (gap_dx * gap_dx + gap_dy * gap_dy > 1e-6f || close_dx * close_dx + close_dy * close_dy <= 1e-6f) {
-            if (!push_span(c_start, i)) { arena->rewind(mark); return; }
+            if (!push_span(c_start, i)) { arena->rewind(mark); return raw; }
             c_start = i;
             start_pt = {cur.p1x, cur.p1y};
         }
     }
-    if (!push_span(c_start, count)) { arena->rewind(mark); return; }
-    if (span_cnt < 2u) { arena->rewind(mark); return; }
+    if (!push_span(c_start, count)) { arena->rewind(mark); return raw; }
+
+    // Detect any self-intersection within a contour or cross-intersection between contours.
+    const double span_dim = std::fmax(double(all_maxx - all_minx), double(all_maxy - all_miny));
+    const double eps = std::fmax(1e-5, span_dim * 1e-5);
+    const double tol = std::fmax(1e-4, span_dim * 5e-4);
+    const double tol_sq = tol * tol;
+    PodBuf<EoSeg> flat_segs = {};
+    bool has_intersection = false;
+    if (count <= 2048u) {
+        for (uint32_t si = 0u; si < span_cnt; ++si) {
+            const uint32_t seg_begin = flat_segs.count;
+            for (uint32_t ci = spans[si].begin; ci < spans[si].end; ++ci) {
+                const SlugRawCurve& c = raw[ci];
+                eo_flatten_quad(c.p1x, c.p1y, c.p2x, c.p2y, c.p3x, c.p3y, tol_sq, 0u, si, flat_segs);
+            }
+            const uint32_t seg_n = flat_segs.count - seg_begin;
+            for (uint32_t k = 0u; k < seg_n; ++k) {
+                flat_segs.data[seg_begin + k].local_idx = k;
+                flat_segs.data[seg_begin + k].contour_seg_count = seg_n;
+            }
+        }
+        if (flat_segs.count <= 4096u) {
+            for (uint32_t i = 0u; i < flat_segs.count && !has_intersection; ++i) {
+                for (uint32_t j = i + 1u; j < flat_segs.count; ++j) {
+                    double ta = 0.0, tb = 0.0;
+                    bool col = false;
+                    if (eo_segs_intersect(flat_segs.data[i], flat_segs.data[j], eps, &ta, &tb, &col)) {
+                        has_intersection = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (has_intersection) {
+        arena->rewind(mark);
+        const SlugRawCurve* decomposed = nullptr;
+        uint32_t out_cnt = 0u;
+        const bool ok_decomp = decompose_evenodd_planar(
+            raw, count, flat_segs.data, flat_segs.count, eps, arena, &decomposed, &out_cnt);
+        flat_segs.destroy();
+        if (ok_decomp) {
+            *io_count = out_cnt;
+            return decomposed;
+        }
+        return raw;
+    }
+    flat_segs.destroy();
+
+    if (span_cnt < 2u) { arena->rewind(mark); return raw; }
 
     for (uint32_t i = 0u; i < span_cnt; ++i) {
         const ContourSpan& ci = spans[i];
@@ -4339,6 +4794,7 @@ void normalize_evenodd_contours(SlugRawCurve* raw, uint32_t count, Arena* arena)
         }
     }
     arena->rewind(mark);
+    return raw;
 }
 
 const SlugRawCurve* expand_vector_stroke(

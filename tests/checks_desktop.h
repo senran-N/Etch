@@ -235,6 +235,142 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
         check(cap_res.close_clicked && !cap_res.minimize_clicked && !cap_res.maximize_clicked, __LINE__);
         set_window_chrome({.enabled = false});
     }
+    // Tier 2A: Accessible hover+focus+Escape element-anchored tooltips, Tab keyboard nav (LTR+RTL),
+    //          and Menu keyboard nav + cascading submenus (begin_sub_menu / end_sub_menu).
+    {
+        // A. Accessible Tooltip: keyboard focus trigger, element-anchored below target, hoverable tooltip, Escape dismiss & re-arm
+        const uint32_t tt_btn = id("t2a_tt_btn");
+        const uint32_t tt_other = id("t2a_tt_other");
+        const uint32_t tt_box = id_index(tt_btn, 0x2305u);
+        auto step_tt = [&](Vec2 pt = {-10.0f, -10.0f}, uint32_t key = 0u) noexcept {
+            begin_frame(test, {.viewport_w = 600, .viewport_h = 400, .dt_seconds = 0.05f,
+                               .pointer_pos = pt, .key_pressed_code = key});
+            begin_box({.axis = Axis::Col, .width = Sizing::fixed(400), .height = Sizing::fixed(300), .padding = Padding::all(40), .gap = 12});
+            button({.id = tt_btn, .label = str_lit("Focusable")});
+            set_tooltip(tt_btn, {.text = str_lit("Keyboard accessible tooltip"), .delay_seconds = 0.05f});
+            button({.id = tt_other, .label = str_lit("Other")});
+            end_box();
+            end_frame(test);
+        };
+        request_focus(0);
+        step_tt();
+        step_tt();
+        // Press Tab to keyboard-focus tt_btn -> tooltip appears anchored below tt_btn (not at pointer {-10,-10}!)
+        step_tt({-10.0f, -10.0f}, SDLK_TAB);
+        step_tt({-10.0f, -10.0f});
+        const Rect btn_r = element_bounds(tt_btn);
+        const Rect tip_r = element_bounds(tt_box);
+        check(keyboard_focus_visible(tt_btn) && tip_r.w > 20.0f && tip_r.y >= btn_r.y + btn_r.h, __LINE__);
+        // Press Escape -> dismisses tooltip immediately and stays dismissed while focus remains
+        step_tt({-10.0f, -10.0f}, SDLK_ESCAPE);
+        step_tt({-10.0f, -10.0f});
+        check(element_bounds(tt_box).w <= 0.0f, __LINE__);
+        // Tab away to tt_other (re-arms), then hover tt_btn -> shows after delay, then hover tooltip box itself -> stays open!
+        step_tt({-10.0f, -10.0f}, SDLK_TAB);
+        step_tt({-10.0f, -10.0f});
+        const Vec2 btn_mid = {btn_r.x + btn_r.w * 0.5f, btn_r.y + btn_r.h * 0.5f};
+        for (int f = 0; f < 5; ++f) step_tt(btn_mid);
+        const Rect hov_tip_r = element_bounds(tt_box);
+        check(hov_tip_r.w > 20.0f, __LINE__);
+        const Vec2 tip_mid = {hov_tip_r.x + hov_tip_r.w * 0.5f, hov_tip_r.y + hov_tip_r.h * 0.5f};
+        step_tt(tip_mid);
+        step_tt(tip_mid);
+        check(element_bounds(tt_box).w > 20.0f, __LINE__);
+        step_tt({-10.0f, -10.0f});
+        step_tt({-10.0f, -10.0f});
+
+        // B. Tab Bar keyboard navigation: Left/Right/Home/End skipping disabled tabs + RTL inversion
+        const uint32_t tb_bar = id("t2a_tabs");
+        const uint32_t t1 = id("t2a_tab_1"), t2_dis = id("t2a_tab_2"), t3 = id("t2a_tab_3"), t4 = id("t2a_tab_4");
+        uint32_t active_t = t1;
+        auto step_tabs = [&](uint32_t key = 0u) noexcept {
+            begin_frame(test, {.viewport_w = 500, .viewport_h = 200, .dt_seconds = 1.f/60.f, .key_pressed_code = key});
+            if (begin_tab_bar({.id = tb_bar, .active_tab = &active_t})) {
+                tab_item({.id = t1, .label = str_lit("One")});
+                tab_item({.id = t2_dis, .label = str_lit("Disabled"), .disabled = true});
+                tab_item({.id = t3, .label = str_lit("Three")});
+                tab_item({.id = t4, .label = str_lit("Four")});
+                end_tab_bar();
+            }
+            end_frame(test);
+        };
+        set_layout_direction(test, LayoutDirection::Ltr);
+        request_focus(t1);
+        step_tabs();
+        step_tabs(SDLK_RIGHT); // skips disabled t2_dis -> t3!
+        check(active_t == t3 && focused(t3), __LINE__);
+        step_tabs(SDLK_END);
+        check(active_t == t4 && focused(t4), __LINE__);
+        step_tabs(SDLK_HOME);
+        check(active_t == t1 && focused(t1), __LINE__);
+        // RTL: Left advances forward (t1 -> t3), Right goes backward (t3 -> t1)
+        set_layout_direction(test, LayoutDirection::Rtl);
+        step_tabs(SDLK_LEFT);
+        check(active_t == t3 && focused(t3), __LINE__);
+        step_tabs(SDLK_RIGHT);
+        check(active_t == t1 && focused(t1), __LINE__);
+        reset_layout_direction(test);
+
+        // C. Menu keyboard nav + cascading begin_sub_menu / end_sub_menu
+        const uint32_t m_bar = id("t2a_mbar"), m_file = id("t2a_mfile");
+        const uint32_t mi_new = id("t2a_mi_new"), mi_dis = id("t2a_mi_dis"), m_export = id("t2a_sub_export");
+        const uint32_t mi_pdf = id("t2a_mi_pdf"), mi_png = id("t2a_mi_png"), mi_quit = id("t2a_mi_quit");
+        bool hit_new = false, hit_pdf = false, hit_png = false, hit_quit = false;
+        auto step_menu = [&](Vec2 pt = {-10.0f, -10.0f}, bool down = false, uint32_t key = 0u) noexcept {
+            begin_frame(test, {.viewport_w = 600, .viewport_h = 400, .dt_seconds = 1.f/60.f,
+                               .pointer_pos = pt, .pointer_down = down, .key_pressed_code = key});
+            if (begin_menu_bar({.id = m_bar})) {
+                if (begin_menu({.id = m_file, .label = str_lit("File")})) {
+                    hit_new |= menu_item({.id = mi_new, .label = str_lit("New")});
+                    (void)menu_item({.id = mi_dis, .label = str_lit("Disabled"), .disabled = true});
+                    if (begin_sub_menu({.id = m_export, .label = str_lit("Export")})) {
+                        hit_pdf |= menu_item({.id = mi_pdf, .label = str_lit("PDF")});
+                        hit_png |= menu_item({.id = mi_png, .label = str_lit("PNG")});
+                        end_sub_menu();
+                    }
+                    hit_quit |= menu_item({.id = mi_quit, .label = str_lit("Quit")});
+                    end_menu();
+                }
+                end_menu_bar();
+            }
+            end_frame(test);
+        };
+        step_menu();
+        open_popup(m_file, {20.0f, 32.0f});
+        step_menu();
+        check(is_popup_open(m_file), __LINE__);
+        // Down -> New, Down -> skips Disabled -> Export, Right -> opens Export submenu anchored right!
+        step_menu({-10.0f, -10.0f}, false, SDLK_DOWN);
+        step_menu({-10.0f, -10.0f}, false, SDLK_DOWN);
+        step_menu({-10.0f, -10.0f}, false, SDLK_RIGHT);
+        step_menu();
+        check(is_popup_open(m_file) && is_popup_open(m_export), __LINE__);
+        const Rect parent_r = element_bounds(m_file);
+        const Rect sub_r = element_bounds(m_export);
+        check(sub_r.x >= parent_r.x + parent_r.w - 2.0f, __LINE__);
+        // Escape closes ONLY the submenu, keeping parent File menu open!
+        step_menu({-10.0f, -10.0f}, false, SDLK_ESCAPE);
+        check(is_popup_open(m_file) && !is_popup_open(m_export), __LINE__);
+        // Right re-opens Export submenu, Left closes ONLY submenu!
+        step_menu({-10.0f, -10.0f}, false, SDLK_RIGHT);
+        step_menu();
+        check(is_popup_open(m_file) && is_popup_open(m_export), __LINE__);
+        step_menu({-10.0f, -10.0f}, false, SDLK_LEFT);
+        check(is_popup_open(m_file) && !is_popup_open(m_export), __LINE__);
+        // Right opens Export (auto-highlights PDF), Down -> PNG, Enter activates PNG and closes ENTIRE menu chain!
+        step_menu({-10.0f, -10.0f}, false, SDLK_RIGHT);
+        step_menu();
+        step_menu({-10.0f, -10.0f}, false, SDLK_DOWN);
+        step_menu({-10.0f, -10.0f}, false, SDLK_RETURN);
+        check(hit_png && !hit_pdf && !hit_new && !hit_quit && !is_popup_open(m_file) && !is_popup_open(m_export), __LINE__);
+        // Open File menu again, press End -> Quit, Enter -> activates Quit and closes menu!
+        open_popup(m_file, {20.0f, 32.0f});
+        step_menu();
+        step_menu({-10.0f, -10.0f}, false, SDLK_END);
+        step_menu({-10.0f, -10.0f}, false, SDLK_RETURN);
+        check(hit_quit && !is_popup_open(m_file), __LINE__);
+        request_focus(0);
+    }
     for(int i=0;i<80;++i) step();
     check(render_headless_png(test,800,800,"etch_desktop_check.png"),__LINE__);
     const auto stats=frame_stats(test);check(stats.draw_call_count>0 && stats.draw_call_count<=32 && stats.idle_sleeping,__LINE__);

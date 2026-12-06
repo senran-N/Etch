@@ -2009,6 +2009,14 @@ typedef struct EtchMenuItemDesc {
     bool separator_after;
 } EtchMenuItemDesc;
 
+typedef struct EtchSubMenuDesc {
+    uint32_t struct_size;
+    uint32_t id;
+    EtchStr label;
+    uint16_t icon_id;
+    bool disabled;
+} EtchSubMenuDesc;
+
 typedef enum EtchSplitSizing {
     ETCH_SPLIT_RATIO = 0,
     ETCH_SPLIT_FIRST_FIXED_PX = 1,
@@ -2313,6 +2321,7 @@ ETCH_API EtchPopupDesc etch_popup_desc_default(void);
 ETCH_API EtchMenuBarDesc etch_menu_bar_desc_default(void);
 ETCH_API EtchMenuDesc etch_menu_desc_default(void);
 ETCH_API EtchMenuItemDesc etch_menu_item_desc_default(void);
+ETCH_API EtchSubMenuDesc etch_sub_menu_desc_default(void);
 ETCH_API EtchSplitDesc etch_split_desc_default(void);
 ETCH_API EtchVirtualListDesc etch_virtual_list_desc_default(void);
 ETCH_API EtchDockPaneDesc etch_dock_pane_desc_default(void);
@@ -3081,6 +3090,8 @@ ETCH_API bool etch_begin_menu(const EtchMenuDesc* desc);
 ETCH_API void etch_end_menu(void);
 ETCH_API bool etch_menu_item(const EtchMenuItemDesc* desc);
 ETCH_API void etch_menu_separator(void);
+ETCH_API bool etch_begin_sub_menu(const EtchSubMenuDesc* desc);
+ETCH_API void etch_end_sub_menu(void);
 
 /* ============================================================================
  * Interaction, Input, OS Drops, Drag Payload, Springs & Containers

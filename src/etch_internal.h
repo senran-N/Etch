@@ -1943,7 +1943,20 @@ struct ActiveVarListRecord {
 };
 void free_vlist(VarVirtualListCache* c) noexcept;
 
-struct DesktopPopup { uint32_t id = 0; Vec2 anchor = {}; uint32_t opened_frame = 0; int selection = 0; uint32_t parent_id = 0; };
+struct DesktopPopup {
+    uint32_t id = 0;
+    Vec2     anchor = {};
+    uint32_t opened_frame = 0;
+    int      selection = -1;
+    uint32_t parent_id = 0;
+    uint32_t trigger_id = 0;
+    uint32_t highlighted_id = 0;
+    bool     is_combo = false;
+    bool     is_sub_menu = false;
+    bool     kbd_active = false;
+    bool     activate_highlighted = false;
+    bool     open_highlighted_sub = false;
+};
 struct DropRecord { uint32_t offset, length; };
 struct PendingA11yAction { uint32_t id = 0; A11yAction action = {}; bool consumed = false; uint8_t age = 0; float number = 0; uint32_t length = 0; char text[1024] = {}; };
 inline constexpr uint32_t kA11yIndexInitialCapacity = 32u;
@@ -2034,11 +2047,14 @@ struct WindowUiState {
     uint32_t id_stack[32] = {}; uint32_t id_stack_depth = 0; uint32_t id_stack_overflow = 0;
     uint8_t sheet_depth = 0; bool sheet_focus_scoped[16] = {};
     DesktopPopup popups[16] = {}; uint32_t popup_count = 0; uint32_t popup_depth = 0; uint32_t popup_build_ids[16] = {};
+    PodBuf<uint32_t> popup_menu_items = {}; uint32_t popup_menu_item_starts[16] = {};
     TabBarDesc tab_bars[8] = {}; uint32_t tab_bar_depth = 0;
+    PodBuf<uint32_t> tab_bar_items = {}; uint32_t tab_bar_item_starts[8] = {};
     uint32_t title_bar_depth = 0;
     uint32_t menu_bar_id = 0; uint32_t menu_owner = 0; uint32_t menu_open_id = 0;
     uint32_t tooltip_target = 0; float tooltip_start = 0;
     uint32_t tooltip_prev_winner = 0; uint32_t tooltip_frame_winner = 0; uint32_t tooltip_frame_rank = 0;
+    uint32_t tooltip_dismissed_target = 0;
     uint64_t tooltip_start_tick = 0; uint64_t tooltip_wake_tick = 0;
 
     VarVirtualListCache* vlists = nullptr;
@@ -3370,7 +3386,7 @@ void font_atlas_destroy(FontAtlas* atlas) noexcept;
 CompiledSlugShape compile_slug_contours( FontAtlas* atlas, const SlugRawCurve* raw, uint32_t raw_count, float norm_min_x, float norm_min_y, float norm_span_x, float norm_span_y, Context* dynamic = nullptr) noexcept;
 void maybe_gc_slug_cache(Context* ctx) noexcept;
 SlugRawCurve* decode_vector_path(Context* ctx, Str svg_path_d, std::span<const PathCmd> commands, Vec4 view_box, uint32_t* count, void (*stroke_subpath)(void*, std::span<const SlugRawCurve>, Vec2, bool) noexcept = nullptr, void* stroke_data = nullptr) noexcept;
-void normalize_evenodd_contours(SlugRawCurve* raw, uint32_t count, Arena* arena) noexcept;
+const SlugRawCurve* normalize_evenodd_contours(SlugRawCurve* raw, uint32_t* io_count, Arena* arena) noexcept;
 const SlugRawCurve* expand_vector_stroke( Context* ctx, Str svg_path_d, std::span<const PathCmd> commands, const SvgStrokeDesc& stroke, float dash_on, float dash_off, float tolerance, uint32_t* out_count) noexcept;
 
 // Cross-TU internals (etch_surface.cpp)
