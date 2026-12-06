@@ -1486,6 +1486,10 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
         if (active_layout_direction(ctx) != LayoutDirection::Ltr) fail("locale_az_latn_ltr");
         set_locale(ctx, str_lit("en-x-arab"));
         if (active_layout_direction(ctx) != LayoutDirection::Ltr) fail("locale_en_x_arab_ltr");
+        set_locale(ctx, str_lit("x-arab"));
+        if (active_layout_direction(ctx) != LayoutDirection::Ltr) fail("locale_x_arab_ltr");
+        set_locale(ctx, str_lit("X-Hebr"));
+        if (active_layout_direction(ctx) != LayoutDirection::Ltr) fail("locale_x_hebr_ltr");
         set_locale(ctx, str_lit("en-u-arab"));
         if (active_layout_direction(ctx) != LayoutDirection::Ltr) fail("locale_en_u_arab_ltr");
         set_locale(ctx, str_lit("ar-x-latn"));
@@ -1585,6 +1589,111 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
         if (utf8_word_right(ar_stop, 12u, 0u) != 10u) {
             fail("word_bounds_arabic_full_stop");
         }
+
+        // emoji_reprobe_table: cap=8 wrap-around eviction (slots 0 & 6 evicted, A at slot 1 home=7, B at slot 7 home=6)
+        // must keep A reachable via linear probe after eviction + reprobe.
+        {
+            FontAtlas& a = ctx->atlas;
+            EmojiBitmapEntry* saved_tbl = a.emoji_bitmaps;
+            const uint32_t saved_cap = a.emoji_cap;
+            const uint32_t saved_count = a.emoji_count;
+            auto* tbl = static_cast<EmojiBitmapEntry*>(std::calloc(8u, sizeof(EmojiBitmapEntry)));
+            if (tbl) {
+                uint64_t key_a = 0u, key_b = 0u, key_e0 = 0u, key_e6 = 0u;
+                for (uint32_t g = 1u; g < 10000u && (!key_a || !key_b || !key_e0 || !key_e6); ++g) {
+                    const uint64_t keep_k = (uint64_t(2u) << 44) | uint64_t(g);
+                    const uint64_t drop_k = (uint64_t(1u) << 44) | uint64_t(g);
+                    const uint32_t hb_keep = uint32_t(hash_u64(keep_k)) & 7u;
+                    const uint32_t hb_drop = uint32_t(hash_u64(drop_k)) & 7u;
+                    if (!key_a && hb_keep == 7u) key_a = keep_k;
+                    if (!key_b && hb_keep == 6u) key_b = keep_k;
+                    if (!key_e0 && hb_drop == 0u) key_e0 = drop_k;
+                    if (!key_e6 && hb_drop == 6u) key_e6 = drop_k;
+                }
+                if (key_a && key_b && key_e0 && key_e6) {
+                    tbl[0] = EmojiBitmapEntry{ .key = key_e0, .sprite_id = kInvalidSprite };
+                    tbl[6] = EmojiBitmapEntry{ .key = key_e6, .sprite_id = kInvalidSprite };
+                    tbl[7] = EmojiBitmapEntry{ .key = key_b,  .sprite_id = kInvalidSprite };
+                    tbl[1] = EmojiBitmapEntry{ .key = key_a,  .sprite_id = kInvalidSprite };
+                    a.emoji_bitmaps = tbl;
+                    a.emoji_cap = 8u;
+                    a.emoji_count = 4u;
+                    evict_font_slot_emoji_bitmaps(&a, 0u); // removes tag==1 (slots 0 and 6) and reprobes
+                    auto probe_find = [&](uint64_t k) noexcept -> bool {
+                        uint32_t idx = uint32_t(hash_u64(k)) & 7u;
+                        for (uint32_t st = 0u; st < 8u; ++st) {
+                            if (a.emoji_bitmaps[idx].key == 0u) return false;
+                            if (a.emoji_bitmaps[idx].key == k) return true;
+                            idx = (idx + 1u) & 7u;
+                        }
+                        return false;
+                    };
+                    if (a.emoji_count != 2u || !probe_find(key_a) || !probe_find(key_b) ||
+                        probe_find(key_e0) || probe_find(key_e6))
+                    {
+                        fail("emoji_reprobe_wraparound_eviction");
+                    }
+                } else {
+                    fail("emoji_reprobe_key_setup");
+                }
+                std::free(tbl);
+            }
+            a.emoji_bitmaps = saved_tbl;
+            a.emoji_cap = saved_cap;
+            a.emoji_count = saved_count;
+        }
+
+#if defined(_WIN32)
+        // Win32 set_native_menu_bar: full 32-bit FNV-1a IDs (including low-16-bit == 0) round-trip via per-window subclass!
+        {
+            const bool video_ready = (SDL_WasInit(SDL_INIT_VIDEO) != 0u) || SDL_InitSubSystem(SDL_INIT_VIDEO);
+            SDL_Window* menu_win = video_ready ? SDL_CreateWindow("Etch Menu32", 320, 200, SDL_WINDOW_HIDDEN) : nullptr;
+            if (menu_win) {
+                Context* live_ctx = create_context({.window = menu_win, .headless = false});
+                if (live_ctx) {
+                    const uint32_t kIdLowZero = 0x12340000u;
+                    const uint32_t kIdHigh32  = id("w4a_win32_menu_full_32bit_fnv1a");
+                    const MenuBarItemDesc sub_items[2] = {
+                        {.id = kIdLowZero, .label = str_lit("ZeroLow16")},
+                        {.id = kIdHigh32,  .label = str_lit("Full32Bit")},
+                    };
+                    const MenuBarItemDesc top_items[1] = {
+                        {.id = id("w4a_win32_menu_file"), .label = str_lit("File"), .children = sub_items},
+                    };
+                    if (!set_native_menu_bar(live_ctx, menu_win, top_items)) {
+                        fail("win32_native_menu_set");
+                    } else {
+                        HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+                            SDL_GetWindowProperties(menu_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+                        HMENU hbar = hwnd ? GetMenu(hwnd) : nullptr;
+                        HMENU hsub = hbar ? GetSubMenu(hbar, 0) : nullptr;
+                        const UINT slot0 = hsub ? GetMenuItemID(hsub, 0) : 0u;
+                        const UINT slot1 = hsub ? GetMenuItemID(hsub, 1) : 0u;
+                        if (!hwnd || !hsub || slot0 == 0u || slot0 >= 0xFFFFu ||
+                            slot1 == 0u || slot1 >= 0xFFFFu || slot0 == slot1)
+                        {
+                            fail("win32_native_menu_slots");
+                        } else {
+                            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(slot0, 0), 0);
+                            SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(slot1, 0), 0);
+                            const uint32_t p0 = poll_native_menu_item(live_ctx);
+                            const uint32_t p1 = poll_native_menu_item(live_ctx);
+                            const uint32_t p2 = poll_native_menu_item(live_ctx);
+                            if (p0 != kIdLowZero || p1 != kIdHigh32 || p2 != 0u) {
+                                fail("win32_native_menu_32bit_roundtrip", p0);
+                            }
+                        }
+                        if (!set_native_menu_bar(live_ctx, menu_win, {})) {
+                            fail("win32_native_menu_clear");
+                        }
+                    }
+                    destroy_context(live_ctx);
+                    set_current_context(ctx);
+                }
+                SDL_DestroyWindow(menu_win);
+            }
+        }
+#endif
     }
 
     destroy_context(ctx);

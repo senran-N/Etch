@@ -439,6 +439,16 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
                   std::memcmp(dec2.rgba, expected, sizeof(expected)) == 0, __LINE__);
             free_decoded_image(&dec2);
             end_frame(test);
+
+            // Setting plain clipboard text in headless mode must clear stale MIME PNG store.
+            check(set_clipboard_text("fresh_plain_text"), __LINE__);
+            check(!has_clipboard_mime(str_lit("image/png")), __LINE__);
+            begin_frame(test, {.viewport_w = 200, .viewport_h = 100});
+            const ClipboardImageData cleared_img = get_clipboard_image();
+            const Str plain_back = get_clipboard_text();
+            check(cleared_img.bytes == nullptr && cleared_img.size_bytes == 0u &&
+                  plain_back.length == 16u && std::memcmp(plain_back.chars, "fresh_plain_text", 16u) == 0, __LINE__);
+            end_frame(test);
         }
 
         // E. Tier 3A: Cross-window drag payload & MIME drag transfer across two distinct SDL_Window views on one Context
@@ -543,6 +553,149 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
                 process_event(test, esc);
                 check(!is_dragging_payload(kCrossKind), __LINE__);
                 send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_UP, 30.0f, 20.0f);
+
+                // 4. Non-owner window rendering 2+ frames after release must NOT clear drop_pending before destination renders,
+                //    and a third non-owner window C cannot steal B's drop.
+                SDL_Window* win_c = SDL_CreateWindow("Etch Drag C", 320, 200, SDL_WINDOW_HIDDEN);
+                if (win_c) {
+                    const uint32_t dst_c = id("t3a_xwin_dst_c");
+                    begin_window_frame(test, win_c, 0.0f);
+                    box({.id = dst_c, .width = Sizing::fixed(140), .height = Sizing::fixed(60)});
+                    end_window_frame(test);
+
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_DOWN, 30.0f, 20.0f);
+                    begin_window_frame(test, win_a, 0.0f);
+                    check(begin_drag_payload(src_a, kCrossKind, str_lit("HoldDrop"), kCrossBytes, 6u, 0x11223344ull, 88u), __LINE__);
+                    box({.id = src_a, .width = Sizing::fixed(120), .height = Sizing::fixed(60)});
+                    end_window_frame(test);
+
+                    send_mouse(id_b, SDL_EVENT_MOUSE_MOTION, 40.0f, 25.0f);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_UP, 30.0f, 20.0f);
+
+                    // Window A renders TWO frames before B renders; drop must survive!
+                    for (int af = 0; af < 2; ++af) {
+                        begin_window_frame(test, win_a, 0.0f);
+                        box({.id = src_a, .width = Sizing::fixed(120), .height = Sizing::fixed(60)});
+                        end_window_frame(test);
+                    }
+                    // Window C tries to steal drop -> MUST be rejected!
+                    begin_window_frame(test, win_c, 0.0f);
+                    DragPayloadView cv = {};
+                    check(!accept_drag_payload(dst_c, kCrossKind, &cv), __LINE__);
+                    box({.id = dst_c, .width = Sizing::fixed(140), .height = Sizing::fixed(60)});
+                    end_window_frame(test);
+                    // Window B finally renders -> MUST accept cleanly!
+                    begin_window_frame(test, win_b, 0.0f);
+                    DragPayloadView bv = {};
+                    check(accept_drag_payload(dst_b, kCrossKind, &bv) && bv.u32 == 88u, __LINE__);
+                    box({.id = dst_b, .width = Sizing::fixed(140), .height = Sizing::fixed(60)});
+                    end_window_frame(test);
+
+                    // 5. Drag A -> over B -> back to A -> release must clear B's stale pointer and reject B drop.
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_DOWN, 30.0f, 20.0f);
+                    begin_window_frame(test, win_a, 0.0f);
+                    check(begin_drag_payload(src_a, kCrossKind, str_lit("BackToA"), kCrossBytes, 6u, 1u, 99u), __LINE__);
+                    box({.id = src_a, .width = Sizing::fixed(120), .height = Sizing::fixed(60)});
+                    end_window_frame(test);
+                    send_mouse(id_b, SDL_EVENT_MOUSE_MOTION, 40.0f, 25.0f);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_MOTION, 200.0f, 150.0f); // cursor returned to A -> clears B!
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_UP, 200.0f, 150.0f);
+                    begin_window_frame(test, win_a, 0.0f);
+                    box({.id = src_a, .width = Sizing::fixed(120), .height = Sizing::fixed(60)});
+                    end_window_frame(test);
+                    begin_window_frame(test, win_b, 0.0f);
+                    DragPayloadView stale_v = {};
+                    check(!accept_drag_payload(dst_b, kCrossKind, &stale_v), __LINE__);
+                    box({.id = dst_b, .width = Sizing::fixed(140), .height = Sizing::fixed(60)});
+                    end_window_frame(test);
+
+                    release_window(test, win_c);
+                    SDL_DestroyWindow(win_c);
+                }
+
+                // 6. Cross-window interactive DockSpace drag transfer (A renders first -> no premature tear-off -> B transfers pane)
+                //    + DockTearOffEvent::screen_pos in true screen coordinates!
+                {
+                    SDL_SetWindowPosition(win_a, 120, 90);
+                    SDL_SetWindowPosition(win_b, 500, 90);
+                    const uint32_t xdk_a = id("w4a_xwin_dk_a");
+                    const uint32_t xdk_b = id("w4a_xwin_dk_b");
+                    const uint32_t xp1 = id("w4a_xwin_p1");
+                    const uint32_t xp2 = id("w4a_xwin_p2");
+                    const uint32_t xp3 = id("w4a_xwin_p3");
+                    auto run_xdk = [&](SDL_Window* w, uint32_t dk_id, uint32_t query_pane = 0u, Rect* out_tab_r = nullptr) noexcept {
+                        begin_window_frame(test, w, 0.0f);
+                        begin_dock_space({.id = dk_id, .width = Sizing::fixed(260), .height = Sizing::fixed(160)});
+                        while (next_dock_pane() != 0u) {
+                            box({.width = Sizing::grow(), .height = Sizing::grow()});
+                        }
+                        end_dock_space();
+                        if (query_pane != 0u && out_tab_r) {
+                            *out_tab_r = element_bounds(id_index(query_pane, 0xD300u));
+                        }
+                        end_window_frame(test);
+                    };
+                    begin_window_frame(test, win_a, 0.0f);
+                    const uint32_t ra = dock_reset_root(xdk_a);
+                    check(ra != 0u &&
+                          dock_add_pane(xdk_a, ra, {.id = xp1, .title = str_lit("Tab1")}) &&
+                          dock_add_pane(xdk_a, ra, {.id = xp2, .title = str_lit("Tab2")}), __LINE__);
+                    end_window_frame(test);
+                    begin_window_frame(test, win_b, 0.0f);
+                    const uint32_t rb = dock_reset_root(xdk_b);
+                    check(rb != 0u && dock_add_pane(xdk_b, rb, {.id = xp3, .title = str_lit("Dst")}), __LINE__);
+                    end_window_frame(test);
+                    Rect t1_r = {};
+                    run_xdk(win_a, xdk_a);
+                    run_xdk(win_a, xdk_a, xp1, &t1_r);
+                    run_xdk(win_b, xdk_b);
+                    check(t1_r.w > 0.0f && t1_r.h > 0.0f, __LINE__);
+
+                    // Grab Tab1 in win_a, move over win_b's DockSpace, release on win_a.
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_DOWN, t1_r.x + 8.0f, t1_r.y + 8.0f);
+                    run_xdk(win_a, xdk_a);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_MOTION, t1_r.x + 24.0f, t1_r.y + 24.0f);
+                    run_xdk(win_a, xdk_a);
+                    send_mouse(id_b, SDL_EVENT_MOUSE_MOTION, 130.0f, 80.0f);
+                    run_xdk(win_b, xdk_b);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_UP, t1_r.x + 24.0f, t1_r.y + 24.0f);
+                    // Source window A renders FIRST: must NOT tear off prematurely!
+                    run_xdk(win_a, xdk_a);
+                    DockTearOffEvent premature = {};
+                    begin_window_frame(test, win_a, 0.0f);
+                    check(!dock_poll_tear_off(&premature), __LINE__);
+                    end_window_frame(test);
+                    // Destination window B renders NEXT: transfers xp1 from xdk_a -> xdk_b!
+                    run_xdk(win_b, xdk_b);
+                    begin_window_frame(test, win_a, 0.0f);
+                    check(dock_find_pane_leaf(xdk_a, xp1) == 0u && dock_find_pane_leaf(xdk_a, xp2) != 0u, __LINE__);
+                    end_window_frame(test);
+                    begin_window_frame(test, win_b, 0.0f);
+                    check(dock_find_pane_leaf(xdk_b, xp1) != 0u && dock_find_pane_leaf(xdk_b, xp3) != 0u, __LINE__);
+                    end_window_frame(test);
+
+                    // Tear off Tab2 outside win_a's DockSpace: screen_pos must equal window_pos + local_pos!
+                    Rect t2_r = {};
+                    run_xdk(win_a, xdk_a);
+                    run_xdk(win_a, xdk_a, xp2, &t2_r);
+                    check(t2_r.w > 0.0f && t2_r.h > 0.0f, __LINE__);
+                    int ax = 0, ay = 0;
+                    const bool got_apos = SDL_GetWindowPosition(win_a, &ax, &ay);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_DOWN, t2_r.x + 8.0f, t2_r.y + 8.0f);
+                    run_xdk(win_a, xdk_a);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_MOTION, 560.0f, 380.0f);
+                    run_xdk(win_a, xdk_a);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_UP, 560.0f, 380.0f);
+                    run_xdk(win_a, xdk_a);
+                    begin_window_frame(test, win_a, 0.0f);
+                    DockTearOffEvent xtear = {};
+                    check(dock_poll_tear_off(&xtear) && xtear.pane_id == xp2, __LINE__);
+                    if (got_apos) {
+                        check(std::fabs(xtear.screen_pos.x - (static_cast<float>(ax) + 560.0f)) < 2.0f &&
+                              std::fabs(xtear.screen_pos.y - (static_cast<float>(ay) + 380.0f)) < 2.0f, __LINE__);
+                    }
+                    end_window_frame(test);
+                }
 
                 release_window(test, win_b);
                 release_window(test, win_a);

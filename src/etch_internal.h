@@ -1897,6 +1897,7 @@ struct DockCursor {
     DockSpaceSlot* space = nullptr; DockSpaceDesc desc = {};
     DockTraverseEntry* stack = nullptr; uint32_t traverse_cap = 0; uint32_t depth = 0;
     bool pane_open = false; uint32_t move_pane = 0; uint32_t target = 0; DockZone zone = DockZone::None; bool reorder = false; bool insert_after = false;
+    uint32_t source_dock_id = 0u; SDL_Window* source_window = nullptr;
 };
 struct TableMetadata {
     uint32_t id = 0;
@@ -2282,6 +2283,7 @@ struct WindowUiState {
 
     // Per-window tracking for Context-level cross-window drag drop delivery
     uint64_t         seen_drag_drop_epoch = 0u;
+    bool             drag_forwarded_pointer = false;
 
     // Transient Early-Z depth target for main render pass.
     SDL_GPUTexture*      depth_tex = nullptr;
@@ -2378,6 +2380,7 @@ struct ClaimedWindowSlot {
     uint32_t applied_corners = 0xFFFFFFFFu;
     bool applied_margins_native = false;
     WindowBackdrop applied_margins_backdrop = WindowBackdrop::Opaque;
+    uint64_t z_order_seq = 0u;
     void* os_a11y = nullptr;
     WindowUiState ui = {};
 };
@@ -2643,20 +2646,31 @@ struct Context {
     void*         native_menu_handle = nullptr;
     void*         native_menu_hwnd = nullptr;
     void*         native_menu_target = nullptr;
+    void*         native_menu_prev = nullptr;
+    uint32_t*     native_menu_id_map = nullptr;
+    uint32_t      native_menu_id_map_count = 0u;
+    uint32_t      native_menu_id_map_cap = 0u;
+    bool          native_menu_subclass_attached = false;
     uint32_t      native_menu_item_count = 0u;
     uint32_t      native_menu_ring[32] = {};
     uint32_t      native_menu_head = 0u;
     uint32_t      native_menu_count = 0u;
+    uint64_t      next_window_z_order = 1u;
 
     // Context-level cross-window in-app Drag-and-Drop state
     struct DragPayloadState {
         bool             active = false;
         bool             drop_pending = false;
         bool             accepted_this_frame = false;
+        bool             drop_owner_resolved = false;
+        bool             drop_outside_windows = false;
+        bool             has_drop_screen_pos = false;
         uint32_t         source_id = 0u;
         SDL_Window*      source_window = nullptr;
+        WindowUiState*   hover_ui = nullptr;
         WindowUiState*   drop_owner_ui = nullptr;
         uint64_t         drop_epoch = 0u;
+        Vec2             drop_screen_pos = {};
         uint32_t         kind_hash = 0u;
         uint64_t         u64 = 0u;
         uint32_t         u32 = 0u;
@@ -3456,6 +3470,7 @@ bool desktop_frame(uint32_t id) noexcept;
 void sync_desktop_window(SDL_Window* window, Context* ctx = nullptr) noexcept;
 void shutdown_dialog_queue(Context* ctx) noexcept;
 void shutdown_native_os_integration(Context* ctx) noexcept;
+void clear_local_clipboard_mime_store() noexcept;
 
 template <typename Fn>
 inline void for_each_prim_list(Context* ctx, Fn&& fn) noexcept {

@@ -1803,23 +1803,48 @@ void maybe_gc_slug_cache(Context* ctx) noexcept {
 
     SlugCurveGpu* new_curves = static_cast<SlugCurveGpu*>(std::malloc(size_t(kInitialSlugCurveCap) * sizeof(SlugCurveGpu)));
     SlugBandEntryGpu* new_bands = static_cast<SlugBandEntryGpu*>(std::malloc(size_t(kInitialSlugBandCap) * sizeof(SlugBandEntryGpu)));
-    SlugGlyphEntry* new_tbl = static_cast<SlugGlyphEntry*>(std::calloc(a.slug_glyph_cap, sizeof(SlugGlyphEntry)));
-    if (!new_curves || !new_bands || !new_tbl) {
+    SlugGlyphEntry* new_tbl = (a.slug_glyph_cap > 0u)
+        ? static_cast<SlugGlyphEntry*>(std::calloc(a.slug_glyph_cap, sizeof(SlugGlyphEntry)))
+        : nullptr;
+    if (!new_curves || !new_bands || (a.slug_glyph_cap > 0u && !new_tbl)) {
         std::free(new_curves);
         std::free(new_bands);
         std::free(new_tbl);
         return;
     }
+    struct StagedIconLayerOffset {
+        uint32_t icon_idx;
+        uint8_t layer_idx;
+        uint32_t band_offset;
+    };
+    uint32_t icon_layer_total = 0u;
+    for (uint32_t ii = 0u; ii < a.icon_cap; ++ii) {
+        const auto& ic = a.icons[ii];
+        if (!ic.loaded) continue;
+        for (uint8_t li = 0u; li < ic.layer_count; ++li) {
+            if (ic.layers[li].has_outline) ++icon_layer_total;
+        }
+    }
+    StagedIconLayerOffset* staged_icons = icon_layer_total > 0u
+        ? static_cast<StagedIconLayerOffset*>(std::malloc(size_t(icon_layer_total) * sizeof(StagedIconLayerOffset)))
+        : nullptr;
+    if (icon_layer_total > 0u && !staged_icons) {
+        std::free(new_curves);
+        std::free(new_bands);
+        std::free(new_tbl);
+        return;
+    }
+    uint32_t staged_icon_count = 0u;
     uint32_t new_curve_count = 0u, new_curve_cap = kInitialSlugCurveCap;
     uint32_t new_band_count = 0u, new_band_cap = kInitialSlugBandCap;
 
-    // 1. Preserve all loaded vector icons losslessly.
+    // 1. Preserve all loaded vector icons losslessly (staged until Step 2 commits).
     bool ok = true;
     for (uint32_t ii = 0u; ii < a.icon_cap && ok; ++ii) {
-        auto& ic = a.icons[ii];
+        const auto& ic = a.icons[ii];
         if (!ic.loaded) continue;
         for (uint8_t li = 0u; li < ic.layer_count && ok; ++li) {
-            auto& ly = ic.layers[li];
+            const auto& ly = ic.layers[li];
             if (!ly.has_outline) continue;
             uint32_t next_off = 0u;
             if (!slug_copy_shape_into(
@@ -1831,59 +1856,68 @@ void maybe_gc_slug_cache(Context* ctx) noexcept {
                 ok = false;
                 break;
             }
-            ly.band_offset = next_off;
+            staged_icons[staged_icon_count++] = StagedIconLayerOffset{ ii, li, next_off };
         }
     }
 
     // 2. Keep only recently used glyphs (< 120 cold frames, tightening to < 8 if still > 24 MiB).
     uint32_t kept = 0u;
-    const uint32_t mask = a.slug_glyph_cap - 1u;
-    const uint32_t cur_frame = a.current_frame;
-    const uint32_t cold_window = 120u;
-    for (uint32_t i = 0u; i < a.slug_glyph_cap && ok; ++i) {
-        SlugGlyphEntry e = a.slug_glyphs[i];
-        if (e.key == 0u) continue;
-        if (e.last_used_frame + cold_window < cur_frame) continue;
-        if (e.has_outline) {
-            const size_t used_now = size_t(new_curve_count) * sizeof(SlugCurveGpu) +
-                                    size_t(new_band_count) * sizeof(SlugBandEntryGpu);
-            if (used_now > (24u * 1024u * 1024u) && e.last_used_frame + 8u < cur_frame) continue;
-            uint32_t next_off = 0u;
-            if (!slug_copy_shape_into(
-                    a.slug_curves, a.slug_curve_count, a.slug_bands, a.slug_band_count,
-                    e.band_offset, e.num_hbands, e.num_vbands,
-                    &new_curves, &new_curve_count, &new_curve_cap,
-                    &new_bands, &new_band_count, &new_band_cap, &next_off))
-            {
-                ok = false;
-                break;
+    if (a.slug_glyph_cap > 0u && a.slug_glyphs) {
+        const uint32_t mask = a.slug_glyph_cap - 1u;
+        const uint32_t cur_frame = a.current_frame;
+        const uint32_t cold_window = 120u;
+        for (uint32_t i = 0u; i < a.slug_glyph_cap && ok; ++i) {
+            SlugGlyphEntry e = a.slug_glyphs[i];
+            if (e.key == 0u) continue;
+            if (e.last_used_frame + cold_window < cur_frame) continue;
+            if (e.has_outline) {
+                const size_t used_now = size_t(new_curve_count) * sizeof(SlugCurveGpu) +
+                                        size_t(new_band_count) * sizeof(SlugBandEntryGpu);
+                if (used_now > (24u * 1024u * 1024u) && e.last_used_frame + 8u < cur_frame) continue;
+                uint32_t next_off = 0u;
+                if (!slug_copy_shape_into(
+                        a.slug_curves, a.slug_curve_count, a.slug_bands, a.slug_band_count,
+                        e.band_offset, e.num_hbands, e.num_vbands,
+                        &new_curves, &new_curve_count, &new_curve_cap,
+                        &new_bands, &new_band_count, &new_band_cap, &next_off))
+                {
+                    ok = false;
+                    break;
+                }
+                e.band_offset = next_off;
             }
-            e.band_offset = next_off;
+            uint32_t j = static_cast<uint32_t>(hash_u64(e.key)) & mask;
+            while (new_tbl[j].key != 0u) j = (j + 1u) & mask;
+            new_tbl[j] = e;
+            ++kept;
         }
-        uint32_t j = static_cast<uint32_t>(hash_u64(e.key)) & mask;
-        while (new_tbl[j].key != 0u) j = (j + 1u) & mask;
-        new_tbl[j] = e;
-        ++kept;
     }
 
     if (!ok) {
+        std::free(staged_icons);
         std::free(new_curves);
         std::free(new_bands);
         std::free(new_tbl);
         return;
     }
 
+    for (uint32_t si = 0u; si < staged_icon_count; ++si) {
+        a.icons[staged_icons[si].icon_idx].layers[staged_icons[si].layer_idx].band_offset = staged_icons[si].band_offset;
+    }
+    std::free(staged_icons);
     std::free(a.slug_curves);
     std::free(a.slug_bands);
-    std::free(a.slug_glyphs);
+    if (a.slug_glyph_cap > 0u) {
+        std::free(a.slug_glyphs);
+        a.slug_glyphs = new_tbl;
+        a.slug_glyph_count = kept;
+    }
     a.slug_curves = new_curves;
     a.slug_curve_count = new_curve_count;
     a.slug_curve_cap = new_curve_cap;
     a.slug_bands = new_bands;
     a.slug_band_count = new_band_count;
     a.slug_band_cap = new_band_cap;
-    a.slug_glyphs = new_tbl;
-    a.slug_glyph_count = kept;
     a.uploaded_slug_curves = 0u;
     a.uploaded_slug_bands = 0u;
     ++a.uv_epoch;

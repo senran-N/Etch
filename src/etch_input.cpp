@@ -46,71 +46,103 @@ bool wait_events(Context* ctx, SDL_Event* first_event_out, int32_t timeout_ms) n
     if (!first_event_out) {
         return false;
     }
-    const uint64_t now = SDL_GetTicks();
-    const bool has_linux_atspi = ctx && linux_atspi_pump_events(ctx);
-    if (has_linux_atspi && (timeout_ms < 0 || timeout_ms > 50)) {
-        timeout_ms = 50;
-    }
-    if (ctx) timeout_ms = idle_gpu_timeout(ctx, now, timeout_ms);
-    WindowUiState* caret_ui = ctx ? window_ui(ctx, ctx->ime_active_window) : nullptr;
-    if (caret_ui && caret_ui->ime_focused_id != 0u && caret_ui->caret_blink_cycles < 20u) {
-        if (!caret_ui->caret_blink_tick) caret_ui->caret_blink_tick = now;
-        const uint64_t elapsed = now - caret_ui->caret_blink_tick;
-        if (elapsed >= 500) {
-            caret_ui->caret_blink_on = !caret_ui->caret_blink_on;
-            ++caret_ui->caret_blink_cycles;
-            if (caret_ui->caret_blink_cycles == 20u) caret_ui->caret_blink_on = true;
-            caret_ui->caret_blink_tick = now;
-            caret_ui->redraw_budget = 2;
-        }
-        const int32_t remaining = elapsed >= 500 ? 500 : int32_t(500 - elapsed);
-        if (timeout_ms < 0 || remaining < timeout_ms) timeout_ms = remaining;
-    }
-    const auto check_window_deadlines = [&](uint64_t tick) noexcept {
-        if (!ctx) return;
-        auto check_ui = [&](WindowUiState& wui) noexcept {
-            if (wui.event_pointer_down && wui.pointer_state.kind == PointerKind::Touch &&
-                !wui.touch_passed_slop && !wui.touch_long_press_fired && !wui.touch_used_multiple_fingers &&
-                (wui.event_left_pressed_edge || wui.touch_hold_id != 0u)) {
-                const uint64_t deadline = wui.touch_hold_tick + static_cast<uint64_t>(kTouchLongPressSeconds * 1000.0f);
-                const int32_t remaining = tick < deadline ? static_cast<int32_t>(deadline - tick) : 0;
-                if (remaining == 0 && wui.redraw_budget < 1u) wui.redraw_budget = 1u;
-                if (timeout_ms < 0 || remaining < timeout_ms) timeout_ms = remaining;
-            }
-            if (wui.tooltip_wake_tick == 0u) return;
-            if (tick >= wui.tooltip_wake_tick) {
-                wui.tooltip_wake_tick = 0u;
-                if (wui.redraw_budget < 2u) wui.redraw_budget = 2u;
+    const bool has_caller_deadline = (timeout_ms >= 0);
+    const uint64_t caller_deadline = has_caller_deadline
+        ? (SDL_GetTicks() + static_cast<uint64_t>(timeout_ms))
+        : 0u;
+
+    for (;;) {
+        const uint64_t now = SDL_GetTicks();
+        const bool has_linux_atspi = ctx && linux_atspi_pump_events(ctx);
+        int32_t eff_timeout = -1;
+        if (has_caller_deadline) {
+            if (now >= caller_deadline) {
+                eff_timeout = 0;
             } else {
-                const uint64_t diff = wui.tooltip_wake_tick - tick;
-                const int32_t rem = diff > 60000u ? 60000 : static_cast<int32_t>(diff);
-                if (timeout_ms < 0 || rem < timeout_ms) timeout_ms = rem;
+                const uint64_t rem = caller_deadline - now;
+                eff_timeout = (rem > static_cast<uint64_t>(INT32_MAX))
+                    ? INT32_MAX
+                    : static_cast<int32_t>(rem);
+            }
+        }
+        if (ctx) eff_timeout = idle_gpu_timeout(ctx, now, eff_timeout);
+        WindowUiState* caret_ui = ctx ? window_ui(ctx, ctx->ime_active_window) : nullptr;
+        if (caret_ui && caret_ui->ime_focused_id != 0u && caret_ui->caret_blink_cycles < 20u) {
+            if (!caret_ui->caret_blink_tick) caret_ui->caret_blink_tick = now;
+            const uint64_t elapsed = now - caret_ui->caret_blink_tick;
+            if (elapsed >= 500) {
+                caret_ui->caret_blink_on = !caret_ui->caret_blink_on;
+                ++caret_ui->caret_blink_cycles;
+                if (caret_ui->caret_blink_cycles == 20u) caret_ui->caret_blink_on = true;
+                caret_ui->caret_blink_tick = now;
+                caret_ui->redraw_budget = 2;
+            }
+            const int32_t remaining = elapsed >= 500 ? 500 : int32_t(500 - elapsed);
+            if (eff_timeout < 0 || remaining < eff_timeout) eff_timeout = remaining;
+        }
+        const auto check_window_deadlines = [&](uint64_t tick, int32_t& io_timeout) noexcept {
+            if (!ctx) return;
+            auto check_ui = [&](WindowUiState& wui) noexcept {
+                if (wui.event_pointer_down && wui.pointer_state.kind == PointerKind::Touch &&
+                    !wui.touch_passed_slop && !wui.touch_long_press_fired && !wui.touch_used_multiple_fingers &&
+                    (wui.event_left_pressed_edge || wui.touch_hold_id != 0u)) {
+                    const uint64_t deadline = wui.touch_hold_tick + static_cast<uint64_t>(kTouchLongPressSeconds * 1000.0f);
+                    const int32_t remaining = tick < deadline ? static_cast<int32_t>(deadline - tick) : 0;
+                    if (remaining == 0 && wui.redraw_budget < 1u) wui.redraw_budget = 1u;
+                    if (io_timeout < 0 || remaining < io_timeout) io_timeout = remaining;
+                }
+                if (wui.tooltip_wake_tick == 0u) return;
+                if (tick >= wui.tooltip_wake_tick) {
+                    wui.tooltip_wake_tick = 0u;
+                    if (wui.redraw_budget < 2u) wui.redraw_budget = 2u;
+                } else {
+                    const uint64_t diff = wui.tooltip_wake_tick - tick;
+                    const int32_t rem = diff > 60000u ? 60000 : static_cast<int32_t>(diff);
+                    if (io_timeout < 0 || rem < io_timeout) io_timeout = rem;
+                }
+            };
+            if ((ctx->headless || ctx->claimed_window_count == 0u) && ctx->headless_ui) {
+                check_ui(*ctx->headless_ui);
+            }
+            for (uint32_t i = 0; i < ctx->claimed_window_cap; ++i) {
+                ClaimedWindowSlot* slot = ctx->claimed_windows[i];
+                if (!slot || !slot->window) continue;
+                if (SDL_GetWindowFlags(slot->window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) continue;
+                check_ui(slot->ui);
             }
         };
-        if ((ctx->headless || ctx->claimed_window_count == 0u) && ctx->headless_ui) {
-            check_ui(*ctx->headless_ui);
+        check_window_deadlines(now, eff_timeout);
+        if (needs_redraw(ctx)) return SDL_PollEvent(first_event_out);
+        if (ctx) eff_timeout = shader_surface_timeout(ctx, nullptr, true, eff_timeout);
+
+        if (!has_linux_atspi) {
+            if (eff_timeout < 0) {
+                return SDL_WaitEvent(first_event_out);
+            }
+            const bool received = SDL_WaitEventTimeout(first_event_out, eff_timeout);
+            if (ctx) {
+                const uint64_t after = SDL_GetTicks();
+                idle_gpu_timeout(ctx, after, 0);
+                int32_t dummy_timeout = 0;
+                if (!received) check_window_deadlines(after, dummy_timeout);
+            }
+            return received;
         }
-        for (uint32_t i = 0; i < ctx->claimed_window_cap; ++i) {
-            ClaimedWindowSlot* slot = ctx->claimed_windows[i];
-            if (!slot || !slot->window) continue;
-            if (SDL_GetWindowFlags(slot->window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) continue;
-            check_ui(slot->ui);
-        }
-    };
-    check_window_deadlines(now);
-    if (needs_redraw(ctx)) return SDL_PollEvent(first_event_out);
-    if (ctx) timeout_ms = shader_surface_timeout(ctx, nullptr, true, timeout_ms);
-    if (timeout_ms < 0) {
-        return SDL_WaitEvent(first_event_out);
-    }
-    const bool received = SDL_WaitEventTimeout(first_event_out, timeout_ms);
-    if (ctx) {
-        if (has_linux_atspi) (void)linux_atspi_pump_events(ctx);
+
+        // Linux AT-SPI2 pump: poll AT-SPI every <=50 ms without cutting the caller's real deadline short.
+        const int32_t slice_ms = (eff_timeout < 0 || eff_timeout > 50) ? 50 : eff_timeout;
+        const bool received = (slice_ms == 0)
+            ? SDL_PollEvent(first_event_out)
+            : SDL_WaitEventTimeout(first_event_out, slice_ms);
+        (void)linux_atspi_pump_events(ctx);
         const uint64_t after = SDL_GetTicks();
         idle_gpu_timeout(ctx, after, 0);
-        if (!received) check_window_deadlines(after);
+        int32_t dummy_timeout = 0;
+        if (!received) check_window_deadlines(after, dummy_timeout);
+        if (received) return true;
+        if (needs_redraw(ctx)) return SDL_PollEvent(first_event_out);
+        if (has_caller_deadline && after >= caller_deadline) return false;
     }
-    return received;
 }
 
 static void touch_track_upsert(WindowUiState* ui, uint64_t finger_id, Vec2 pos, float pressure) noexcept {
@@ -226,29 +258,137 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
         return;
     }
 
-    const auto forward_drag_pointer_to_other_windows = [&](SDL_Window* src_win, float local_x, float local_y, bool is_release) noexcept {
-        if (!ctx->drag.active || !src_win || ctx->claimed_window_count <= 1u) return;
-        int sx = 0, sy = 0;
-        if (!SDL_GetWindowPosition(src_win, &sx, &sy)) return;
-        const float screen_x = static_cast<float>(sx) + local_x;
-        const float screen_y = static_cast<float>(sy) + local_y;
+    const auto clear_forwarded_drag_pointers = [&](const WindowUiState* keep_ui) noexcept {
         for (uint32_t i = 0u; i < ctx->claimed_window_cap; ++i) {
             ClaimedWindowSlot* slot = ctx->claimed_windows[i];
-            if (!slot || !slot->window || slot->window == src_win) continue;
-            if ((SDL_GetWindowFlags(slot->window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0u) continue;
+            if (!slot || &slot->ui == keep_ui) continue;
+            if (slot->ui.drag_forwarded_pointer || slot->ui.has_event_pointer) {
+                slot->ui.has_event_pointer = false;
+                slot->ui.event_pointer_pos = {-1.0f, -1.0f};
+                slot->ui.drag_forwarded_pointer = false;
+                if (slot->ui.redraw_budget < 2u) slot->ui.redraw_budget = 2u;
+            }
+        }
+    };
+
+    const auto forward_drag_pointer_to_other_windows = [&](SDL_Window* src_win, float local_x, float local_y, bool is_release) noexcept {
+        if (!ctx->drag.active || !src_win) return;
+        int sx = 0, sy = 0;
+        const bool have_src_pos = SDL_GetWindowPosition(src_win, &sx, &sy);
+        if (is_release && have_src_pos) {
+            ctx->drag.drop_screen_pos = { static_cast<float>(sx) + local_x, static_cast<float>(sy) + local_y };
+            ctx->drag.has_drop_screen_pos = true;
+        }
+
+        const bool src_visible = (SDL_GetWindowFlags(src_win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0u;
+        if (!src_visible) {
+            // Hidden-window headless/test path: route hover & release cleanly via per-window event history.
+            if (!is_release) {
+                if (ctx->drag.hover_ui && ctx->drag.hover_ui != ctx->active_ui) {
+                    ctx->drag.hover_ui->has_event_pointer = false;
+                    ctx->drag.hover_ui->event_pointer_pos = {-1.0f, -1.0f};
+                    ctx->drag.hover_ui->drag_forwarded_pointer = false;
+                    if (ctx->drag.hover_ui->redraw_budget < 2u) ctx->drag.hover_ui->redraw_budget = 2u;
+                }
+                ctx->drag.hover_ui = ctx->active_ui;
+            } else {
+                if (src_win == ctx->drag.source_window && ctx->drag.hover_ui != nullptr) {
+                    ctx->drag.drop_owner_ui = ctx->drag.hover_ui;
+                } else {
+                    ctx->drag.hover_ui = ctx->active_ui;
+                    ctx->drag.drop_owner_ui = ctx->active_ui;
+                }
+                ctx->drag.drop_owner_resolved = true;
+                ctx->drag.drop_outside_windows = false;
+            }
+            return;
+        }
+
+        if (!have_src_pos) return;
+        const float screen_x = static_cast<float>(sx) + local_x;
+        const float screen_y = static_cast<float>(sy) + local_y;
+
+        ClaimedWindowSlot* winner = nullptr;
+        float winner_lx = 0.0f, winner_ly = 0.0f;
+
+#if defined(_WIN32)
+        HWND os_top_hwnd = nullptr;
+        bool os_top_resolved = false;
+        if (!ctx->headless) {
+            HWND src_hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+                SDL_GetWindowProperties(src_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+            POINT pt = { static_cast<LONG>(std::lround(local_x)), static_cast<LONG>(std::lround(local_y)) };
+            if (src_hwnd && ClientToScreen(src_hwnd, &pt)) {
+                HWND hit = WindowFromPoint(pt);
+                os_top_hwnd = hit ? GetAncestor(hit, GA_ROOT) : nullptr;
+                os_top_resolved = true;
+            }
+        }
+#endif
+
+        bool winner_always_top = false;
+        uint64_t winner_z = 0u;
+        for (uint32_t i = 0u; i < ctx->claimed_window_cap; ++i) {
+            ClaimedWindowSlot* slot = ctx->claimed_windows[i];
+            if (!slot || !slot->window) continue;
+            const SDL_WindowFlags flags = SDL_GetWindowFlags(slot->window);
+            if ((flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0u) continue;
             int wx = 0, wy = 0, ww = 0, wh = 0;
             if (!SDL_GetWindowPosition(slot->window, &wx, &wy) || !SDL_GetWindowSize(slot->window, &ww, &wh)) continue;
             const float lx = screen_x - static_cast<float>(wx);
             const float ly = screen_y - static_cast<float>(wy);
-            if (lx >= 0.0f && ly >= 0.0f && lx < static_cast<float>(ww) && ly < static_cast<float>(wh)) {
-                slot->ui.event_pointer_pos = window_to_logical_pos_for(ctx, slot->window, lx, ly);
+            if (lx < 0.0f || ly < 0.0f || lx >= static_cast<float>(ww) || ly >= static_cast<float>(wh)) continue;
+#if defined(_WIN32)
+            if (os_top_resolved) {
+                HWND slot_hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+                    SDL_GetWindowProperties(slot->window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+                if (slot_hwnd && slot_hwnd == os_top_hwnd) {
+                    winner = slot;
+                    winner_lx = lx;
+                    winner_ly = ly;
+                    break;
+                }
+                continue;
+            }
+#endif
+            const bool aot = (flags & SDL_WINDOW_ALWAYS_ON_TOP) != 0u;
+            if (!winner || (aot && !winner_always_top) ||
+                (aot == winner_always_top && slot->z_order_seq >= winner_z))
+            {
+                winner = slot;
+                winner_lx = lx;
+                winner_ly = ly;
+                winner_always_top = aot;
+                winner_z = slot->z_order_seq;
+            }
+        }
+
+        // Update only the single topmost matching window and clear stale pointers on all non-winners.
+        for (uint32_t i = 0u; i < ctx->claimed_window_cap; ++i) {
+            ClaimedWindowSlot* slot = ctx->claimed_windows[i];
+            if (!slot || !slot->window || slot->window == src_win) continue;
+            if (slot == winner) {
+                slot->ui.event_pointer_pos = window_to_logical_pos_for(ctx, slot->window, winner_lx, winner_ly);
                 slot->ui.has_event_pointer = true;
+                slot->ui.drag_forwarded_pointer = true;
                 if (is_release) {
                     slot->ui.event_pointer_down = false;
                     slot->ui.event_left_released_edge = true;
                 }
                 if (slot->ui.redraw_budget < 2u) slot->ui.redraw_budget = 2u;
+            } else if (slot->ui.drag_forwarded_pointer || slot->ui.has_event_pointer) {
+                slot->ui.has_event_pointer = false;
+                slot->ui.event_pointer_pos = {-1.0f, -1.0f};
+                slot->ui.drag_forwarded_pointer = false;
+                if (slot->ui.redraw_budget < 2u) slot->ui.redraw_budget = 2u;
             }
+        }
+
+        ctx->drag.hover_ui = winner ? &winner->ui : nullptr;
+        if (is_release) {
+            ctx->drag.drop_owner_ui = winner ? &winner->ui : nullptr;
+            ctx->drag.drop_owner_resolved = true;
+            ctx->drag.drop_outside_windows = (winner == nullptr);
         }
     };
 
@@ -604,9 +744,14 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             }
             if (event.key.key == SDLK_ESCAPE && !event.key.repeat) {
                 if (ctx->drag.active || ctx->drag.drop_pending) {
+                    clear_forwarded_drag_pointers(ctx->active_ui);
                     ctx->drag.active = false;
                     ctx->drag.drop_pending = false;
                     ctx->drag.accepted_this_frame = false;
+                    ctx->drag.drop_owner_resolved = false;
+                    ctx->drag.drop_outside_windows = false;
+                    ctx->drag.has_drop_screen_pos = false;
+                    ctx->drag.hover_ui = nullptr;
                     ctx->drag.drop_owner_ui = nullptr;
                 }
                 if (ctx->active_ui->marquee_canvas_id != 0u) {
@@ -781,8 +926,18 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             break;
         }
         case SDL_EVENT_WINDOW_SHOWN:
-        case SDL_EVENT_WINDOW_EXPOSED:
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            if (SDL_Window* zw = SDL_GetWindowFromID(event.window.windowID)) {
+                for (uint32_t zi = 0u; zi < ctx->claimed_window_cap; ++zi) {
+                    if (ctx->claimed_windows[zi] && ctx->claimed_windows[zi]->window == zw) {
+                        ctx->claimed_windows[zi]->z_order_seq = ++ctx->next_window_z_order;
+                        break;
+                    }
+                }
+            }
+            request_redraw(ctx);
+            break;
+        case SDL_EVENT_WINDOW_EXPOSED:
         case SDL_EVENT_WINDOW_MOUSE_ENTER:
             request_redraw(ctx);
             break;
@@ -815,7 +970,12 @@ bool begin_drag_payload(
     }
     drag.source_id = source_id;
     drag.source_window = ctx->active_window;
+    drag.hover_ui = ctx->active_ui;
     drag.drop_owner_ui = nullptr;
+    drag.drop_owner_resolved = false;
+    drag.drop_outside_windows = false;
+    drag.has_drop_screen_pos = false;
+    drag.drop_screen_pos = {};
     drag.kind_hash = kind_hash;
     drag.u64 = u64;
     drag.u32 = u32;
@@ -875,11 +1035,17 @@ bool accept_drag_payload(uint32_t target_id, uint32_t kind_hash, DragPayloadView
     if (!ctx || !ctx->active_ui || !ctx->drag.drop_pending || ctx->drag.accepted_this_frame || kind_hash == 0u) {
         return false;
     }
+    if (ctx->drag.drop_outside_windows ||
+        (ctx->drag.drop_owner_ui != nullptr && ctx->drag.drop_owner_ui != ctx->active_ui))
+    {
+        return false;
+    }
     if (ctx->drag.kind_hash != kind_hash) {
         return false;
     }
     if (target_id != 0u) {
-        const bool over_target = hovered(target_id) || element_bounds(target_id).contains(ctx->active_ui->pointer_pos);
+        const bool over_target = hovered(target_id) ||
+            (ctx->active_ui->has_pointer && element_bounds(target_id).contains(ctx->active_ui->pointer_pos));
         if (!over_target) {
             return false;
         }
@@ -897,12 +1063,20 @@ bool accept_drag_payload(uint32_t target_id, uint32_t kind_hash, DragPayloadView
     ctx->drag.accepted_this_frame = true;
     ctx->drag.drop_pending = false;
     ctx->drag.drop_owner_ui = nullptr;
+    ctx->drag.drop_owner_resolved = false;
+    ctx->drag.drop_outside_windows = false;
+    ctx->drag.has_drop_screen_pos = false;
     return true;
 }
 
 bool set_clipboard_text(const char* utf8_text) noexcept {
     const char* src = utf8_text ? utf8_text : "";
     Context* ctx = current_context();
+    if (ctx) {
+        ctx->multi_clip_hash = 0u;
+        ctx->multi_clip_chunk_count = 0u;
+    }
+    clear_local_clipboard_mime_store();
     bool fallback_ok = true;
     if (ctx) {
         const size_t len = std::strlen(src);

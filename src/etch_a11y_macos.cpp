@@ -567,12 +567,15 @@ void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
         ::id arr = ns_marr ? reinterpret_cast<ArrCapFn>(objc_msgSend)(ns_marr, sel_registerName("arrayWithCapacity:"), mac->item_count) : nullptr;
         const uint32_t root_id = (count > 0u) ? span[0].id : 0u;
         if (arr) {
-            for (uint32_t i = 0u; i < mac->item_count; ++i) {
-                const A11yNode* an = find_a11y_node(mac->items[i].element_id, ctx, slot->window);
-                if (!an || an->parent_id == 0u || an->parent_id == root_id ||
-                    macos_find_item_elem(mac, an->parent_id) == nullptr)
+            for (uint32_t i = 1u; i < count; ++i) {
+                const A11yNode& an = span[i];
+                if (an.id == 0u) continue;
+                ::id elem = macos_find_item_elem(mac, an.id);
+                if (!elem) continue;
+                if (an.parent_id == 0u || an.parent_id == root_id ||
+                    macos_find_item_elem(mac, an.parent_id) == nullptr)
                 {
-                    reinterpret_cast<AddObjFn>(objc_msgSend)(arr, sel_registerName("addObject:"), mac->items[i].ns_elem);
+                    reinterpret_cast<AddObjFn>(objc_msgSend)(arr, sel_registerName("addObject:"), elem);
                 }
             }
         }

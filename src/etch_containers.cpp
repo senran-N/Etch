@@ -2839,7 +2839,7 @@ uint32_t next_dock_pane() noexcept {
             if (t.closable && !t.pinned && hovered(tab_id) && ctx->active_ui->middle_pressed_this_frame) {
                 t.open = false; c.move_pane = t.id; c.target = 0;
             }
-            if (dragging(tab_id, 4.0f)) begin_drag_payload(tab_id, kInternalDockDragKind, dock_tab_title(t), nullptr, 0, 0, t.id);
+            if (dragging(tab_id, 4.0f)) begin_drag_payload(tab_id, kInternalDockDragKind, dock_tab_title(t), nullptr, 0, uint64_t(d.id), t.id);
             begin_box({ .id = tab_id, .height = Sizing::grow(), .padding = Padding::xy(10, 0), .gap = 6,
                 .align_y = AlignY::Center, .background = n.active == t.id ? d.tab_active_bg : (hovered(tab_id) ? d.tab_hover_bg : Color{}), .focusable = true });
             if (n.active == t.id) {
@@ -2878,6 +2878,8 @@ uint32_t next_dock_pane() noexcept {
                 draw_line({.from={ix,2},.to={ix,d.tab_bar_height_px-2},.color=d.tab_accent,.thickness=2,.foreground=true});
                 if (accept_drag_payload(tab_id,kInternalDockDragKind,&tab_payload)) {
                     c.move_pane=tab_payload.u32; c.target=t.id; c.reorder=true; c.insert_after=after;
+                    c.source_dock_id = static_cast<uint32_t>(tab_payload.u64);
+                    c.source_window = ctx->drag.source_window;
                 }
             }
             end_box();
@@ -2922,7 +2924,11 @@ uint32_t next_dock_pane() noexcept {
                 draw_line({.from={centers[j].x-5,centers[j].y},.to={centers[j].x+5,centers[j].y},.color=Color::white(),.foreground=true});
                 if (j==0 || j>=3) draw_line({.from={centers[j].x,centers[j].y-5},.to={centers[j].x,centers[j].y+5},.foreground=true});
             }
-            if (target && accept_drag_payload(leaf_id, kInternalDockDragKind, &payload)) { c.move_pane = payload.u32; c.target = target; c.zone = z; }
+            if (target && accept_drag_payload(leaf_id, kInternalDockDragKind, &payload)) {
+                c.move_pane = payload.u32; c.target = target; c.zone = z;
+                c.source_dock_id = static_cast<uint32_t>(payload.u64);
+                c.source_window = ctx->drag.source_window;
+            }
         }
         begin_box({ .axis = Axis::Col, .width = Sizing::percent(1), .height = Sizing::grow(), .shrink_height = true }); c.pane_open = true;
         if (n.active) return n.active;
@@ -2938,37 +2944,107 @@ void end_dock_space() noexcept {
     while (c.depth) { auto& e = c.stack[--c.depth]; if (e.phase) end_split(); }
     end_box();
     const uint32_t id = c.desc.id, pane = c.move_pane, target = c.target; const DockZone zone = c.zone;
+    const uint32_t src_dock_id = c.source_dock_id;
+    SDL_Window* const src_window = c.source_window;
     auto* s = c.space; c.space = nullptr; c.pane_open = false; c.move_pane = 0; c.target = 0;
+    c.source_dock_id = 0u; c.source_window = nullptr;
     const bool reorder=c.reorder, after=c.insert_after; c.reorder=false; c.insert_after=false;
-    if (pane && target && reorder) dock_reorder_pane(id,pane,target,after);
-    else if (pane && target) dock_dock_pane(id, pane, target, zone);
-    else if (pane) { auto* t = dock_tab(s, pane); if (t) dock_collapse(s, t->leaf); request_redraw(ctx); }
-    else if (ctx->drag.drop_pending && !ctx->drag.accepted_this_frame &&
-             ctx->drag.kind_hash == kInternalDockDragKind && ctx->drag.u32 != 0u &&
-             ctx->drag.source_window == ctx->active_window) {
+    if (pane && target) {
+        const bool external_pane = (dock_tab(s, pane) == nullptr) &&
+            (src_dock_id != 0u && (src_dock_id != id || src_window != ctx->active_window));
+        if (external_pane) {
+            if (dock_transfer_pane(src_dock_id, id, pane, target, reorder ? DockZone::Center : zone, 0.5f,
+                                   src_window, ctx->active_window) && reorder)
+            {
+                dock_reorder_pane(id, pane, target, after);
+            }
+        } else if (reorder) {
+            dock_reorder_pane(id, pane, target, after);
+        } else {
+            dock_dock_pane(id, pane, target, zone);
+        }
+    } else if (pane) {
+        auto* t = dock_tab(s, pane);
+        if (t) dock_collapse(s, t->leaf);
+        request_redraw(ctx);
+    } else if (ctx->drag.drop_pending && !ctx->drag.accepted_this_frame &&
+               ctx->drag.kind_hash == kInternalDockDragKind && ctx->drag.u32 != 0u) {
         const Rect dock_bounds = element_bounds(id);
         const bool inside_dock = hovered(id) ||
-            (dock_bounds.w > 0.0f && dock_bounds.h > 0.0f && dock_bounds.contains(ui.pointer_pos));
-        if (!inside_dock) {
-            if (DockTabSlot* t = dock_tab(s, ctx->drag.u32)) {
-                const Str title = dock_tab_title(*t);
-                const uint32_t raw_cap = (title.length < static_cast<uint32_t>(sizeof(ui.dock_tear_off_title) - 1u))
-                    ? title.length
-                    : static_cast<uint32_t>(sizeof(ui.dock_tear_off_title) - 1u);
-                const uint32_t copy_len = raw_cap > 0u ? utf8_clamp_boundary(title.chars, title.length, raw_cap) : 0u;
-                if (copy_len > 0u) std::memcpy(ui.dock_tear_off_title, title.chars, copy_len);
-                ui.dock_tear_off_title[copy_len] = '\0';
-                ui.pending_dock_tear_off = DockTearOffEvent{
-                    .dock_id = id,
-                    .pane_id = ctx->drag.u32,
-                    .screen_pos = ui.pointer_pos,
-                    .title = copy_len > 0u ? Str{ui.dock_tear_off_title, copy_len, false} : Str{},
-                };
-                ui.has_dock_tear_off = true;
-                ctx->drag.accepted_this_frame = true;
-                ctx->drag.drop_pending = false;
-                dock_detach_from_slot(s, ctx->drag.u32);
-                request_redraw(ctx);
+            (ui.has_pointer && dock_bounds.w > 0.0f && dock_bounds.h > 0.0f && dock_bounds.contains(ui.pointer_pos));
+        if (inside_dock && dock_tab(s, ctx->drag.u32) == nullptr) {
+            // Allow dropping a cross-window / cross-dock pane into an empty DockSpace.
+            DragPayloadView empty_payload = {};
+            if (accept_drag_payload(id, kInternalDockDragKind, &empty_payload)) {
+                const uint32_t src_dk = static_cast<uint32_t>(empty_payload.u64);
+                if (src_dk != 0u) {
+                    (void)dock_transfer_pane(src_dk, id, empty_payload.u32, 0u, DockZone::Center, 0.5f,
+                                             ctx->drag.source_window, ctx->active_window);
+                }
+            }
+        } else if (!inside_dock && ctx->drag.source_window == ctx->active_window &&
+                   (ctx->drag.u64 == 0u || static_cast<uint32_t>(ctx->drag.u64) == id)) {
+            bool targets_other_dock = false;
+            if (ctx->drag.drop_owner_ui != nullptr && ctx->drag.drop_owner_ui != ctx->active_ui) {
+                const WindowUiState* dst_ui = ctx->drag.drop_owner_ui;
+                const Vec2 dst_ptr = dst_ui->has_event_pointer ? dst_ui->event_pointer_pos : dst_ui->pointer_pos;
+                for (const auto& ds : std::span(dst_ui->dock_spaces, dst_ui->dock_space_cap)) {
+                    if (ds.id == 0u) continue;
+                    bool ds_found = false;
+                    const Rect ds_r = dst_ui->layout ? layout_engine_bounds(dst_ui->layout, ds.id, &ds_found) : Rect{};
+                    if (!ds_found || (ds_r.w <= 0.0f && ds_r.h <= 0.0f) || ds_r.contains(dst_ptr)) {
+                        targets_other_dock = true;
+                        break;
+                    }
+                }
+            } else {
+                for (const auto& ds : std::span(ui.dock_spaces, ui.dock_space_cap)) {
+                    if (ds.id == 0u || ds.id == id) continue;
+                    const Rect ds_r = element_bounds(ds.id);
+                    if (ui.has_pointer && ds_r.w > 0.0f && ds_r.h > 0.0f && ds_r.contains(ui.pointer_pos)) {
+                        targets_other_dock = true;
+                        break;
+                    }
+                }
+            }
+            if (!targets_other_dock) {
+                if (DockTabSlot* t = dock_tab(s, ctx->drag.u32)) {
+                    const Str title = dock_tab_title(*t);
+                    const uint32_t raw_cap = (title.length < static_cast<uint32_t>(sizeof(ui.dock_tear_off_title) - 1u))
+                        ? title.length
+                        : static_cast<uint32_t>(sizeof(ui.dock_tear_off_title) - 1u);
+                    const uint32_t copy_len = raw_cap > 0u ? utf8_clamp_boundary(title.chars, title.length, raw_cap) : 0u;
+                    if (copy_len > 0u) std::memcpy(ui.dock_tear_off_title, title.chars, copy_len);
+                    ui.dock_tear_off_title[copy_len] = '\0';
+                    Vec2 screen_pos = ui.pointer_pos;
+                    if (ctx->drag.has_drop_screen_pos) {
+                        screen_pos = ctx->drag.drop_screen_pos;
+                    } else if (ctx->active_window) {
+                        int wx = 0, wy = 0;
+                        if (SDL_GetWindowPosition(ctx->active_window, &wx, &wy)) {
+                            const float scale = logical_to_window_scale(ctx);
+                            screen_pos = Vec2{
+                                static_cast<float>(wx) + ui.pointer_pos.x * scale,
+                                static_cast<float>(wy) + ui.pointer_pos.y * scale,
+                            };
+                        }
+                    }
+                    ui.pending_dock_tear_off = DockTearOffEvent{
+                        .dock_id = id,
+                        .pane_id = ctx->drag.u32,
+                        .screen_pos = screen_pos,
+                        .title = copy_len > 0u ? Str{ui.dock_tear_off_title, copy_len, false} : Str{},
+                    };
+                    ui.has_dock_tear_off = true;
+                    ctx->drag.accepted_this_frame = true;
+                    ctx->drag.drop_pending = false;
+                    ctx->drag.drop_owner_ui = nullptr;
+                    ctx->drag.drop_owner_resolved = false;
+                    ctx->drag.drop_outside_windows = false;
+                    ctx->drag.has_drop_screen_pos = false;
+                    dock_detach_from_slot(s, ctx->drag.u32);
+                    request_redraw(ctx);
+                }
             }
         }
     }

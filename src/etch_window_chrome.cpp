@@ -301,13 +301,41 @@ void detach_win32_chrome(ClaimedWindowSlot* slot) noexcept {
 #endif
 }
 
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+namespace {
+void macos_remove_visual_effect_view(ClaimedWindowSlot* slot) noexcept {
+    if (!slot || !slot->macos_visual_effect_view) return;
+    using VoidFn = void (*)(::id, SEL);
+    using AllocFn = ::id (*)(Class, SEL);
+    using SetBoolFn = void (*)(::id, SEL, signed char);
+    using SetIdFn = void (*)(::id, SEL, ::id);
+    ::id vev = reinterpret_cast<::id>(slot->macos_visual_effect_view);
+    reinterpret_cast<VoidFn>(objc_msgSend)(vev, sel_registerName("removeFromSuperview"));
+    reinterpret_cast<VoidFn>(objc_msgSend)(vev, sel_registerName("release"));
+    slot->macos_visual_effect_view = nullptr;
+    if (slot->window) {
+        if (void* nswin = SDL_GetPointerProperty(
+                SDL_GetWindowProperties(slot->window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr))
+        {
+            ::id win_obj = reinterpret_cast<::id>(nswin);
+            reinterpret_cast<SetBoolFn>(objc_msgSend)(win_obj, sel_registerName("setOpaque:"), static_cast<signed char>(1));
+            if (Class ns_color = objc_getClass("NSColor")) {
+                if (::id bg_col = reinterpret_cast<AllocFn>(objc_msgSend)(ns_color, sel_registerName("windowBackgroundColor"))) {
+                    reinterpret_cast<SetIdFn>(objc_msgSend)(win_obj, sel_registerName("setBackgroundColor:"), bg_col);
+                }
+            }
+        }
+    }
+}
+} // namespace
+#endif
+
 void macos_apply_window_backdrop(ClaimedWindowSlot* slot, WindowBackdrop backdrop, bool dark) noexcept {
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
     if (!slot || !slot->window) return;
     void* nswin = SDL_GetPointerProperty(SDL_GetWindowProperties(slot->window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
     if (!nswin) return;
     ::id win_obj = reinterpret_cast<::id>(nswin);
-    using VoidFn = void (*)(::id, SEL);
     using GetIdFn = ::id (*)(::id, SEL);
     using AllocFn = ::id (*)(Class, SEL);
     using InitFrameFn = ::id (*)(::id, SEL, CGRect);
@@ -321,12 +349,7 @@ void macos_apply_window_backdrop(ClaimedWindowSlot* slot, WindowBackdrop backdro
 
     const bool want_effect = (backdrop == WindowBackdrop::SystemMica || backdrop == WindowBackdrop::SystemAcrylic);
     if (!want_effect) {
-        if (slot->macos_visual_effect_view) {
-            ::id vev = reinterpret_cast<::id>(slot->macos_visual_effect_view);
-            reinterpret_cast<VoidFn>(objc_msgSend)(vev, sel_registerName("removeFromSuperview"));
-            reinterpret_cast<VoidFn>(objc_msgSend)(vev, sel_registerName("release"));
-            slot->macos_visual_effect_view = nullptr;
-        }
+        macos_remove_visual_effect_view(slot);
         slot->applied_backdrop = backdrop;
         slot->applied_dark = dark;
         return;
@@ -396,13 +419,7 @@ void macos_apply_window_backdrop(ClaimedWindowSlot* slot, WindowBackdrop backdro
 void detach_macos_chrome(ClaimedWindowSlot* slot) noexcept {
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
     if (!slot) return;
-    if (slot->macos_visual_effect_view) {
-        using VoidFn = void (*)(::id, SEL);
-        ::id vev = reinterpret_cast<::id>(slot->macos_visual_effect_view);
-        reinterpret_cast<VoidFn>(objc_msgSend)(vev, sel_registerName("removeFromSuperview"));
-        reinterpret_cast<VoidFn>(objc_msgSend)(vev, sel_registerName("release"));
-        slot->macos_visual_effect_view = nullptr;
-    }
+    macos_remove_visual_effect_view(slot);
     slot->macos_chrome_applied = false;
 #else
     (void)slot;

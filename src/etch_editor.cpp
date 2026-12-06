@@ -1093,7 +1093,40 @@ struct TbReCont {
 constexpr uint32_t kTbReMaxGroupDepth = 32u;
 constexpr uint32_t kTbReMaxCallDepth = 256u;
 
-bool tb_re_is_flat_group(const char* pat, uint32_t a, uint32_t b) noexcept {
+struct TbReSpan {
+    uint32_t a = 0u;
+    uint32_t b = 0u;
+};
+
+bool tb_re_collect_flat_alts(
+    const char* pat,
+    uint32_t a,
+    uint32_t b,
+    TbReSpan* stack_buf,
+    uint32_t stack_cap,
+    TbReSpan** out_alts,
+    TbReSpan** out_heap,
+    uint32_t* out_count) noexcept
+{
+    uint32_t count = 0u;
+    TbReSpan* arr = stack_buf;
+    TbReSpan* heap = nullptr;
+    uint32_t cap = stack_cap;
+    auto push_span = [&](uint32_t s0, uint32_t s1) noexcept -> bool {
+        if (count >= cap) {
+            const uint32_t next_cap = cap * 2u;
+            auto* grown = static_cast<TbReSpan*>(std::malloc(size_t(next_cap) * sizeof(TbReSpan)));
+            if (!grown) return false;
+            std::memcpy(grown, arr, size_t(count) * sizeof(TbReSpan));
+            std::free(heap);
+            heap = grown;
+            arr = heap;
+            cap = next_cap;
+        }
+        arr[count++] = TbReSpan{ s0, s1 };
+        return true;
+    };
+    uint32_t seg = a;
     uint32_t i = a;
     while (i < b) {
         const char ch = pat[i];
@@ -1109,18 +1142,25 @@ bool tb_re_is_flat_group(const char* pat, uint32_t a, uint32_t b) noexcept {
                 if (pat[cl] == '\\' && cl + 1u < b) cl = tb_re_pat_decode(pat, cl + 1u, b).next_pos;
                 else cl = tb_re_pat_decode(pat, cl, b).next_pos;
             }
-            if (cl < b && pat[cl] == ']') {
-                i = cl + 1u;
-            } else {
-                ++i;
-            }
+            i = (cl < b && pat[cl] == ']') ? (cl + 1u) : (i + 1u);
             continue;
         }
-        if (ch == '(' || ch == '|' || ch == '*' || ch == '+' || ch == '?' || ch == '{') {
+        if (ch == '|') {
+            if (!push_span(seg, i)) { std::free(heap); return false; }
+            seg = i + 1u;
+            ++i;
+            continue;
+        }
+        if (ch == '(' || ch == '*' || ch == '+' || ch == '?' || ch == '{') {
+            std::free(heap);
             return false;
         }
         i = tb_re_pat_decode(pat, i, b).next_pos;
     }
+    if (!push_span(seg, b)) { std::free(heap); return false; }
+    *out_alts = arr;
+    *out_heap = heap;
+    *out_count = count;
     return true;
 }
 
@@ -1225,7 +1265,11 @@ bool tb_re_match_group_rep(
 {
     if (group_depth > kTbReMaxGroupDepth || call_depth > kTbReMaxCallDepth || ++r.steps > TbRegexCtx::kMaxSteps) return false;
 
-    if (count == 0u && tb_re_is_flat_group(pat, inner_a, inner_b)) {
+    TbReSpan alt_stack[16];
+    TbReSpan* alts = nullptr;
+    TbReSpan* alt_heap = nullptr;
+    uint32_t alt_count = 0u;
+    if (count == 0u && tb_re_collect_flat_alts(pat, inner_a, inner_b, alt_stack, 16u, &alts, &alt_heap, &alt_count)) {
         const TbRegexCtx::Capture saved_cap = (cap_idx >= 0) ? r.captures[cap_idx] : TbRegexCtx::Capture{};
         const uint32_t saved_cap_count = r.capture_count;
         auto restore_cap = [&]() noexcept {
@@ -1247,73 +1291,73 @@ bool tb_re_match_group_rep(
             }
         };
 
-        if (lazy) {
-            uint32_t cur = pos;
-            uint32_t last_start = pos;
-            for (uint32_t k = 0u; k < min_rep; ++k) {
-                uint32_t nxt = cur;
-                if (!tb_re_match_flat_group_once(r, pat, inner_a, inner_b, cur, &nxt)) {
-                    restore_cap();
-                    return false;
-                }
-                last_start = cur;
-                cur = nxt;
-            }
-            for (uint32_t k = min_rep;; ++k) {
-                apply_cap(k, last_start, cur);
-                if (tb_re_match_seq(r, pat, next_p, pend, cur, out_end, outer_group_depth, call_depth + 1u, cont)) {
-                    return true;
-                }
-                if (k >= max_rep || r.steps > TbRegexCtx::kMaxSteps) {
-                    restore_cap();
-                    return false;
-                }
-                uint32_t nxt = cur;
-                if (!tb_re_match_flat_group_once(r, pat, inner_a, inner_b, cur, &nxt) || nxt == cur) {
-                    restore_cap();
-                    return false;
-                }
-                last_start = cur;
-                cur = nxt;
-            }
-        }
-
-        constexpr uint32_t kStackStops = 256u;
-        uint32_t stack_stops[kStackStops + 1u];
-        uint32_t* stops = stack_stops;
-        uint32_t* heap_stops = nullptr;
-        uint32_t stops_cap = kStackStops;
-        stops[0] = pos;
-        uint32_t matched = 0u;
-        while (matched < max_rep) {
-            uint32_t nxt = stops[matched];
-            if (!tb_re_match_flat_group_once(r, pat, inner_a, inner_b, stops[matched], &nxt)) break;
-            if (matched >= min_rep && nxt == stops[matched]) break;
-            if (matched >= stops_cap) {
-                const uint32_t next_cap = std::min(TbRegexCtx::kMaxRepeat, stops_cap * 2u);
-                if (next_cap <= stops_cap) break;
-                auto* grown = static_cast<uint32_t*>(std::malloc(size_t(next_cap + 1u) * sizeof(uint32_t)));
-                if (!grown) break;
-                std::memcpy(grown, stops, size_t(matched + 1u) * sizeof(uint32_t));
-                std::free(heap_stops);
-                heap_stops = grown;
-                stops = heap_stops;
-                stops_cap = next_cap;
-            }
-            stops[++matched] = nxt;
-        }
+        struct FlatAltFrame {
+            uint32_t pos;
+            uint32_t cap_start;
+            uint32_t alt_idx;
+            bool tried_exit;
+        };
+        constexpr uint32_t kStackFrames = 256u;
+        FlatAltFrame stack_frames[kStackFrames + 1u];
+        FlatAltFrame* frames = stack_frames;
+        FlatAltFrame* heap_frames = nullptr;
+        uint32_t frames_cap = kStackFrames;
+        frames[0] = FlatAltFrame{ pos, pos, 0u, false };
+        uint32_t depth = 0u;
         bool ok = false;
-        if (matched >= min_rep) {
-            for (uint32_t k = matched;; --k) {
-                apply_cap(k, k > 0u ? stops[k - 1u] : pos, stops[k]);
-                if (tb_re_match_seq(r, pat, next_p, pend, stops[k], out_end, outer_group_depth, call_depth + 1u, cont)) {
-                    ok = true;
+
+        while (r.steps <= TbRegexCtx::kMaxSteps) {
+            if (lazy && !frames[depth].tried_exit) {
+                frames[depth].tried_exit = true;
+                if (depth >= min_rep) {
+                    apply_cap(depth, frames[depth].cap_start, frames[depth].pos);
+                    if (tb_re_match_seq(r, pat, next_p, pend, frames[depth].pos, out_end, outer_group_depth, call_depth + 1u, cont)) {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            bool pushed = false;
+            if (depth < max_rep) {
+                while (frames[depth].alt_idx < alt_count && r.steps <= TbRegexCtx::kMaxSteps) {
+                    const uint32_t ai = frames[depth].alt_idx++;
+                    const uint32_t cur_pos = frames[depth].pos;
+                    uint32_t nxt = cur_pos;
+                    if (!tb_re_match_flat_group_once(r, pat, alts[ai].a, alts[ai].b, cur_pos, &nxt)) continue;
+                    if (depth >= min_rep && nxt == cur_pos) continue;
+                    if (depth + 1u > frames_cap) {
+                        const uint32_t next_cap = std::min(TbRegexCtx::kMaxRepeat, frames_cap * 2u);
+                        if (next_cap <= frames_cap) break;
+                        auto* grown = static_cast<FlatAltFrame*>(std::malloc(size_t(next_cap + 1u) * sizeof(FlatAltFrame)));
+                        if (!grown) break;
+                        std::memcpy(grown, frames, size_t(depth + 1u) * sizeof(FlatAltFrame));
+                        std::free(heap_frames);
+                        heap_frames = grown;
+                        frames = heap_frames;
+                        frames_cap = next_cap;
+                    }
+                    frames[depth + 1u] = FlatAltFrame{ nxt, cur_pos, 0u, false };
+                    ++depth;
+                    pushed = true;
                     break;
                 }
-                if (k == min_rep || r.steps > TbRegexCtx::kMaxSteps) break;
             }
+            if (pushed) continue;
+            if (!lazy && !frames[depth].tried_exit) {
+                frames[depth].tried_exit = true;
+                if (depth >= min_rep) {
+                    apply_cap(depth, frames[depth].cap_start, frames[depth].pos);
+                    if (tb_re_match_seq(r, pat, next_p, pend, frames[depth].pos, out_end, outer_group_depth, call_depth + 1u, cont)) {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+            if (depth == 0u) break;
+            --depth;
         }
-        std::free(heap_stops);
+        std::free(heap_frames);
+        std::free(alt_heap);
         if (!ok) restore_cap();
         return ok;
     }
@@ -4123,8 +4167,14 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                                         }
                                     }
                                     clip[used] = '\0';
-                                    clip_ok = set_clipboard_text(clip);
-                                    if (clip_ok) {
+                                    const bool has_embedded_nul = (used > 0u && std::memchr(clip, '\0', used) != nullptr);
+                                    const bool lossless = (used == clip_bytes) && !has_embedded_nul;
+                                    if (op.key == SDLK_X) {
+                                        clip_ok = lossless && set_clipboard_text(clip);
+                                    } else {
+                                        clip_ok = set_clipboard_text(clip);
+                                    }
+                                    if (clip_ok && lossless) {
                                         if (total_n > ctx->multi_clip_chunk_cap) {
                                             uint32_t ncap = ctx->multi_clip_chunk_cap ? ctx->multi_clip_chunk_cap : 16u;
                                             while (ncap < total_n) ncap *= 2u;
@@ -4162,10 +4212,13 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                         }
                     } else if (hi > lo) {
                         const Str s = editor_slice(ctx, b, lo, hi);
-                        const bool clip_ok = s.chars && set_clipboard_text(s.chars);
-                        if (clip_ok) {
-                            ctx->multi_clip_hash = 0u;
-                            ctx->multi_clip_chunk_count = 0u;
+                        const bool has_embedded_nul = (s.chars && s.length > 0u && std::memchr(s.chars, '\0', s.length) != nullptr);
+                        const bool lossless = s.chars && s.length == (hi - lo) && !has_embedded_nul;
+                        bool clip_ok = false;
+                        if (op.key == SDLK_X) {
+                            clip_ok = lossless && set_clipboard_text(s.chars);
+                        } else if (s.chars) {
+                            clip_ok = set_clipboard_text(s.chars);
                         }
                         if (op.key == SDLK_X && !d.read_only && clip_ok) replace(lo, hi, {}, lo, lo);
                     }

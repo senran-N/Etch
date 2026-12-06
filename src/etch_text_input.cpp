@@ -3186,7 +3186,12 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     if (!desc.password && has_sel && buf) {
                         const uint32_t s_len = sel_max - sel_min;
                         const Str slice = ctx->frame_arena.push_str(buf + sel_min, s_len);
-                        clip_ok = slice.chars && set_clipboard_text(slice.chars);
+                        const bool has_nul = slice.chars && slice.length > 0u && std::memchr(slice.chars, '\0', slice.length) != nullptr;
+                        if (op.key == SDLK_X) {
+                            clip_ok = slice.chars && slice.length == s_len && !has_nul && set_clipboard_text(slice.chars);
+                        } else {
+                            clip_ok = slice.chars && set_clipboard_text(slice.chars);
+                        }
                     }
                     if (op.key == SDLK_X && writable && has_sel && clip_ok) {
                         cursor = erase_text_range(buf, &len, anchor, cursor);

@@ -1976,6 +1976,28 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                         deep_pat[40] = 'a';
                         for (int k = 0; k < 40; ++k) deep_pat[41 + k] = ')';
                         check(!text_buffer_find_ex(&bt_b, {deep_pat, 81u}, 0u, re_cs, &re_m), __LINE__);
+
+                        // Alternating bounded repetition (a|b){128} and backtracking (a|ab){128}c must run iteratively without hitting call depth.
+                        char alt128[130] = {};
+                        for (int k = 0; k < 128; ++k) alt128[k] = (k & 1) ? 'b' : 'a';
+                        alt128[128] = 'c';
+                        TextBuffer alt_b = {};
+                        check(init_text_buffer(&alt_b, {alt128, 129u}), __LINE__);
+                        check(text_buffer_find_ex(&alt_b, str_lit("(a|b){128}"), 0u, re_cs, &re_m) &&
+                              re_m.byte_start == 0u && re_m.byte_end == 128u, __LINE__);
+                        check(text_buffer_find_ex(&alt_b, str_lit("(a|b){64,128}?c"), 0u, re_cs, &re_m) &&
+                              re_m.byte_start == 0u && re_m.byte_end == 129u, __LINE__);
+                        char bt128[131] = {};
+                        for (int k = 0; k < 128; ++k) bt128[k] = 'a';
+                        bt128[128] = 'b';
+                        bt128[129] = 'c';
+                        TextBuffer alt_bt = {};
+                        check(init_text_buffer(&alt_bt, {bt128, 130u}), __LINE__);
+                        check(text_buffer_find_ex(&alt_bt, str_lit("(a|ab){128}c"), 0u, re_cs, &re_m) &&
+                              re_m.byte_start == 0u && re_m.byte_end == 130u, __LINE__);
+                        free_text_buffer(&alt_bt);
+                        free_text_buffer(&alt_b);
+
                         free_text_buffer(&bt_b);
                         free_text_buffer(&ab32_b);
                     }
@@ -2108,7 +2130,48 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                         ml_step(SDLK_V, Mod_Primary);
                         ml_text(txt, sizeof(txt));
                         check(std::strcmp(txt, "A1\nA2\n---\nB1\nB2\n===\np\nq\nrA1\nA2\np\nq\nrB1\nB2") == 0, __LINE__);
+
+                        // Plain set_clipboard_text with IDENTICAL text must invalidate prior multi-cursor signature!
+                        code_editor_clear_extra_cursors(mle_id);
+                        code_editor_set_cursor(mle_id, 0u, 0u, false);
+                        check(code_editor_add_cursor(mle_id, 10u), __LINE__);
+                        for (int k = 0; k < 5; ++k) ml_step(SDLK_RIGHT, Mod_Shift);
+                        ml_step(SDLK_C, Mod_Primary); // sets multi-cursor signature for "A1\nA2\nB1\nB2" (2 chunks)
+                        set_clipboard_text("A1\nA2\nB1\nB2"); // plain copy invalidates multi-cursor metadata!
+                        code_editor_clear_extra_cursors(mle_id);
+                        code_editor_set_cursor(mle_id, 0u, 0u, false);
+                        check(code_editor_add_cursor(mle_id, 10u), __LINE__);
+                        ml_step(SDLK_V, Mod_Primary); // 4 lines != 2 cursors -> pastes full 11 bytes at BOTH cursors (41 + 22 = 63)
+                        check(text_buffer_byte_length(&mlb) == 63u, __LINE__);
                         free_text_buffer(&mlb);
+                    }
+
+                    // Ctrl+X must NOT delete selection (single or multi-cursor) when embedded NUL prevents lossless clipboard copy!
+                    {
+                        TextBuffer nb = {};
+                        const char nul_doc[12] = {'a', 'b', '\0', 'c', 'd', '\n', 'e', 'f', '\0', 'g', 'h', '!'};
+                        check(init_text_buffer(&nb, Str{nul_doc, 12u, false}), __LINE__);
+                        const uint32_t ned_id = id("wave4a_nul_cut_ed");
+                        auto n_step = [&](uint32_t key = 0u, uint16_t mods = 0u) noexcept {
+                            begin_frame(test, {.viewport_w = 400, .viewport_h = 200, .dt_seconds = 1.f/60.f,
+                                               .key_mods = mods, .key_pressed_code = key});
+                            (void)code_editor({.id = ned_id, .buffer = &nb, .width = Sizing::fixed(360.0f),
+                                               .height = Sizing::fixed(160.0f)});
+                            end_frame(test);
+                        };
+                        n_step();
+                        request_focus(ned_id);
+                        // Single-cursor Ctrl+X on "ab\0cd" [0..5) must preserve buffer completely!
+                        set_text_selection(ned_id, 0u, 5u);
+                        n_step(SDLK_X, Mod_Primary);
+                        check(text_buffer_byte_length(&nb) == 12u, __LINE__);
+                        // Multi-cursor Ctrl+X on "ab\0cd" and "ef\0gh" must also preserve buffer completely!
+                        code_editor_set_cursor(ned_id, 0u, 0u, false);
+                        check(code_editor_add_cursor(ned_id, 6u), __LINE__);
+                        for (int k = 0; k < 5; ++k) n_step(SDLK_RIGHT, Mod_Shift);
+                        n_step(SDLK_X, Mod_Primary);
+                        check(text_buffer_byte_length(&nb) == 12u, __LINE__);
+                        free_text_buffer(&nb);
                     }
 
                     // Redo cursor snapshot must store merged/deduplicated post-edit cursors!

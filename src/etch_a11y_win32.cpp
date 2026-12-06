@@ -87,6 +87,7 @@ struct WinUiaApi {
     LRESULT(WINAPI* return_raw)(HWND, WPARAM, LPARAM, IRawElementProviderSimple*) = nullptr;
     HRESULT(WINAPI* host_from_hwnd)(HWND, IRawElementProviderSimple**) = nullptr;
     HRESULT(WINAPI* raise_event)(IRawElementProviderSimple*, EVENTID) = nullptr;
+    HRESULT(WINAPI* raise_notification)(IRawElementProviderSimple*, int, int, BSTR, BSTR) = nullptr;
     HRESULT(WINAPI* raise_prop_changed)(IRawElementProviderSimple*, PROPERTYID, VARIANT, VARIANT) = nullptr;
     HRESULT(WINAPI* raise_structure_changed)(IRawElementProviderSimple*, enum StructureChangeType, int*, int) = nullptr;
     HRESULT(WINAPI* get_not_supported)(IUnknown**) = nullptr;
@@ -119,6 +120,7 @@ bool ensure_win_uia_api() noexcept {
     g_win_uia.return_raw = load_proc<decltype(g_win_uia.return_raw)>(g_win_uia.dll, "UiaReturnRawElementProvider");
     g_win_uia.host_from_hwnd = load_proc<decltype(g_win_uia.host_from_hwnd)>(g_win_uia.dll, "UiaHostProviderFromHwnd");
     g_win_uia.raise_event = load_proc<decltype(g_win_uia.raise_event)>(g_win_uia.dll, "UiaRaiseAutomationEvent");
+    g_win_uia.raise_notification = load_proc<decltype(g_win_uia.raise_notification)>(g_win_uia.dll, "UiaRaiseNotificationEvent");
     g_win_uia.raise_prop_changed = load_proc<decltype(g_win_uia.raise_prop_changed)>(g_win_uia.dll, "UiaRaiseAutomationPropertyChangedEvent");
     g_win_uia.raise_structure_changed = load_proc<decltype(g_win_uia.raise_structure_changed)>(g_win_uia.dll, "UiaRaiseStructureChangedEvent");
     g_win_uia.get_not_supported = load_proc<decltype(g_win_uia.get_not_supported)>(g_win_uia.dll, "UiaGetReservedNotSupportedValue");
@@ -3464,10 +3466,27 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
     }
 
     if (slot->ui.a11y_announce_dirty) {
-        if (can_raise && uia->root && slot->ui.a11y_announce_len > 0u) {
-            g_win_uia.raise_event(
-                reinterpret_cast<IRawElementProviderSimple*>(&uia->root->simple),
-                UIA_LiveRegionChangedEventId);
+        const bool clients_active = g_win_uia.ok && g_win_uia.clients_listening && g_win_uia.clients_listening();
+        if (clients_active && uia->root && slot->ui.a11y_announce_len > 0u) {
+            auto* root_simple = reinterpret_cast<IRawElementProviderSimple*>(&uia->root->simple);
+            if (g_win_uia.raise_notification) {
+                constexpr int kNotifKindOther = 4;               // NotificationKind_Other
+                constexpr int kNotifProcImportantMostRecent = 1; // NotificationProcessing_ImportantMostRecent
+                constexpr int kNotifProcMostRecent = 3;          // NotificationProcessing_MostRecent
+                const int proc = (slot->ui.a11y_announce_priority == A11yLiveMode::Assertive)
+                    ? kNotifProcImportantMostRecent
+                    : kNotifProcMostRecent;
+                BSTR msg_bstr = uia_alloc_bstr_utf8(
+                    Str{ slot->ui.a11y_announce_buf, slot->ui.a11y_announce_len, false });
+                BSTR act_bstr = SysAllocString(L"EtchAnnouncement");
+                if (msg_bstr && act_bstr) {
+                    (void)g_win_uia.raise_notification(root_simple, kNotifKindOther, proc, msg_bstr, act_bstr);
+                }
+                if (act_bstr) SysFreeString(act_bstr);
+                if (msg_bstr) SysFreeString(msg_bstr);
+            } else if (g_win_uia.raise_event) {
+                g_win_uia.raise_event(root_simple, UIA_LiveRegionChangedEventId);
+            }
         }
         slot->ui.a11y_announce_dirty = false;
     }

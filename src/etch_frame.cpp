@@ -325,6 +325,8 @@ bool locale_is_rtl(const char* locale) noexcept {
         ++pos;
     }
     lang[lang_len] = '\0';
+    // Leading 1-char BCP-47 singleton/private-use tag (e.g. "x-arab") carries no language or script subtags.
+    if (pos <= 1u) return false;
 
     // Explicit BCP-47 4-letter ISO 15924 script subtag overrides the primary language default.
     while (locale[pos] == '-' || locale[pos] == '_') {
@@ -1599,7 +1601,8 @@ void end_frame(Context* ctx_arg) noexcept {
         }
     }
 
-    if (ctx->drag.active && ctx->active_ui->has_pointer) {
+    if (ctx->drag.active && ctx->active_ui->has_pointer &&
+        (!ctx->drag.hover_ui || ctx->drag.hover_ui == ctx->active_ui)) {
         const float vp_w = static_cast<float>(ctx->active_ui->viewport_w) / dpi;
         const float vp_h = static_cast<float>(ctx->active_ui->viewport_h) / dpi;
         const Str lbl = (ctx->drag.label_len > 0u)

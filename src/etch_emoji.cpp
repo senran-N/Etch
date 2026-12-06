@@ -136,18 +136,37 @@ bool emoji_rehash(FontAtlas* a) noexcept {
 }
 } // namespace
 
+namespace {
+void emoji_reprobe_table(FontAtlas* a) noexcept {
+    if (!a || !a->emoji_bitmaps || !a->emoji_cap || !a->emoji_count) return;
+    const uint32_t cap = a->emoji_cap;
+    const uint32_t mask = cap - 1u;
+    uint32_t orig_empty = cap;
+    for (uint32_t i = 0u; i < cap; ++i) {
+        if (!a->emoji_bitmaps[i].key) { orig_empty = i; break; }
+    }
+    if (orig_empty >= cap) return;
+    bool moved = true;
+    while (moved) {
+        moved = false;
+        for (uint32_t step = 0u; step < cap; ++step) {
+            const uint32_t k = (orig_empty + step) & mask;
+            const EmojiBitmapEntry e = a->emoji_bitmaps[k];
+            if (!e.key) continue;
+            a->emoji_bitmaps[k] = {};
+            uint32_t j = uint32_t(hash_u64(e.key)) & mask;
+            while (a->emoji_bitmaps[j].key) j = (j + 1u) & mask;
+            a->emoji_bitmaps[j] = e;
+            if (j != k) moved = true;
+        }
+    }
+}
+} // namespace
+
 void evict_font_slot_emoji_bitmaps(FontAtlas* a, uint16_t slot_idx) noexcept {
     if (!a || !a->emoji_bitmaps || !a->emoji_cap || !a->emoji_count)
         return;
     const uint32_t cap = a->emoji_cap;
-    const uint32_t mask = cap - 1u;
-    uint32_t orig_empty = cap;
-    for (uint32_t i = 0; i < cap; ++i) {
-        if (!a->emoji_bitmaps[i].key) {
-            orig_empty = i;
-            break;
-        }
-    }
     const uint64_t tag = uint64_t(slot_idx + 1u);
     bool removed = false;
     for (uint32_t i = 0; i < cap; ++i) {
@@ -160,41 +179,12 @@ void evict_font_slot_emoji_bitmaps(FontAtlas* a, uint16_t slot_idx) noexcept {
         --a->emoji_count;
         removed = true;
     }
-    if (!removed || !a->emoji_count || orig_empty >= cap)
-        return;
-    for (uint32_t step = 1u; step < cap; ++step) {
-        const uint32_t k = (orig_empty + step) & mask;
-        const EmojiBitmapEntry e = a->emoji_bitmaps[k];
-        if (!e.key)
-            continue;
-        a->emoji_bitmaps[k] = {};
-        uint32_t j = uint32_t(hash_u64(e.key)) & mask;
-        while (a->emoji_bitmaps[j].key)
-            j = (j + 1u) & mask;
-        a->emoji_bitmaps[j] = e;
+    if (removed && a->emoji_count) {
+        emoji_reprobe_table(a);
     }
 }
 
 namespace {
-void emoji_reprobe_table(FontAtlas* a) noexcept {
-    if (!a || !a->emoji_bitmaps || !a->emoji_cap || !a->emoji_count) return;
-    const uint32_t cap = a->emoji_cap;
-    const uint32_t mask = cap - 1u;
-    uint32_t orig_empty = cap;
-    for (uint32_t i = 0u; i < cap; ++i) {
-        if (!a->emoji_bitmaps[i].key) { orig_empty = i; break; }
-    }
-    if (orig_empty >= cap) return;
-    for (uint32_t step = 1u; step < cap; ++step) {
-        const uint32_t k = (orig_empty + step) & mask;
-        const EmojiBitmapEntry e = a->emoji_bitmaps[k];
-        if (!e.key) continue;
-        a->emoji_bitmaps[k] = {};
-        uint32_t j = uint32_t(hash_u64(e.key)) & mask;
-        while (a->emoji_bitmaps[j].key) j = (j + 1u) & mask;
-        a->emoji_bitmaps[j] = e;
-    }
-}
 
 uint32_t evict_coldest_emoji_bitmaps(Context* ctx, uint32_t cur_frame, uint32_t target_evict, uint32_t min_age_frames = 0u) noexcept {
     auto& a = ctx->atlas;

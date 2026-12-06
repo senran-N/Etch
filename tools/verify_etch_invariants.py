@@ -6,6 +6,7 @@ Models map 1:1 to C++ functions in D:/Myproject/Etch/src/:
   2. hinted_reprobe_table      -> src/etch_emoji.cpp:583-601
   3. StateMap / seen_storage   -> src/etch_arena.cpp:295-517
   4. TextChunkStore AVL join   -> src/etch_text_chunks.cpp:168-210
+  5. emoji_reprobe_table       -> src/etch_emoji.cpp:140-170
 
 Usage:
   python tools/verify_etch_invariants.py [--check-code] [--mutate-selftest]
@@ -446,6 +447,102 @@ def verify_hinted_reprobe_exhaustive(use_fixed_loop: bool) -> tuple[bool, int, s
     return True, checked, f"VERIFIED all {checked} multi-eviction table states (cap={cap})"
 
 
+def verify_emoji_reprobe_exhaustive(use_fixed_loop: bool) -> tuple[bool, int, str]:
+    """Exhaustive model of evict_coldest_emoji_bitmaps + emoji_reprobe_table (src/etch_emoji.cpp).
+
+    Models post-deletion open-addressing reprobe across all 4-key home placements and
+    multi-entry LRU eviction subsets (cap=6) plus the audit cap=8 wrap-around counterexample:
+      Post-condition: every surviving key k MUST be reachable via linear probe from h(k),
+      zero duplicate keys exist, and the set of live sprite IDs is preserved 1:1.
+    """
+    def reprobe(tbl: list[int | None], homes: dict[int, int]) -> list[int | None]:
+        t = list(tbl)
+        cap = len(t)
+        orig_empty = next((i for i, v in enumerate(t) if v is None), cap)
+        if orig_empty >= cap:
+            return t
+        if not use_fixed_loop:
+            for step in range(1, cap):
+                k = (orig_empty + step) % cap
+                e = t[k]
+                if e is None:
+                    continue
+                t[k] = None
+                j = homes[e]
+                while t[j] is not None:
+                    j = (j + 1) % cap
+                t[j] = e
+            return t
+        moved = True
+        while moved:
+            moved = False
+            for step in range(cap):
+                k = (orig_empty + step) % cap
+                e = t[k]
+                if e is None:
+                    continue
+                t[k] = None
+                j = homes[e]
+                while t[j] is not None:
+                    j = (j + 1) % cap
+                t[j] = e
+                if j != k:
+                    moved = True
+        return t
+
+    def check_table(tbl: list[int | None], res: list[int | None], homes: dict[int, int], label: str) -> str | None:
+        cap = len(res)
+        kept = [v for v in tbl if v is not None]
+        after_live = [v for v in res if v is not None]
+        if sorted(after_live) != sorted(kept):
+            return f"COUNTEREXAMPLE ({label}): live sprite set mutated before={tbl}, after={res}"
+        for k in kept:
+            j = homes[k]
+            found = False
+            for _ in range(cap):
+                if res[j] is None:
+                    break
+                if res[j] == k:
+                    found = True
+                    break
+                j = (j + 1) % cap
+            if not found:
+                return (
+                    f"COUNTEREXAMPLE ({label}): homes={homes}, before={tbl}, after={res}, "
+                    f"orphaned_key={k} (home={homes[k]})"
+                )
+        return None
+
+    # Explicit cap=8 audit counterexample: slots 0 and 6 evicted; key 1 (A) at slot 1 (home=7), key 2 (B) at slot 7 (home=6).
+    audit_tbl: list[int | None] = [None, 1, None, None, None, None, None, 2]
+    audit_homes = {1: 7, 2: 6}
+    err = check_table(audit_tbl, reprobe(audit_tbl, audit_homes), audit_homes, "cap=8 audit")
+    if err:
+        return False, 1, err
+
+    import itertools
+    cap = 6
+    checked = 1
+    for h0, h1, h2, h3 in itertools.product(range(cap), repeat=4):
+        homes = {1: h0, 2: h1, 3: h2, 4: h3}
+        base: list[int | None] = [None] * cap
+        for key in (1, 2, 3, 4):
+            j = homes[key]
+            while base[j] is not None:
+                j = (j + 1) % cap
+            base[j] = key
+        for evict_mask in range(1, 15):
+            tbl = [None if (v is not None and ((evict_mask >> (v - 1)) & 1)) else v for v in base]
+            if not any(v is not None for v in tbl):
+                continue
+            checked += 1
+            res = reprobe(tbl, homes)
+            err = check_table(tbl, res, homes, f"cap={cap},mask={evict_mask:04b}")
+            if err:
+                return False, checked, err
+    return True, checked, f"VERIFIED all {checked} multi-eviction emoji table states (cap=6 + cap=8 audit)"
+
+
 def check_source_matches_fixed_splice(repo_root: pathlib.Path) -> bool:
     src = (repo_root / "src" / "etch_containers.cpp").read_text(encoding="utf-8")
     m = re.search(r"bool editor_vlist_splice\([\s\S]*?\n\}", src)
@@ -465,6 +562,15 @@ def check_source_matches_fixed_reprobe(repo_root: pathlib.Path) -> bool:
     return "while (moved)" in body and "step = 0u" in body
 
 
+def check_source_matches_fixed_emoji_reprobe(repo_root: pathlib.Path) -> bool:
+    src = (repo_root / "src" / "etch_emoji.cpp").read_text(encoding="utf-8")
+    m = re.search(r"void emoji_reprobe_table\([\s\S]*?\n\}", src)
+    if not m:
+        raise RuntimeError("emoji_reprobe_table not found in src/etch_emoji.cpp")
+    body = m.group(0)
+    return "while (moved)" in body and "step = 0u" in body
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mutate-selftest", action="store_true", help="Prove every check catches a broken variant.")
@@ -477,15 +583,21 @@ def main() -> int:
         ok2, _, msg2 = verify_hinted_reprobe_exhaustive(use_fixed_loop=False)
         ok3, _, msg3 = verify_statemap_bfs(drop_seen_on_rehash=True)
         ok4, _, msg4 = verify_avl_balance_exhaustive(break_double_rot=True)
-        print(f"  [splice-bug]   caught={not ok1} :: {msg1}")
-        print(f"  [reprobe-bug]  caught={not ok2} :: {msg2}")
-        print(f"  [statemap-bug] caught={not ok3} :: {msg3}")
-        print(f"  [avl-bug]      caught={not ok4} :: {msg4}")
-        return 0 if (not ok1 and not ok2 and not ok3 and not ok4) else 1
+        ok5, _, msg5 = verify_emoji_reprobe_exhaustive(use_fixed_loop=False)
+        print(f"  [splice-bug]        caught={not ok1} :: {msg1}")
+        print(f"  [reprobe-bug]       caught={not ok2} :: {msg2}")
+        print(f"  [statemap-bug]      caught={not ok3} :: {msg3}")
+        print(f"  [avl-bug]           caught={not ok4} :: {msg4}")
+        print(f"  [emoji-reprobe-bug] caught={not ok5} :: {msg5}")
+        return 0 if (not ok1 and not ok2 and not ok3 and not ok4 and not ok5) else 1
 
     splice_fixed = check_source_matches_fixed_splice(repo_root)
     reprobe_fixed = check_source_matches_fixed_reprobe(repo_root)
-    print(f"Source inspection: editor_vlist_splice_fixed={splice_fixed}, hinted_reprobe_fixed={reprobe_fixed}")
+    emoji_reprobe_fixed = check_source_matches_fixed_emoji_reprobe(repo_root)
+    print(
+        f"Source inspection: editor_vlist_splice_fixed={splice_fixed}, "
+        f"hinted_reprobe_fixed={reprobe_fixed}, emoji_reprobe_fixed={emoji_reprobe_fixed}"
+    )
 
     all_ok = True
     ok, n, msg = verify_vlist_splice_exhaustive(use_fixed_rule=splice_fixed)
@@ -502,6 +614,10 @@ def main() -> int:
 
     ok, n, msg = verify_avl_balance_exhaustive(break_double_rot=False)
     print(f"[4] TextChunkStore AVL:   {'PASS' if ok else 'FAIL'} ({msg})")
+    all_ok &= ok
+
+    ok, n, msg = verify_emoji_reprobe_exhaustive(use_fixed_loop=emoji_reprobe_fixed)
+    print(f"[5] emoji_reprobe_table:  {'PASS' if ok else 'FAIL'} ({msg})")
     all_ok &= ok
 
     return 0 if all_ok else 1

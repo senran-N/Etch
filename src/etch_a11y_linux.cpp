@@ -779,25 +779,40 @@ DBusHandlerResult linux_atspi_filter(DBusConnection* conn, DBusMessage* msg, voi
             }
         }
         char tbuf[1024] = {};
+        char* heap_buf = nullptr;
+        const char* out_p = tbuf;
         const Str src = an ? ((an->value_text.length > 0u) ? an->value_text : an->label) : Str{};
         if (src.chars && src.length > 0u) {
             const uint32_t s0 = utf8_cp_offset_to_byte(src, start_off);
             const uint32_t e0 = (end_off < 0) ? src.length : utf8_cp_offset_to_byte(src, end_off);
             if (e0 > s0) {
                 const uint32_t avail = e0 - s0;
-                const uint32_t raw_len = (avail < sizeof(tbuf) - 1u) ? avail : static_cast<uint32_t>(sizeof(tbuf) - 1u);
-                const uint32_t len = utf8_clamp_boundary(src.chars + s0, avail, raw_len);
-                if (len > 0u) std::memcpy(tbuf, src.chars + s0, len);
-                tbuf[len] = '\0';
+                if (avail < sizeof(tbuf)) {
+                    std::memcpy(tbuf, src.chars + s0, avail);
+                    tbuf[avail] = '\0';
+                } else {
+                    heap_buf = static_cast<char*>(std::malloc(size_t(avail) + 1u));
+                    if (heap_buf) {
+                        std::memcpy(heap_buf, src.chars + s0, avail);
+                        heap_buf[avail] = '\0';
+                        out_p = heap_buf;
+                    } else {
+                        const uint32_t len = utf8_clamp_boundary(src.chars + s0, avail, static_cast<uint32_t>(sizeof(tbuf) - 1u));
+                        if (len > 0u) std::memcpy(tbuf, src.chars + s0, len);
+                        tbuf[len] = '\0';
+                    }
+                }
             }
         }
-        const char* out_p = tbuf;
         if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
             DBusMessageIter it = {};
             g_linux_dbus.msg_iter_init_append(rep, &it);
             g_linux_dbus.msg_iter_append_basic(&it, 's', &out_p);
-            return send_reply(rep);
+            const DBusHandlerResult res = send_reply(rep);
+            std::free(heap_buf);
+            return res;
         }
+        std::free(heap_buf);
         return DBUS_HANDLER_RESULT_HANDLED;
     }
     return DBUS_HANDLER_RESULT_NOT_YET_HANDLED;

@@ -1,7 +1,9 @@
 // Desktop logical-size windows. SDL properties follow the window lifetime.
 #include "etch_internal.h"
 
-#if defined(__linux__) && !defined(__ANDROID__)
+#if defined(_WIN32)
+#include <commctrl.h>
+#elif defined(__linux__) && !defined(__ANDROID__)
 #include <cerrno>
 #include <sys/wait.h>
 #elif defined(__APPLE__) && defined(__MACH__)
@@ -559,15 +561,21 @@ ClipboardMimeData copy_bytes_to_arena(const void* raw, size_t sz, Arena* dst_are
 
 } // namespace
 
+void clear_local_clipboard_mime_store() noexcept {
+    cleanup_global_clipboard_mime_store();
+}
+
 bool set_clipboard_mime(std::span<const MimeDragEntry> entries) noexcept {
     Context* ctx = current_context();
+    if (ctx) {
+        ctx->multi_clip_hash = 0u;
+        ctx->multi_clip_chunk_count = 0u;
+    }
     if (entries.empty()) {
-        OwnedMimeBundle old = {};
-        SDL_LockSpinlock(&g_clipboard_mime_lock);
-        old = g_clipboard_mime_store;
-        g_clipboard_mime_store = {};
-        SDL_UnlockSpinlock(&g_clipboard_mime_lock);
-        free_mime_bundle_contents(&old);
+        cleanup_global_clipboard_mime_store();
+        if (ctx && ctx->clipboard_fallback && ctx->clipboard_fallback_cap > 0u) {
+            ctx->clipboard_fallback[0] = '\0';
+        }
         if ((!ctx || !ctx->headless) && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
             return SDL_ClearClipboardData();
         }
@@ -592,6 +600,9 @@ bool set_clipboard_mime(std::span<const MimeDragEntry> entries) noexcept {
         std::atexit(cleanup_global_clipboard_mime_store);
     }
     free_mime_bundle_contents(&old);
+    if (ctx && ctx->clipboard_fallback && ctx->clipboard_fallback_cap > 0u) {
+        ctx->clipboard_fallback[0] = '\0';
+    }
 
     if ((!ctx || !ctx->headless) && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
         auto* sdl_bundle = static_cast<OwnedMimeBundle*>(SDL_calloc(1u, sizeof(OwnedMimeBundle)));
@@ -812,6 +823,8 @@ bool system_beep() noexcept {
 
 #if defined(_WIN32)
 namespace {
+constexpr UINT_PTR kWin32NativeMenuSubclassId = 0x45544D4Eu; // 'ETMN'
+
 void utf8_to_wide_trunc(Str src, wchar_t* dst, size_t dst_cap) noexcept {
     if (!dst || dst_cap == 0u) return;
     dst[0] = L'\0';
@@ -821,28 +834,73 @@ void utf8_to_wide_trunc(Str src, wchar_t* dst, size_t dst_cap) noexcept {
     if (n > 0) dst[n] = L'\0';
     else dst[dst_cap - 1u] = L'\0';
 }
-bool SDLCALL win32_native_menu_msg_hook(void* userdata, MSG* msg) {
-    auto* ctx = static_cast<Context*>(userdata);
-    if (!ctx || !msg) return true;
-    if (msg->message == WM_COMMAND && HIWORD(msg->wParam) == 0 && msg->lParam == 0) {
-        const uint32_t cmd_id = static_cast<uint32_t>(LOWORD(msg->wParam));
-        if (cmd_id != 0u && (!ctx->native_menu_hwnd || msg->hwnd == static_cast<HWND>(ctx->native_menu_hwnd))) {
-            if (ctx->native_menu_count < 32u) {
-                ctx->native_menu_ring[(ctx->native_menu_head + ctx->native_menu_count) % 32u] = cmd_id;
-                ++ctx->native_menu_count;
-            } else {
-                ctx->native_menu_ring[ctx->native_menu_head] = cmd_id;
-                ctx->native_menu_head = (ctx->native_menu_head + 1u) % 32u;
+LRESULT CALLBACK win32_native_menu_subclass_proc(
+    HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) noexcept
+{
+    auto* ctx = reinterpret_cast<Context*>(dwRefData);
+    if (msg == WM_COMMAND && HIWORD(wparam) == 0 && lparam == 0 && ctx) {
+        const uint32_t slot_id = static_cast<uint32_t>(LOWORD(wparam));
+        if (slot_id >= 1u && slot_id <= ctx->native_menu_id_map_count && ctx->native_menu_id_map) {
+            const uint32_t cmd_id = ctx->native_menu_id_map[slot_id - 1u];
+            if (cmd_id != 0u) {
+                if (ctx->native_menu_count < 32u) {
+                    ctx->native_menu_ring[(ctx->native_menu_head + ctx->native_menu_count) % 32u] = cmd_id;
+                    ++ctx->native_menu_count;
+                } else {
+                    ctx->native_menu_ring[ctx->native_menu_head] = cmd_id;
+                    ctx->native_menu_head = (ctx->native_menu_head + 1u) % 32u;
+                }
+                wake_up(ctx);
             }
-            wake_up(ctx);
         }
+    } else if (msg == WM_NCDESTROY) {
+        if (ctx && ctx->native_menu_hwnd == hwnd) {
+            ctx->native_menu_subclass_attached = false;
+            ctx->native_menu_hwnd = nullptr;
+        }
+        RemoveWindowSubclass(hwnd, win32_native_menu_subclass_proc, uIdSubclass);
     }
-    return true;
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
 }
-HMENU build_win32_menu_recursive(std::span<const MenuBarItemDesc> items, bool top_level, uint32_t depth) noexcept {
+void win32_detach_native_menu(Context* ctx, bool redraw_bar) noexcept {
+    if (!ctx) return;
+    HWND hwnd = static_cast<HWND>(ctx->native_menu_hwnd);
+    if (ctx->native_menu_subclass_attached && hwnd && IsWindow(hwnd)) {
+        RemoveWindowSubclass(hwnd, win32_native_menu_subclass_proc, kWin32NativeMenuSubclassId);
+    }
+    ctx->native_menu_subclass_attached = false;
+    if (ctx->native_menu_handle) {
+        if (hwnd && IsWindow(hwnd)) {
+            SetMenu(hwnd, nullptr);
+            if (redraw_bar) DrawMenuBar(hwnd);
+        }
+        DestroyMenu(static_cast<HMENU>(ctx->native_menu_handle));
+        ctx->native_menu_handle = nullptr;
+    }
+    ctx->native_menu_hwnd = nullptr;
+    ctx->native_menu_id_map_count = 0u;
+}
+uint16_t win32_register_menu_slot(Context* ctx, uint32_t etch_id) noexcept {
+    if (!ctx || etch_id == 0u || ctx->native_menu_id_map_count >= 0xFFFEu) return 0u;
+    if (ctx->native_menu_id_map_count >= ctx->native_menu_id_map_cap) {
+        const uint32_t next_cap = ctx->native_menu_id_map_cap ? (ctx->native_menu_id_map_cap * 2u) : 32u;
+        auto* grown = static_cast<uint32_t*>(std::realloc(ctx->native_menu_id_map, size_t(next_cap) * sizeof(uint32_t)));
+        if (!grown) return 0u;
+        ctx->native_menu_id_map = grown;
+        ctx->native_menu_id_map_cap = next_cap;
+    }
+    ctx->native_menu_id_map[ctx->native_menu_id_map_count++] = etch_id;
+    return static_cast<uint16_t>(ctx->native_menu_id_map_count);
+}
+HMENU build_win32_menu_recursive(
+    Context* ctx, std::span<const MenuBarItemDesc> items, bool top_level, uint32_t depth, bool* out_ok) noexcept
+{
     if (depth > 4u) return nullptr;
     HMENU menu = top_level ? CreateMenu() : CreatePopupMenu();
-    if (!menu) return nullptr;
+    if (!menu) {
+        if (out_ok) *out_ok = false;
+        return nullptr;
+    }
     for (const MenuBarItemDesc& it : items) {
         if (it.separator) {
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -861,12 +919,18 @@ HMENU build_win32_menu_recursive(std::span<const MenuBarItemDesc> items, bool to
         if (it.disabled) flags |= MF_GRAYED;
         if (it.checked) flags |= MF_CHECKED;
         if (!it.children.empty()) {
-            HMENU sub = build_win32_menu_recursive(it.children, false, depth + 1u);
+            HMENU sub = build_win32_menu_recursive(ctx, it.children, false, depth + 1u, out_ok);
             if (sub) {
                 AppendMenuW(menu, flags | MF_POPUP, reinterpret_cast<UINT_PTR>(sub), label_w);
             }
         } else {
-            AppendMenuW(menu, flags, static_cast<UINT_PTR>(it.id & 0xFFFFu), label_w);
+            const uint16_t slot_id = (it.id != 0u) ? win32_register_menu_slot(ctx, it.id) : 0u;
+            if (it.id != 0u && slot_id == 0u) {
+                if (out_ok) *out_ok = false;
+                DestroyMenu(menu);
+                return nullptr;
+            }
+            AppendMenuW(menu, flags, static_cast<UINT_PTR>(slot_id), label_w);
         }
     }
     return menu;
@@ -1060,23 +1124,30 @@ void parse_macos_menu_shortcut(Str shortcut, char (&out_key)[8], unsigned long* 
     return menu;
 }
 
-void macos_cleanup_native_menu(Context* ctx) noexcept {
+void macos_cleanup_native_menu(Context* ctx, bool restore_prev) noexcept {
     if (!ctx) return;
     using GetClsFn = ::id (*)(Class, SEL);
     using GetIdFn = ::id (*)(::id, SEL);
     using SetIdFn = void (*)(::id, SEL, ::id);
     using VoidFn = void (*)(::id, SEL);
     if (ctx->native_menu_handle) {
-        if (Class app_cls = objc_getClass("NSApplication")) {
-            if (::id app = reinterpret_cast<GetClsFn>(objc_msgSend)(app_cls, sel_registerName("sharedApplication"))) {
-                ::id cur = reinterpret_cast<GetIdFn>(objc_msgSend)(app, sel_registerName("mainMenu"));
-                if (cur == reinterpret_cast<::id>(ctx->native_menu_handle)) {
-                    reinterpret_cast<SetIdFn>(objc_msgSend)(app, sel_registerName("setMainMenu:"), nullptr);
+        if (restore_prev) {
+            if (Class app_cls = objc_getClass("NSApplication")) {
+                if (::id app = reinterpret_cast<GetClsFn>(objc_msgSend)(app_cls, sel_registerName("sharedApplication"))) {
+                    ::id cur = reinterpret_cast<GetIdFn>(objc_msgSend)(app, sel_registerName("mainMenu"));
+                    if (cur == reinterpret_cast<::id>(ctx->native_menu_handle)) {
+                        reinterpret_cast<SetIdFn>(objc_msgSend)(
+                            app, sel_registerName("setMainMenu:"), reinterpret_cast<::id>(ctx->native_menu_prev));
+                    }
                 }
             }
         }
         reinterpret_cast<VoidFn>(objc_msgSend)(reinterpret_cast<::id>(ctx->native_menu_handle), sel_registerName("release"));
         ctx->native_menu_handle = nullptr;
+    }
+    if (restore_prev && ctx->native_menu_prev) {
+        reinterpret_cast<VoidFn>(objc_msgSend)(reinterpret_cast<::id>(ctx->native_menu_prev), sel_registerName("release"));
+        ctx->native_menu_prev = nullptr;
     }
     if (ctx->native_menu_target) {
         ::id tgt = reinterpret_cast<::id>(ctx->native_menu_target);
@@ -1130,6 +1201,7 @@ bool notify_desktop(Context* ctx, const DesktopNotificationDesc& desc) noexcept 
         const uint32_t bn = raw_bn > 0u ? utf8_clamp_boundary(desc.body.chars, desc.body.length, raw_bn) : 0u;
         if (tn > 0u) std::memcpy(title_z, desc.title.chars, tn);
         if (bn > 0u) std::memcpy(body_z, desc.body.chars, bn);
+        bool spawn_ok = false;
         const pid_t pid1 = fork();
         if (pid1 == 0) {
             const pid_t pid2 = fork();
@@ -1146,7 +1218,15 @@ bool notify_desktop(Context* ctx, const DesktopNotificationDesc& desc) noexcept 
             _exit(pid2 < 0 ? 127 : 0);
         } else if (pid1 > 0) {
             int status = 0;
-            while (waitpid(pid1, &status, 0) < 0 && errno == EINTR) {}
+            pid_t waited = -1;
+            do {
+                waited = waitpid(pid1, &status, 0);
+            } while (waited < 0 && errno == EINTR);
+            spawn_ok = (waited == pid1 && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        }
+        if (!spawn_ok) {
+            --target->desktop_notification_count;
+            return false;
         }
 #endif
         if (target->window) {
@@ -1176,17 +1256,13 @@ void shutdown_native_os_integration(Context* ctx) noexcept {
         ctx->win32_notify_icon_added = false;
         ctx->win32_notify_hwnd = nullptr;
     }
-    if (ctx->native_menu_handle) {
-        SDL_SetWindowsMessageHook(nullptr, nullptr);
-        if (ctx->native_menu_hwnd && IsWindow(static_cast<HWND>(ctx->native_menu_hwnd))) {
-            SetMenu(static_cast<HWND>(ctx->native_menu_hwnd), nullptr);
-        }
-        DestroyMenu(static_cast<HMENU>(ctx->native_menu_handle));
-        ctx->native_menu_handle = nullptr;
-        ctx->native_menu_hwnd = nullptr;
-    }
+    win32_detach_native_menu(ctx, false);
+    std::free(ctx->native_menu_id_map);
+    ctx->native_menu_id_map = nullptr;
+    ctx->native_menu_id_map_count = 0u;
+    ctx->native_menu_id_map_cap = 0u;
 #elif defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE
-    macos_cleanup_native_menu(ctx);
+    macos_cleanup_native_menu(ctx, true);
 #endif
     ctx->native_menu_item_count = 0u;
     ctx->native_menu_head = 0u;
@@ -1397,50 +1473,65 @@ bool set_native_menu_bar(Context* ctx, SDL_Window* window, std::span<const MenuB
     target->native_menu_head = 0u;
     target->native_menu_count = 0u;
 #if defined(_WIN32)
-    if (target->native_menu_handle) {
-        SDL_SetWindowsMessageHook(nullptr, nullptr);
-        if (target->native_menu_hwnd && IsWindow(static_cast<HWND>(target->native_menu_hwnd))) {
-            SetMenu(static_cast<HWND>(target->native_menu_hwnd), nullptr);
-            DrawMenuBar(static_cast<HWND>(target->native_menu_hwnd));
-        }
-        DestroyMenu(static_cast<HMENU>(target->native_menu_handle));
-        target->native_menu_handle = nullptr;
-        target->native_menu_hwnd = nullptr;
-    }
+    win32_detach_native_menu(target, true);
     SDL_Window* target_win = window ? window : target->window;
     if (!target->headless && target_win && !menus.empty() && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
         HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(target_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
         if (hwnd) {
-            HMENU hmenu = build_win32_menu_recursive(menus, true, 0u);
-            if (!hmenu) return false;
+            bool build_ok = true;
+            HMENU hmenu = build_win32_menu_recursive(target, menus, true, 0u, &build_ok);
+            if (!hmenu || !build_ok) {
+                if (hmenu) DestroyMenu(hmenu);
+                target->native_menu_id_map_count = 0u;
+                return false;
+            }
             if (!SetMenu(hwnd, hmenu)) {
                 DestroyMenu(hmenu);
+                target->native_menu_id_map_count = 0u;
+                return false;
+            }
+            if (!SetWindowSubclass(hwnd, win32_native_menu_subclass_proc, kWin32NativeMenuSubclassId, reinterpret_cast<DWORD_PTR>(target))) {
+                SetMenu(hwnd, nullptr);
+                DestroyMenu(hmenu);
+                target->native_menu_id_map_count = 0u;
                 return false;
             }
             DrawMenuBar(hwnd);
             target->native_menu_handle = hmenu;
             target->native_menu_hwnd = hwnd;
-            SDL_SetWindowsMessageHook(win32_native_menu_msg_hook, target);
+            target->native_menu_subclass_attached = true;
         }
     }
 #elif defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE
     (void)window;
-    macos_cleanup_native_menu(target);
-    if (!target->headless && !menus.empty() && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
+    if (menus.empty()) {
+        macos_cleanup_native_menu(target, true);
+        return true;
+    }
+    if (!target->headless && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
         Class app_cls = objc_getClass("NSApplication");
         Class tgt_cls = ensure_macos_menu_target_class();
         if (app_cls && tgt_cls) {
             using GetClsFn = ::id (*)(Class, SEL);
+            using GetIdFn = ::id (*)(::id, SEL);
             using AllocFn = ::id (*)(Class, SEL);
             using InitFn = ::id (*)(::id, SEL);
+            using RetainFn = ::id (*)(::id, SEL);
             using SetIdFn = void (*)(::id, SEL, ::id);
             using VoidFn = void (*)(::id, SEL);
             ::id app = reinterpret_cast<GetClsFn>(objc_msgSend)(app_cls, sel_registerName("sharedApplication"));
             ::id tgt = reinterpret_cast<AllocFn>(objc_msgSend)(tgt_cls, sel_registerName("alloc"));
             if (tgt) tgt = reinterpret_cast<InitFn>(objc_msgSend)(tgt, sel_registerName("init"));
             if (app && tgt) {
+                if (!target->native_menu_handle && !target->native_menu_prev) {
+                    ::id prev = reinterpret_cast<GetIdFn>(objc_msgSend)(app, sel_registerName("mainMenu"));
+                    if (prev) {
+                        target->native_menu_prev = reinterpret_cast<RetainFn>(objc_msgSend)(prev, sel_registerName("retain"));
+                    }
+                }
                 objc_setAssociatedObject(tgt, &kMacOsNativeMenuCtxKey, reinterpret_cast<::id>(target), OBJC_ASSOCIATION_ASSIGN);
                 if (::id main_menu = build_macos_menu_recursive(menus, str_lit("MainMenu"), tgt, 0u)) {
+                    macos_cleanup_native_menu(target, false);
                     reinterpret_cast<SetIdFn>(objc_msgSend)(app, sel_registerName("setMainMenu:"), main_menu);
                     target->native_menu_handle = main_menu;
                     target->native_menu_target = tgt;

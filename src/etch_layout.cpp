@@ -1361,12 +1361,27 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->id_stack_overflow = 0u;
     ctx->active_ui->sheet_depth = 0u;
     if (ctx->drag.drop_pending) {
-        if (ctx->drag.accepted_this_frame || ctx->active_ui->seen_drag_drop_epoch == ctx->drag.drop_epoch) {
+        WindowUiState* const expiry_owner = ctx->drag.drop_owner_ui
+            ? ctx->drag.drop_owner_ui
+            : (ctx->drag.source_window ? window_ui(ctx, ctx->drag.source_window) : ctx->active_ui);
+        if (ctx->drag.accepted_this_frame) {
             ctx->drag.drop_pending = false;
             ctx->drag.accepted_this_frame = false;
             ctx->drag.drop_owner_ui = nullptr;
-        } else {
-            ctx->active_ui->seen_drag_drop_epoch = ctx->drag.drop_epoch;
+            ctx->drag.drop_owner_resolved = false;
+            ctx->drag.drop_outside_windows = false;
+            ctx->drag.has_drop_screen_pos = false;
+        } else if (!expiry_owner || ctx->active_ui == expiry_owner) {
+            if (ctx->active_ui->seen_drag_drop_epoch == ctx->drag.drop_epoch) {
+                ctx->drag.drop_pending = false;
+                ctx->drag.accepted_this_frame = false;
+                ctx->drag.drop_owner_ui = nullptr;
+                ctx->drag.drop_owner_resolved = false;
+                ctx->drag.drop_outside_windows = false;
+                ctx->drag.has_drop_screen_pos = false;
+            } else {
+                ctx->active_ui->seen_drag_drop_epoch = ctx->drag.drop_epoch;
+            }
         }
     } else {
         ctx->drag.accepted_this_frame = false;
@@ -1769,9 +1784,18 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
             ctx->drag.active = false;
             ctx->drag.drop_pending = true;
             ctx->drag.accepted_this_frame = false;
-            ctx->drag.drop_owner_ui = ctx->active_ui;
+            if (!ctx->drag.drop_owner_resolved) {
+                ctx->drag.drop_owner_ui = ctx->drag.hover_ui ? ctx->drag.hover_ui : ctx->active_ui;
+                ctx->drag.drop_owner_resolved = true;
+                ctx->drag.drop_outside_windows = false;
+            }
             ++ctx->drag.drop_epoch;
-            ctx->active_ui->seen_drag_drop_epoch = ctx->drag.drop_epoch;
+            if (ctx->drag.drop_owner_ui == ctx->active_ui ||
+                (ctx->drag.drop_owner_ui == nullptr &&
+                 (!ctx->drag.source_window || ctx->drag.source_window == ctx->active_window)))
+            {
+                ctx->active_ui->seen_drag_drop_epoch = ctx->drag.drop_epoch;
+            }
             for (uint32_t wi = 0u; wi < ctx->claimed_window_cap; ++wi) {
                 if (ClaimedWindowSlot* wslot = ctx->claimed_windows[wi]) {
                     if (wslot->ui.redraw_budget < 2u) wslot->ui.redraw_budget = 2u;
@@ -1804,9 +1828,15 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         ctx->drag.active = false;
         ctx->drag.drop_pending = true;
         ctx->drag.accepted_this_frame = false;
-        ctx->drag.drop_owner_ui = ctx->active_ui;
+        if (!ctx->drag.drop_owner_resolved) {
+            ctx->drag.drop_owner_ui = ctx->active_ui;
+            ctx->drag.drop_owner_resolved = true;
+            ctx->drag.drop_outside_windows = false;
+        }
         ++ctx->drag.drop_epoch;
-        ctx->active_ui->seen_drag_drop_epoch = ctx->drag.drop_epoch;
+        if (ctx->drag.drop_owner_ui == ctx->active_ui) {
+            ctx->active_ui->seen_drag_drop_epoch = ctx->drag.drop_epoch;
+        }
         for (uint32_t wi = 0u; wi < ctx->claimed_window_cap; ++wi) {
             if (ClaimedWindowSlot* wslot = ctx->claimed_windows[wi]) {
                 if (wslot->ui.redraw_budget < 2u) wslot->ui.redraw_budget = 2u;
