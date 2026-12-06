@@ -95,9 +95,16 @@
 #    include <sys/stat.h>
 #    include <unistd.h>
 #    if defined(__APPLE__) && defined(__MACH__)
+#        include <TargetConditionals.h>
 #        include <objc/message.h>
 #        include <objc/runtime.h>
 #    endif
+#endif
+
+#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
+#    define ETCH_MOBILE_PLATFORM 1
+#else
+#    define ETCH_MOBILE_PLATFORM 0
 #endif
 
 extern "C" {
@@ -991,6 +998,9 @@ struct WidgetCold {
     uint32_t edit_wrap_font_revision = 0;
     float    edit_max_scroll_y = 0.0f;
     float    edit_scroll_x = 0.0f;
+    Vec2     scroll_overscroll = {};
+    Vec2     scroll_overscroll_vel = {};
+    float    edit_scroll_vel_y = 0.0f;
     float    edit_scroll_y = 0.0f;
     float    edit_preferred_x = -1.0f;
     float    edit_wrap_width = 0.0f;
@@ -1370,6 +1380,7 @@ enum class GpuPipelineKind : uint8_t {
     Image = 5,
     ImagePunch = 6,
     Fx = 7,
+    SlugFill = 8,
 };
 
 // Parallel 1-byte/prim metadata flags (keeps Prim strictly 64 bytes).
@@ -1967,7 +1978,27 @@ struct FrameSelectableText {
     bool is_static;
 };
 
+inline constexpr float kTouchScrollSlopPx = 8.0f;
+inline constexpr float kTouchLongPressSeconds = 0.45f;
+inline constexpr float kTouchRubberBandFactor = 0.55f;
+inline constexpr float kKeyboardCaretMargin = 12.0f;
+inline constexpr float kTouchHandleHitSize = 30.0f;
+inline constexpr int16_t kTouchEditOverlayZ = 210;
+inline constexpr uint32_t kTouchEditOverlayTag = 0x7E0100u;
+
+struct TextInputProperties {
+    TextInputKind kind = TextInputKind::Text;
+    TextCapitalization capitalization = TextCapitalization::None;
+    bool autocorrect = true;
+    bool multiline = false;
+
+    bool operator==(const TextInputProperties&) const noexcept = default;
+};
+
 struct WindowUiState {
+    SafeAreaInsets safe_area_insets = {};
+    SafeAreaInsets keyboard_insets = {};
+    bool has_safe_area_override = false;
     static constexpr uint32_t kMaxPendingA11yActions = 16u;
     static constexpr uint32_t kMaxTableDepth = 8u;
     const VisualLayerNode* current_layer = nullptr;
@@ -2198,8 +2229,10 @@ struct WindowUiState {
     bool          frame_ime_comp_edited = false;
     uint32_t      ime_focused_id = 0;
     uint32_t      prev_ime_focused_id = 0;
-    bool          ime_focused_password = false;
-    bool          applied_ime_password = false;
+    TextInputProperties ime_properties = {};
+    TextInputProperties applied_ime_properties = {};
+    bool          pending_back_pressed = false;
+    bool          frame_back_pressed = false;
     bool          ime_input_started = false;
     Rect          ime_cursor_logical = {};
     int32_t       ime_cursor_offset_win = 0;
@@ -2254,6 +2287,34 @@ struct WindowUiState {
     uint64_t             active_touch_ids[16] = {};
     TouchPoint           active_touch_points[16] = {};
     uint32_t             active_touch_count = 0u;
+    uint32_t             touch_scroll_candidate_id = 0u;
+    uint32_t             touch_scroll_active_id = 0u;
+    uint32_t             long_press_triggered_id = 0u;
+    uint32_t             touch_hold_id = 0u;
+    uint32_t             touch_edit_overlay_owner = 0u;
+    uint32_t             touch_edit_overlay_frame = 0u;
+    uint32_t             touch_handle_drag_id = 0u;
+    Vec2                 touch_scroll_start_pos = {};
+    Vec2                 touch_scroll_last_pos = {};
+    Vec2                 touch_scroll_raw_over = {};
+    Vec2                 touch_pinch_center = {};
+    Vec2                 touch_press_motion = {};
+    Vec2                 touch_handle_grab = {};
+    uint64_t             touch_hold_tick = 0u;
+    float                touch_hold_sec = 0.0f;
+    float                touch_pinch_prev_dist = 0.0f;
+    float                touch_pinch_synth_delta = 0.0f;
+    uint8_t              touch_scroll_locked_axis = 0u;
+    bool                 touch_scroll_active = false;
+    bool                 touch_passed_slop = false;
+    bool                 touch_long_press_fired = false;
+    bool                 touch_used_multiple_fingers = false;
+    bool                 touch_pinch_active = false;
+    bool                 native_pinch_seen = false;
+    bool                 native_pinch_active = false;
+    bool                 touch_release_pending = false;
+    bool                 touch_release_canceled = false;
+    bool                 clear_touch_pointer_next_frame = false;
 
     // Dock tear-off pending event
     DockTearOffEvent     pending_dock_tear_off = {};
@@ -2285,6 +2346,10 @@ struct WindowUiState {
 
 struct ClaimedWindowSlot {
     SDL_Window* window = nullptr;
+    bool swapchain_claimed = false;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    void* keyboard_observer = nullptr;
+#endif
     bool hit_test_attached = false;
     bool macos_chrome_applied = false;
     bool chrome_subclass_attached = false;
@@ -2342,6 +2407,19 @@ struct Context {
     float time_scale = 1;
     float ui_zoom = 1.0f;
     bool reduced_motion = false;
+    bool respect_system_reduced_motion = true;
+    AppLifecycleState app_lifecycle = AppLifecycleState::Foreground;
+    InputDensity input_density_mode = InputDensity::Auto;
+    AppLifecycleFn app_lifecycle_fn = nullptr;
+    EtchAppLifecycleFn c_app_lifecycle_fn = nullptr;
+    void* app_lifecycle_user_data = nullptr;
+    LowMemoryFn low_memory_fn = nullptr;
+    EtchLowMemoryFn c_low_memory_fn = nullptr;
+    void* low_memory_user_data = nullptr;
+    uint64_t watched_lifecycle_timestamps[SDL_EVENT_DID_ENTER_FOREGROUND - SDL_EVENT_TERMINATING + 1] = {};
+    bool pending_memory_trim = false;
+    bool pending_aggressive_trim = false;
+    bool trim_hinted_atlas_on_frame = false;
     A11yIndexEntry* a11y_index = nullptr; uint32_t a11y_index_cap = 0, a11y_index_count = 0;
     A11yBuild* a11y_first = nullptr; A11yBuild* a11y_last = nullptr; A11yBuild* a11y_parent = nullptr;
     DeferredA11yEmit* a11y_deferred_first = nullptr;
@@ -3056,6 +3134,22 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept;
 ClaimedWindowSlot* find_claimed_slot(Context* ctx, SDL_Window* win) noexcept;
 const ClaimedWindowSlot* find_claimed_slot(const Context* ctx, SDL_Window* win) noexcept;
 bool sync_window_metrics_from_os(WindowUiState* ui, SDL_Window* window) noexcept;
+bool handle_app_lifecycle_event(Context* ctx, const SDL_Event& event, bool from_watch) noexcept;
+void apply_pending_memory_trim(Context* ctx) noexcept;
+#if defined(__ANDROID__)
+void suspend_android_swapchains(Context* ctx) noexcept;
+void mobile_trigger_haptic_android(HapticStyle style) noexcept;
+float mobile_query_text_scale_android() noexcept;
+bool mobile_query_reduced_motion_android() noexcept;
+void mobile_android_attach_window(Context* ctx, SDL_Window* window) noexcept;
+void mobile_android_detach_window(SDL_Window* window) noexcept;
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+void mobile_trigger_haptic_ios(HapticStyle style) noexcept;
+float mobile_query_text_scale_ios() noexcept;
+bool mobile_query_reduced_motion_ios() noexcept;
+void mobile_ios_attach_keyboard_observer(Context* ctx, SDL_Window* window) noexcept;
+void mobile_ios_detach_keyboard_observer(ClaimedWindowSlot* slot) noexcept;
+#endif
 void sync_window_event_watch(Context* ctx) noexcept;
 void detach_window_event_watch(Context* ctx) noexcept;
 void apply_platform_window_chrome(Context* ctx, ClaimedWindowSlot* slot) noexcept;
@@ -3071,9 +3165,16 @@ void win32_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void win32_a11y_detach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void win32_a11y_notify_commit(Context* ctx) noexcept;
 #elif defined(__APPLE__) && defined(__MACH__)
+void ios_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
+void ios_a11y_detach_window(ClaimedWindowSlot* slot) noexcept;
+void ios_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void macos_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void macos_a11y_detach_window(ClaimedWindowSlot* slot) noexcept;
 void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept;
+#elif defined(__ANDROID__)
+void android_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
+void android_a11y_detach_window(ClaimedWindowSlot* slot) noexcept;
+void android_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 #elif defined(__linux__)
 void linux_atspi_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void linux_atspi_detach_window(ClaimedWindowSlot* slot) noexcept;
@@ -3120,6 +3221,7 @@ void handle_selection_group_keys(Context* ctx) noexcept;
 void evict_font_slot_emoji_bitmaps(FontAtlas* a, uint16_t slot_idx) noexcept;
 EmojiBitmapEntry get_or_cache_bitmap_emoji(Context* ctx, uint16_t slot_idx, uint32_t glyph, float phys_px) noexcept;
 void reset_hinted_atlas_cache(FontAtlas* a) noexcept;
+void trim_hinted_atlas_at_frame_boundary(Context* ctx) noexcept;
 void evict_font_slot_hinted_glyphs(FontAtlas* a, uint16_t slot_idx) noexcept;
 void release_platform_font_face(FontSlot* slot) noexcept;
 void release_platform_font_factory(FontAtlas* a) noexcept;

@@ -14,12 +14,15 @@
 #        include <objc/message.h>
 #        include <objc/runtime.h>
 #    endif
-#elif defined(__linux__) && ETCH_ENABLE_OS_A11Y
+#elif defined(__linux__) && !defined(__ANDROID__) && ETCH_ENABLE_OS_A11Y
 #    include <dlfcn.h>
 #endif
 
-#if !defined(_WIN32) && defined(ETCH_USE_ACCESSKIT) && ETCH_ENABLE_OS_A11Y
+#if !defined(_WIN32) && !ETCH_MOBILE_PLATFORM && defined(ETCH_USE_ACCESSKIT) && ETCH_ENABLE_OS_A11Y
 #    include <accesskit.h>
+#    define ETCH_HAS_ACCESSKIT 1
+#else
+#    define ETCH_HAS_ACCESSKIT 0
 #endif
 
 namespace etch {
@@ -39,6 +42,38 @@ ClaimedWindowSlot* find_claimed_slot(Context* ctx, SDL_Window* win) noexcept {
 const ClaimedWindowSlot* find_claimed_slot(const Context* ctx, SDL_Window* win) noexcept {
     return find_claimed_slot(const_cast<Context*>(ctx), win);
 }
+
+namespace {
+
+SafeAreaInsets query_window_safe_area(SDL_Window* window, float dpi) noexcept {
+    int width = 0, height = 0;
+    SDL_Rect safe = {};
+    if (!SDL_GetWindowSize(window, &width, &height) || !SDL_GetWindowSafeArea(window, &safe)) return {};
+    const float density = SDL_GetWindowPixelDensity(window);
+    const float scale = (density > 0.0f && dpi > 0.0f) ? density / dpi : 1.0f;
+    return {
+        .top = std::fmax(0.0f, static_cast<float>(safe.y)) * scale,
+        .right = std::fmax(0.0f, static_cast<float>(width - safe.x - safe.w)) * scale,
+        .bottom = std::fmax(0.0f, static_cast<float>(height - safe.y - safe.h)) * scale,
+        .left = std::fmax(0.0f, static_cast<float>(safe.x)) * scale,
+    };
+}
+
+bool same_insets(SafeAreaInsets a, SafeAreaInsets b) noexcept {
+    return a.top == b.top && a.right == b.right && a.bottom == b.bottom && a.left == b.left;
+}
+
+SafeAreaInsets sanitize_insets(SafeAreaInsets insets) noexcept {
+    const auto sanitize = [](float edge) noexcept { return std::isfinite(edge) && edge > 0.0f ? edge : 0.0f; };
+    return {sanitize(insets.top), sanitize(insets.right), sanitize(insets.bottom), sanitize(insets.left)};
+}
+
+SDL_Window* inset_window(const Context* ctx, SDL_Window* window) noexcept {
+    if (window || !ctx) return window;
+    return ctx->active_window ? ctx->active_window : ctx->window;
+}
+
+} // namespace
 
 bool sync_window_metrics_from_os(WindowUiState* ui, SDL_Window* window) noexcept {
     if (!ui || !window) {
@@ -68,6 +103,11 @@ bool sync_window_metrics_from_os(WindowUiState* ui, SDL_Window* window) noexcept
         ui->applied_dpi_scale = dpi;
         changed = true;
     }
+    if (!ui->has_safe_area_override) {
+        const SafeAreaInsets next = query_window_safe_area(window, ui->dpi_scale);
+        changed |= !same_insets(ui->safe_area_insets, next);
+        ui->safe_area_insets = next;
+    }
     if (changed) {
         ui->applied_ime_rect = {-1, -1, 0, 0};
         ui->applied_ime_cursor = -1;
@@ -83,6 +123,7 @@ bool SDLCALL etch_sdl_event_watch(void* userdata, SDL_Event* event) noexcept {
     if (!ctx || !event || !SDL_IsMainThread()) {
         return true;
     }
+    if (handle_app_lifecycle_event(ctx, *event, true)) return true;
     if (event->type == SDL_EVENT_WINDOW_DESTROYED && !ctx->in_frame && !ctx->in_refresh_callback) {
         if (SDL_Window* win = SDL_GetWindowFromID(event->window.windowID)) {
             if (find_claimed_slot(ctx, win)) {
@@ -91,7 +132,8 @@ bool SDLCALL etch_sdl_event_watch(void* userdata, SDL_Event* event) noexcept {
         }
         return true;
     }
-    if (!ctx->refresh_fn || ctx->in_frame || ctx->in_refresh_callback) {
+    if ((!ctx->refresh_fn && !is_mobile_platform()) ||
+        ctx->app_lifecycle != AppLifecycleState::Foreground || ctx->in_frame || ctx->in_refresh_callback) {
         return true;
     }
     SDL_WindowID win_id = 0u;
@@ -148,6 +190,7 @@ bool SDLCALL etch_sdl_event_watch(void* userdata, SDL_Event* event) noexcept {
     if (slot->ui.redraw_budget < 2u) {
         slot->ui.redraw_budget = 2u;
     }
+    if (!ctx->refresh_fn) return true;
     const uint64_t now_ns = SDL_GetTicksNS();
     float dt = 0.0f;
     if (ctx->last_refresh_ns != 0u && now_ns > ctx->last_refresh_ns) {
@@ -169,7 +212,7 @@ void sync_window_event_watch(Context* ctx) noexcept {
     if (!ctx) {
         return;
     }
-    const bool want = !ctx->headless && (ctx->refresh_fn != nullptr || ctx->claimed_window_count > 0u);
+    const bool want = !ctx->headless && (is_mobile_platform() || ctx->refresh_fn != nullptr || ctx->claimed_window_count > 0u);
     if (want && !ctx->event_watch_attached) {
         if (SDL_WasInit(SDL_INIT_EVENTS) || SDL_WasInit(SDL_INIT_VIDEO)) {
             if (SDL_AddEventWatch(etch_sdl_event_watch, ctx)) {
@@ -237,7 +280,7 @@ void apply_platform_window_chrome(Context* ctx, ClaimedWindowSlot* slot) noexcep
 #endif
 }
 
-#if !defined(_WIN32) && defined(ETCH_USE_ACCESSKIT) && ETCH_ENABLE_OS_A11Y
+#if ETCH_HAS_ACCESSKIT
 namespace {
 
 struct AccessKitSlot {
@@ -483,7 +526,7 @@ void accesskit_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
         ak->adapter = accesskit_macos_subclassing_adapter_for_window(
             nswin, etch_accesskit_initial_tree_cb, ak, etch_accesskit_action_cb, ak);
     }
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
     ak->adapter = accesskit_unix_adapter_new(
         etch_accesskit_initial_tree_cb, ak, etch_accesskit_action_cb, ak, etch_accesskit_deactivate_cb, ak);
 #endif
@@ -501,7 +544,7 @@ void accesskit_detach_window(ClaimedWindowSlot* slot) noexcept {
     if (ak->adapter) {
 #if defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX
         accesskit_macos_subclassing_adapter_free(static_cast<accesskit_macos_subclassing_adapter*>(ak->adapter));
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
         accesskit_unix_adapter_free(static_cast<accesskit_unix_adapter*>(ak->adapter));
 #endif
     }
@@ -518,7 +561,7 @@ void accesskit_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
     if (events) {
         accesskit_macos_queued_events_raise(events);
     }
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
     accesskit_unix_adapter_update_if_active(
         static_cast<accesskit_unix_adapter*>(ak->adapter), etch_accesskit_initial_tree_cb, ak);
 #endif
@@ -531,11 +574,15 @@ void accesskit_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
 void os_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
 #if defined(_WIN32) && ETCH_ENABLE_OS_A11Y
     win32_a11y_attach_window(ctx, slot);
-#elif defined(ETCH_USE_ACCESSKIT) && ETCH_ENABLE_OS_A11Y
+#elif ETCH_HAS_ACCESSKIT
     accesskit_attach_window(ctx, slot);
 #elif defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX && ETCH_ENABLE_OS_A11Y
     macos_a11y_attach_window(ctx, slot);
-#elif defined(__linux__) && ETCH_ENABLE_OS_A11Y
+#elif !defined(ETCH_USE_ACCESSKIT) && defined(__APPLE__) && defined(__MACH__) && TARGET_OS_IPHONE && ETCH_ENABLE_OS_A11Y
+    ios_a11y_attach_window(ctx, slot);
+#elif !defined(ETCH_USE_ACCESSKIT) && defined(__ANDROID__) && ETCH_ENABLE_OS_A11Y
+    android_a11y_attach_window(ctx, slot);
+#elif defined(__linux__) && !defined(__ANDROID__) && ETCH_ENABLE_OS_A11Y
     linux_atspi_attach_window(ctx, slot);
 #else
     (void)ctx;
@@ -546,13 +593,19 @@ void os_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
 void os_a11y_detach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
 #if defined(_WIN32) && ETCH_ENABLE_OS_A11Y
     win32_a11y_detach_window(ctx, slot);
-#elif defined(ETCH_USE_ACCESSKIT) && ETCH_ENABLE_OS_A11Y
+#elif ETCH_HAS_ACCESSKIT
     (void)ctx;
     accesskit_detach_window(slot);
 #elif defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX && ETCH_ENABLE_OS_A11Y
     (void)ctx;
     macos_a11y_detach_window(slot);
-#elif defined(__linux__) && ETCH_ENABLE_OS_A11Y
+#elif !defined(ETCH_USE_ACCESSKIT) && defined(__APPLE__) && defined(__MACH__) && TARGET_OS_IPHONE && ETCH_ENABLE_OS_A11Y
+    (void)ctx;
+    ios_a11y_detach_window(slot);
+#elif !defined(ETCH_USE_ACCESSKIT) && defined(__ANDROID__) && ETCH_ENABLE_OS_A11Y
+    (void)ctx;
+    android_a11y_detach_window(slot);
+#elif defined(__linux__) && !defined(__ANDROID__) && ETCH_ENABLE_OS_A11Y
     (void)ctx;
     linux_atspi_detach_window(slot);
 #else
@@ -564,7 +617,9 @@ void os_a11y_detach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
 bool os_a11y_provider_active(const Context* ctx) noexcept {
 #if defined(_WIN32) && ETCH_ENABLE_OS_A11Y
     return win32_a11y_provider_active(ctx);
-#elif (defined(ETCH_USE_ACCESSKIT) || (defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX) || defined(__linux__)) && ETCH_ENABLE_OS_A11Y
+#elif (ETCH_HAS_ACCESSKIT || (defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX) || \
+    (!defined(ETCH_USE_ACCESSKIT) && ((defined(__APPLE__) && defined(__MACH__) && TARGET_OS_IPHONE) || defined(__ANDROID__))) || \
+    (defined(__linux__) && !defined(__ANDROID__))) && ETCH_ENABLE_OS_A11Y
     if (!ctx || !ctx->enable_os_a11y || ctx->headless || !ctx->active_window) return false;
     const ClaimedWindowSlot* slot = find_claimed_slot(ctx, ctx->active_window);
     return slot && slot->os_a11y != nullptr;
@@ -577,7 +632,9 @@ bool os_a11y_provider_active(const Context* ctx) noexcept {
 void os_a11y_notify_commit(Context* ctx) noexcept {
 #if defined(_WIN32) && ETCH_ENABLE_OS_A11Y
     win32_a11y_notify_commit(ctx);
-#elif (defined(ETCH_USE_ACCESSKIT) || (defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX) || defined(__linux__)) && ETCH_ENABLE_OS_A11Y
+#elif (ETCH_HAS_ACCESSKIT || (defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX) || \
+    (!defined(ETCH_USE_ACCESSKIT) && ((defined(__APPLE__) && defined(__MACH__) && TARGET_OS_IPHONE) || defined(__ANDROID__))) || \
+    (defined(__linux__) && !defined(__ANDROID__))) && ETCH_ENABLE_OS_A11Y
     if (!ctx) {
         return;
     }
@@ -594,11 +651,15 @@ void os_a11y_notify_commit(Context* ctx) noexcept {
         }
         return;
     }
-#    if defined(ETCH_USE_ACCESSKIT)
+#    if ETCH_HAS_ACCESSKIT
     accesskit_notify_commit(ctx, slot);
 #    elif defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX
     macos_a11y_notify_commit(ctx, slot);
-#    elif defined(__linux__)
+#    elif !defined(ETCH_USE_ACCESSKIT) && defined(__APPLE__) && defined(__MACH__) && TARGET_OS_IPHONE
+    ios_a11y_notify_commit(ctx, slot);
+#    elif !defined(ETCH_USE_ACCESSKIT) && defined(__ANDROID__)
+    android_a11y_notify_commit(ctx, slot);
+#    elif defined(__linux__) && !defined(__ANDROID__)
     linux_atspi_notify_commit(ctx, slot);
 #    endif
 #else
@@ -687,43 +748,60 @@ bool is_window_fullscreen(const Context* ctx_arg, SDL_Window* window) noexcept {
     return (SDL_GetWindowFlags(target) & SDL_WINDOW_FULLSCREEN) != 0u;
 }
 
-Padding window_safe_insets(const Context* ctx_arg, SDL_Window* window) noexcept {
+SafeAreaInsets window_safe_area_insets(const Context* ctx_arg, SDL_Window* window) noexcept {
     const Context* ctx = ctx_arg ? ctx_arg : current_context();
-    SDL_Window* target = window ? window : (ctx ? (ctx->active_window ? ctx->active_window : ctx->window) : nullptr);
+    SDL_Window* target = inset_window(ctx, window);
     const WindowUiState* ui = ctx ? window_ui(ctx, target) : nullptr;
-    Padding insets = {};
-    if (target && (!ctx || !ctx->headless || window != nullptr)) {
-        int win_w = 0;
-        int win_h = 0;
-        SDL_Rect safe = {};
-        if (SDL_GetWindowSize(target, &win_w, &win_h) && win_w > 0 && win_h > 0 &&
-            SDL_GetWindowSafeArea(target, &safe))
-        {
-            float density = SDL_GetWindowPixelDensity(target);
-            if (density <= 0.0f) {
-                density = 1.0f;
-            }
-            const float dpi = (ui && ui->dpi_scale > 0.0f) ? ui->dpi_scale : density;
-            const float scale = density / dpi;
-            const int rx = win_w - (safe.x + safe.w);
-            const int by = win_h - (safe.y + safe.h);
-            insets = {
-                .left = static_cast<float>(safe.x > 0 ? safe.x : 0) * scale,
-                .right = static_cast<float>(rx > 0 ? rx : 0) * scale,
-                .top = static_cast<float>(safe.y > 0 ? safe.y : 0) * scale,
-                .bottom = static_cast<float>(by > 0 ? by : 0) * scale,
-            };
-        }
+    if (ui) return ui->safe_area_insets;
+    return target ? query_window_safe_area(target, SDL_GetWindowDisplayScale(target)) : SafeAreaInsets{};
+}
+
+void set_window_safe_area_override(Context* ctx_arg, const SafeAreaInsets* insets, SDL_Window* window) noexcept {
+    Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (!ctx) return;
+    SDL_Window* target = inset_window(ctx, window);
+    WindowUiState* ui = window_ui(ctx, target);
+    if (!ui) return;
+    ui->has_safe_area_override = insets != nullptr;
+    ui->safe_area_insets = insets ? sanitize_insets(*insets) : SafeAreaInsets{};
+    if (!insets && target) sync_window_metrics_from_os(ui, target);
+    ui->redraw_budget = 2u;
+}
+
+SafeAreaInsets window_keyboard_insets(const Context* ctx_arg, SDL_Window* window) noexcept {
+    const Context* ctx = ctx_arg ? ctx_arg : current_context();
+    const WindowUiState* ui = ctx ? window_ui(ctx, inset_window(ctx, window)) : nullptr;
+    return ui ? ui->keyboard_insets : SafeAreaInsets{};
+}
+
+void set_window_keyboard_insets(Context* ctx_arg, SafeAreaInsets insets, SDL_Window* window) noexcept {
+    Context* ctx = ctx_arg ? ctx_arg : current_context();
+    WindowUiState* ui = ctx ? window_ui(ctx, inset_window(ctx, window)) : nullptr;
+    if (!ui) return;
+    const SafeAreaInsets next = sanitize_insets(insets);
+    if (!same_insets(ui->keyboard_insets, next)) {
+        ui->keyboard_insets = next;
+        ui->redraw_budget = 2u;
+    }
+}
+
+Padding window_safe_insets(const Context* ctx_arg, SDL_Window* window) noexcept {
+    const SafeAreaInsets safe = window_safe_area_insets(ctx_arg, window);
+    Padding insets = {.left = safe.left, .right = safe.right, .top = safe.top, .bottom = safe.bottom};
 #if defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX
+    const Context* ctx = ctx_arg ? ctx_arg : current_context();
+    SDL_Window* target = inset_window(ctx, window);
+    const WindowUiState* ui = ctx ? window_ui(ctx, target) : nullptr;
+    if (target && ui) {
         const SDL_WindowFlags wflags = SDL_GetWindowFlags(target);
-        if (ui && ui->chrome_desc.enabled && ui->chrome_desc.macos_traffic_lights &&
+        if (ui->chrome_desc.enabled && ui->chrome_desc.macos_traffic_lights &&
             (wflags & SDL_WINDOW_FULLSCREEN) == 0u &&
             insets.left < ui->chrome_desc.traffic_light_inset_px)
         {
             insets.left = ui->chrome_desc.traffic_light_inset_px;
         }
-#endif
     }
+#endif
     return insets;
 }
 

@@ -5,7 +5,7 @@
 namespace etch {
 
 bool needs_redraw(const Context* ctx) noexcept {
-    if (!ctx) return false;
+    if (!ctx || ctx->app_lifecycle != AppLifecycleState::Foreground) return false;
     if ((ctx->headless || ctx->claimed_window_count == 0u) && ctx->headless_ui &&
         (ctx->headless_ui->redraw_budget || ctx->headless_ui->active_anim_count))
     {
@@ -62,35 +62,49 @@ bool wait_events(Context* ctx, SDL_Event* first_event_out, int32_t timeout_ms) n
         const int32_t remaining = elapsed >= 500 ? 500 : int32_t(500 - elapsed);
         if (timeout_ms < 0 || remaining < timeout_ms) timeout_ms = remaining;
     }
-    if (ctx) {
-        auto check_tooltip_deadline = [&](WindowUiState& wui) noexcept {
+    const auto check_window_deadlines = [&](uint64_t tick) noexcept {
+        if (!ctx) return;
+        auto check_ui = [&](WindowUiState& wui) noexcept {
+            if (wui.event_pointer_down && wui.pointer_state.kind == PointerKind::Touch &&
+                !wui.touch_passed_slop && !wui.touch_long_press_fired && !wui.touch_used_multiple_fingers &&
+                (wui.event_left_pressed_edge || wui.touch_hold_id != 0u)) {
+                const uint64_t deadline = wui.touch_hold_tick + static_cast<uint64_t>(kTouchLongPressSeconds * 1000.0f);
+                const int32_t remaining = tick < deadline ? static_cast<int32_t>(deadline - tick) : 0;
+                if (remaining == 0 && wui.redraw_budget < 1u) wui.redraw_budget = 1u;
+                if (timeout_ms < 0 || remaining < timeout_ms) timeout_ms = remaining;
+            }
             if (wui.tooltip_wake_tick == 0u) return;
-            if (now >= wui.tooltip_wake_tick) {
+            if (tick >= wui.tooltip_wake_tick) {
                 wui.tooltip_wake_tick = 0u;
                 if (wui.redraw_budget < 2u) wui.redraw_budget = 2u;
             } else {
-                const uint64_t diff = wui.tooltip_wake_tick - now;
+                const uint64_t diff = wui.tooltip_wake_tick - tick;
                 const int32_t rem = diff > 60000u ? 60000 : static_cast<int32_t>(diff);
                 if (timeout_ms < 0 || rem < timeout_ms) timeout_ms = rem;
             }
         };
         if ((ctx->headless || ctx->claimed_window_count == 0u) && ctx->headless_ui) {
-            check_tooltip_deadline(*ctx->headless_ui);
+            check_ui(*ctx->headless_ui);
         }
         for (uint32_t i = 0; i < ctx->claimed_window_cap; ++i) {
             ClaimedWindowSlot* slot = ctx->claimed_windows[i];
             if (!slot || !slot->window) continue;
             if (SDL_GetWindowFlags(slot->window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) continue;
-            check_tooltip_deadline(slot->ui);
+            check_ui(slot->ui);
         }
-    }
+    };
+    check_window_deadlines(now);
     if (needs_redraw(ctx)) return SDL_PollEvent(first_event_out);
     if (ctx) timeout_ms = shader_surface_timeout(ctx, nullptr, true, timeout_ms);
     if (timeout_ms < 0) {
         return SDL_WaitEvent(first_event_out);
     }
     const bool received = SDL_WaitEventTimeout(first_event_out, timeout_ms);
-    if (ctx) idle_gpu_timeout(ctx, SDL_GetTicks(), 0);
+    if (ctx) {
+        const uint64_t after = SDL_GetTicks();
+        idle_gpu_timeout(ctx, after, 0);
+        if (!received) check_window_deadlines(after);
+    }
     return received;
 }
 
@@ -122,6 +136,40 @@ static void touch_track_remove(WindowUiState* ui, uint64_t finger_id) noexcept {
             return;
         }
     }
+}
+
+static void update_touch_pinch(WindowUiState& ui, bool motion, bool canceled) noexcept {
+    if (ui.native_pinch_seen) return;
+    if (ui.active_touch_count != 2u) {
+        if (ui.touch_pinch_active) {
+            ui.touch_pinch_active = false;
+            ui.gesture_phase = canceled ? PointerGesturePhase::Cancel : PointerGesturePhase::End;
+        }
+        return;
+    }
+    const Vec2 a = ui.active_touch_points[0].pos, b = ui.active_touch_points[1].pos;
+    const float span = std::hypot(b.x - a.x, b.y - a.y);
+    ui.touch_pinch_center = (a + b) * 0.5f;
+    if (!ui.touch_pinch_active) {
+        ui.touch_pinch_active = true;
+        ui.gesture_phase = PointerGesturePhase::Begin;
+    } else if (motion) {
+        const float delta = (span - ui.touch_pinch_prev_dist) / std::fmax(ui.touch_pinch_prev_dist, 1.0f);
+        ui.touch_pinch_synth_delta += delta;
+        ui.pointer_state.pinch_delta += delta;
+        ui.gesture_phase = PointerGesturePhase::Update;
+    }
+    ui.touch_pinch_prev_dist = span;
+}
+
+static void use_native_pinch(WindowUiState& ui) noexcept {
+    ui.pointer_state.pinch_delta -= ui.touch_pinch_synth_delta;
+    ui.touch_pinch_synth_delta = 0.0f;
+    ui.native_pinch_seen = true;
+    ui.touch_pinch_active = false;
+    ui.touch_used_multiple_fingers = ui.active_touch_count != 0u;
+    ui.touch_pinch_center = ui.active_touch_count == 2u
+        ? (ui.active_touch_points[0].pos + ui.active_touch_points[1].pos) * 0.5f : ui.event_pointer_pos;
 }
 
 void pointer_vel_reset(WindowUiState* ui, Vec2 pos, double t_sec, bool is_sdl) noexcept {
@@ -175,6 +223,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
 
     switch (event.type) {
         case SDL_EVENT_MOUSE_MOTION:
+            ctx->active_ui->clear_touch_pointer_next_frame = false;
             ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
                 ctx, SDL_GetWindowFromID(event.motion.windowID), event.motion.x, event.motion.y);
             ctx->active_ui->has_event_pointer = true;
@@ -193,6 +242,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP:
+            ctx->active_ui->clear_touch_pointer_next_frame = false;
             if (event.button.which != SDL_PEN_MOUSEID && event.button.which != SDL_TOUCH_MOUSEID) {
                 PointerState& ps = ctx->active_ui->pointer_state;
                 ps.kind = PointerKind::Mouse;
@@ -240,6 +290,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             }
             break;
         case SDL_EVENT_MOUSE_WHEEL: {
+            ctx->active_ui->clear_touch_pointer_next_frame = false;
             float wx = event.wheel.x;
             float wy = event.wheel.y;
             if (event.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
@@ -354,66 +405,90 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
         case SDL_EVENT_FINGER_MOTION:
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED: {
+            WindowUiState& ui = *ctx->active_ui;
             const uint64_t fid = static_cast<uint64_t>(event.tfinger.fingerID);
-            const bool is_down = (event.type == SDL_EVENT_FINGER_DOWN);
-            const bool is_canceled = (event.type == SDL_EVENT_FINGER_CANCELED);
-            const bool is_up = (event.type == SDL_EVENT_FINGER_UP || is_canceled);
-            const bool was_primary = (ctx->active_ui->active_touch_count == 0u) ||
-                                     (ctx->active_ui->active_touch_ids[0] == fid);
-            const float dpi = (ctx->active_ui->dpi_scale > 0.0f) ? ctx->active_ui->dpi_scale : 1.0f;
-            const float lw = static_cast<float>(ctx->active_ui->viewport_w) / dpi;
-            const float lh = static_cast<float>(ctx->active_ui->viewport_h) / dpi;
+            const bool is_down = event.type == SDL_EVENT_FINGER_DOWN;
+            const bool canceled = event.type == SDL_EVENT_FINGER_CANCELED;
+            const bool is_up = event.type == SDL_EVENT_FINGER_UP || canceled;
+            const bool first = is_down && ui.active_touch_count == 0u;
+            const bool primary = first || (ui.event_pointer_down && ui.active_touch_count != 0u &&
+                ui.active_touch_ids[0] == fid && ui.pointer_state.kind == PointerKind::Touch);
             const bool valid_xy = std::isfinite(event.tfinger.x) && std::isfinite(event.tfinger.y);
-            const Vec2 logical_pos = valid_xy ? Vec2{ event.tfinger.x * lw, event.tfinger.y * lh } : Vec2{};
-            const float touch_pressure = (!is_up && std::isfinite(event.tfinger.pressure))
-                ? clamp_range(event.tfinger.pressure, 0.0f, 1.0f)
-                : 0.0f;
-            if (is_up) {
-                touch_track_remove(ctx->active_ui, fid);
-            } else {
-                touch_track_upsert(ctx->active_ui, fid, logical_pos, touch_pressure);
-            }
-            if (is_canceled) {
-                ctx->active_ui->gesture_phase = PointerGesturePhase::Cancel;
-            }
-            PointerState& ps = ctx->active_ui->pointer_state;
+            const Vec2 pos = valid_xy
+                ? Vec2{event.tfinger.x * static_cast<float>(ui.viewport_w) / ui.dpi_scale,
+                       event.tfinger.y * static_cast<float>(ui.viewport_h) / ui.dpi_scale}
+                : ui.event_pointer_pos;
+            const float pressure = (!is_up && std::isfinite(event.tfinger.pressure))
+                ? clamp_range(event.tfinger.pressure, 0.0f, 1.0f) : 0.0f;
+            if (is_up) touch_track_remove(&ui, fid);
+            else if (valid_xy) touch_track_upsert(&ui, fid, pos, pressure);
+            PointerState& ps = ui.pointer_state;
             ps.kind = PointerKind::Touch;
             ps.pointer_id = static_cast<uint32_t>(fid);
-            ps.active_touches = ctx->active_ui->active_touch_count;
-            ps.pressure = touch_pressure;
-            ps.tilt_x = 0.0f;
-            ps.tilt_y = 0.0f;
+            ps.active_touches = ui.active_touch_count;
+            ps.pressure = pressure;
+            ps.tilt_x = ps.tilt_y = 0.0f;
             ps.pen_eraser = false;
-            if (was_primary && valid_xy) {
-                ctx->active_ui->event_pointer_pos = logical_pos;
-                ctx->active_ui->has_event_pointer = true;
-                if (is_down) {
-                    pointer_vel_reset(ctx->active_ui, logical_pos,
-                                      sdl_event_time_sec(event.common.timestamp), true);
-                    ctx->active_ui->event_pointer_down = true;
-                    ctx->active_ui->event_left_pressed_edge = true;
-                    ctx->active_ui->last_mouse_clicks = 1u;
-                    ctx->active_ui->caret_blink_on = true;
-                    ctx->active_ui->caret_blink_cycles = 0u;
-                    ctx->active_ui->caret_blink_tick = SDL_GetTicks();
-                } else if (is_up) {
-                    pointer_vel_push(ctx->active_ui, logical_pos,
-                                     sdl_event_time_sec(event.common.timestamp), true);
-                    ctx->active_ui->event_pointer_down = false;
-                    ctx->active_ui->event_left_released_edge = true;
+            if (primary && (valid_xy || is_up)) {
+                if (valid_xy) {
+                    ui.event_pointer_pos = pos;
+                    ui.has_event_pointer = true;
+                }
+                const double time = sdl_event_time_sec(event.common.timestamp);
+                if (first) {
+                    pointer_vel_reset(&ui, pos, time, true);
+                    ui.event_pointer_down = true;
+                    ui.event_left_pressed_edge = true;
+                    ui.clear_touch_pointer_next_frame = false;
+                    ui.touch_scroll_start_pos = ui.touch_scroll_last_pos = pos;
+                    ui.touch_press_motion = {};
+                    ui.touch_passed_slop = false;
+                    ui.touch_long_press_fired = false;
+                    ui.touch_used_multiple_fingers = false;
+                    ui.touch_hold_id = 0u;
+                    ui.touch_handle_drag_id = 0u;
+                    ui.touch_hold_tick = SDL_GetTicks();
+                    ui.touch_hold_sec = 0.0f;
+                    ui.last_mouse_clicks = 1u;
+                    ui.caret_blink_on = true;
+                    ui.caret_blink_cycles = 0u;
+                    ui.caret_blink_tick = ui.touch_hold_tick;
                 } else {
-                    pointer_vel_push(ctx->active_ui, logical_pos,
-                                     sdl_event_time_sec(event.common.timestamp), true);
+                    pointer_vel_push(&ui, pos, time, true);
+                    const Vec2 motion = pos - ui.touch_scroll_start_pos;
+                    if (!ui.touch_passed_slop && motion.x * motion.x + motion.y * motion.y >
+                            kTouchScrollSlopPx * kTouchScrollSlopPx) {
+                        ui.touch_passed_slop = true;
+                        ui.touch_press_motion = motion;
+                    }
+                    if (is_up) {
+                        ui.event_pointer_down = false;
+                        ui.event_left_released_edge = true;
+                        ui.touch_release_pending = true;
+                        ui.touch_release_canceled = canceled;
+                        ui.clear_touch_pointer_next_frame = true;
+                    } else {
+                        ui.clear_touch_pointer_next_frame = false;
+                    }
                 }
             }
+            if (ui.active_touch_count > 1u) ui.touch_used_multiple_fingers = true;
+            update_touch_pinch(ui, event.type == SDL_EVENT_FINGER_MOTION, canceled);
+            if (canceled) ui.gesture_phase = PointerGesturePhase::Cancel;
+            if (ui.active_touch_count == 0u && !ui.native_pinch_active)
+                ui.native_pinch_seen = false;
             request_redraw(ctx);
             break;
         }
         case SDL_EVENT_PINCH_BEGIN:
+            use_native_pinch(*ctx->active_ui);
+            ctx->active_ui->native_pinch_active = true;
             ctx->active_ui->gesture_phase = PointerGesturePhase::Begin;
             request_redraw(ctx);
             break;
         case SDL_EVENT_PINCH_UPDATE:
+            use_native_pinch(*ctx->active_ui);
+            ctx->active_ui->native_pinch_active = true;
             ctx->active_ui->gesture_phase = PointerGesturePhase::Update;
             if (std::isfinite(event.pinch.scale)) {
                 ctx->active_ui->pointer_state.pinch_delta += (event.pinch.scale - 1.0f);
@@ -421,6 +496,9 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             request_redraw(ctx);
             break;
         case SDL_EVENT_PINCH_END:
+            use_native_pinch(*ctx->active_ui);
+            ctx->active_ui->native_pinch_active = false;
+            ctx->active_ui->native_pinch_seen = ctx->active_ui->active_touch_count != 0u;
             ctx->active_ui->gesture_phase = PointerGesturePhase::End;
             request_redraw(ctx);
             break;
@@ -466,6 +544,13 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
         }
         case SDL_EVENT_KEY_DOWN:
             ctx->active_ui->event_key_mods = sdl_mod_to_etch(event.key.mod);
+            if (event.key.key == SDLK_AC_BACK || event.key.scancode == SDL_SCANCODE_AC_BACK) {
+                if (!event.key.repeat) {
+                    ctx->active_ui->pending_back_pressed = true;
+                    request_redraw(ctx);
+                }
+                break;
+            }
             if (event.key.key == SDLK_F12 && !event.key.repeat) {
                 ctx->active_ui->debug_hud_open = !ctx->active_ui->debug_hud_open;
                 request_redraw(ctx);
@@ -598,6 +683,14 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             {
                 ctx->active_ui->gesture_phase = PointerGesturePhase::Cancel;
             }
+            if (ctx->active_ui->active_touch_count || ctx->active_ui->touch_scroll_active) {
+                ctx->active_ui->touch_release_pending = true;
+                ctx->active_ui->touch_release_canceled = true;
+                ctx->active_ui->clear_touch_pointer_next_frame = true;
+            }
+            ctx->active_ui->touch_pinch_active = false;
+            ctx->active_ui->native_pinch_active = false;
+            ctx->active_ui->native_pinch_seen = false;
             ctx->active_ui->active_touch_count = 0u;
             ctx->active_ui->pointer_state.active_touches = 0u;
             ctx->active_ui->pointer_state.pressure = 0.0f;
@@ -858,7 +951,7 @@ bool hovered(uint32_t element_id) noexcept {
         return false;
     }
     WindowUiState* ui = ctx->active_ui;
-    if (ui->active_id != 0u && ui->active_id != element_id) {
+    if (ui->pointer_state.kind != PointerKind::Touch && ui->active_id != 0u && ui->active_id != element_id) {
         return false;
     }
     if (element_id == ui->hovered_span_id) {
@@ -1107,6 +1200,23 @@ Vec2 pointer_velocity() noexcept {
     return (std::isfinite(vx) && std::isfinite(vy)) ? Vec2{vx, vy} : Vec2{};
 }
 
+bool long_press_triggered(uint32_t id) noexcept {
+    const Context* ctx = current_context();
+    return id != 0u && ctx && ctx->in_frame && ctx->active_ui->long_press_triggered_id == id;
+}
+
+bool back_button_pressed(const Context* ctx_arg) noexcept {
+    const Context* ctx = ctx_arg ? ctx_arg : current_context();
+    return ctx && ctx->active_ui && ctx->active_ui->frame_back_pressed;
+}
+
+bool consume_back_button(Context* ctx_arg) noexcept {
+    Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (!back_button_pressed(ctx)) return false;
+    ctx->active_ui->frame_back_pressed = false;
+    return true;
+}
+
 PointerState pointer_state(const Context* ctx_arg) noexcept {
     const Context* ctx = ctx_arg ? ctx_arg : current_context();
     if (!ctx) {
@@ -1202,7 +1312,8 @@ bool should_close_popover(uint32_t popover_id, uint32_t trigger_id) noexcept {
     if (!seen_prev_frame) {
         return false;
     }
-    if (!ctx->active_ui->frame_escape_consumed_by_ime && consume_key_pressed(SDLK_ESCAPE, false)) {
+    if (consume_back_button(ctx) ||
+        (!ctx->active_ui->frame_escape_consumed_by_ime && consume_key_pressed(SDLK_ESCAPE, false))) {
         return true;
     }
     if (!ctx->active_ui->left_pressed_this_frame && !ctx->active_ui->right_pressed_this_frame) {

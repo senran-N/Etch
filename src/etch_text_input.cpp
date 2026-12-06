@@ -1418,14 +1418,15 @@ void update_text_scroll_and_ime(
         c->edit_scroll_y = sy;
     }
     if (out_scroll_x) *out_scroll_x = sx;
-    if (out_scroll_y) *out_scroll_y = sy;
+    const float visual_sy = sy + (c ? c->scroll_overscroll.y : 0.0f);
+    if (out_scroll_y) *out_scroll_y = visual_sy;
 
-    if (ctx && is_focused && !desc.read_only && !desc.password) {
+    if (ctx && is_focused && !desc.read_only) {
         const float win_scale = logical_to_window_scale(ctx);
         if (composing && comp_w > 0.0f) {
             ctx->active_ui->ime_cursor_logical = Rect{
                 .x = geom.origin_x + comp_x - sx,
-                .y = geom.origin_y + comp_y - sy,
+                .y = geom.origin_y + comp_y - visual_sy,
                 .w = (comp_w > 2.0f) ? comp_w : 2.0f,
                 .h = geom.line_h,
             };
@@ -1433,7 +1434,7 @@ void update_text_scroll_and_ime(
         } else {
             ctx->active_ui->ime_cursor_logical = Rect{
                 .x = geom.origin_x + caret_x - sx,
-                .y = geom.origin_y + caret_y - sy,
+                .y = geom.origin_y + caret_y - visual_sy,
                 .w = 2.0f,
                 .h = geom.line_h,
             };
@@ -2635,7 +2636,7 @@ void request_text_input(uint32_t element_id, Rect ime_cursor_rect) noexcept {
         return;
     }
     ctx->active_ui->ime_focused_id = element_id;
-    ctx->active_ui->ime_focused_password = false;
+    ctx->active_ui->ime_properties = {};
     const bool valid_rect = std::isfinite(ime_cursor_rect.x) && std::isfinite(ime_cursor_rect.y) &&
                             std::isfinite(ime_cursor_rect.w) && std::isfinite(ime_cursor_rect.h) &&
                             ime_cursor_rect.w > 0.0f && ime_cursor_rect.h > 0.0f;
@@ -2680,6 +2681,9 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
     }
     const Theme& thm = active_theme(ctx);
     TextInputDesc desc = desc_in;
+    if (desc.input_kind > TextInputKind::Password) desc.input_kind = TextInputKind::Text;
+    if (desc.capitalization > TextCapitalization::Letters) desc.capitalization = TextCapitalization::None;
+    desc.password = desc.password || desc.input_kind == TextInputKind::Password;
     desc.text_color = resolve_theme_color(desc.text_color, desc.disabled ? thm.text_disabled : thm.text_body);
     desc.placeholder_color = resolve_theme_color(desc.placeholder_color, thm.text_disabled);
     desc.ghost_color = resolve_theme_color(desc.ghost_color, thm.text_disabled);
@@ -2798,7 +2802,10 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
     if (show_clear) desc.padding.right += 24;
     bool is_focused = !desc.disabled && (desc.id != 0u && ctx->active_ui->focus_id == desc.id &&
         (!ctx->active_ui->modal_scope || focus_scope_contains(*ctx->active_ui, ctx->active_ui->modal_scope)));
-    const bool is_hovered = !desc.disabled && (desc.id != 0u && pointer_over_id(ctx->active_ui, desc.id));
+    WindowUiState& ui = *ctx->active_ui;
+    const bool touch = ui.pointer_state.kind == PointerKind::Touch;
+    const bool touch_edit = is_focused && !desc.hide_touch_handles && (touch || is_touch_density(ctx));
+    const bool is_hovered = !touch && !desc.disabled && desc.id != 0u && pointer_over_id(&ui, desc.id);
     if (!desc.disabled && (is_hovered || (desc.id != 0u && ctx->active_ui->active_id == desc.id))) {
         set_cursor(Cursor::IBeam);
     }
@@ -2813,7 +2820,12 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
 
     if (is_focused && !desc.read_only) {
         ctx->active_ui->ime_focused_id = desc.id;
-        ctx->active_ui->ime_focused_password = desc.password;
+        ui.ime_properties = {
+            .kind = desc.password ? TextInputKind::Password : desc.input_kind,
+            .capitalization = desc.capitalization,
+            .autocorrect = !desc.disable_autocorrect && !desc.password,
+            .multiline = desc.multiline,
+        };
         if (desc.password && ctx->active_ui->ime_comp_len > 0u) {
             clear_ime_composition(ctx);
         }
@@ -2852,16 +2864,56 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         return false;
     };
 
+    if (touch_edit && cursor != anchor) {
+        const SDL_Keycode actions[] = {SDLK_X, SDLK_C, SDLK_V, SDLK_A};
+        const bool available[] = {!desc.read_only && !desc.password, !desc.password, !desc.read_only, len > 0u};
+        for (uint32_t slot = 0u; slot < ETCH_COUNTOF(actions); ++slot) {
+            const uint32_t action_id = id_index(desc.id, kTouchEditOverlayTag + 2u + slot);
+            if (available[slot] && (clicked(action_id) || a11y_take(action_id, A11yAction::Press))) menu_key = actions[slot];
+        }
+    }
+
     // Pointer click / double-word / triple-line / drag selection
     if (!desc.disabled && ws && cold && ws->last_box_logical.w > 0.0f && desc.id != 0u) {
         const TextInnerGeom prev_geom = compute_text_inner_geom(ctx, ws->last_box_logical, desc);
         const float ptr_wrap_w = (active_wrap_w > 0.0f) ? active_wrap_w : text_input_wrap_width(desc, prev_geom);
         const float local_x = ctx->active_ui->pointer_pos.x - prev_geom.origin_x +
             ((ptr_wrap_w > 0.0f) ? 0.0f : cold->edit_scroll_x);
-        const float local_y = ctx->active_ui->pointer_pos.y - prev_geom.origin_y + cold->edit_scroll_y;
+        const float local_y = ui.pointer_pos.y - prev_geom.origin_y + cold->edit_scroll_y + cold->scroll_overscroll.y;
         const Str cur_text = { buf ? buf : "", len };
 
-        if (ws->pressed_this_frame) {
+        const uint32_t anchor_handle = id_index(desc.id, kTouchEditOverlayTag);
+        const uint32_t cursor_handle = id_index(desc.id, kTouchEditOverlayTag + 1u);
+        if (touch_edit && !ui.touch_handle_drag_id && (pressed(anchor_handle) || pressed(cursor_handle))) {
+            const bool drag_anchor = pressed(anchor_handle);
+            ui.touch_handle_drag_id = drag_anchor ? anchor_handle : cursor_handle;
+            const TextVisualPos caret = text_byte_to_visual(ctx, desc, cur_text,
+                drag_anchor ? anchor : cursor, ptr_wrap_w, !drag_anchor && cold->edit_wrap_affinity);
+            ui.touch_handle_grab = {local_x - caret.x, local_y - caret.y - prev_geom.line_h * 0.5f};
+        }
+        const bool dragging_handle = touch_edit &&
+            (ui.touch_handle_drag_id == anchor_handle || ui.touch_handle_drag_id == cursor_handle);
+        const bool held_word = touch && is_focused && long_press_triggered(desc.id);
+        if ((dragging_handle && !ui.touch_used_multiple_fingers) || held_word) {
+            const Vec2 grab = dragging_handle ? ui.touch_handle_grab : Vec2{};
+            uint32_t hit = visual_point_to_byte(ctx, desc, cur_text, local_x - grab.x, local_y - grab.y, ptr_wrap_w, nullptr);
+            if (hit && hit < len) {
+                const uint32_t previous = utf8_prev_grapheme(buf, len, hit);
+                if (utf8_next_grapheme(buf, len, previous) != hit) hit = previous;
+            }
+            uint32_t first = 0u, last = 0u;
+            if (find_atomic_range(hit, false, false, &first, &last))
+                hit = hit - first < last - hit ? first : last;
+            if (held_word) {
+                utf8_word_bounds_at(buf, len, hit, &anchor, &cursor);
+            } else {
+                if (ui.touch_handle_drag_id == anchor_handle) anchor = hit;
+                else cursor = hit;
+                if (!ui.prev_pointer_down || ui.touch_used_multiple_fingers) ui.touch_handle_drag_id = 0u;
+            }
+            cold->edit_wrap_affinity = false;
+            cold->edit_preferred_x = -1.0f;
+        } else if (ws->pressed_this_frame) {
             ctx->active_ui->caret_blink_on = true;
             ctx->active_ui->caret_blink_cycles = 0u;
             ctx->active_ui->caret_blink_tick = SDL_GetTicks();
@@ -2899,7 +2951,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                 cold->edit_wrap_affinity = (ptr_wrap_w > 0.0f) && hit_aff;
             }
             cold->edit_preferred_x = -1.0f;
-        } else if (ctx->active_ui->active_id == desc.id && ws->pressed_down) {
+        } else if (!touch && ctx->active_ui->active_id == desc.id && ws->pressed_down) {
             const float dt = (ctx->active_ui->sim_dt > 0.0f)
                 ? clamp_range(ctx->active_ui->sim_dt, 1.0f / 240.0f, 0.1f)
                 : (1.0f / 60.0f);
@@ -3370,7 +3422,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
     Rect caret_rect = {};
     if (is_focused && ws && ws->last_box_logical.w > 0.0f) {
         const TextInnerGeom pre_geom = compute_text_inner_geom(ctx, ws->last_box_logical, desc);
-        if (!desc.read_only && !desc.password) {
+        if (!desc.read_only) {
             update_text_scroll_and_ime(
                 ctx, ws, desc, pre_geom, committed_slice, cursor, true, composing, nullptr, nullptr);
             caret_rect = ctx->active_ui->ime_cursor_logical;
@@ -3483,7 +3535,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         ctx->active_ui->layout->nodes.data[ti_node_idx].has_overflow_visual = true;
         if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) sm->tainted = true;
         if (show_clear) {
-            const bool ch = hovered(clear_id);
+            const bool ch = !touch && hovered(clear_id);
             const bool cp = pressed(clear_id);
             const float ht = spring(id_index(clear_id, 0xC1EA01u), ch ? 1.0f : 0.0f, SpringSpec::snappy());
             const float htc = clamp_range(ht, 0.0f, 1.0f);
@@ -3507,6 +3559,60 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         layout_close(ctx->active_ui->layout);
     }
 
+    const bool own_handle_drag = ui.touch_handle_drag_id != 0u && ui.touch_edit_overlay_owner == desc.id;
+    if (touch_edit && ui.focus_id == desc.id && !composing && cold && ws->last_box_logical.w > 0.0f &&
+        (anchor != cursor || own_handle_drag)) {
+        const TextInnerGeom geom = compute_text_inner_geom(ctx, ws->last_box_logical, desc);
+        const float wrap = text_input_wrap_width(desc, geom);
+        const float width = static_cast<float>(ui.viewport_w) / ui.dpi_scale;
+        const float height = static_cast<float>(ui.viewport_h) / ui.dpi_scale - window_keyboard_insets(ctx).bottom;
+        const uint32_t offsets[] = {anchor, cursor};
+        Vec2 ends[2];
+        for (uint32_t slot = 0u; slot < ETCH_COUNTOF(offsets); ++slot) {
+            const TextVisualPos point = text_byte_to_visual(ctx, desc, {buf, len}, offsets[slot], wrap);
+            ends[slot] = {
+                clamp_range(geom.origin_x + point.x - cold->edit_scroll_x, geom.clip_logical.x, geom.clip_logical.x + geom.clip_logical.w),
+                clamp_range(geom.origin_y + point.y + geom.line_h - cold->edit_scroll_y - cold->scroll_overscroll.y,
+                    geom.clip_logical.y, geom.clip_logical.y + geom.clip_logical.h),
+            };
+        }
+        ui.touch_edit_overlay_owner = desc.id;
+        ui.touch_edit_overlay_frame = ui.frame_index;
+        constexpr float hit_size = kTouchHandleHitSize;
+        constexpr float mid = hit_size * 0.5f;
+        for (uint32_t slot = 0u; slot < ETCH_COUNTOF(ends); ++slot) {
+            begin_box({.id = id_index(desc.id, kTouchEditOverlayTag + slot),
+                .width = Sizing::fixed(hit_size), .height = Sizing::fixed(hit_size),
+                .attach_to = AttachTo::Root, .anchor_parent = Anchor::TopLeft,
+                .floating_offset = {ends[slot].x - mid, ends[slot].y - 5.0f},
+                .z_index = kTouchEditOverlayZ});
+            const Vec2 tip[] = {{mid, 5.0f}, {mid + 6.0f, 14.0f}, {mid - 6.0f, 14.0f}};
+            draw_filled_polygon({.points = tip, .fill = thm.accent});
+            draw_rect({.rect = {mid - 6.0f, 9.0f, 12.0f, 12.0f}, .fill = thm.accent, .radius = Corners::all(6.0f)});
+            end_box();
+        }
+        if (anchor != cursor) {
+            constexpr float pill_width = 240.0f, pill_height = 34.0f;
+            const float left = clamp_range((ends[0].x + ends[1].x - pill_width) * 0.5f, 0.0f, std::fmax(0.0f, width - pill_width));
+            const float above = std::fmin(ends[0].y, ends[1].y) - geom.line_h - pill_height - 6.0f;
+            const float below = std::fmax(ends[0].y, ends[1].y) + hit_size;
+            const float top = clamp_range(above >= 0.0f ? above : below, 0.0f, std::fmax(0.0f, height - pill_height));
+            begin_box({.axis = Axis::Row, .width = Sizing::fixed(std::fmin(width, pill_width)), .height = Sizing::fixed(pill_height),
+                .background = thm.bg_popup, .border_color = thm.border_control, .border_width = 1.0f,
+                .radius = Corners::all(17.0f), .attach_to = AttachTo::Root, .anchor_parent = Anchor::TopLeft,
+                .floating_offset = {left, top},
+                .z_index = kTouchEditOverlayZ, .elevation = Elevation::Sm});
+            const Str labels[] = {str_lit("Cut"), str_lit("Copy"), str_lit("Paste"), str_lit("Select All")};
+            const bool disabled[] = {desc.read_only || desc.password, desc.password, desc.read_only, len == 0u};
+            for (uint32_t slot = 0u; slot < ETCH_COUNTOF(labels); ++slot) {
+                button({.id = id_index(desc.id, kTouchEditOverlayTag + 2u + slot), .label = labels[slot],
+                    .variant = ButtonVariant::Ghost, .width = Sizing::grow(), .height = Sizing::grow(),
+                    .padding = {}, .font_size_px = 12.0f, .disabled = disabled[slot]});
+            }
+            end_box();
+        }
+    }
+
     Str semantic_value={buf,len};
     if(desc.password) {
         uint32_t count=0; for(uint32_t i=0;i<len;++i) if((static_cast<unsigned char>(buf[i])&0xC0u)!=0x80u)++count;
@@ -3525,7 +3631,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         .byte_length = len,
         .cursor_byte = cursor,
         .selection_anchor_byte = anchor,
-        .ime_cursor_rect = (is_focused && !desc.read_only && !desc.password) ? ctx->active_ui->ime_cursor_logical : Rect{},
+        .ime_cursor_rect = (is_focused && !desc.read_only) ? ctx->active_ui->ime_cursor_logical : Rect{},
         .ghost_accepted = ghost_accepted,
         .caret_rect = caret_rect,
         .pasted_image = pasted_image,

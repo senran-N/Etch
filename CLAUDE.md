@@ -2,7 +2,7 @@
 
 | Area | Design boundary |
 |---|---|
-| Etch | Native desktop GPU UI kernel for Windows, macOS, and Linux. Own rendering, layout, text, input, accessibility, motion, and foundational controls. |
+| Etch | Native GPU UI kernel for Windows, macOS, Linux, Android, and iOS. Own rendering, layout, text, input, accessibility, motion, and foundational controls. |
 | Inlay | Own declarative TSX, hot reload, rich documents, TeX, diagrams, and portals. Consume `<etch/etch_c.h>` from the sibling repository. |
 | Host | Own application-specific composite authoring and application state. |
 | UI model | Keep the UI kernel immediate-mode. Browser layout and retained widget inheritance stay outside the kernel. |

@@ -1721,6 +1721,17 @@ typedef struct EtchTextInputHighlight {
     bool atomic;
 } EtchTextInputHighlight;
 
+typedef enum EtchTextInputKind {
+    ETCH_TEXT_INPUT_KIND_TEXT = 0, ETCH_TEXT_INPUT_KIND_EMAIL = 1, ETCH_TEXT_INPUT_KIND_NUMBER = 2,
+    ETCH_TEXT_INPUT_KIND_PHONE = 3, ETCH_TEXT_INPUT_KIND_URL = 4, ETCH_TEXT_INPUT_KIND_SEARCH = 5,
+    ETCH_TEXT_INPUT_KIND_PASSWORD = 6
+} EtchTextInputKind;
+
+typedef enum EtchTextCapitalization {
+    ETCH_TEXT_CAPITALIZATION_NONE = 0, ETCH_TEXT_CAPITALIZATION_SENTENCES = 1,
+    ETCH_TEXT_CAPITALIZATION_WORDS = 2, ETCH_TEXT_CAPITALIZATION_LETTERS = 3
+} EtchTextCapitalization;
+
 typedef struct EtchTextInputDesc {
     uint32_t struct_size;
     uint32_t id;
@@ -1764,6 +1775,10 @@ typedef struct EtchTextInputDesc {
     bool auto_grow;
     float min_height_px;
     float max_height_px;
+    EtchTextInputKind input_kind;
+    EtchTextCapitalization capitalization;
+    bool disable_autocorrect;
+    bool hide_touch_handles;
 } EtchTextInputDesc;
 
 typedef struct EtchTextInputResult {
@@ -2565,6 +2580,9 @@ ETCH_API void etch_set_system_preferences_override(EtchContext* ctx, const EtchS
 ETCH_API void etch_apply_system_preferences(EtchContext* ctx, bool auto_theme, bool auto_text_scale, bool auto_rtl);
 ETCH_API float etch_active_text_scale(const EtchContext* ctx);
 ETCH_API EtchLayoutDirection etch_active_layout_direction(const EtchContext* ctx);
+ETCH_API bool etch_long_press_triggered(uint32_t id);
+ETCH_API bool etch_back_button_pressed(const EtchContext* ctx);
+ETCH_API bool etch_consume_back_button(EtchContext* ctx);
 ETCH_API EtchPointerState etch_pointer_state(const EtchContext* ctx);
 ETCH_API EtchPointerGesturePhase etch_pointer_gesture_phase(const EtchContext* ctx);
 typedef struct EtchTouchPoint {
@@ -3111,6 +3129,38 @@ ETCH_API bool etch_is_dragging_payload(uint32_t kind_hash);
 ETCH_API bool etch_peek_drag_payload(EtchDragPayloadView* out_view, uint32_t kind_hash);
 ETCH_API bool etch_accept_drag_payload(uint32_t target_id, uint32_t kind_hash, EtchDragPayloadView* out_view);
 
+typedef struct EtchSafeAreaInsets {
+    float top, right, bottom, left;
+} EtchSafeAreaInsets;
+typedef enum EtchAppLifecycleState {
+    ETCH_APP_LIFECYCLE_FOREGROUND = 0, ETCH_APP_LIFECYCLE_BACKGROUND = 1, ETCH_APP_LIFECYCLE_TERMINATING = 2
+} EtchAppLifecycleState;
+typedef void (*EtchAppLifecycleFn)(EtchContext* ctx, EtchAppLifecycleState state, void* user_data);
+typedef void (*EtchLowMemoryFn)(EtchContext* ctx, void* user_data);
+typedef enum EtchHapticStyle {
+    ETCH_HAPTIC_LIGHT = 0, ETCH_HAPTIC_MEDIUM = 1, ETCH_HAPTIC_HEAVY = 2, ETCH_HAPTIC_SELECTION = 3,
+    ETCH_HAPTIC_SUCCESS = 4, ETCH_HAPTIC_WARNING = 5, ETCH_HAPTIC_ERROR = 6
+} EtchHapticStyle;
+typedef enum EtchInputDensity {
+    ETCH_INPUT_DENSITY_AUTO = 0, ETCH_INPUT_DENSITY_DESKTOP = 1, ETCH_INPUT_DENSITY_TOUCH = 2
+} EtchInputDensity;
+
+ETCH_API struct SDL_Window* etch_create_mobile_window(const char* title, uint64_t flags);
+ETCH_API bool etch_is_mobile_platform(void);
+/* Insets are in Etch logical pixels. Pass NULL to restore SDL safe-area tracking. */
+ETCH_API EtchSafeAreaInsets etch_window_safe_area_insets(const EtchContext* ctx, struct SDL_Window* window);
+ETCH_API void etch_set_window_safe_area_override(EtchContext* ctx, const EtchSafeAreaInsets* insets, struct SDL_Window* window);
+ETCH_API EtchSafeAreaInsets etch_window_keyboard_insets(const EtchContext* ctx, struct SDL_Window* window);
+ETCH_API void etch_set_window_keyboard_insets(EtchContext* ctx, EtchSafeAreaInsets insets, struct SDL_Window* window);
+ETCH_API void etch_set_input_density(EtchContext* ctx, EtchInputDensity density);
+ETCH_API EtchInputDensity etch_input_density(const EtchContext* ctx);
+ETCH_API bool etch_is_touch_density(const EtchContext* ctx);
+ETCH_API EtchAppLifecycleState etch_app_lifecycle_state(const EtchContext* ctx);
+ETCH_API void etch_set_app_lifecycle_callback(EtchContext* ctx, EtchAppLifecycleFn fn, void* user_data);
+ETCH_API void etch_set_low_memory_callback(EtchContext* ctx, EtchLowMemoryFn fn, void* user_data);
+ETCH_API void etch_trim_memory(EtchContext* ctx, bool aggressive);
+ETCH_API void etch_trigger_haptic(EtchHapticStyle style);
+
 ETCH_API struct SDL_Window* etch_create_desktop_window(const char* title, float logical_w, float logical_h, uint64_t flags);
 ETCH_API struct SDL_Window* etch_create_desktop_window_on_display(const char* title, float logical_w, float logical_h, uint32_t display_id, uint64_t flags);
 ETCH_API struct SDL_Window* etch_create_desktop_window_at_pointer(const char* title, float logical_w, float logical_h, uint64_t flags);
@@ -3129,6 +3179,7 @@ ETCH_API void etch_spring_vec2_handoff(uint32_t anim_id, EtchVec2 current_value,
 ETCH_API void etch_layout_handoff_offset(uint32_t element_id, EtchVec2 visual_offset, EtchVec2 velocity);
 ETCH_API EtchVec2 etch_scroll_delta(void);
 ETCH_API EtchVec2 etch_scroll_max(uint32_t element_id);
+ETCH_API EtchVec2 etch_scroll_overscroll(uint32_t id);
 ETCH_API EtchVec2 etch_scroll_offset(uint32_t element_id);
 ETCH_API void etch_set_scroll_offset(uint32_t element_id, EtchVec2 offset, bool stop_momentum);
 ETCH_API void etch_scroll_into_view(uint32_t scroll_container_id, uint32_t item_id, float margin_px);

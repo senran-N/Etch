@@ -3034,7 +3034,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     if (replaced_by_a11y && focus) cancel_ime_composition(ctx);
     if (focus && !d.read_only) {
         ui.ime_focused_id = d.id;
-        ui.ime_focused_password = false;
+        ui.ime_properties = {.multiline = true};
     }
 
     const auto replace = [&](uint32_t lo, uint32_t hi, Str ins, uint32_t nc, uint32_t na, uint8_t group = 0u) noexcept {

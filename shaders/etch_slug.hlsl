@@ -32,8 +32,6 @@ ETCH_COMBINED_SAMPLER(0) SamplerState      g_mask_smp : register(s0, space2);
 ETCH_FRAG_STORAGE(1) StructuredBuffer<ClipShapeGpu> g_clip_shapes     : register(t1, space2);
 ETCH_FRAG_STORAGE(2) StructuredBuffer<uint4>        g_slug_curves     : register(t2, space2);
 ETCH_FRAG_STORAGE(3) StructuredBuffer<uint2>        g_slug_bands      : register(t3, space2);
-ETCH_FRAG_STORAGE(4) StructuredBuffer<uint4>        g_dyn_slug_curves : register(t4, space2);
-ETCH_FRAG_STORAGE(5) StructuredBuffer<uint2>        g_dyn_slug_bands  : register(t5, space2);
 
 struct VSOut
 {
@@ -355,7 +353,7 @@ float4 ps_main(VSOut input) : SV_Target0
         [loop] for (uint s = 0u; s < taps; ++s)
         {
             float2 tc = ssaa ? (rc + kRgss[s] * inv_sz) : rc;
-            cov += slug_render_shared(tc, ppu, input.slug_meta.x, input.slug_meta.y, g_dyn_slug_curves, g_dyn_slug_bands);
+            cov += slug_render_shared(tc, ppu, input.slug_meta.x, input.slug_meta.y, g_slug_curves, g_slug_bands);
         }
         cov *= ssaa ? 0.25f : 1.0f;
 

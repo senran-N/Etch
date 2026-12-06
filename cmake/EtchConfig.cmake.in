@@ -3,6 +3,7 @@
 include(CMakeFindDependencyMacro)
 find_dependency(SDL3 CONFIG REQUIRED)
 if ("@ETCH_INSTALL_HB_MODE@" STREQUAL "CONFIG")
+    find_dependency(Threads REQUIRED)
     find_dependency(harfbuzz CONFIG REQUIRED)
 elseif ("@ETCH_INSTALL_HB_MODE@" STREQUAL "PKGCONFIG")
     find_package(PkgConfig QUIET)

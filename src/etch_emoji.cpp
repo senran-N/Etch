@@ -765,6 +765,23 @@ bool compact_hinted_burst_lru(FontAtlas* a, uint32_t steady_w, uint32_t steady_h
 
 } // namespace
 
+void trim_hinted_atlas_at_frame_boundary(Context* ctx) noexcept {
+    if (!ctx->trim_hinted_atlas_on_frame) {
+        maybe_gc_hinted_atlas(ctx);
+        return;
+    }
+    ctx->trim_hinted_atlas_on_frame = false;
+    auto& atlas = ctx->atlas;
+    reset_hinted_atlas_cache(&atlas);
+    std::free(atlas.hinted_glyphs);
+    atlas.hinted_glyphs = nullptr;
+    atlas.hinted_cap = 0u;
+    if (atlas.subpixel_gpu_tex) {
+        SDL_ReleaseGPUTexture(ctx->device, atlas.subpixel_gpu_tex);
+        atlas.subpixel_gpu_tex = nullptr;
+    }
+}
+
 void maybe_gc_hinted_atlas(Context* ctx) noexcept {
     if (!ctx || !ctx->atlas.hinted_gc_pending || ctx->prim_count != 0u || ctx->filter_prim_count != 0u) return;
     auto& a = ctx->atlas;
@@ -1976,6 +1993,7 @@ bool hinted_small_text(const Context* ctx) noexcept {
 }
 
 void set_lcd_subpixel_text(Context* ctx, bool enabled) noexcept {
+    if (is_mobile_platform()) return;
     if (!ctx) return;
     if (ctx->atlas.lcd_subpixel_text != enabled) {
         ctx->atlas.lcd_subpixel_text = enabled;

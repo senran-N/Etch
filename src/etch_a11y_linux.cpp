@@ -6,7 +6,7 @@
 #    define ETCH_ENABLE_OS_A11Y 1
 #endif
 
-#if !defined(ETCH_USE_ACCESSKIT) && defined(__linux__) && ETCH_ENABLE_OS_A11Y
+#if !defined(ETCH_USE_ACCESSKIT) && defined(__linux__) && !defined(__ANDROID__) && ETCH_ENABLE_OS_A11Y
 #    include <dlfcn.h>
 namespace etch {
 namespace {

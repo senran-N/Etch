@@ -85,6 +85,23 @@ SDL_Window* create_desktop_window_on_display(const char* title, float logical_w,
 SDL_Window* create_desktop_window(const char* title, float w, float h, uint64_t flags) noexcept {
     return create_desktop_window_on_display(title,w,h,0,flags);
 }
+bool is_mobile_platform() noexcept {
+    return ETCH_MOBILE_PLATFORM != 0;
+}
+
+SDL_Window* create_mobile_window(const char* title, uint64_t flags) noexcept {
+    if (!SDL_GetHint(SDL_HINT_TOUCH_MOUSE_EVENTS)) SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    if (!title || !SDL_WasInit(SDL_INIT_VIDEO)) return nullptr;
+    flags |= SDL_WINDOW_RESIZABLE;
+#if ETCH_MOBILE_PLATFORM
+    SDL_Rect bounds = {};
+    if (!SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &bounds)) return nullptr;
+    return SDL_CreateWindow(title, bounds.w, bounds.h, flags | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+#else
+    return create_desktop_window(title, 430.0f, 860.0f, flags);
+#endif
+}
+
 SDL_Window* create_desktop_window_at_pointer(const char* title, float w, float h, uint64_t flags) noexcept {
     float x=0,y=0; SDL_GetGlobalMouseState(&x,&y);
     const SDL_Point point={static_cast<int>(std::floor(x)),static_cast<int>(std::floor(y))};
@@ -697,6 +714,8 @@ bool system_beep() noexcept {
     if ((ctx && ctx->headless) || SDL_WasInit(SDL_INIT_VIDEO) == 0u) return true;
 #if defined(_WIN32)
     return MessageBeep(MB_OK) != 0;
+#elif ETCH_MOBILE_PLATFORM
+    return true;
 #elif defined(__APPLE__) && defined(__MACH__)
     using NsBeepFn = void (*)();
     if (auto* fn = reinterpret_cast<NsBeepFn>(dlsym(RTLD_DEFAULT, "NSBeep"))) {
@@ -810,8 +829,8 @@ bool notify_desktop(Context* ctx, const DesktopNotificationDesc& desc) noexcept 
                 (void)Shell_NotifyIconW(NIM_MODIFY, &nid);
             }
         }
-#elif !defined(__APPLE__)
-        // Linux/BSD: non-blocking execvp("notify-send", ...) without shell interpolation.
+#elif defined(__linux__) && !defined(__ANDROID__)
+        // Linux: non-blocking execvp("notify-send", ...) without shell interpolation.
         char title_z[256] = {};
         char body_z[512] = {};
         const uint32_t tn = (desc.title.chars && desc.title.length > 0u) ? (desc.title.length < 255u ? desc.title.length : 255u) : 0u;

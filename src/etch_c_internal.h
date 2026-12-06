@@ -14,6 +14,8 @@ bool init_opaque_text_buffer(TextBuffer*, Str, uint32_t capacity) noexcept;
 bool apply_text_edits(TextBuffer*, uint64_t, const void*, size_t, TextEditReadFn) noexcept;
 
 bool c_bridge_can_draw_after_layout(const Context* ctx) noexcept;
+void c_bridge_set_app_lifecycle(Context* ctx, EtchAppLifecycleFn fn, void* user_data) noexcept;
+void c_bridge_set_low_memory(Context* ctx, EtchLowMemoryFn fn, void* user_data) noexcept;
 void c_bridge_set_window_refresh(Context* ctx, EtchWindowRefreshFn fn, void* user_data) noexcept;
 void c_bridge_set_gpu_device_reset(Context* ctx, EtchGpuDeviceResetFn fn, void* user_data) noexcept;
 uint32_t c_bridge_tokenize_cpp_hlsl(Str line, void* out, uint32_t cap, CTokenEmitFn emit) noexcept;

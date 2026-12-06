@@ -1,4 +1,5 @@
 #include "etch/etch_c.h"
+#include <SDL3/SDL_events.h>
 
 #include <stdio.h>
 #include <string.h>
@@ -2021,6 +2022,93 @@ static bool test_desktop_tooling_c_abi(EtchContext* ctx) {
     return true;
 }
 
+typedef struct CMobileEvents {
+    EtchContext* ctx;
+    EtchAppLifecycleState state;
+    unsigned transitions;
+    unsigned warnings;
+} CMobileEvents;
+
+static void c_mobile_lifecycle(EtchContext* ctx, EtchAppLifecycleState state, void* data) {
+    CMobileEvents* events = (CMobileEvents*)data;
+    if (ctx == events->ctx) {
+        events->state = state;
+        ++events->transitions;
+    }
+}
+
+static void c_mobile_low_memory(EtchContext* ctx, void* data) {
+    CMobileEvents* events = (CMobileEvents*)data;
+    if (ctx == events->ctx) ++events->warnings;
+}
+
+static bool test_mobile_abi(EtchContext* ctx) {
+    CMobileEvents events = {ctx, ETCH_APP_LIFECYCLE_FOREGROUND, 0u, 0u};
+    SDL_Event event = {0};
+    const EtchSafeAreaInsets safe = {12.0f, 4.0f, 8.0f, 2.0f};
+    const EtchSafeAreaInsets keyboard = {0.0f, 0.0f, 150.0f, 0.0f};
+    bool ok = etch_window_safe_area_insets(ctx, NULL).top == 0.0f &&
+        etch_window_keyboard_insets(ctx, NULL).bottom == 0.0f &&
+        etch_app_lifecycle_state(ctx) == ETCH_APP_LIFECYCLE_FOREGROUND &&
+        etch_create_mobile_window(NULL, 0u) == NULL &&
+        etch_input_density(ctx) == ETCH_INPUT_DENSITY_AUTO &&
+        etch_is_touch_density(ctx) == etch_is_mobile_platform();
+    EtchTextInputDesc input = etch_text_input_desc_default();
+    EtchTextInputKind kind = ETCH_TEXT_INPUT_KIND_EMAIL;
+    EtchTextCapitalization capitalization = ETCH_TEXT_CAPITALIZATION_WORDS;
+    ok = ok && input.input_kind == ETCH_TEXT_INPUT_KIND_TEXT && input.capitalization == ETCH_TEXT_CAPITALIZATION_NONE &&
+        !input.disable_autocorrect && !input.hide_touch_handles && ETCH_TEXT_INPUT_KIND_PASSWORD == 6 &&
+        ETCH_TEXT_CAPITALIZATION_LETTERS == 3;
+    input.input_kind = kind;
+    input.capitalization = capitalization;
+    input.disable_autocorrect = true;
+    input.hide_touch_handles = true;
+    const EtchFrameDesc frame = etch_frame_desc_default();
+    event.type = SDL_EVENT_KEY_DOWN;
+    event.key.key = SDLK_AC_BACK;
+    etch_process_event(ctx, &event);
+    etch_begin_frame(ctx, &frame);
+    ok = ok && etch_back_button_pressed(ctx) && etch_consume_back_button(ctx) && !etch_back_button_pressed(ctx) &&
+        !etch_consume_back_button(ctx) && !etch_long_press_triggered(1u) &&
+        etch_scroll_overscroll(1u).x == 0.0f && etch_scroll_overscroll(1u).y == 0.0f;
+    const EtchTextInputResult input_result = etch_text_input(&input);
+    ok = ok && input_result.byte_length == 0u;
+    etch_end_frame(ctx);
+    etch_set_window_safe_area_override(ctx, &safe, NULL);
+    const EtchSafeAreaInsets actual = etch_window_safe_area_insets(ctx, NULL);
+    ok = ok && actual.top == 12.0f && actual.right == 4.0f && actual.bottom == 8.0f && actual.left == 2.0f;
+    etch_set_window_safe_area_override(ctx, NULL, NULL);
+    ok = ok && etch_window_safe_area_insets(ctx, NULL).top == 0.0f;
+    etch_set_window_keyboard_insets(ctx, keyboard, NULL);
+    ok = ok && etch_window_keyboard_insets(ctx, NULL).bottom == 150.0f;
+    etch_set_window_keyboard_insets(ctx, (EtchSafeAreaInsets){0}, NULL);
+    etch_set_input_density(ctx, ETCH_INPUT_DENSITY_TOUCH);
+    ok = ok && etch_input_density(ctx) == ETCH_INPUT_DENSITY_TOUCH && etch_is_touch_density(ctx);
+    etch_set_input_density(ctx, ETCH_INPUT_DENSITY_DESKTOP);
+    ok = ok && !etch_is_touch_density(ctx);
+    etch_set_input_density(ctx, ETCH_INPUT_DENSITY_AUTO);
+    etch_trigger_haptic(ETCH_HAPTIC_SELECTION);
+    etch_set_app_lifecycle_callback(ctx, c_mobile_lifecycle, &events);
+    etch_set_low_memory_callback(ctx, c_mobile_low_memory, &events);
+    event.type = SDL_EVENT_WILL_ENTER_BACKGROUND;
+    etch_process_event(ctx, &event);
+    event.type = SDL_EVENT_DID_ENTER_BACKGROUND;
+    etch_process_event(ctx, &event);
+    ok = ok && events.state == ETCH_APP_LIFECYCLE_BACKGROUND && events.transitions == 1u &&
+        etch_render_window(ctx, etch_rgb_hex(0u, 255u), NULL) && etch_gpu_status(ctx) == ETCH_GPU_UNINITIALIZED;
+    event.type = SDL_EVENT_LOW_MEMORY;
+    etch_process_event(ctx, &event);
+    event.type = SDL_EVENT_WILL_ENTER_FOREGROUND;
+    etch_process_event(ctx, &event);
+    event.type = SDL_EVENT_DID_ENTER_FOREGROUND;
+    etch_process_event(ctx, &event);
+    ok = ok && events.state == ETCH_APP_LIFECYCLE_FOREGROUND && events.transitions == 2u && events.warnings == 1u;
+    etch_set_app_lifecycle_callback(ctx, NULL, NULL);
+    etch_set_low_memory_callback(ctx, NULL, NULL);
+    etch_trim_memory(ctx, true);
+    return ok;
+}
+
 int main(void) {
     if (!test_abi_and_arena()) {
         fprintf(stderr, "c99_abi_smoke: test_abi_and_arena failed\n");
@@ -2033,6 +2121,11 @@ int main(void) {
     EtchContext* ctx = etch_create_context(&cd);
     if (!ctx) {
         fprintf(stderr, "c99_abi_smoke: etch_create_context failed\n");
+        return 1;
+    }
+    if (!test_mobile_abi(ctx)) {
+        fprintf(stderr, "c99_abi_smoke: test_mobile_abi failed\n");
+        etch_destroy_context(ctx);
         return 1;
     }
     if (etch_gpu_status(ctx) != ETCH_GPU_UNINITIALIZED || etch_gpu_driver_name(ctx)[0] != '\0') return 1;

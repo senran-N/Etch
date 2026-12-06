@@ -823,13 +823,24 @@ void emit_draw_list_command(
     ctx->active_render_layer=previous_layer;
 }
 
+static void track_scroll_inertia(WindowUiState& ui, uint32_t id) noexcept {
+    if (ui.scroll_inertia_rescan) return;
+    for (uint32_t i = 0; i < ui.scroll_inertia_ids.count; ++i) {
+        if (ui.scroll_inertia_ids.data[i] == id) return;
+    }
+    if (!ui.scroll_inertia_ids.push(id)) ui.scroll_inertia_rescan = true;
+}
+
 static bool has_scroll_velocity(const WidgetState& ws) noexcept {
     // Axes disabled by the layout keep their velocity until re-enabled or reset.
     return ws.scroll_vel.x != 0.0f || ws.scroll_vel.y != 0.0f ||
-        (ws.cold && ws.cold->vscroll_vel_y != 0.0);
+        (ws.cold && (ws.cold->vscroll_vel_y != 0.0 || ws.cold->edit_scroll_vel_y != 0.0f ||
+            ws.cold->scroll_overscroll.x != 0.0f || ws.cold->scroll_overscroll.y != 0.0f ||
+            ws.cold->scroll_overscroll_vel.x != 0.0f || ws.cold->scroll_overscroll_vel.y != 0.0f));
 }
 
-static void integrate_scroll_inertia(WindowUiState& ui) noexcept {
+static void integrate_scroll_inertia(Context* ctx) noexcept {
+    WindowUiState& ui = *ctx->active_ui;
     auto& ids = ui.scroll_inertia_ids;
     if (ui.sim_dt <= 0.0f || (ids.count == 0u && !ui.scroll_inertia_rescan)) {
         return;
@@ -839,7 +850,18 @@ static void integrate_scroll_inertia(WindowUiState& ui) noexcept {
     const float decay = std::exp(-kScrollFriction * ui.sim_dt);
     const float step_factor = (1.0f - decay) / kScrollFriction;
     const auto step = [&](WidgetState& ws) noexcept {
+        if (ws.key == ui.touch_scroll_active_id) return;
         bool moving = false;
+        if (ws.cold && has_scroll_velocity(ws)) {
+            WidgetCold& c = *ws.cold;
+            advance_motion(ctx, &c.scroll_overscroll.x, &c.scroll_overscroll_vel.x, 0.0f, SpringSpec::snappy());
+            advance_motion(ctx, &c.scroll_overscroll.y, &c.scroll_overscroll_vel.y, 0.0f, SpringSpec::snappy());
+            if (ws.is_multiline_input && c.edit_scroll_vel_y != 0.0f) {
+                moving |= step_scroll_axis(&c.edit_scroll_y, &c.edit_scroll_vel_y,
+                    c.edit_max_scroll_y, decay, step_factor);
+                c.edit_reveal_caret = false;
+            }
+        }
         if (ws.is_scroll_x) {
             moving |= step_scroll_axis(&ws.scroll_pos.x, &ws.scroll_vel.x, ws.scroll_max.x, decay, step_factor);
         }
@@ -889,6 +911,198 @@ static void integrate_scroll_inertia(WindowUiState& ui) noexcept {
         }
     }
     ids.count = active_count;
+}
+
+static uint8_t touch_scroll_axes(const WidgetState& ws) noexcept {
+    return static_cast<uint8_t>((ws.is_scroll_x ? 1u : 0u) |
+        ((ws.is_scroll_y || ws.is_virtual_list || ws.is_multiline_input) ? 2u : 0u));
+}
+
+static double touch_scroll_y_max(const WidgetState& ws) noexcept {
+    if (ws.is_virtual_list) return ws.cold->vscroll_max_y;
+    if (ws.is_multiline_input) return ws.cold->edit_max_scroll_y;
+    return ws.scroll_max.y;
+}
+
+static float rubber_band_scroll(double pos, double limit, float dim, float drag, float& raw_over, double& clamped) noexcept {
+    const double wanted = pos + static_cast<double>(raw_over) - static_cast<double>(drag);
+    clamped = clamp_double(wanted, 0.0, limit);
+    raw_over = static_cast<float>(wanted - clamped);
+    const float resisted = raw_over * kTouchRubberBandFactor;
+    return dim > 0.0f ? resisted * dim / (dim + std::fabs(resisted)) : 0.0f;
+}
+
+static void cancel_touch_press(WindowUiState& ui) noexcept {
+    if (WidgetState* ws = state_map_find(&ui.states, ui.active_id)) ws->pressed_this_frame = false;
+    clear_pressed_widget(ui);
+    ui.active_id = 0u;
+    ui.pan_canvas_id = 0u;
+    if (WidgetState* ws = state_map_find(&ui.states, ui.marquee_canvas_id); ws && ws->cold) {
+        ws->cold->canvas_marquee_active = false;
+    }
+    ui.marquee_canvas_id = 0u;
+    ui.drag_active = false;
+    ui.left_pressed_this_frame = false;
+}
+
+static uint32_t touch_overlay_focus_owner(const WindowUiState& ui, uint32_t id) noexcept {
+    if (!id || !ui.touch_edit_overlay_owner || ui.touch_edit_overlay_frame + 1u < ui.frame_index) return 0u;
+    for (uint32_t slot = 0u; slot < 6u; ++slot) {
+        if (id == id_index(ui.touch_edit_overlay_owner, kTouchEditOverlayTag + slot))
+            return ui.touch_edit_overlay_owner;
+    }
+    return 0u;
+}
+
+static bool update_touch_scroll(Context* ctx, bool pressed_now) noexcept {
+    WindowUiState& ui = *ctx->active_ui;
+    if (!ui.touch_release_pending && (!ui.event_pointer_down || ui.pointer_state.kind != PointerKind::Touch))
+        return false;
+
+    if ((pressed_now || (ui.touch_passed_slop && !ui.touch_scroll_active && ui.touch_scroll_candidate_id != 0u)) &&
+        !ui.touch_used_multiple_fingers && !ui.touch_long_press_fired) {
+        uint32_t top = 0u, span = 0u;
+        hitbox_run_hit_test(ui.hitboxes.data, ui.hitboxes.count, ui.touch_scroll_start_pos, true,
+            &ui.pointer_over_ids, &top, &span);
+        if (pressed_now) ui.touch_hold_id = touch_overlay_focus_owner(ui, top) ? 0u : top;
+        ui.touch_scroll_candidate_id = 0u;
+        const Vec2 motion = ui.touch_press_motion;
+        const uint8_t dominant = std::fabs(motion.x) > std::fabs(motion.y) ? 1u : 2u;
+        uint32_t fallback = 0u;
+        const auto& over = ui.pointer_over_ids;
+        for (uint32_t i = over.count; i > 0u; --i) {
+            WidgetState* ws = state_map_find(&ui.states, over.data[i - 1u]);
+            if (!ws || !ws->is_user_element) continue;
+            const uint8_t axes = touch_scroll_axes(*ws);
+            if (!axes || ((ws->is_virtual_list || ws->is_multiline_input) && !ws->cold)) continue;
+            if (pressed_now && !ui.touch_passed_slop) {
+                ui.touch_scroll_candidate_id = ws->key;
+                break;
+            }
+            if ((axes & dominant) == 0u) continue;
+            if (fallback == 0u) fallback = ws->key;
+            if ((dominant == 1u ? ws->scroll_max.x : touch_scroll_y_max(*ws)) > 0.0) {
+                ui.touch_scroll_candidate_id = ws->key;
+                break;
+            }
+        }
+        if (ui.touch_scroll_candidate_id == 0u) ui.touch_scroll_candidate_id = fallback;
+        if (ui.touch_passed_slop && !ui.touch_release_canceled) {
+            WidgetState* ws = state_map_find(&ui.states, ui.touch_scroll_candidate_id);
+            if (ws) {
+                if (WidgetCold* c = ensure_widget_cold(ws)) {
+                    ui.touch_scroll_active = true;
+                    ui.touch_scroll_active_id = ws->key;
+                    ui.touch_scroll_locked_axis = touch_scroll_axes(*ws) == 3u ? 3u : dominant;
+                    ui.touch_scroll_raw_over = {};
+                    c->scroll_overscroll = c->scroll_overscroll_vel = {};
+                }
+            }
+        }
+    }
+
+    const bool suppress = ui.touch_scroll_active || ui.touch_used_multiple_fingers ||
+        ui.touch_long_press_fired || (ui.touch_release_pending && ui.touch_release_canceled);
+    if (suppress) cancel_touch_press(ui);
+    if (ui.touch_scroll_active) {
+        WidgetState* ws = state_map_find(&ui.states, ui.touch_scroll_active_id);
+        const bool finishing = ui.touch_release_pending || ui.touch_used_multiple_fingers || !ws;
+        if (ws) {
+            WidgetCold& c = *ws->cold;
+            ws->scroll_vel = {};
+            c.vscroll_vel_y = 0.0;
+            c.edit_scroll_vel_y = 0.0f;
+            if (!ui.touch_release_canceled && !ui.touch_used_multiple_fingers) {
+                const Vec2 pos = ui.event_pointer_pos;
+                const Vec2 delta = pos - ui.touch_scroll_last_pos;
+                ui.touch_scroll_last_pos = pos;
+                double next = 0.0;
+                if ((ui.touch_scroll_locked_axis & 1u) != 0u) {
+                    c.scroll_overscroll.x = rubber_band_scroll(ws->scroll_pos.x, ws->scroll_max.x,
+                        ws->last_box_logical.w, delta.x, ui.touch_scroll_raw_over.x, next);
+                    ws->scroll_pos.x = static_cast<float>(next);
+                }
+                if ((ui.touch_scroll_locked_axis & 2u) != 0u) {
+                    const double current = ws->is_virtual_list ? c.vscroll_pos_y
+                        : ws->is_multiline_input ? c.edit_scroll_y : ws->scroll_pos.y;
+                    c.scroll_overscroll.y = rubber_band_scroll(current, touch_scroll_y_max(*ws),
+                        ws->last_box_logical.h, delta.y, ui.touch_scroll_raw_over.y, next);
+                    if (ws->is_virtual_list) c.vscroll_pos_y = next;
+                    else if (ws->is_multiline_input) {
+                        c.edit_scroll_y = static_cast<float>(next);
+                        c.edit_reveal_caret = false;
+                    } else {
+                        ws->scroll_pos.y = static_cast<float>(next);
+                        ws->scroll_stuck_bottom = next >= ws->scroll_max.y - 0.5;
+                    }
+                }
+                if (finishing && !ctx->reduced_motion && c.scroll_overscroll.x == 0.0f && c.scroll_overscroll.y == 0.0f) {
+                    const Vec2 vel = pointer_velocity();
+                    if ((ui.touch_scroll_locked_axis & 1u) != 0u) ws->scroll_vel.x = -vel.x;
+                    if ((ui.touch_scroll_locked_axis & 2u) != 0u) {
+                        if (ws->is_virtual_list) c.vscroll_vel_y = -static_cast<double>(vel.y);
+                        else if (ws->is_multiline_input) c.edit_scroll_vel_y = -vel.y;
+                        else ws->scroll_vel.y = -vel.y;
+                    }
+                }
+            }
+            if (finishing) track_scroll_inertia(ui, ws->key);
+        }
+        if (finishing) {
+            ui.touch_scroll_active = false;
+            ui.touch_scroll_active_id = 0u;
+            ui.touch_scroll_locked_axis = 0u;
+        }
+    }
+    return suppress;
+}
+
+static void avoid_soft_keyboard(Context* ctx, float logical_height) noexcept {
+    WindowUiState& ui = *ctx->active_ui;
+    if (ui.touch_scroll_active || ui.prev_ime_focused_id == 0u || ui.prev_ime_focused_id != ui.focus_id ||
+        ui.ime_cursor_logical.h <= 0.0f) return;
+    const float bottom = window_keyboard_insets(ctx).bottom;
+    if (bottom <= 0.0f) return;
+    const Rect caret = ui.ime_cursor_logical;
+    float remaining = caret.y + caret.h + kKeyboardCaretMargin - (logical_height - bottom);
+    if (remaining <= 0.0f) return;
+
+    for (uint32_t i = ui.hitboxes.count; i > 0u; --i) {
+        const HitboxEntry& hit = ui.hitboxes.data[i - 1u];
+        if (hit.id != ui.prev_ime_focused_id) continue;
+        uint32_t parent = hit.parent_idx;
+        while (parent < i - 1u && remaining > 0.0f) {
+            const HitboxEntry& ancestor = ui.hitboxes.data[parent];
+            if (WidgetState* ws = state_map_find(&ui.states, ancestor.id)) {
+                if (ws->is_virtual_list && ws->cold) {
+                    WidgetCold& c = *ws->cold;
+                    const double delta = std::fmin(static_cast<double>(remaining), c.vscroll_max_y - c.vscroll_pos_y);
+                    c.vscroll_pos_y += delta;
+                    c.vscroll_vel_y = 0.0;
+                    remaining -= static_cast<float>(delta);
+                } else if (ws->is_scroll_y) {
+                    const float delta = std::fmin(remaining, ws->scroll_max.y - ws->scroll_pos.y);
+                    ws->scroll_pos.y += delta;
+                    ws->scroll_vel.y = 0.0f;
+                    remaining -= delta;
+                }
+            }
+            if (ancestor.is_floating_root || ancestor.parent_idx >= parent) break;
+            parent = ancestor.parent_idx;
+        }
+        break;
+    }
+}
+
+static void zoom_canvas_at(Context* ctx, WidgetState& ws, Vec2 pointer, float factor) noexcept {
+    WidgetCold& c = *ws.cold;
+    const float old_zoom = c.canvas_zoom > 1e-4f ? c.canvas_zoom : 1.0f;
+    const float zoom = clamp_range(old_zoom * factor, c.canvas_min_zoom, c.canvas_max_zoom);
+    const Rect box = ws.last_box_logical;
+    const Vec2 local = {pointer.x - box.x, pointer.y - box.y};
+    c.canvas_pan = local - (local - c.canvas_pan) * (zoom / old_zoom);
+    c.canvas_zoom = zoom;
+    request_redraw(ctx);
 }
 
 void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
@@ -952,8 +1166,16 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
 
     ctx->active_ui->prev_ime_focused_id = ctx->active_ui->ime_focused_id;
     ctx->active_ui->ime_focused_id = 0u;
-    ctx->active_ui->ime_focused_password = false;
+    ctx->active_ui->ime_properties = {};
     auto& input_ui = *ctx->active_ui;
+    input_ui.frame_back_pressed = input_ui.pending_back_pressed;
+    input_ui.pending_back_pressed = false;
+    if (input_ui.frame_back_pressed && (input_ui.prev_ime_focused_id != 0u || input_ui.ime_comp_len != 0u)) {
+        cancel_ime_composition(ctx);
+        request_focus(0u);
+        input_ui.frame_back_pressed = false;
+    }
+    input_ui.long_press_triggered_id = 0u;
     if (input_ui.pending_text_op_count) {
         std::swap(input_ui.frame_text_ops, input_ui.pending_text_ops);
         std::swap(input_ui.frame_text_op_capacity, input_ui.pending_text_op_capacity);
@@ -1106,7 +1328,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->filter_batch_count = 0u;
     ctx->filter_group_count = 0u;
     ctx->atlas.current_frame = ctx->active_ui->frame_index;
-    maybe_gc_hinted_atlas(ctx);
+    trim_hinted_atlas_at_frame_boundary(ctx);
     maybe_gc_slug_cache(ctx);
     ctx->active_filter_group = nullptr;
     ctx->blur_dirty_valid = false;
@@ -1169,11 +1391,17 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
 
     ctx->active_ui->had_pointer = ctx->active_ui->has_pointer;
     ctx->active_ui->prev_pointer_pos = ctx->active_ui->pointer_pos;
+    if (input_ui.clear_touch_pointer_next_frame && !input_ui.touch_release_pending) {
+        input_ui.clear_touch_pointer_next_frame = false;
+        input_ui.has_event_pointer = false;
+        input_ui.event_pointer_pos = {-1.0f, -1.0f};
+    }
     Vec2 pointer_pos = desc.pointer_pos;
     if ((!std::isfinite(pointer_pos.x) || !std::isfinite(pointer_pos.y)) && ctx->active_ui->has_event_pointer) {
         pointer_pos = ctx->active_ui->event_pointer_pos;
     }
     ctx->active_ui->has_pointer = std::isfinite(pointer_pos.x) && std::isfinite(pointer_pos.y);
+    if (!input_ui.has_pointer && input_ui.pointer_state.kind == PointerKind::Touch) pointer_pos = {-1.0f, -1.0f};
     ctx->active_ui->pointer_pos = pointer_pos;
     if (ctx->active_ui->had_pointer && ctx->active_ui->has_pointer)
     {
@@ -1187,7 +1415,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->event_left_pressed_edge = false;
     ctx->active_ui->event_left_released_edge = false;
     const bool pointer_down = desc.pointer_down || ctx->active_ui->event_pointer_down;
-    const bool pressed_this_frame = (pointer_down && !ctx->active_ui->prev_pointer_down) || (!ctx->active_ui->prev_pointer_down && had_left_press);
+    bool pressed_this_frame = (pointer_down && !ctx->active_ui->prev_pointer_down) || (!ctx->active_ui->prev_pointer_down && had_left_press);
     const bool released_this_frame = (!pointer_down && ctx->active_ui->prev_pointer_down) || (had_left_press && had_left_release && !pointer_down);
     ctx->active_ui->prev_pointer_down = pointer_down;
     ctx->active_ui->left_pressed_this_frame = pressed_this_frame;
@@ -1236,6 +1464,36 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->frame_scroll_delta = scroll;
     ctx->active_ui->event_scroll_delta = {};
 
+    clear_widget_input_edges(input_ui);
+    if (update_touch_scroll(ctx, pressed_this_frame)) pressed_this_frame = false;
+    if (input_ui.event_pointer_down && input_ui.pointer_state.kind == PointerKind::Touch &&
+        !input_ui.touch_passed_slop && !input_ui.touch_long_press_fired && !input_ui.touch_used_multiple_fingers) {
+        const uint64_t now = SDL_GetTicks();
+        if (!pressed_this_frame) input_ui.touch_hold_sec += input_ui.sim_dt;
+        const float wall = static_cast<float>(now - input_ui.touch_hold_tick) * 0.001f;
+        if (input_ui.touch_hold_id && std::fmax(input_ui.touch_hold_sec, wall) + 1e-6f >= kTouchLongPressSeconds) {
+            input_ui.long_press_triggered_id = input_ui.active_id ? input_ui.active_id : input_ui.touch_hold_id;
+            input_ui.touch_long_press_fired = true;
+            if (input_ui.long_press_triggered_id) trigger_haptic(HapticStyle::Medium);
+            cancel_touch_press(input_ui);
+            pressed_this_frame = false;
+        }
+    }
+    const float pinch = input_ui.pointer_state.pinch_delta;
+    if (pinch != 0.0f) {
+        uint32_t top = 0u, span = 0u;
+        hitbox_run_hit_test(input_ui.hitboxes.data, input_ui.hitboxes.count, input_ui.touch_pinch_center, true,
+            &input_ui.pointer_over_ids, &top, &span);
+        if (WidgetState* canvas = resolve_canvas_owner(ctx,
+                {input_ui.pointer_over_ids.data, input_ui.pointer_over_ids.count})) {
+            zoom_canvas_at(ctx, *canvas, input_ui.touch_pinch_center, std::fmax(0.01f, 1.0f + pinch));
+        }
+    }
+    avoid_soft_keyboard(ctx, logical_h);
+    if (input_ui.touch_release_pending && input_ui.clear_touch_pointer_next_frame) request_redraw(ctx);
+    input_ui.touch_release_pending = false;
+    input_ui.touch_release_canceled = false;
+
     // Run inverse-transformed true occlusion hit testing against the previous frame's hitbox tree
     // BEFORE layout_begin() resets the current-frame tree.
     hitbox_run_hit_test(
@@ -1247,7 +1505,6 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         &ctx->active_ui->topmost_hovered_id,
         &ctx->active_ui->hovered_span_id);
 
-    clear_widget_input_edges(*ctx->active_ui);
     const std::span<const uint32_t> over{
         ctx->active_ui->pointer_over_ids.data,
         ctx->active_ui->pointer_over_ids.count,
@@ -1413,6 +1670,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                         }
                     }
                 }
+                if (const uint32_t owner = touch_overlay_focus_owner(input_ui, top_hit)) top_focus = owner;
                 const WidgetState* target_focus = state_map_find(&ctx->active_ui->states, top_focus);
                 const bool accept_focus = !ctx->active_ui->modal_scope ||
                     (target_focus && target_focus->focus_scope == ctx->active_ui->modal_scope);
@@ -1667,7 +1925,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         }
     }
 
-    integrate_scroll_inertia(*ctx->active_ui);
+    integrate_scroll_inertia(ctx);
 
     if (ctx->active_ui->applied_font_revision != ctx->atlas.font_revision) {
         layout_engine_reset_text_cache(ctx->active_ui->layout);
@@ -1870,7 +2128,7 @@ void begin_box(const BoxDesc& desc_in) noexcept {
         eff_hover_scale == 1.0f && eff_press_scale == 1.0f &&
         (desc_in.hover_background.a || desc_in.hover_border_color.a);
     if (box_ws && !retain_hover && (desc_in.hover_background.a || desc_in.hover_border_color.a || eff_hover_scale != 1.0f || eff_press_scale != 1.0f)) {
-        advance_motion(ctx, &box_ws->hover_t, &box_ws->hover_vel, hovered(desc_in.id) ? 1.f : 0.f, eff_transition);
+        advance_motion(ctx, &box_ws->hover_t, &box_ws->hover_vel, ui.pointer_state.kind != PointerKind::Touch && hovered(desc_in.id) ? 1.f : 0.f, eff_transition);
         advance_motion(ctx, &box_ws->press_t, &box_ws->press_vel, pressed(desc_in.id) ? 1.f : 0.f, eff_transition);
         if (desc_in.hover_background.a) eff_bg = Color::lerp_oklab(eff_bg, desc_in.hover_background, box_ws->hover_t);
         if (desc_in.hover_border_color.a) eff_border = Color::lerp_oklab(eff_border, desc_in.hover_border_color, box_ws->hover_t);
@@ -2143,7 +2401,8 @@ void begin_box(const BoxDesc& desc_in) noexcept {
                     box_ws->scroll_pos.y = box_ws->scroll_max.y;
                     box_ws->scroll_vel.y = 0.0f;
                 }
-                cold->child_offset = Vec2{ -box_ws->scroll_pos.x, -box_ws->scroll_pos.y };
+                const Vec2 over = box_ws->cold ? box_ws->cold->scroll_overscroll : Vec2{};
+                cold->child_offset = Vec2{ -box_ws->scroll_pos.x - over.x, -box_ws->scroll_pos.y - over.y };
             }
         }
     }
@@ -3461,6 +3720,13 @@ Vec2 scroll_max(uint32_t element_id) noexcept {
         return Vec2{0.0f, ws->cold ? static_cast<float>(ws->cold->vscroll_max_y) : 0.0f};
     }
     return ws->scroll_max;
+}
+
+Vec2 scroll_overscroll(uint32_t id) noexcept {
+    const Context* ctx = current_context();
+    if (!ctx || !ctx->active_ui) return {};
+    const WidgetState* ws = state_map_find(&ctx->active_ui->states, id);
+    return ws && ws->cold ? ws->cold->scroll_overscroll : Vec2{};
 }
 
 Vec2 scroll_offset(uint32_t element_id) noexcept {

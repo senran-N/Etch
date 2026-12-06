@@ -30,6 +30,8 @@
 #include "checks_hybrid_text.h"
 #include "checks_consumer_ui.h"
 #include "checks_elastic_restraint.h"
+#include "checks_mobile_core.h"
+#include "checks_mobile_interactions.h"
 #include "etch_quad_vs_msl.h"
 #include "etch_quad_ps_msl.h"
 #include "etch_subpixel_vs_msl.h"
@@ -821,8 +823,7 @@ static bool gpu_suite() noexcept {
     ok &= std::strstr(sps,"g_clip_shapes [[buffer(0)]]")!=nullptr
        && std::strstr(sps,"g_slug_curves [[buffer(1)]]")!=nullptr
        && std::strstr(sps,"g_slug_bands [[buffer(2)]]")!=nullptr
-       && std::strstr(sps,"g_dyn_slug_curves [[buffer(3)]]")!=nullptr
-       && std::strstr(sps,"g_dyn_slug_bands [[buffer(4)]]")!=nullptr
+       && std::strstr(sps,"[[buffer(3)]]")==nullptr
        && std::strstr(sps,"g_mask_tex [[texture(0)]]")!=nullptr
        && std::strstr(sps,"g_mask_texSmplr [[sampler(0)]]")!=nullptr;
     ok &= std::strstr(ips,"g_clip_shapes [[buffer(0)]]")!=nullptr
@@ -877,6 +878,13 @@ static bool gpu_suite() noexcept {
     return ok;
 }
 int main(int argc,char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--suite=mobile_interactions") == 0)
+        return finish_tests(verify_mobile_interactions() ? 0 : 1);
+    if (argc == 2 && std::strcmp(argv[1], "--suite=mobile_core") == 0) {
+        const bool headless = verify_mobile_headless();
+        ensure_test_video();
+        return finish_tests(headless && verify_mobile_window() && etch::verify_mobile_trim_and_slug_gpu() ? 0 : 1);
+    }
     if(argc==2 && std::strcmp(argv[1],"--suite=stroke_icons_spans")==0) return finish_tests(stroke_icons_spans_regression() ? 0 : 1);
     if(argc==2 && std::strcmp(argv[1],"--suite=svg_c_abi")==0) { ensure_test_video(); return finish_tests(verify_svg_c_abi_gpu() ? 0 : 1); }
     if(argc==2 && std::strcmp(argv[1],"--suite=text_ime")==0) { ensure_test_video(); return finish_tests(verify_text_ime_gpu() ? 0 : 1); }

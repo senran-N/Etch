@@ -1269,6 +1269,7 @@ void end_frame(Context* ctx_arg) noexcept {
     ctx->active_ui->frame_text_utf8_len = 0u;
     ctx->active_ui->frame_key_count = 0u;
     ctx->active_ui->frame_scroll_delta = {};
+    ctx->active_ui->frame_back_pressed = false;
     ctx->active_ui->last_mouse_clicks = 1u;
 
     if (ctx->active_ui->ime_focused_id == 0u && ctx->active_ui->ime_comp_len > 0u) {
@@ -1282,26 +1283,44 @@ void end_frame(Context* ctx_arg) noexcept {
                 ctx->ime_active_window = ctx->active_window;
                 ctx->active_ui->ime_input_started = false;
             }
-            if (!ctx->active_ui->ime_input_started || ctx->active_ui->ime_focused_password != ctx->active_ui->applied_ime_password) {
-                if (ctx->active_ui->ime_input_started) {
+            WindowUiState& ui = *ctx->active_ui;
+            if (!ui.ime_input_started || ui.ime_properties != ui.applied_ime_properties) {
+                if (ui.ime_input_started) {
                     SDL_ClearComposition(ctx->active_window);
                     SDL_StopTextInput(ctx->active_window);
-                    ctx->active_ui->ime_input_started = false;
+                    ui.ime_input_started = false;
                 }
-                bool started = false;
-                if (ctx->active_ui->ime_focused_password) {
-                    const SDL_PropertiesID props = SDL_CreateProperties();
-                    if (props != 0u) {
-                        SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN);
-                        started = SDL_StartTextInputWithProperties(ctx->active_window, props);
-                        SDL_DestroyProperties(props);
+                const SDL_PropertiesID props = SDL_CreateProperties();
+                if (props != 0u) {
+                    const TextInputProperties& settings = ui.ime_properties;
+                    SDL_TextInputType type = SDL_TEXTINPUT_TYPE_TEXT;
+                    switch (settings.kind) {
+                        case TextInputKind::Email: type = SDL_TEXTINPUT_TYPE_TEXT_EMAIL; break;
+                        case TextInputKind::Number:
+                        case TextInputKind::Phone: type = SDL_TEXTINPUT_TYPE_NUMBER; break;
+                        case TextInputKind::Url: type = SDL_TEXTINPUT_TYPE_TEXT_USERNAME; break;
+                        case TextInputKind::Password: type = SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN; break;
+                        case TextInputKind::Text:
+                        case TextInputKind::Search: break;
                     }
-                } else {
-                    started = SDL_StartTextInput(ctx->active_window);
-                }
-                if (started) {
-                    ctx->active_ui->ime_input_started = true;
-                    ctx->active_ui->applied_ime_password = ctx->active_ui->ime_focused_password;
+                    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_TYPE_NUMBER, type);
+                    SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER,
+                        static_cast<Sint64>(settings.capitalization));
+                    SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, settings.autocorrect);
+                    SDL_SetBooleanProperty(props, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, settings.multiline);
+#if defined(__ANDROID__)
+                    constexpr Sint64 kAndroidPhoneInputType = 0x00000003;
+                    if (settings.kind == TextInputKind::Phone) {
+                        SDL_SetNumberProperty(props, SDL_PROP_TEXTINPUT_ANDROID_INPUTTYPE_NUMBER, kAndroidPhoneInputType);
+                    }
+#endif
+                    ui.ime_input_started = SDL_StartTextInputWithProperties(ctx->active_window, props);
+                    SDL_DestroyProperties(props);
+                    if (ui.ime_input_started) {
+                        ui.applied_ime_properties = settings;
+                        ui.applied_ime_rect = {-1, -1, 0, 0};
+                        ui.applied_ime_cursor = -1;
+                    }
                 }
             } else if (ctx->active_ui->prev_ime_focused_id != 0u && ctx->active_ui->prev_ime_focused_id != ctx->active_ui->ime_focused_id) {
                 SDL_ClearComposition(ctx->active_window);
@@ -1342,7 +1361,7 @@ void end_frame(Context* ctx_arg) noexcept {
             SDL_ClearComposition(ctx->active_window);
             SDL_StopTextInput(ctx->active_window);
             ctx->active_ui->ime_input_started = false;
-            ctx->active_ui->applied_ime_password = false;
+
             ctx->active_ui->applied_ime_rect = SDL_Rect{-1, -1, 0, 0};
             ctx->active_ui->applied_ime_cursor = -1;
         }
@@ -1766,6 +1785,7 @@ void end_frame(Context* ctx_arg) noexcept {
     ctx->active_ui->frame_text_drop_count = 0;
     ctx->active_ui->has_delivered_drop_pos = false;
     ctx->active_ui->pointer_state.pinch_delta = 0.0f;
+    ctx->active_ui->touch_pinch_synth_delta = 0.0f;
     ctx->active_ui->pointer_state.precise_scroll = false;
     if (ctx->active_ui->gesture_phase == PointerGesturePhase::End ||
         ctx->active_ui->gesture_phase == PointerGesturePhase::Cancel)
@@ -1805,6 +1825,10 @@ void end_frame(Context* ctx_arg) noexcept {
     ctx->active_ui->box_build_depth=0u;
     optimize_render_batches(ctx);
     ctx->in_frame = false;
+#if defined(__ANDROID__)
+    if (ctx->app_lifecycle == AppLifecycleState::Background && ctx->device) suspend_android_swapchains(ctx);
+#endif
+    apply_pending_memory_trim(ctx);
     ctx->stats.sprite_count = ctx->atlas.sprite_live;
     ctx->stats.sprite_atlas_size = ctx->atlas.width;
     ctx->stats.prim_count = ctx->prim_count;
@@ -1839,7 +1863,17 @@ SystemPreferences system_preferences(const Context* ctx) noexcept {
     SystemPreferences prefs = {};
     prefs.theme = system_theme();
     prefs.text_scale = 1.0f;
-#if defined(_WIN32)
+#if defined(__ANDROID__)
+    if (!c || !c->headless) {
+        prefs.text_scale = mobile_query_text_scale_android();
+        prefs.reduced_motion = mobile_query_reduced_motion_android();
+    }
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+    if (!c || !c->headless) {
+        prefs.text_scale = mobile_query_text_scale_ios();
+        prefs.reduced_motion = mobile_query_reduced_motion_ios();
+    }
+#elif defined(_WIN32)
     HIGHCONTRASTW hc = {};
     hc.cbSize = static_cast<UINT>(sizeof(hc));
     if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, static_cast<UINT>(sizeof(hc)), &hc, 0u)) {
@@ -1884,6 +1918,9 @@ SystemPreferences system_preferences(const Context* ctx) noexcept {
 namespace {
 void sync_system_preferences(Context* c) noexcept {
     const SystemPreferences prefs = system_preferences(c);
+#if ETCH_MOBILE_PLATFORM
+    if (c->respect_system_reduced_motion) c->reduced_motion = prefs.reduced_motion;
+#endif
     const float raw_scale = std::isfinite(prefs.text_scale) ? prefs.text_scale : 1.0f;
     const float next_scale = c->auto_sys_text_scale ? clamp_range(raw_scale, 0.75f, 2.5f) : 1.0f;
     const LayoutDirection next_dir = c->auto_sys_rtl ? prefs.layout_direction : LayoutDirection::Ltr;
@@ -1961,13 +1998,145 @@ void set_system_preferences_override(Context* ctx, const SystemPreferences* over
         c->sys_prefs_override = p;
         c->has_sys_prefs_override = true;
     }
-    if (c->auto_sys_theme || c->auto_sys_text_scale || c->auto_sys_rtl) {
+    if (is_mobile_platform() || c->auto_sys_theme || c->auto_sys_text_scale || c->auto_sys_rtl) {
         sync_system_preferences(c);
     }
     request_redraw(c);
 }
+AppLifecycleState app_lifecycle_state(const Context* ctx_arg) noexcept {
+    const Context* ctx = ctx_arg ? ctx_arg : current_context();
+    return ctx ? ctx->app_lifecycle : AppLifecycleState::Foreground;
+}
+
+void set_app_lifecycle_callback(Context* ctx_arg, AppLifecycleFn fn, void* user_data) noexcept {
+    Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (!ctx) return;
+    ctx->c_app_lifecycle_fn = nullptr;
+    ctx->app_lifecycle_fn = fn;
+    ctx->app_lifecycle_user_data = fn ? user_data : nullptr;
+}
+
+void set_low_memory_callback(Context* ctx_arg, LowMemoryFn fn, void* user_data) noexcept {
+    Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (!ctx) return;
+    ctx->c_low_memory_fn = nullptr;
+    ctx->low_memory_fn = fn;
+    ctx->low_memory_user_data = fn ? user_data : nullptr;
+}
+
+void c_bridge_set_app_lifecycle(Context* ctx_arg, EtchAppLifecycleFn fn, void* user_data) noexcept {
+    Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (!ctx) return;
+    ctx->app_lifecycle_fn = nullptr;
+    ctx->c_app_lifecycle_fn = fn;
+    ctx->app_lifecycle_user_data = fn ? user_data : nullptr;
+}
+
+void c_bridge_set_low_memory(Context* ctx_arg, EtchLowMemoryFn fn, void* user_data) noexcept {
+    Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (!ctx) return;
+    ctx->low_memory_fn = nullptr;
+    ctx->c_low_memory_fn = fn;
+    ctx->low_memory_user_data = fn ? user_data : nullptr;
+}
+
+bool handle_app_lifecycle_event(Context* ctx, const SDL_Event& event, bool from_watch) noexcept {
+    if (event.type < SDL_EVENT_TERMINATING || event.type > SDL_EVENT_DID_ENTER_FOREGROUND) return false;
+    // SDL sends native lifecycle notifications directly to the watch with a zero timestamp.
+    // SDL_PushEvent also reaches the watch and can later be forwarded by the application.
+    if (event.common.timestamp != 0u) {
+        uint64_t& watched = ctx->watched_lifecycle_timestamps[event.type - SDL_EVENT_TERMINATING];
+        if (!from_watch && event.common.timestamp <= watched) return true;
+        if (from_watch && watched < event.common.timestamp) watched = event.common.timestamp;
+    }
+
+    const AppLifecycleState previous = ctx->app_lifecycle;
+    switch (event.type) {
+        case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        case SDL_EVENT_DID_ENTER_BACKGROUND:
+            if (previous == AppLifecycleState::Terminating) break;
+            ctx->app_lifecycle = AppLifecycleState::Background;
+            if (previous != AppLifecycleState::Background && ctx->device) {
+                SDL_WaitForGPUIdle(ctx->device);
+#if defined(__ANDROID__)
+                if (!ctx->in_frame) suspend_android_swapchains(ctx);
+#endif
+            }
+            if (event.type == SDL_EVENT_DID_ENTER_BACKGROUND) trim_memory(ctx, true);
+            break;
+        case SDL_EVENT_WILL_ENTER_FOREGROUND:
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            if (previous == AppLifecycleState::Terminating) break;
+            ctx->app_lifecycle = AppLifecycleState::Foreground;
+            if (is_mobile_platform()) sync_system_preferences(ctx);
+            if (ctx->headless_ui) ctx->headless_ui->redraw_budget = 2u;
+            for (uint32_t i = 0; i < ctx->claimed_window_cap; ++i) {
+                if (ClaimedWindowSlot* slot = ctx->claimed_windows[i]) {
+                    sync_window_metrics_from_os(&slot->ui, slot->window);
+                    slot->ui.redraw_budget = 2u;
+                }
+            }
+            break;
+        case SDL_EVENT_TERMINATING:
+            ctx->app_lifecycle = AppLifecycleState::Terminating;
+            break;
+        case SDL_EVENT_LOW_MEMORY:
+            trim_memory(ctx, true);
+            if (ctx->low_memory_fn) ctx->low_memory_fn(ctx, ctx->low_memory_user_data);
+            else if (ctx->c_low_memory_fn)
+                ctx->c_low_memory_fn(reinterpret_cast<EtchContext*>(ctx), ctx->low_memory_user_data);
+            return true;
+        default:
+            return false;
+    }
+    if (previous != ctx->app_lifecycle) {
+        if (ctx->app_lifecycle_fn)
+            ctx->app_lifecycle_fn(ctx, ctx->app_lifecycle, ctx->app_lifecycle_user_data);
+        else if (ctx->c_app_lifecycle_fn)
+            ctx->c_app_lifecycle_fn(reinterpret_cast<EtchContext*>(ctx),
+                static_cast<EtchAppLifecycleState>(ctx->app_lifecycle), ctx->app_lifecycle_user_data);
+    }
+    return true;
+}
+
+void set_input_density(Context* ctx_arg, InputDensity density) noexcept {
+    Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (ctx && density <= InputDensity::Touch && ctx->input_density_mode != density) {
+        ctx->input_density_mode = density;
+        if (ctx->headless_ui) ctx->headless_ui->redraw_budget = 2u;
+        for (uint32_t i = 0; i < ctx->claimed_window_cap; ++i) {
+            if (ctx->claimed_windows[i]) ctx->claimed_windows[i]->ui.redraw_budget = 2u;
+        }
+    }
+}
+
+InputDensity input_density(const Context* ctx_arg) noexcept {
+    const Context* ctx = ctx_arg ? ctx_arg : current_context();
+    return ctx ? ctx->input_density_mode : InputDensity::Auto;
+}
+
+bool is_touch_density(const Context* ctx) noexcept {
+    const InputDensity density = input_density(ctx);
+    return density == InputDensity::Touch || (density == InputDensity::Auto && is_mobile_platform());
+}
+
+void trigger_haptic(HapticStyle style) noexcept {
+    if (style > HapticStyle::Error) return;
+#if ETCH_MOBILE_PLATFORM
+    const Context* ctx = current_context();
+    if ((ctx && (ctx->headless || ctx->app_lifecycle != AppLifecycleState::Foreground)) ||
+        !SDL_WasInit(SDL_INIT_VIDEO)) return;
+#    if defined(__ANDROID__)
+    mobile_trigger_haptic_android(style);
+#    else
+    mobile_trigger_haptic_ios(style);
+#    endif
+#endif
+}
+
 bool needs_window_redraw(const Context* ctx, SDL_Window* window) noexcept {
-    const WindowUiState* ui = ctx ? window_ui(ctx, window) : nullptr;
+    if (!ctx || ctx->app_lifecycle != AppLifecycleState::Foreground) return false;
+    const WindowUiState* ui = window_ui(ctx, window);
     return ui && (ui->redraw_budget || ui->active_anim_count || shader_surface_timeout(ctx, window, false, -1) == 0);
 }
 void request_window_redraw(Context* ctx, SDL_Window* window) noexcept {
@@ -1975,13 +2144,13 @@ void request_window_redraw(Context* ctx, SDL_Window* window) noexcept {
     if (ui) ui->redraw_budget = 2;
 }
 void process_event(Context* ctx, const SDL_Event& event) noexcept {
-    if (!ctx) return;
+    if (!ctx || handle_app_lifecycle_event(ctx, event, false)) return;
     if (event.type == SDL_EVENT_SYSTEM_THEME_CHANGED ||
         event.type == SDL_EVENT_LOCALE_CHANGED ||
         event.type == ctx->wake_event_type)
     {
         if ((event.type == SDL_EVENT_SYSTEM_THEME_CHANGED || event.type == SDL_EVENT_LOCALE_CHANGED) &&
-            (ctx->auto_sys_theme || ctx->auto_sys_text_scale || ctx->auto_sys_rtl))
+            (is_mobile_platform() || ctx->auto_sys_theme || ctx->auto_sys_text_scale || ctx->auto_sys_rtl))
         {
             sync_system_preferences(ctx);
         }
@@ -2066,6 +2235,7 @@ void begin_window_frame(Context* ctx, SDL_Window* window, const WindowFrameDesc&
     ctx->active_window = window; ctx->active_ui = window_ui(ctx, window);
     ctx->active_ui->min_dpi_scale = (desc.min_scale > 0.0f && std::isfinite(desc.min_scale)) ? desc.min_scale : 0.0f;
     sync_desktop_window(window, ctx);
+    sync_window_metrics_from_os(ctx->active_ui, window);
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     float scale = SDL_GetWindowDisplayScale(window);

@@ -581,7 +581,9 @@ Str text_chunks_borrow(const TextChunkStore* store, uint32_t first, uint32_t end
     for (const auto* item = store->borrowed; item; item = item->next) {
         if (item->first == first && item->length == length) return {reinterpret_cast<const char*>(item + 1), length};
     }
+#if SIZE_MAX <= UINT32_MAX
     if (length > SIZE_MAX - sizeof(TextChunkBorrow) - 1u) return {};
+#endif
     auto* item = static_cast<TextChunkBorrow*>(std::malloc(sizeof(TextChunkBorrow) + size_t(length) + 1u));
     if (!item) return {};
     auto* text = reinterpret_cast<char*>(item + 1);

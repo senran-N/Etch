@@ -11,11 +11,19 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+- Added touch pan scrolling, kinetic fling, elastic overscroll, two-finger Canvas zoom, and long-press recognition.
+- Added soft-keyboard input properties, caret avoidance, touch selection handles and edit actions, and Android Back dispatch.
+- Added native VoiceOver and TalkBack accessibility bridges and an optional Android SDK Java integration.
+
 ### Added
+
+- Add Android and iOS window creation, lifecycle and memory-pressure callbacks, safe-area and keyboard insets, touch density, system text preferences, and haptic feedback.
 
 - Add `HitboxBehavior::Passive` (`ETCH_HITBOX_PASSIVE`) so layout and decorative containers keep bounds, hover observation, and sibling occlusion without capturing pointer presses/clicks from interactive ancestors or blocking custom window chrome dragging.
 
 ### Fixed
+
+- Fit Slug glyph and path rendering within Vulkan 1.0 mobile fragment storage limits by binding their curve and band buffers per batch.
 
 - Honor `HitboxBehavior::Passthrough` consistently in `begin_box` state updates (including under custom window chrome, popups, and modals) so passthrough boxes never register as pointer-capturing elements.
 - Skip emitting opaque hitboxes for anonymous (`id == 0`) icons so decorative icons inside passthrough wrappers do not occlude siblings behind them.

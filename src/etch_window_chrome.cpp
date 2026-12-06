@@ -7,6 +7,8 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#elif defined(__APPLE__)
+#include <CoreText/CoreText.h>
 #endif
 
 namespace etch {
@@ -513,7 +515,7 @@ bool win32_find_system_font_path(Str family_name, FontWeight weight, char* out_p
     if (traits) CFRelease(traits);
     CFRelease(fam);
     return ok && out_path[0] != '\0';
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__)
     if (!family_name.chars || family_name.length == 0u || !out_path || out_cap == 0u) return false;
     struct FcConfig;
     struct FcPattern;

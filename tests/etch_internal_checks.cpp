@@ -4,6 +4,71 @@
 
 namespace etch {
 
+bool verify_mobile_trim_and_slug_gpu() noexcept {
+    Context* ctx = create_context({.headless = true});
+    if (!ctx) return false;
+    bool ok = true;
+    const auto check = [&](bool pass, const char* message) {
+        if (!pass) std::fprintf(stderr, "mobile_core: %s\n", message);
+        ok &= pass;
+    };
+
+    constexpr FrameDesc frame = {.viewport_w = 192u, .viewport_h = 80u};
+    const auto draw = [&]() {
+        begin_frame(ctx, frame);
+        begin_box({.width = Sizing::fixed(192), .height = Sizing::fixed(80)});
+        draw_text({.text = str_lit("W"), .pos = {5, 6}, .size = 56, .color = Color::rgb_hex(0xFF0000)});
+        draw_filled_path({.svg_path_d = str_lit("M63 11 H125 V68 H63 Z M78 26 H110 V51 H78 Z"),
+            .fill = Color::rgb_hex(0x00FF00), .fill_rule = FillRule::EvenOdd});
+        draw_text({.text = str_lit("W"), .pos = {132, 6}, .size = 56, .color = Color::rgb_hex(0x0000FF)});
+        end_box();
+    };
+    SDL_Event low_memory = {};
+    low_memory.type = SDL_EVENT_LOW_MEMORY;
+    draw();
+    process_event(ctx, low_memory);
+    check(ctx->pending_memory_trim && ctx->pending_aggressive_trim, "defer trim during a frame");
+    end_frame(ctx);
+    check(!ctx->pending_memory_trim, "apply deferred trim at end of frame");
+
+    bool glyph = false;
+    bool fill = false;
+    for (uint32_t i = 0; i < ctx->gpu_batch_count; ++i) {
+        glyph |= ctx->gpu_batches[i].pipeline == GpuPipelineKind::Slug;
+        fill |= ctx->gpu_batches[i].pipeline == GpuPipelineKind::SlugFill;
+    }
+    check(glyph && fill, "glyph and path use separate bindings");
+    const ReadPixelsDesc read = {
+        .frame_width = 192u,
+        .frame_height = 80u,
+        .clear_color = Color::white(),
+        .receive = [](const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t pitch, void*) noexcept {
+            uint32_t red = 0, blue = 0;
+            for (uint32_t y = 0; y < height; ++y) {
+                for (uint32_t x = 0; x < width; ++x) {
+                    const uint8_t* p = rgba + size_t(y) * pitch + size_t(x) * 4u;
+                    red += x < 63u && p[0] > 220u && p[1] < 40u && p[2] < 40u;
+                    blue += x > 125u && p[0] < 40u && p[1] < 40u && p[2] > 220u;
+                }
+            }
+            const uint8_t* fill_pixel = rgba + 30u * pitch + 71u * 4u;
+            const uint8_t* hole = rgba + 35u * pitch + 93u * 4u;
+            return red > 100u && red == blue &&
+                fill_pixel[0] < 40u && fill_pixel[1] > 220u && fill_pixel[2] < 40u &&
+                hole[0] > 220u && hole[1] > 220u && hole[2] > 220u;
+        },
+    };
+    check(render_headless_pixels(ctx, read), "mixed glyph and path pixels");
+    check(ctx->prim_transfer_buf != nullptr, "render allocated an upload buffer");
+    process_event(ctx, low_memory);
+    check(ctx->prim_transfer_buf == nullptr && ctx->prim_tbuf_cap == 0u, "trim releases idle upload buffer");
+    draw();
+    end_frame(ctx);
+    check(render_headless_pixels(ctx, read), "render after trimming");
+    destroy_context(ctx);
+    return ok;
+}
+
 bool verify_sparse_frame_widget_state() noexcept {
     Context* restore = current_context();
     Context* ctx = create_context({.headless = true});
@@ -588,5 +653,11 @@ bool verify_arena_exhausted_glyph_pipeline_and_caches() noexcept {
     return true;
 }
 
+
+bool verify_mobile_text_properties(const Context* ctx, TextInputKind kind, TextCapitalization capitalization,
+    bool autocorrect, bool multiline) noexcept {
+    const auto& ui = *ctx->active_ui;
+    return ui.ime_focused_id != 0u && ui.ime_properties == TextInputProperties{kind, capitalization, autocorrect, multiline};
+}
 
 } // namespace etch

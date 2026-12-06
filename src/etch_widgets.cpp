@@ -18,7 +18,7 @@ Color desktop_bg(uint32_t id, Color bg, bool disabled) noexcept {
     if (hovered(id)) set_cursor(Cursor::Hand);
     Context* ctx=current_context();
     auto* ws=state_map_get_or_insert(*ctx->active_ui, id);
-    float hover=hovered(id) ? 1.f : 0.f, press=pressed(id) ? 1.f : 0.f;
+    float hover=(ctx->active_ui->pointer_state.kind != PointerKind::Touch && hovered(id)) ? 1.f : 0.f, press=pressed(id) ? 1.f : 0.f;
     if(ws) {
         advance_motion(ctx,&ws->hover_t,&ws->hover_vel,hover,SpringSpec::snappy());
         advance_motion(ctx,&ws->press_t,&ws->press_vel,press,SpringSpec::snappy());
@@ -144,7 +144,7 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
         const Color val_col = disabled ? thm.text_disabled : thm.text_muted;
         const bool has_label = (label.chars != nullptr && label.length > 0u);
         const bool has_header = has_label || track_opts->show_value;
-        const bool hov = !disabled && hovered(id);
+        const bool hov = ui.pointer_state.kind != PointerKind::Touch && !disabled && hovered(id);
         const bool prs = !disabled && (pressed(id) || active(id));
         if (hov || prs) set_cursor(Cursor::Hand);
 
@@ -465,13 +465,14 @@ bool begin_popup(const PopupDesc& d) noexcept {
     if(a11y_take(d.id,A11yAction::Dismiss)){close_popup(d.id);return false;}
     auto& ui=*current_context()->active_ui; DesktopPopup pop={};
     for(uint32_t i=0;i<ui.popup_count;++i) if(ui.popups[i].id==d.id) pop=ui.popups[i];
+    if (ui.popups[ui.popup_count - 1u].id == d.id && consume_back_button()) {close_popup(d.id);return false;}
     bool over_child = false;
     bool descendant = false;
     for (uint32_t i=0;i<ui.popup_count;++i) {
         if (descendant && element_bounds(ui.popups[i].id).contains(pointer_pos())) over_child=true;
         if (ui.popups[i].id==d.id) descendant=true;
     }
-    if(pop.opened_frame != ui.frame_index && !over_child && should_close_popover(d.id,d.trigger_id)) {close_popup(d.id);return false;}
+    if(pop.opened_frame != ui.frame_index && !over_child && !back_button_pressed() && should_close_popover(d.id,d.trigger_id)) {close_popup(d.id);return false;}
     const Theme& thm = active_theme(current_context());
     const Color sh_col = resolve_theme_color(d.shadow_color, thm.shadow);
     const float sh_blur = (std::isfinite(d.shadow_blur) && d.shadow_blur > 0.0f) ? d.shadow_blur : 0.0f;
@@ -707,7 +708,7 @@ bool begin_modal(const ModalDesc& d) noexcept {
     bool over_popup = false;
     for (uint32_t i=0;i<ui.popup_count;++i) over_popup |= element_bounds(ui.popups[i].id).contains(pointer_pos());
     const bool is_top = (ui.prev_top_modal_id == 0u || ui.prev_top_modal_id == d.id);
-    const bool esc_dismiss = is_top && ui.popup_count==0 && d.dismiss_on_escape && !ui.frame_escape_consumed_by_ime && consume_key_pressed(SDLK_ESCAPE);
+    const bool esc_dismiss = is_top && ui.popup_count==0 && d.dismiss_on_escape && (consume_back_button() || (!ui.frame_escape_consumed_by_ime && consume_key_pressed(SDLK_ESCAPE)));
     const bool backdrop_dismiss = is_top && !over_popup && d.dismiss_on_backdrop && ui.left_pressed_this_frame && element_bounds(backdrop).contains(pointer_pos()) && !element_bounds(d.id).contains(pointer_pos());
     if(esc_dismiss || backdrop_dismiss) {
         if(backdrop_dismiss) ui.left_pressed_this_frame=false;
@@ -824,7 +825,7 @@ WindowCaptionButtonsResult window_caption_buttons(const WindowCaptionButtonsDesc
     };
 
     const auto resolve_btn_colors = [&](uint32_t btn_id, bool is_close, Color* out_bg, Color* out_fg) noexcept {
-        const bool hov = hovered(btn_id);
+        const bool hov = ctx->active_ui->pointer_state.kind != PointerKind::Touch && hovered(btn_id);
         const bool prs = pressed(btn_id);
         float ht = hov ? 1.0f : 0.0f;
         float pt = prs ? 1.0f : 0.0f;

@@ -1,6 +1,6 @@
 # Etch
 
-**Etch** is a native GPU UI engine for desktop applications on Windows, macOS, and Linux. It pairs ergonomic immediate-mode UI construction with an owned two-pass layout engine, adaptive HarfBuzz + GPU Bezier typography, physical motion, cross-platform accessibility, and a strict pure C99 ABI — without shipping a browser engine or a retained OOP widget tree.
+**Etch** is a native GPU UI engine for Windows, macOS, Linux, Android, and iOS. It pairs ergonomic immediate-mode UI construction with an owned two-pass layout engine, adaptive HarfBuzz + GPU Bezier typography, physical motion, cross-platform accessibility, and a strict pure C99 ABI — without shipping a browser engine or a retained OOP widget tree.
 
 For declarative TypeScript/TSX authoring with instant hot reload, streaming Markdown, native LaTeX math, and Mermaid diagrams on top of Etch's public C99 ABI, see the companion [**Inlay**](../Inlay) library.
 
@@ -141,6 +141,27 @@ ctest --test-dir build --output-on-failure
 ./build/etch_showcase
 ```
 
+### Android and iOS
+
+Cross-compile with the Android NDK toolchain or an iOS toolchain configured with
+`CMAKE_SYSTEM_NAME=iOS`. Supply target builds of SDL3 and HarfBuzz through
+`CMAKE_PREFIX_PATH`. Examples and tests default to off for cross-builds.
+Android builds target API 24 or later. Android API 29 and later can also
+enumerate system fonts through the NDK font iterator.
+
+Create the window after SDL video initialization with `create_mobile_window`.
+Use `window_safe_area_insets` and `window_keyboard_insets` for logical-pixel
+insets. Etch tracks UIKit keyboard notifications and publishes its accessibility
+tree to VoiceOver when OS accessibility is enabled.
+
+Include `android/src/main/java/org/etch/EtchBridge.java` in the Android app and
+call `EtchBridge.attachKeyboardInsets(activity)` on the UI thread after loading
+the native library. Call `EtchBridge.registerMemoryCallbacks(application)` once
+and `EtchBridge.installAccessibilityDelegate(surfaceView)` on the SDL surface
+when OS accessibility is enabled. Applications with their own listeners can
+forward insets in window pixels through `nativeSetKeyboardInsets` in top, right,
+bottom, left order and memory warnings through `nativeNotifyLowMemory`.
+
 ---
 
 ## Consume with CMake
@@ -182,6 +203,7 @@ target_link_libraries(my_app PRIVATE Etch::etch)
 | Document | Audience & Purpose |
 |---|---|
 | [docs/QUICKSTART.md](docs/QUICKSTART.md) | **5-Minute Quickstart**: C++20 window app, pure C99 FFI example, headless PNG export |
+| [docs/MOBILE.md](docs/MOBILE.md) | **Mobile Guide (Android & Apple iOS/iPadOS)**: Vulkan 1.0/Metal setup, SDL3 callbacks, `EtchBridge.java`, VoiceOver/TalkBack |
 | [include/etch/etch.h](include/etch/etch.h) / [etch_c.h](include/etch/etch_c.h) | Public C++20 and pure C99 API descriptors and functions |
 | [docs/CONSUMER_UI_SPEC.md](docs/CONSUMER_UI_SPEC.md) | Layout, typography, iconography, and gesture physics specification |
 | [CLAUDE.md](CLAUDE.md) & [AGENTS.md](AGENTS.md) | Architecture constitution, engineering invariants, and automated CI gates |

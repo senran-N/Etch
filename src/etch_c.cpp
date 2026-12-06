@@ -811,7 +811,9 @@ ETCH_API EtchTextInputDesc etch_text_input_desc_default(void) {
             from_cpp(d.ghost_text), from_cpp(d.ghost_color), d.accept_ghost_on_tab, d.submit_on_enter,
             from_cpp(d.hover_border_color), d.focus_glow_blur, d.leading_icon_id,
             from_cpp(d.leading_icon_color), d.continuous_corners, d.disabled,
-            d.auto_grow, d.min_height_px, d.max_height_px};
+            d.auto_grow, d.min_height_px, d.max_height_px,
+            static_cast<EtchTextInputKind>(d.input_kind), static_cast<EtchTextCapitalization>(d.capitalization),
+            d.disable_autocorrect, d.hide_touch_handles};
 }
 
 ETCH_API EtchButtonDesc etch_button_desc_default(void) {
@@ -1214,6 +1216,10 @@ ETCH_API float etch_active_text_scale(const EtchContext* ctx) {
 ETCH_API EtchLayoutDirection etch_active_layout_direction(const EtchContext* ctx) {
     return static_cast<EtchLayoutDirection>(etch::active_layout_direction(to_ctx(ctx)));
 }
+ETCH_API EtchVec2 etch_scroll_overscroll(uint32_t id) { return from_cpp(etch::scroll_overscroll(id)); }
+ETCH_API bool etch_long_press_triggered(uint32_t id) { return etch::long_press_triggered(id); }
+ETCH_API bool etch_back_button_pressed(const EtchContext* ctx) { return etch::back_button_pressed(to_ctx(ctx)); }
+ETCH_API bool etch_consume_back_button(EtchContext* ctx) { return etch::consume_back_button(to_ctx(ctx)); }
 ETCH_API EtchPointerState etch_pointer_state(const EtchContext* ctx) {
     const etch::PointerState p = etch::pointer_state(to_ctx(ctx));
     return {static_cast<EtchPointerKind>(p.kind), p.pointer_id, p.active_touches,
@@ -1478,6 +1484,50 @@ ETCH_API bool etch_is_window_maximized(const EtchContext* ctx, struct SDL_Window
 ETCH_API bool etch_is_window_minimized(const EtchContext* ctx, struct SDL_Window* window) { return etch::is_window_minimized(to_ctx(ctx), window); }
 ETCH_API bool etch_set_window_fullscreen(bool fullscreen, struct SDL_Window* window) { return etch::set_window_fullscreen(fullscreen, window); }
 ETCH_API bool etch_is_window_fullscreen(const EtchContext* ctx, struct SDL_Window* window) { return etch::is_window_fullscreen(to_ctx(ctx), window); }
+ETCH_API struct SDL_Window* etch_create_mobile_window(const char* title, uint64_t flags) {
+    return etch::create_mobile_window(title, flags);
+}
+ETCH_API bool etch_is_mobile_platform(void) { return etch::is_mobile_platform(); }
+ETCH_API EtchSafeAreaInsets etch_window_safe_area_insets(const EtchContext* ctx, struct SDL_Window* window) {
+    const auto insets = etch::window_safe_area_insets(to_ctx(ctx), window);
+    return {insets.top, insets.right, insets.bottom, insets.left};
+}
+ETCH_API void etch_set_window_safe_area_override(EtchContext* ctx, const EtchSafeAreaInsets* insets, struct SDL_Window* window) {
+    const auto value = insets ? etch::SafeAreaInsets{insets->top, insets->right, insets->bottom, insets->left}
+                              : etch::SafeAreaInsets{};
+    etch::set_window_safe_area_override(to_ctx(ctx), insets ? &value : nullptr, window);
+}
+ETCH_API EtchSafeAreaInsets etch_window_keyboard_insets(const EtchContext* ctx, struct SDL_Window* window) {
+    const auto insets = etch::window_keyboard_insets(to_ctx(ctx), window);
+    return {insets.top, insets.right, insets.bottom, insets.left};
+}
+ETCH_API void etch_set_window_keyboard_insets(EtchContext* ctx, EtchSafeAreaInsets insets, struct SDL_Window* window) {
+    etch::set_window_keyboard_insets(to_ctx(ctx), {insets.top, insets.right, insets.bottom, insets.left}, window);
+}
+ETCH_API void etch_set_input_density(EtchContext* ctx, EtchInputDensity density) {
+    if (density >= ETCH_INPUT_DENSITY_AUTO && density <= ETCH_INPUT_DENSITY_TOUCH)
+        etch::set_input_density(to_ctx(ctx), static_cast<etch::InputDensity>(density));
+}
+ETCH_API EtchInputDensity etch_input_density(const EtchContext* ctx) {
+    return static_cast<EtchInputDensity>(etch::input_density(to_ctx(ctx)));
+}
+ETCH_API bool etch_is_touch_density(const EtchContext* ctx) { return etch::is_touch_density(to_ctx(ctx)); }
+ETCH_API EtchAppLifecycleState etch_app_lifecycle_state(const EtchContext* ctx) {
+    return static_cast<EtchAppLifecycleState>(etch::app_lifecycle_state(to_ctx(ctx)));
+}
+ETCH_API void etch_set_app_lifecycle_callback(EtchContext* ctx, EtchAppLifecycleFn fn, void* user_data) {
+    etch::c_bridge_set_app_lifecycle(to_ctx(ctx), fn, user_data);
+}
+ETCH_API void etch_set_low_memory_callback(EtchContext* ctx, EtchLowMemoryFn fn, void* user_data) {
+    etch::c_bridge_set_low_memory(to_ctx(ctx), fn, user_data);
+}
+ETCH_API void etch_trim_memory(EtchContext* ctx, bool aggressive) {
+    etch::trim_memory(to_ctx(ctx), aggressive);
+}
+ETCH_API void etch_trigger_haptic(EtchHapticStyle style) {
+    if (style >= ETCH_HAPTIC_LIGHT && style <= ETCH_HAPTIC_ERROR)
+        etch::trigger_haptic(static_cast<etch::HapticStyle>(style));
+}
 ETCH_API EtchPadding etch_window_safe_insets(const EtchContext* ctx, struct SDL_Window* window) { return from_cpp(etch::window_safe_insets(to_ctx(ctx), window)); }
 
 ETCH_API bool etch_begin_title_bar(const EtchTitleBarDesc* desc) {
@@ -1894,6 +1944,11 @@ ETCH_API EtchTextInputResult etch_text_input(const EtchTextInputDesc* desc) {
         to_cpp(d->hover_border_color), d->focus_glow_blur, d->leading_icon_id,
         to_cpp(d->leading_icon_color), d->continuous_corners, d->disabled,
         d->auto_grow, d->min_height_px, d->max_height_px,
+        d->input_kind >= ETCH_TEXT_INPUT_KIND_TEXT && d->input_kind <= ETCH_TEXT_INPUT_KIND_PASSWORD
+            ? static_cast<etch::TextInputKind>(d->input_kind) : etch::TextInputKind::Text,
+        d->capitalization >= ETCH_TEXT_CAPITALIZATION_NONE && d->capitalization <= ETCH_TEXT_CAPITALIZATION_LETTERS
+            ? static_cast<etch::TextCapitalization>(d->capitalization) : etch::TextCapitalization::None,
+        d->disable_autocorrect, d->hide_touch_handles,
     });
     return {r.changed, r.submitted, r.focused, r.composing, r.byte_length,
             r.cursor_byte, r.selection_anchor_byte, from_cpp(r.ime_cursor_rect), r.ghost_accepted,

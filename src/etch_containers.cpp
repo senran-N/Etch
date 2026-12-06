@@ -962,7 +962,7 @@ VirtualListSlice begin_virtual_list_with_c_measure(const VirtualListDesc& desc, 
         if (rec) { *rec = {desc.id,first_idx,end_idx,ctx->active_ui->active_vlists}; ctx->active_ui->active_vlists = rec; ++ctx->active_ui->active_vlist_count; }
         cache->dirty = false;
     }
-    const float child_offset_y = static_cast<float>(first_row_top - vc->vscroll_pos_y);
+    const float child_offset_y = static_cast<float>(first_row_top - vc->vscroll_pos_y) - vc->scroll_overscroll.y;
 
     const Theme& thm = active_theme(ctx);
     const Color eff_bg = resolve_theme_color(desc.background, thm.bg_surface);

@@ -598,7 +598,8 @@ Arena arena_create(size_t capacity_bytes) noexcept {
 #if defined(_WIN32)
     void* mem = _aligned_malloc(aligned_cap, 64u);
 #else
-    void* mem = std::aligned_alloc(64u, aligned_cap);
+    void* mem = nullptr;
+    if (posix_memalign(&mem, 64u, aligned_cap) != 0) return {};
 #endif
     if (!mem) {
         return {};

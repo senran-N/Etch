@@ -1114,6 +1114,9 @@ struct PointerState {
     bool precise_scroll = false;
     bool pen_eraser = false;
 };
+bool long_press_triggered(uint32_t id) noexcept;
+bool back_button_pressed(const Context* ctx = nullptr) noexcept;
+bool consume_back_button(Context* ctx = nullptr) noexcept;
 PointerState pointer_state(const Context* ctx = nullptr) noexcept;
 PointerGesturePhase pointer_gesture_phase(const Context* ctx = nullptr) noexcept;
 uint32_t active_touch_points(TouchPoint* out_points, uint32_t max_points, const Context* ctx = nullptr) noexcept;
@@ -2251,6 +2254,9 @@ struct TextInputHighlight {
     bool atomic = false; // Treat range as an indivisible mention/chip for navigation and Backspace/Delete
 };
 
+enum class TextInputKind : uint8_t { Text, Email, Number, Phone, Url, Search, Password };
+enum class TextCapitalization : uint8_t { None, Sentences, Words, Letters };
+
 struct TextInputDesc {
     uint32_t id = 0;
     char* buffer = nullptr;            // Writable NUL-terminated UTF-8; read_only permits bounded, unterminated memory.
@@ -2295,6 +2301,10 @@ struct TextInputDesc {
     bool auto_grow = false;
     float min_height_px = 36.0f;
     float max_height_px = 200.0f;
+    TextInputKind input_kind = TextInputKind::Text;
+    TextCapitalization capitalization = TextCapitalization::None;
+    bool disable_autocorrect = false;
+    bool hide_touch_handles = false;
 };
 
 struct TextInputResult {
@@ -2882,7 +2892,34 @@ void set_os_a11y_enabled(Context* ctx, bool enabled) noexcept;
 bool os_a11y_enabled(const Context* ctx = nullptr) noexcept;
 bool os_a11y_active(const Context* ctx = nullptr, SDL_Window* window = nullptr) noexcept;
 void end_frame(Context* ctx = nullptr) noexcept;
-// Main thread; caller destroys the returned window with SDL_DestroyWindow.
+struct SafeAreaInsets {
+    float top = 0, right = 0, bottom = 0, left = 0;
+};
+
+enum class AppLifecycleState : uint8_t { Foreground = 0, Background = 1, Terminating = 2 };
+using AppLifecycleFn = void (*)(Context* ctx, AppLifecycleState state, void* user_data);
+using LowMemoryFn = void (*)(Context* ctx, void* user_data);
+enum class HapticStyle : uint8_t { Light = 0, Medium = 1, Heavy = 2, Selection = 3, Success = 4, Warning = 5, Error = 6 };
+enum class InputDensity : uint8_t { Auto = 0, Desktop = 1, Touch = 2 };
+
+// Main thread. Destroy the returned window with SDL_DestroyWindow.
+SDL_Window* create_mobile_window(const char* title, uint64_t flags = 0) noexcept;
+bool is_mobile_platform() noexcept;
+// Insets are in Etch logical pixels. Pass nullptr to restore SDL safe-area tracking.
+SafeAreaInsets window_safe_area_insets(const Context* ctx = nullptr, SDL_Window* window = nullptr) noexcept;
+void set_window_safe_area_override(Context* ctx, const SafeAreaInsets* insets, SDL_Window* window = nullptr) noexcept;
+SafeAreaInsets window_keyboard_insets(const Context* ctx = nullptr, SDL_Window* window = nullptr) noexcept;
+void set_window_keyboard_insets(Context* ctx, SafeAreaInsets insets, SDL_Window* window = nullptr) noexcept;
+void set_input_density(Context* ctx, InputDensity density) noexcept;
+InputDensity input_density(const Context* ctx = nullptr) noexcept;
+bool is_touch_density(const Context* ctx = nullptr) noexcept;
+AppLifecycleState app_lifecycle_state(const Context* ctx = nullptr) noexcept;
+void set_app_lifecycle_callback(Context* ctx, AppLifecycleFn fn, void* user_data = nullptr) noexcept;
+void set_low_memory_callback(Context* ctx, LowMemoryFn fn, void* user_data = nullptr) noexcept;
+void trim_memory(Context* ctx, bool aggressive = false) noexcept;
+void trigger_haptic(HapticStyle style) noexcept;
+
+// Main thread. Destroy the returned window with SDL_DestroyWindow.
 SDL_Window* create_desktop_window(const char* title, float logical_w, float logical_h, uint64_t flags = 0) noexcept;
 // display_id=0 selects the primary display; pointer variant selects the cursor's display.
 SDL_Window* create_desktop_window_on_display(const char* title, float logical_w, float logical_h, uint32_t display_id, uint64_t flags = 0) noexcept;
@@ -3451,6 +3488,7 @@ void spring_vec2_handoff(uint32_t anim_id, Vec2 current_value, Vec2 velocity) no
 void layout_handoff_offset(uint32_t element_id, Vec2 visual_offset, Vec2 velocity) noexcept;
 Vec2 scroll_delta() noexcept;
 Vec2 scroll_max(uint32_t element_id) noexcept;
+Vec2 scroll_overscroll(uint32_t id) noexcept;
 Vec2 scroll_offset(uint32_t element_id) noexcept;
 void set_scroll_offset(uint32_t element_id, Vec2 offset, bool stop_momentum = true) noexcept;
 void scroll_into_view(uint32_t scroll_container_id, uint32_t item_id, float margin_px = 6.0f) noexcept;

@@ -2,6 +2,10 @@
 
 #include "etch_internal.h"
 
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+#include <CoreText/CoreText.h>
+#endif
+
 namespace etch {
 
 namespace {
@@ -577,6 +581,13 @@ bool probe_system_font_paths(const char* filename, Fn&& try_path) noexcept {
     if (probe(SDL_getenv("WINDIR"), "Fonts/")) return true;
     if (probe(SDL_getenv("LOCALAPPDATA"), "Microsoft/Windows/Fonts/")) return true;
     return probe("C:/Windows", "Fonts/");
+#elif defined(__ANDROID__)
+    static constexpr const char* kDirs[] = {"/system/fonts", "/product/fonts"};
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+    static constexpr const char* kDirs[] = {
+        "/System/Library/Fonts/Core", "/System/Library/Fonts/CoreUI",
+        "/System/Library/Fonts/CoreAddition", "/System/Library/Fonts/AppFonts", "/System/Library/Fonts",
+    };
 #elif defined(__APPLE__)
     if (probe(SDL_getenv("HOME"), "Library/Fonts/")) return true;
     static constexpr const char* kDirs[] = {
@@ -605,6 +616,8 @@ std::span<const char* const> system_font_candidates(FontWeight weight) noexcept 
     static constexpr const char* kMono[] = {
 #if defined(_WIN32)
         "CascadiaMono.ttf", "CascadiaCode.ttf", "consola.ttf", "lucon.ttf",
+#elif defined(__ANDROID__)
+        "DroidSansMono.ttf", "RobotoMono-Regular.ttf", "NotoSansMono-Regular.ttf",
 #elif defined(__APPLE__)
         "SFNSMono.ttf", "Menlo.ttc", "Monaco.ttf",
 #else
@@ -614,6 +627,8 @@ std::span<const char* const> system_font_candidates(FontWeight weight) noexcept 
     static constexpr const char* kBold[] = {
 #if defined(_WIN32)
         "segoeuib.ttf", "msyhbd.ttc", "arialbd.ttf",
+#elif defined(__ANDROID__)
+        "Roboto-Bold.ttf", "RobotoStatic-Bold.ttf",
 #elif defined(__APPLE__)
         "SFNS.ttf", "HelveticaNeue.ttc", "PingFang.ttc",
 #else
@@ -623,6 +638,8 @@ std::span<const char* const> system_font_candidates(FontWeight weight) noexcept 
     static constexpr const char* kSemiBold[] = {
 #if defined(_WIN32)
         "Inter-SemiBold.ttf", "NotoSans-SemiBold.ttf", "seguisb.ttf", "segoeuib.ttf", "msyhbd.ttc",
+#elif defined(__ANDROID__)
+        "Roboto-SemiBold.ttf", "Roboto-Bold.ttf",
 #elif defined(__APPLE__)
         "Inter-SemiBold.ttf", "NotoSans-SemiBold.ttf", "SFNS.ttf", "HelveticaNeue.ttc", "PingFang.ttc",
 #else
@@ -632,6 +649,8 @@ std::span<const char* const> system_font_candidates(FontWeight weight) noexcept 
     static constexpr const char* kMedium[] = {
 #if defined(_WIN32)
         "Inter-Medium.ttf", "NotoSans-Medium.ttf", "Roboto-Medium.ttf", "seguisb.ttf", "segoeui.ttf",
+#elif defined(__ANDROID__)
+        "Roboto-Medium.ttf", "RobotoStatic-Medium.ttf",
 #elif defined(__APPLE__)
         "Inter-Medium.ttf", "NotoSans-Medium.ttf", "Roboto-Medium.ttf", "SFNS.ttf", "HelveticaNeue.ttc", "PingFang.ttc",
 #else
@@ -641,6 +660,8 @@ std::span<const char* const> system_font_candidates(FontWeight weight) noexcept 
     static constexpr const char* kItalic[] = {
 #if defined(_WIN32)
         "segoeuii.ttf", "Inter-Italic.ttf", "ariali.ttf",
+#elif defined(__ANDROID__)
+        "Roboto-Italic.ttf", "RobotoStatic-Italic.ttf",
 #elif defined(__APPLE__)
         "SFNSItalic.ttf", "Arial Italic.ttf", "HelveticaNeue.ttc",
 #else
@@ -650,6 +671,8 @@ std::span<const char* const> system_font_candidates(FontWeight weight) noexcept 
     static constexpr const char* kRegular[] = {
 #if defined(_WIN32)
         "SegUIVar.ttf", "segoeui.ttf", "msyh.ttc", "arial.ttf",
+#elif defined(__ANDROID__)
+        "Roboto-Regular.ttf", "RobotoStatic-Regular.ttf", "Roboto.ttf",
 #elif defined(__APPLE__)
         "SFNS.ttf", "HelveticaNeue.ttc", "Helvetica.ttc", "PingFang.ttc",
 #else
@@ -667,6 +690,121 @@ std::span<const char* const> system_font_candidates(FontWeight weight) noexcept 
     }
 }
 
+#if defined(__ANDROID__)
+
+struct AndroidSystemFontIterator;
+struct AndroidSystemFont;
+
+template <typename Visit>
+bool visit_android_system_fonts(Visit&& visit) noexcept {
+    void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return false;
+    const auto open_fonts = reinterpret_cast<AndroidSystemFontIterator* (*)()>(dlsym(lib, "ASystemFontIterator_open"));
+    const auto next_font = reinterpret_cast<AndroidSystemFont* (*)(AndroidSystemFontIterator*)>(dlsym(lib, "ASystemFontIterator_next"));
+    const auto close_fonts = reinterpret_cast<void (*)(AndroidSystemFontIterator*)>(dlsym(lib, "ASystemFontIterator_close"));
+    const auto close_font = reinterpret_cast<void (*)(AndroidSystemFont*)>(dlsym(lib, "AFont_close"));
+    const auto path = reinterpret_cast<const char* (*)(const AndroidSystemFont*)>(dlsym(lib, "AFont_getFontFilePath"));
+    const auto weight = reinterpret_cast<uint16_t (*)(const AndroidSystemFont*)>(dlsym(lib, "AFont_getWeight"));
+    const auto italic = reinterpret_cast<bool (*)(const AndroidSystemFont*)>(dlsym(lib, "AFont_isItalic"));
+    const auto index = reinterpret_cast<size_t (*)(const AndroidSystemFont*)>(dlsym(lib, "AFont_getCollectionIndex"));
+    const auto locale = reinterpret_cast<const char* (*)(const AndroidSystemFont*)>(dlsym(lib, "AFont_getLocale"));
+    bool found = false;
+    if (open_fonts && next_font && close_fonts && close_font && path && weight && italic && index && locale) {
+        if (AndroidSystemFontIterator* iterator = open_fonts()) {
+            while (AndroidSystemFont* font = next_font(iterator)) {
+                found = visit(path(font), static_cast<int32_t>(index(font)), weight(font), italic(font), locale(font));
+                close_font(font);
+                if (found) break;
+            }
+            close_fonts(iterator);
+        }
+    }
+    dlclose(lib);
+    return found;
+}
+
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
+
+bool ios_font_descriptor_path(CTFontDescriptorRef descriptor, char* path, size_t capacity, int32_t* face) noexcept {
+    CFURLRef url = static_cast<CFURLRef>(CTFontDescriptorCopyAttribute(descriptor, kCTFontURLAttribute));
+    if (!url) return false;
+    const bool found = CFURLGetFileSystemRepresentation(url, true, reinterpret_cast<UInt8*>(path),
+        static_cast<CFIndex>(capacity));
+    *face = 0;
+    if (found) {
+        const auto name = CTFontDescriptorCopyAttribute(descriptor, kCTFontNameAttribute);
+        const auto faces = CTFontManagerCreateFontDescriptorsFromURL(url);
+        if (faces && name) {
+            for (CFIndex i = 0, count = CFArrayGetCount(faces); i < count; ++i) {
+                const auto entry = static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(faces, i));
+                const auto candidate = CTFontDescriptorCopyAttribute(entry, kCTFontNameAttribute);
+                const bool matches = candidate && CFEqual(candidate, name);
+                if (candidate) CFRelease(candidate);
+                if (matches) {
+                    *face = static_cast<int32_t>(i);
+                    break;
+                }
+            }
+        }
+        if (faces) CFRelease(faces);
+        if (name) CFRelease(name);
+    }
+    CFRelease(url);
+    return found;
+}
+
+bool ios_query_system_ui_font(FontWeight weight, char* path, size_t capacity, int32_t* face) noexcept {
+    const bool bold = weight == FontWeight::Bold || weight == FontWeight::SemiBold;
+    CTFontRef font = CTFontCreateUIFontForLanguage(bold ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem, 0, nullptr);
+    if (!font) return false;
+    if (weight == FontWeight::Italic || weight == FontWeight::Mono) {
+        const CTFontSymbolicTraits trait = weight == FontWeight::Italic ? kCTFontTraitItalic : kCTFontTraitMonoSpace;
+        CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(font, 0, nullptr, trait, trait);
+        CFRelease(font);
+        if (!styled) return false;
+        font = styled;
+    }
+    const auto descriptor = CTFontCopyFontDescriptor(font);
+    const bool found = ios_font_descriptor_path(descriptor, path, capacity, face);
+    CFRelease(descriptor);
+    CFRelease(font);
+    return found;
+}
+
+void ios_load_font_cascade(FontAtlas* atlas, bool emoji) noexcept {
+    CTFontRef system = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 0, nullptr);
+    if (!system) return;
+    CFArrayRef languages = CFLocaleCopyPreferredLanguages();
+    CFArrayRef cascade = CTFontCopyDefaultCascadeListForLanguages(system, languages);
+    if (cascade) {
+        for (CFIndex i = 0, count = CFArrayGetCount(cascade); i < count; ++i) {
+            const auto descriptor = static_cast<CTFontDescriptorRef>(CFArrayGetValueAtIndex(cascade, i));
+            const auto name = static_cast<CFStringRef>(CTFontDescriptorCopyAttribute(descriptor, kCTFontNameAttribute));
+            const bool is_emoji = name && CFStringFind(name, CFSTR("Emoji"), kCFCompareCaseInsensitive).location != kCFNotFound;
+            if (name) CFRelease(name);
+            if (is_emoji != emoji) continue;
+            const uint16_t slot = resolve_target_font_slot(atlas, kInvalidFont);
+            if (slot == kInvalidFont) break;
+            char path[512];
+            int32_t face = 0;
+            bool found = ios_font_descriptor_path(descriptor, path, sizeof(path), &face);
+            if (!found) {
+                if (CTFontDescriptorRef matched = CTFontDescriptorCreateMatchingFontDescriptor(descriptor, nullptr)) {
+                    found = ios_font_descriptor_path(matched, path, sizeof(path), &face);
+                    CFRelease(matched);
+                }
+            }
+            if (found && !font_has_source_hash(atlas, hash_font_path(path, face)) &&
+                try_load_font_file_into_slot(atlas, slot, path, face) && emoji) break;
+        }
+        CFRelease(cascade);
+    }
+    if (languages) CFRelease(languages);
+    CFRelease(system);
+}
+
+#endif
+
 bool try_load_system_font(FontAtlas* atlas, uint16_t slot_idx, const char* filename) noexcept {
     const uint16_t target_w = slot_idx == kFontBold ? 700u
         : (slot_idx == kFontSemiBold ? 600u : (slot_idx == kFontMedium ? 500u : 400u));
@@ -674,6 +812,40 @@ bool try_load_system_font(FontAtlas* atlas, uint16_t slot_idx, const char* filen
         if (slot_idx >= 3u && slot_idx < kFontMedium && font_has_source_hash(atlas, hash_font_path(path, 0))) return true;
         return try_load_font_file_into_slot(atlas, slot_idx, path, 0, slot_idx == kFontItalic, target_w);
     });
+}
+
+bool load_system_weight(FontAtlas* atlas, uint16_t slot, FontWeight weight) noexcept {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    char path[512];
+    int32_t face = 0;
+    if (ios_query_system_ui_font(weight, path, sizeof(path), &face) &&
+        try_load_font_file_into_slot(atlas, slot, path, face)) return true;
+#endif
+    for (const char* filename : system_font_candidates(weight)) {
+        if (try_load_system_font(atlas, slot, filename)) return true;
+    }
+#if defined(__ANDROID__)
+    const int target = weight == FontWeight::Bold ? 700 : weight == FontWeight::SemiBold ? 600
+        : weight == FontWeight::Medium ? 500 : 400;
+    char best_path[512] = {};
+    int32_t best_face = 0;
+    int best_distance = INT_MAX;
+    visit_android_system_fonts([&](const char* path, int32_t face, uint16_t actual, bool italic, const char* locale) noexcept {
+        if (italic != (weight == FontWeight::Italic) || (locale && *locale) ||
+            std::strstr(path, "Emoji") || std::strstr(path, "Symbol") ||
+            (weight == FontWeight::Mono && !std::strstr(path, "Mono"))) return false;
+        const int distance = std::abs(static_cast<int>(actual) - target);
+        const size_t size = std::strlen(path) + 1u;
+        if (distance < best_distance && size <= sizeof(best_path)) {
+            std::memcpy(best_path, path, size);
+            best_face = face;
+            best_distance = distance;
+        }
+        return distance == 0 && size <= sizeof(best_path);
+    });
+    if (best_path[0]) return try_load_font_file_into_slot(atlas, slot, best_path, best_face);
+#endif
+    return false;
 }
 
 void rebuild_fallback_order(FontAtlas* atlas) noexcept {
@@ -834,8 +1006,7 @@ void ensure_weighted_loaded(FontAtlas* atlas, uint16_t slot) noexcept {
     }
     const FontWeight weight = slot == kFontItalic ? FontWeight::Italic
         : (slot == kFontMedium ? FontWeight::Medium : FontWeight::SemiBold);
-    for (const char* path : system_font_candidates(weight))
-        if (try_load_system_font(atlas, slot, path)) break;
+    load_system_weight(atlas, slot, weight);
     rebuild_fallback_order(atlas);
 }
 
@@ -845,17 +1016,13 @@ void ensure_bold_loaded(FontAtlas* atlas) noexcept {
         rebuild_fallback_order(atlas);
         return;
     }
-    for (const char* path : system_font_candidates(FontWeight::Bold)) {
-        if (try_load_system_font(atlas, kFontBold, path)) break;
-    }
+    load_system_weight(atlas, kFontBold, FontWeight::Bold);
     rebuild_fallback_order(atlas);
 }
 
 void ensure_mono_loaded(FontAtlas* atlas) noexcept {
     atlas->mono_probed = true;
-    for (const char* path : system_font_candidates(FontWeight::Mono)) {
-        if (try_load_system_font(atlas, kFontMono, path)) break;
-    }
+    load_system_weight(atlas, kFontMono, FontWeight::Mono);
     rebuild_fallback_order(atlas);
 }
 
@@ -863,10 +1030,17 @@ void ensure_mono_loaded(FontAtlas* atlas) noexcept {
 
 void ensure_system_fallbacks_loaded(FontAtlas* atlas) noexcept {
     atlas->fallbacks_probed = true;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    ios_load_font_cascade(atlas, false);
+#endif
     const char* system_fallbacks[] = {
 #if defined(_WIN32)
         "msyh.ttc",
         "seguisym.ttf",
+#elif defined(__ANDROID__)
+        "NotoSansCJK-Regular.ttc",
+        "NotoSansSymbols-Regular.ttf",
+        "NotoSansSymbols2-Regular.ttf",
 #elif defined(__APPLE__)
         "PingFang.ttc",
         "Apple Symbols.ttf",
@@ -882,6 +1056,18 @@ void ensure_system_fallbacks_loaded(FontAtlas* atlas) noexcept {
         }
         try_load_system_font(atlas, free_slot, path);
     }
+#if defined(__ANDROID__)
+    visit_android_system_fonts([&](const char* path, int32_t face, uint16_t weight, bool italic, const char* locale) noexcept {
+        if (weight != 400u || italic || std::strstr(path, "Emoji") ||
+            !(std::strstr(path, "CJK") || std::strstr(path, "Symbol") ||
+              (locale && (std::strstr(locale, "zh") || std::strstr(locale, "ja") || std::strstr(locale, "ko"))))) return false;
+        if (font_has_source_hash(atlas, hash_font_path(path, face))) return false;
+        const uint16_t slot = resolve_target_font_slot(atlas, kInvalidFont);
+        if (slot == kInvalidFont) return true;
+        try_load_font_file_into_slot(atlas, slot, path, face);
+        return false;
+    });
+#endif
 
     rebuild_fallback_order(atlas);
 }
@@ -891,9 +1077,15 @@ namespace {
 void ensure_emoji_fallback_loaded(FontAtlas* atlas) noexcept {
     if (atlas->emoji_fallback_probed) return;
     atlas->emoji_fallback_probed = true;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    ios_load_font_cascade(atlas, true);
+#endif
+    bool found = false;
     const char* emoji_fallbacks[] = {
 #if defined(_WIN32)
         "seguiemj.ttf",
+#elif defined(__ANDROID__)
+        "NotoColorEmoji.ttf",
 #elif defined(__APPLE__)
         "Apple Color Emoji.ttc",
 #else
@@ -905,10 +1097,19 @@ void ensure_emoji_fallback_loaded(FontAtlas* atlas) noexcept {
         if (free_slot == kInvalidFont) {
             break;
         }
-        if (try_load_system_font(atlas, free_slot, path)) {
-            break;
-        }
+        found = try_load_system_font(atlas, free_slot, path);
+        if (found) break;
     }
+#if defined(__ANDROID__)
+    if (!found) {
+        visit_android_system_fonts([&](const char* path, int32_t face, uint16_t, bool, const char*) noexcept {
+            if (!std::strstr(path, "Emoji")) return false;
+            const uint16_t slot = resolve_target_font_slot(atlas, kInvalidFont);
+            return slot == kInvalidFont || font_has_source_hash(atlas, hash_font_path(path, face)) ||
+                try_load_font_file_into_slot(atlas, slot, path, face);
+        });
+    }
+#endif
 
     rebuild_fallback_order(atlas);
 }
@@ -952,9 +1153,7 @@ bool font_atlas_init(FontAtlas* atlas, const char* preferred_font_path) noexcept
 
     if (!preferred_font_path || !preferred_font_path[0] ||
         !try_load_font_file_into_slot(atlas, kFontSans, preferred_font_path)) {
-        for (const char* filename : system_font_candidates(FontWeight::Regular)) {
-            if (try_load_system_font(atlas, kFontSans, filename)) break;
-        }
+        load_system_weight(atlas, kFontSans, FontWeight::Regular);
     }
     rebuild_fallback_order(atlas);
     return true;
@@ -2580,6 +2779,14 @@ uint16_t load_system_font(
             return s;
         }
         char reg_path[512] = {};
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        if (ascii_iequals(family_name, "system") || ascii_iequals(family_name, "San Francisco")) {
+            int32_t face = 0;
+            if (ios_query_system_ui_font(weight, reg_path, sizeof(reg_path), &face)) {
+                if (const uint16_t slot = load_font_file(ctx, reg_path, slot_hint, face); slot != kInvalidFont) return slot;
+            }
+        }
+#endif
         if (win32_find_system_font_path(family_name, weight, reg_path, sizeof(reg_path))) {
             const bool is_abs = (reg_path[0] && reg_path[1] == ':') || reg_path[0] == '\\' || reg_path[0] == '/';
             const uint16_t s = is_abs
@@ -2623,6 +2830,13 @@ uint16_t load_system_font(
             if (const uint16_t s = try_load_system_filename(ctx, f, slot_hint); s != kInvalidFont) return s;
         }
     }
+#if ETCH_MOBILE_PLATFORM
+    const uint16_t slot = resolve_target_font_slot(&ctx->atlas, slot_hint);
+    if (load_system_weight(&ctx->atlas, slot, weight)) {
+        rebuild_fallback_order(&ctx->atlas);
+        return slot;
+    }
+#endif
     return kInvalidFont;
 }
 
