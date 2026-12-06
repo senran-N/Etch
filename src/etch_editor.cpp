@@ -649,13 +649,18 @@ bool text_buffer_set_diagnostics(TextBuffer* b, uint64_t revision,
     }
     TextDiagnostic* copy = nullptr;
     if (!diagnostics.empty()) {
+        const uint32_t n = static_cast<uint32_t>(diagnostics.size());
         const size_t array_bytes = diagnostics.size_bytes();
-        char* raw = static_cast<char*>(std::malloc(array_bytes + msg_bytes));
+        const size_t index_bytes = size_t(n) * 2u * sizeof(uint32_t);
+        char* raw = static_cast<char*>(std::malloc(array_bytes + index_bytes + msg_bytes));
         if (!raw) return false;
         copy = reinterpret_cast<TextDiagnostic*>(raw);
-        char* msg_dst = raw + array_bytes;
-        for (size_t i = 0; i < diagnostics.size(); ++i) {
+        auto* sorted_idx = reinterpret_cast<uint32_t*>(raw + array_bytes);
+        auto* prefix_max_end = sorted_idx + n;
+        char* msg_dst = raw + array_bytes + index_bytes;
+        for (uint32_t i = 0u; i < n; ++i) {
             copy[i] = diagnostics[i];
+            sorted_idx[i] = i;
             if (diagnostics[i].message.length > 0u) {
                 std::memcpy(msg_dst, diagnostics[i].message.chars, diagnostics[i].message.length);
                 copy[i].message = {msg_dst, diagnostics[i].message.length};
@@ -663,6 +668,18 @@ bool text_buffer_set_diagnostics(TextBuffer* b, uint64_t revision,
             } else {
                 copy[i].message = {};
             }
+        }
+        std::sort(sorted_idx, sorted_idx + n, [&](uint32_t a, uint32_t b_idx) noexcept {
+            if (copy[a].byte_start != copy[b_idx].byte_start) {
+                return copy[a].byte_start < copy[b_idx].byte_start;
+            }
+            return a < b_idx;
+        });
+        uint32_t run_max = 0u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint32_t e = copy[sorted_idx[i]].byte_end;
+            if (e > run_max) run_max = e;
+            prefix_max_end[i] = run_max;
         }
     }
     std::free(b->diagnostics);
@@ -2515,6 +2532,11 @@ bool code_editor_set_inlay_hints(uint32_t editor_id, std::span<const CodeInlayHi
         text_off += tlen + 1u;
     }
     ext->inlay_hint_count = out_idx;
+    if (out_idx > 1u) {
+        std::sort(ext->inlay_hints, ext->inlay_hints + out_idx, [](const StoredInlayHint& a, const StoredInlayHint& b_h) noexcept {
+            return a.line_index != b_h.line_index ? (a.line_index < b_h.line_index) : (a.text_off < b_h.text_off);
+        });
+    }
     request_redraw(ctx);
     return true;
 }
@@ -2555,6 +2577,13 @@ bool code_editor_set_inline_highlights(uint32_t editor_id, std::span<const CodeI
         ext->inline_highlights[out++] = h;
     }
     ext->inline_highlight_count = out;
+    if (out > 1u) {
+        std::sort(ext->inline_highlights, ext->inline_highlights + out, [](const CodeInlineHighlight& a, const CodeInlineHighlight& b_h) noexcept {
+            if (a.line_index != b_h.line_index) return a.line_index < b_h.line_index;
+            if (a.start_col_byte != b_h.start_col_byte) return a.start_col_byte < b_h.start_col_byte;
+            return a.end_col_byte < b_h.end_col_byte;
+        });
+    }
     request_redraw(ctx);
     return true;
 }
@@ -3843,11 +3872,22 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         }
     };
     const bool has_live_diags = (b->diagnostics_revision == b->version && b->diagnostic_count > 0u && b->diagnostics != nullptr);
+    const uint32_t* diag_sorted = has_live_diags
+        ? reinterpret_cast<const uint32_t*>(b->diagnostics + b->diagnostic_count)
+        : nullptr;
+    const uint32_t* diag_pmax = diag_sorted ? (diag_sorted + b->diagnostic_count) : nullptr;
     const auto compute_line_diag = [&](uint32_t st, uint32_t le) noexcept -> uint8_t {
         uint8_t best_sev = 4u;
         if (has_live_diags) {
-            for (uint32_t di = 0u; di < b->diagnostic_count; ++di) {
-                const auto& diagnostic = b->diagnostics[di];
+            uint32_t lo = 0u, hi = b->diagnostic_count;
+            while (lo < hi) {
+                const uint32_t mid = lo + (hi - lo) / 2u;
+                if (b->diagnostics[diag_sorted[mid]].byte_start <= le) lo = mid + 1u;
+                else hi = mid;
+            }
+            for (uint32_t k = lo; k-- > 0u;) {
+                if (diag_pmax[k] < st) break;
+                const auto& diagnostic = b->diagnostics[diag_sorted[k]];
                 const bool matches = (diagnostic.byte_start == diagnostic.byte_end)
                     ? (diagnostic.byte_start >= st && diagnostic.byte_start <= le)
                     : (diagnostic.byte_end > st && diagnostic.byte_start <= le);
@@ -3912,17 +3952,20 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     if (ext && ext->inlay_hint_count > 0u && e->count > 0u) {
         const uint32_t min_vis_l = e->lines[0].index;
         const uint32_t max_vis_l = e->lines[e->count - 1u].index;
-        uint32_t vis_h_count = 0u;
-        for (uint32_t hi = 0u; hi < ext->inlay_hint_count; ++hi) {
-            const uint32_t hl = ext->inlay_hints[hi].line_index;
-            if (hl >= min_vis_l && hl <= max_vis_l) ++vis_h_count;
+        uint32_t lo = 0u, hi = ext->inlay_hint_count;
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2u;
+            if (ext->inlay_hints[mid].line_index < min_vis_l) lo = mid + 1u;
+            else hi = mid;
         }
+        uint32_t end_hi = lo;
+        while (end_hi < ext->inlay_hint_count && ext->inlay_hints[end_hi].line_index <= max_vis_l) ++end_hi;
+        const uint32_t vis_h_count = end_hi - lo;
         if (vis_h_count > 0u) {
             if (CodeInlayHint* dst = ctx->frame_arena.alloc<CodeInlayHint>(vis_h_count)) {
                 uint32_t out_hi = 0u;
-                for (uint32_t hi = 0u; hi < ext->inlay_hint_count && out_hi < vis_h_count; ++hi) {
-                    const auto& sh = ext->inlay_hints[hi];
-                    if (sh.line_index < min_vis_l || sh.line_index > max_vis_l) continue;
+                for (uint32_t hi_i = lo; hi_i < end_hi; ++hi_i) {
+                    const auto& sh = ext->inlay_hints[hi_i];
                     const Str txt = ctx->frame_arena.push_str(ext->inlay_text_blob + sh.text_off, sh.text_len);
                     dst[out_hi++] = {sh.line_index, sh.col_byte, txt, sh.color, sh.background, sh.border_color, sh.radius_px};
                 }
@@ -3934,21 +3977,20 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     if (ext && ext->inline_highlight_count > 0u && e->count > 0u) {
         const uint32_t min_vis_l = e->lines[0].index;
         const uint32_t max_vis_l = e->lines[e->count - 1u].index;
-        uint32_t vis_ih_count = 0u;
-        for (uint32_t ii = 0u; ii < ext->inline_highlight_count; ++ii) {
-            const uint32_t hl = ext->inline_highlights[ii].line_index;
-            if (hl >= min_vis_l && hl <= max_vis_l) ++vis_ih_count;
+        uint32_t lo = 0u, hi = ext->inline_highlight_count;
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2u;
+            if (ext->inline_highlights[mid].line_index < min_vis_l) lo = mid + 1u;
+            else hi = mid;
         }
+        uint32_t end_ii = lo;
+        while (end_ii < ext->inline_highlight_count && ext->inline_highlights[end_ii].line_index <= max_vis_l) ++end_ii;
+        const uint32_t vis_ih_count = end_ii - lo;
         if (vis_ih_count > 0u) {
             if (CodeInlineHighlight* dst = ctx->frame_arena.alloc<CodeInlineHighlight>(vis_ih_count)) {
-                uint32_t out_ii = 0u;
-                for (uint32_t ii = 0u; ii < ext->inline_highlight_count && out_ii < vis_ih_count; ++ii) {
-                    const auto& ih = ext->inline_highlights[ii];
-                    if (ih.line_index < min_vis_l || ih.line_index > max_vis_l) continue;
-                    dst[out_ii++] = ih;
-                }
+                std::memcpy(dst, ext->inline_highlights + lo, size_t(vis_ih_count) * sizeof(CodeInlineHighlight));
                 e->inline_highlights = dst;
-                e->inline_highlight_count = out_ii;
+                e->inline_highlight_count = vis_ih_count;
             }
         }
     }
@@ -4123,14 +4165,25 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         const uint32_t hcol = editor_hit(ctx, d, hstr, ui.pointer_pos.x - origin_x + cold->edit_scroll_x);
         const uint32_t hbyte = hst + hcol;
         const TextDiagnostic* hit_diag = nullptr;
-        for (uint32_t di = 0u; di < b->diagnostic_count; ++di) {
-            const auto& diag = b->diagnostics[di];
+        uint32_t best_orig_idx = UINT32_MAX;
+        uint32_t lo = 0u, hi = b->diagnostic_count;
+        while (lo < hi) {
+            const uint32_t mid = lo + (hi - lo) / 2u;
+            if (b->diagnostics[diag_sorted[mid]].byte_start <= hle) lo = mid + 1u;
+            else hi = mid;
+        }
+        for (uint32_t k = lo; k-- > 0u;) {
+            if (diag_pmax[k] < hst) break;
+            const uint32_t orig_i = diag_sorted[k];
+            if (orig_i >= best_orig_idx) continue;
+            const auto& diag = b->diagnostics[orig_i];
             if (!diag.message.chars || diag.message.length == 0u) continue;
-            if (diag.byte_end > diag.byte_start) {
-                if (hbyte >= diag.byte_start && hbyte <= diag.byte_end) { hit_diag = &diag; break; }
-            } else if (diag.byte_start >= hst && diag.byte_start <= hle) {
+            const bool hit = (diag.byte_end > diag.byte_start)
+                ? (hbyte >= diag.byte_start && hbyte <= diag.byte_end)
+                : (diag.byte_start >= hst && diag.byte_start <= hle);
+            if (hit) {
+                best_orig_idx = orig_i;
                 hit_diag = &diag;
-                break;
             }
         }
         if (hit_diag) {
