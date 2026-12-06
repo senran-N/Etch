@@ -414,6 +414,52 @@ static bool table_viewport_regression() noexcept {
     destroy_context(c);set_current_context(nullptr);return ok;
 }
 static float stream_height(uint32_t, void* value) noexcept { return value ? *static_cast<float*>(value) : 300; }
+static bool list_jump_before_declaration_regression() noexcept {
+    Context* ctx = create_context({.headless = true});
+    if (!ctx) return false;
+    struct Measure {
+        float height;
+        uint32_t calls;
+    };
+    const auto measure_height = [](uint32_t, void* user) noexcept {
+        auto& m = *static_cast<Measure*>(user);
+        ++m.calls;
+        return m.height;
+    };
+    Measure old_data = {32.f, 0u}, new_data = {45.f, 0u};
+    const uint32_t list = id("jump-before-declaration");
+    const FrameDesc frame = {.viewport_w = 400, .viewport_h = 200};
+    VirtualListDesc desc = {
+        .id = list, .item_count = 3000u, .height = Sizing::fixed(200.f),
+        .measure_height_fn = measure_height, .measure_user_data = &old_data, .variable_height = true,
+    };
+    begin_frame(ctx, frame);
+    begin_virtual_list(desc);
+    end_virtual_list();
+    end_frame(ctx);
+    const uint32_t old_calls = old_data.calls;
+
+    begin_frame(ctx, frame);
+    virtual_list_invalidate_heights(list);
+    virtual_list_scroll_to_row(list, 2750u, 32.f, AlignY::Top);
+    virtual_list_scroll_to_row(list, 400u, 45.f, AlignY::Top);
+    bool ok = old_data.calls == old_calls && new_data.calls == 0u;
+    desc.measure_user_data = &new_data;
+    const auto slice = begin_virtual_list(desc);
+    end_virtual_list();
+    ok &= slice.first_index <= 400u && slice.end_index > 400u &&
+          std::fabs(slice.scroll_y - 400.0 * new_data.height) < 0.5 &&
+          old_data.calls == old_calls && new_data.calls > 400u && new_data.calls < 1024u;
+    virtual_list_scroll_to_row(list, 350u, 45.f, AlignY::Top);
+    ok &= std::fabs(virtual_list_scroll_offset(list) - 350.0 * new_data.height) < 0.5;
+    end_frame(ctx);
+    virtual_list_scroll_to_row(list, 300u, 45.f, AlignY::Top);
+    ok &= std::fabs(virtual_list_scroll_offset(list) - 300.0 * new_data.height) < 0.5;
+    destroy_context(ctx);
+    set_current_context(nullptr);
+    return ok;
+}
+
 static bool list_append_regression() noexcept {
     Context* c=create_context({.headless=true});if(!c)return false;
     const auto metrics=font_metrics(kFontSans,24);
@@ -488,7 +534,7 @@ static bool list_append_regression() noexcept {
 static bool list_suite() noexcept {
     Context* c=create_context({.headless=true});if(!c)return false;VirtualListSlice slice={};
     for(uint32_t i=0;i<3;++i){begin_frame(c,{.viewport_w=400,.viewport_h=200});slice=begin_virtual_list({.id=id("million"),.item_count=1000000,.item_height_px=20,.height=Sizing::fixed(200),.variable_height=true});end_virtual_list();end_frame(c);if(i==0)virtual_list_scroll_to_row(id("million"),999900,20,AlignY::Top);}
-    const bool ok=slice.first_index>999880 && slice.end_index-slice.first_index<20 && frame_stats(c).arena_used_bytes<1024*1024;destroy_context(c);set_current_context(nullptr);return ok && table_viewport_regression() && list_append_regression();
+    const bool ok=slice.first_index>999880 && slice.end_index-slice.first_index<20 && frame_stats(c).arena_used_bytes<1024*1024;destroy_context(c);set_current_context(nullptr);return ok && table_viewport_regression() && list_append_regression() && list_jump_before_declaration_regression();
 }
 static bool source_ok(const unsigned char* p,size_t size,const char* entry) noexcept {
     if(size<2 || p[size-1]!=0 || std::strlen(reinterpret_cast<const char*>(p))!=size-1)return false;

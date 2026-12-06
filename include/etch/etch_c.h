@@ -3146,6 +3146,7 @@ ETCH_API void etch_virtual_list_set_item_height(uint32_t list_id, uint32_t row_i
 ETCH_API void etch_virtual_list_invalidate_heights(uint32_t list_id);
 ETCH_API double etch_virtual_list_scroll_offset(uint32_t list_id);
 ETCH_API void etch_set_virtual_list_scroll_offset(uint32_t list_id, double offset_y, bool stop_momentum);
+/* In an active frame, a jump before etch_begin_virtual_list() uses that declaration's measurements. */
 ETCH_API void etch_virtual_list_scroll_to_row(uint32_t list_id, uint32_t row_index, float item_height_px, EtchAlignY align);
 ETCH_API bool etch_virtual_list_is_at_bottom(uint32_t list_id);
 ETCH_API void etch_virtual_list_scroll_to_bottom(uint32_t list_id, bool stop_momentum);

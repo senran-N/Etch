@@ -1124,11 +1124,16 @@ void virtual_list_scroll_to_row(
     }
     ws->is_user_element = true;
     ws->is_virtual_list = true;
+    request_redraw(ctx);
     if (!ctx->in_frame || vc->vlist_built_frame != ctx->active_ui->frame_index) {
         vc->vlist_pending_scroll = true;
         vc->vlist_pending_scroll_row = row_index;
         vc->vlist_pending_scroll_item_h = item_height_px;
         vc->vlist_pending_scroll_align = align;
+        // The current frame's declaration may replace the measurement callback or its data.
+        if (ctx->in_frame) {
+            return;
+        }
     }
     auto* cache = find_vlist(ctx->active_ui, list_id);
     if (cache && cache->item_count == 0u) {
@@ -1136,7 +1141,6 @@ void virtual_list_scroll_to_row(
     }
     apply_vlist_scroll_to_row(ctx, ws, cache, row_index, item_height_px, align, 0.0);
     vc->vlist_stuck_bottom = (vc->vscroll_max_y <= 0.5) || (vc->vscroll_pos_y >= vc->vscroll_max_y - 2.0);
-    request_redraw(ctx);
 }
 
 CanvasState begin_canvas(const CanvasDesc& desc_in) noexcept {

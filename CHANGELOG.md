@@ -13,6 +13,7 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Use the upcoming virtual-list measurement data for row jumps issued inside a frame before the list is declared.
 - Keep secondary Vulkan windows from waiting for an available swapchain image in the patched Windows SDL3 package.
 - Deliver Windows UI Automation child invalidation events when the semantic tree changes.
 - Preserve multiline syntax highlighting beyond the editor's viewport and across document changes.

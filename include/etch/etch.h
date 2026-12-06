@@ -3470,6 +3470,7 @@ void virtual_list_set_item_height(uint32_t list_id, uint32_t row_index, float he
 void virtual_list_invalidate_heights(uint32_t list_id) noexcept;
 double virtual_list_scroll_offset(uint32_t list_id) noexcept;
 void set_virtual_list_scroll_offset(uint32_t list_id, double offset_y, bool stop_momentum = true) noexcept;
+// In an active frame, a jump before begin_virtual_list() uses that declaration's measurements.
 void virtual_list_scroll_to_row(
     uint32_t list_id,
     uint32_t row_index,
