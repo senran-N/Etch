@@ -78,12 +78,13 @@ SplitResult begin_split(const SplitDesc& desc) noexcept {
         }
     }
 
-    const auto apply_delta_px = [&](float delta_px) noexcept {
+    const auto apply_step = [&](float dir, float step_px) noexcept {
+        const float delta_px = dir * step_px;
         if (is_fixed_mode) {
             sc->split_extent_px = clamp_range(sc->split_extent_px + (is_first ? delta_px : -delta_px), min_ext, max_ext);
             extent_mutated = true;
         } else {
-            sc->split_ratio += (avail > 1.0f) ? (delta_px / avail) : (delta_px > 0.0f ? 0.01f : -0.01f);
+            sc->split_ratio += (avail > 1.0f) ? (delta_px / avail) : (dir * 0.01f);
         }
         request_redraw(ctx);
     };
@@ -130,15 +131,15 @@ SplitResult begin_split(const SplitDesc& desc) noexcept {
             }
             request_redraw(ctx);
         } else {
-            apply_delta_px((action.action == A11yAction::Increment ? 1.0f : -1.0f) * desc.keyboard_step_px);
+            apply_step(action.action == A11yAction::Increment ? 1.0f : -1.0f, desc.keyboard_step_px);
         }
     }
 
     if (focused(div_id) && (is_fixed_mode || avail > 1.0f)) {
-        float delta = 0.0f;
-        if (key_pressed(desc.axis == Axis::Row ? SDLK_LEFT : SDLK_UP, true)) delta = -desc.keyboard_step_px;
-        if (key_pressed(desc.axis == Axis::Row ? SDLK_RIGHT : SDLK_DOWN, true)) delta = desc.keyboard_step_px;
-        if (delta != 0.0f) apply_delta_px(delta);
+        float dir = 0.0f;
+        if (key_pressed(desc.axis == Axis::Row ? SDLK_LEFT : SDLK_UP, true)) dir = -1.0f;
+        if (key_pressed(desc.axis == Axis::Row ? SDLK_RIGHT : SDLK_DOWN, true)) dir = 1.0f;
+        if (dir != 0.0f && desc.keyboard_step_px != 0.0f) apply_step(dir, desc.keyboard_step_px);
         if (key_pressed(SDLK_HOME)) {
             if (is_fixed_mode) { sc->split_extent_px = is_first ? min_ext : max_ext; extent_mutated = true; request_redraw(ctx); }
             else sc->split_ratio = 0.0f;
