@@ -1,6 +1,7 @@
 // Arena memory pool, cross-frame StateMap, and WindowUiState helpers.
 
 #include "etch_internal.h"
+#include <algorithm>
 
 namespace etch {
 
@@ -409,26 +410,44 @@ bool state_map_prune(WindowUiState& ui, bool allow_shrink) noexcept {
                 evictable += cand_total;
                 live -= cand_total;
             } else {
-                uint32_t lo = min_f, hi = max_f;
-                while (lo < hi) {
-                    const uint32_t mid = lo + (hi - lo) / 2u;
-                    uint32_t cnt = 0u;
+                uint32_t strictly_older = 0u;
+                auto* cands = static_cast<uint32_t*>(std::malloc(size_t(cand_total) * sizeof(uint32_t)));
+                if (cands) {
+                    uint32_t c = 0u;
                     for (uint32_t i = 0u; i < map->capacity; ++i) {
                         const WidgetState& ws = map->entries[i];
                         if (ws.key == 0u || !keep_after_transient(ws)) continue;
-                        if (ws.last_seen_frame < frame_index && !is_pinned(ws) && ws.last_seen_frame <= mid) {
-                            ++cnt;
+                        if (ws.last_seen_frame < frame_index && !is_pinned(ws)) {
+                            cands[c++] = ws.last_seen_frame;
                         }
                     }
-                    if (cnt >= excess) hi = mid; else lo = mid + 1u;
-                }
-                lru_cutoff = lo;
-                uint32_t strictly_older = 0u;
-                for (uint32_t i = 0u; i < map->capacity; ++i) {
-                    const WidgetState& ws = map->entries[i];
-                    if (ws.key == 0u || !keep_after_transient(ws)) continue;
-                    if (ws.last_seen_frame < frame_index && !is_pinned(ws) && ws.last_seen_frame < lru_cutoff) {
-                        ++strictly_older;
+                    std::nth_element(cands, cands + (excess - 1u), cands + c);
+                    lru_cutoff = cands[excess - 1u];
+                    for (uint32_t k = 0u; k < excess; ++k) {
+                        if (cands[k] < lru_cutoff) ++strictly_older;
+                    }
+                    std::free(cands);
+                } else {
+                    uint32_t lo = min_f, hi = max_f;
+                    while (lo < hi) {
+                        const uint32_t mid = lo + (hi - lo) / 2u;
+                        uint32_t cnt = 0u;
+                        for (uint32_t i = 0u; i < map->capacity; ++i) {
+                            const WidgetState& ws = map->entries[i];
+                            if (ws.key == 0u || !keep_after_transient(ws)) continue;
+                            if (ws.last_seen_frame < frame_index && !is_pinned(ws) && ws.last_seen_frame <= mid) {
+                                ++cnt;
+                            }
+                        }
+                        if (cnt >= excess) hi = mid; else lo = mid + 1u;
+                    }
+                    lru_cutoff = lo;
+                    for (uint32_t i = 0u; i < map->capacity; ++i) {
+                        const WidgetState& ws = map->entries[i];
+                        if (ws.key == 0u || !keep_after_transient(ws)) continue;
+                        if (ws.last_seen_frame < frame_index && !is_pinned(ws) && ws.last_seen_frame < lru_cutoff) {
+                            ++strictly_older;
+                        }
                     }
                 }
                 lru_tie_budget = (excess > strictly_older) ? (excess - strictly_older) : 0u;
