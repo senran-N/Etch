@@ -1,6 +1,6 @@
 # Etch Consumer-Grade UI Kernel Specification
 
-> **Status**: Implemented in Etch `v0.1.0` (`ETCH_ABI_VERSION = 1`) — Normative Architecture & ABI Contract  
+> **Status**: Implemented since Etch `v0.1.0` (`ETCH_ABI_VERSION = 1`) — Normative Architecture & ABI Contract  
 > **Scope**: `Etch` (`include/etch/etch.h`, `include/etch/etch_c.h`, `src/etch_internal.h`, `src/etch_arena.cpp`, `src/etch_bidi.cpp`, `src/etch_containers.cpp`, `src/etch_editor.cpp`, `src/etch_emoji.cpp`, `src/etch_frame.cpp`, `src/etch_gpu.cpp`, `src/etch_input.cpp`, `src/etch_layout_engine.cpp`, `src/etch_layout.cpp`, `src/etch_motion.cpp`, `src/etch_render_cmd.cpp`, `src/etch_slug.cpp`, `src/etch_theme.cpp`, `src/etch_text_input.cpp`, `src/etch_widgets.cpp`, `src/etch_window_chrome.cpp`, `src/etch_workbench.cpp`, `src/etch_a11y_*.cpp`, `src/etch_c.cpp`)  
 > **Companion Spec**: `../Inlay/docs/CONSUMER_UI_AUTHORING_SPEC.md`
 

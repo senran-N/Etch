@@ -11,6 +11,10 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-06
+
+Patch release (`ETCH_ABI_VERSION = 1`, binary-compatible with `0.1.0`).
+
 ### Fixed
 
 - Use the upcoming virtual-list measurement data for row jumps issued inside a frame before the list is declared.
