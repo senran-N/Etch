@@ -409,7 +409,7 @@ Vec2 etch_measure_text(Str text, const LayoutTextConfig& config, void* user_data
         dims = measure_rich_slice(ctx, static_cast<const RichTextExtra*>(config.user_data), text);
     } else {
         const uint16_t font_id = config.font_id;
-        const float logical_font_px = config.font_size_px > 0.0f ? config.font_size_px : 14.0f;
+        const float logical_font_px = resolve_default_font_px(ctx, config.font_size_px);
         const float metric_h = scaled_font_span_px(ctx, font_id, logical_font_px);
         const float letter_spacing = config.letter_spacing;
         if (!text.chars || text.length == 0u) {
@@ -455,7 +455,7 @@ bool etch_measure_ascii_fast_layout(
         return false;
     }
     uint16_t req_font_id = config.font_id;
-    float logical_px = config.font_size_px > 0.0f ? config.font_size_px : 14.0f;
+    float logical_px = resolve_default_font_px(ctx, config.font_size_px);
     float ls = config.letter_spacing;
     float metric_h = 0.0f;
     if (config.is_rich) {
@@ -470,7 +470,7 @@ bool etch_measure_ascii_fast_layout(
             return false;
         }
         req_font_id = sp.font_id;
-        logical_px = sp.font_size_px > 0.0f ? sp.font_size_px : 14.0f;
+        logical_px = resolve_default_font_px(ctx, sp.font_size_px);
         ls = sp.letter_spacing;
         metric_h = rich->line_height_px;
     } else {
@@ -2117,7 +2117,8 @@ static void emit_slug_outline_quad(
     const float dpi = ctx->active_ui->dpi_scale > 0.0f ? ctx->active_ui->dpi_scale : 1.0f;
     const bool layer_scaled = layer && (std::fabs(layer->resolved_scale.x - 1.0f) > 1e-3f ||
                                        std::fabs(layer->resolved_scale.y - 1.0f) > 1e-3f);
-    if (ctx->atlas.hinted_small_text && !color_layer && phys_px / dpi <= 24.5f && snap_glyph && !layer_scaled) {
+    const bool filter_allows_hinted = !ctx->active_filter_group || ctx->atlas.subpixel_is_r8;
+    if (ctx->atlas.hinted_small_text && filter_allows_hinted && !color_layer && phys_px / dpi <= 24.5f && snap_glyph && !layer_scaled) {
         const uint64_t key_prefix = prepare_hinted_glyph_key(ctx->atlas, slot_idx, phys_px);
         if (key_prefix &&
             emit_hinted_glyph_quad(ctx, key_prefix, glyph_id, pen_x_px + x_offset_em * scale_px,
@@ -2753,7 +2754,8 @@ void emit_rich_text_command(
             const float scale_1px = slot.scale_1px;
             const float scale_px = scale_1px * phys_px;
             const bool flat_hinted = !ctx->active_render_layer && snap_text &&
-                ctx->atlas.hinted_small_text && (phys_px / dpi <= 24.5f);
+                ctx->atlas.hinted_small_text && (!ctx->active_filter_group || ctx->atlas.subpixel_is_r8) &&
+                (phys_px / dpi <= 24.5f);
             const uint64_t key_prefix = flat_hinted
                 ? prepare_hinted_glyph_key(ctx->atlas, ch.ascii_slot, phys_px)
                 : 0ull;
@@ -2901,7 +2903,7 @@ void emit_text_command(
     }
     const FontSlot& primary = ctx->atlas.slots[primary_slot];
 
-    const float logical_font_px = td.font_size_px > 0.0f ? td.font_size_px : 14.0f;
+    const float logical_font_px = resolve_default_font_px(ctx, td.font_size_px);
     const float phys_px = logical_font_px * dpi;
     const float ascender_px = primary.ascent_em * phys_px;
     const float line_top_px = cmd->bounds.y * dpi;
@@ -2911,7 +2913,7 @@ void emit_text_command(
     const float letter_spacing_px = td.letter_spacing * dpi;
     const float tab_advance_px = 4.0f * primary.space_advance_em * phys_px + letter_spacing_px;
     const bool flat_hinted = !ctx->active_render_layer && snap_text && ctx->atlas.hinted_small_text &&
-        phys_px / dpi <= 24.5f;
+        (!ctx->active_filter_group || ctx->atlas.subpixel_is_r8) && phys_px / dpi <= 24.5f;
 
     const Color tint = td.text_color;
 

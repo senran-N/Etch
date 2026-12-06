@@ -828,11 +828,45 @@ constexpr UINT_PTR kWin32NativeMenuSubclassId = 0x45544D4Eu; // 'ETMN'
 void utf8_to_wide_trunc(Str src, wchar_t* dst, size_t dst_cap) noexcept {
     if (!dst || dst_cap == 0u) return;
     dst[0] = L'\0';
-    if (!src.chars || src.length == 0u) return;
-    const int n = MultiByteToWideChar(CP_UTF8, 0, src.chars, static_cast<int>(src.length),
-                                      dst, static_cast<int>(dst_cap - 1u));
-    if (n > 0) dst[n] = L'\0';
-    else dst[dst_cap - 1u] = L'\0';
+    if (!src.chars || src.length == 0u || dst_cap <= 1u) return;
+    const int max_w = static_cast<int>(dst_cap - 1u);
+    int n = MultiByteToWideChar(CP_UTF8, 0, src.chars, static_cast<int>(src.length), dst, max_w);
+    if (n > 0) {
+        if (n > max_w) n = max_w;
+        while (n > 0 && dst[n - 1] >= 0xD800u && dst[n - 1] <= 0xDBFFu) --n;
+        dst[n] = L'\0';
+        return;
+    }
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        // Binary search longest UTF-8 prefix that fits cleanly without splitting a UTF-8 or UTF-16 surrogate pair.
+        uint32_t lo = 0u, hi = src.length;
+        uint32_t best = 0u;
+        while (lo <= hi) {
+            const uint32_t mid = lo + (hi - lo) / 2u;
+            const uint32_t clamped = utf8_clamp_boundary(src.chars, src.length, mid);
+            if (clamped == 0u) {
+                lo = mid + 1u;
+                continue;
+            }
+            const int need = MultiByteToWideChar(CP_UTF8, 0, src.chars, static_cast<int>(clamped), nullptr, 0);
+            if (need > 0 && need <= max_w) {
+                best = clamped;
+                lo = mid + 1u;
+            } else {
+                if (mid == 0u) break;
+                hi = mid - 1u;
+            }
+        }
+        if (best > 0u) {
+            n = MultiByteToWideChar(CP_UTF8, 0, src.chars, static_cast<int>(best), dst, max_w);
+            if (n > 0) {
+                while (n > 0 && dst[n - 1] >= 0xD800u && dst[n - 1] <= 0xDBFFu) --n;
+                dst[n] = L'\0';
+                return;
+            }
+        }
+    }
+    dst[0] = L'\0';
 }
 LRESULT CALLBACK win32_native_menu_subclass_proc(
     HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) noexcept
@@ -1114,7 +1148,7 @@ void parse_macos_menu_shortcut(Str shortcut, char (&out_key)[8], unsigned long* 
             reinterpret_cast<SetIdFn>(objc_msgSend)(item, sel_set_target, target_obj);
             reinterpret_cast<SetLongFn>(objc_msgSend)(item, sel_set_tag, static_cast<long>(it.id));
             reinterpret_cast<SetLongFn>(objc_msgSend)(item, sel_set_state, it.checked ? 1L : 0L);
-            if (key_eq[0] != '\0' && mod_mask != 0UL) {
+            if (key_eq[0] != '\0') {
                 reinterpret_cast<SetULongFn>(objc_msgSend)(item, sel_set_mod, mod_mask);
             }
         }
@@ -1167,51 +1201,136 @@ bool notify_desktop(Context* ctx, const DesktopNotificationDesc& desc) noexcept 
     }
     ++target->desktop_notification_count;
     if (!target->headless && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
+        bool native_delivered = false;
 #if defined(_WIN32)
         HWND hwnd = target->window
             ? static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(target->window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr))
             : nullptr;
         if (hwnd) {
+            uint32_t nid_uid = (desc.tag != 0u) ? (0x45540000u ^ desc.tag) : 0x45544348u; // 'ETCH'
+            if (nid_uid == 0u) nid_uid = 0x45544349u;
+            if (target->win32_notify_hwnd && target->win32_notify_hwnd != hwnd) {
+                for (uint32_t i = 0u; i < target->win32_notify_id_count; ++i) {
+                    NOTIFYICONDATAW del_nid = {};
+                    del_nid.cbSize = sizeof(del_nid);
+                    del_nid.hWnd = static_cast<HWND>(target->win32_notify_hwnd);
+                    del_nid.uID = target->win32_notify_ids[i];
+                    (void)Shell_NotifyIconW(NIM_DELETE, &del_nid);
+                }
+                target->win32_notify_id_count = 0u;
+                target->win32_notify_icon_added = false;
+                target->win32_notify_hwnd = nullptr;
+            }
+            bool already_added = false;
+            for (uint32_t i = 0u; i < target->win32_notify_id_count; ++i) {
+                if (target->win32_notify_ids[i] == nid_uid) {
+                    already_added = true;
+                    break;
+                }
+            }
             NOTIFYICONDATAW nid = {};
             nid.cbSize = sizeof(nid);
             nid.hWnd = hwnd;
-            nid.uID = 0x45544348u; // 'ETCH'
+            nid.uID = nid_uid;
             nid.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
             nid.hIcon = LoadIconW(nullptr, reinterpret_cast<LPCWSTR>(IDI_INFORMATION));
             nid.dwInfoFlags = NIIF_INFO | (desc.silent ? NIIF_NOSOUND : 0u);
             utf8_to_wide_trunc(desc.title.length ? desc.title : str_lit("Notification"), nid.szInfoTitle, 64u);
             utf8_to_wide_trunc(desc.body.length ? desc.body : desc.title, nid.szInfo, 256u);
             utf8_to_wide_trunc(desc.title.length ? desc.title : str_lit("Etch"), nid.szTip, 128u);
-            if (!target->win32_notify_icon_added || target->win32_notify_hwnd != hwnd) {
+            if (!already_added) {
                 if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+                    native_delivered = true;
                     target->win32_notify_icon_added = true;
                     target->win32_notify_hwnd = hwnd;
+                    if (target->win32_notify_id_count == target->win32_notify_id_cap) {
+                        const uint32_t next_cap = target->win32_notify_id_cap ? (target->win32_notify_id_cap * 2u) : 8u;
+                        if (void* p = std::realloc(target->win32_notify_ids, size_t(next_cap) * sizeof(uint32_t))) {
+                            target->win32_notify_ids = static_cast<uint32_t*>(p);
+                            target->win32_notify_id_cap = next_cap;
+                        }
+                    }
+                    if (target->win32_notify_ids && target->win32_notify_id_count < target->win32_notify_id_cap) {
+                        target->win32_notify_ids[target->win32_notify_id_count++] = nid_uid;
+                    }
                 }
             } else {
-                (void)Shell_NotifyIconW(NIM_MODIFY, &nid);
+                native_delivered = Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
+            }
+        }
+#elif defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE
+        if (Class notif_cls = objc_getClass("NSUserNotification")) {
+            if (Class center_cls = objc_getClass("NSUserNotificationCenter")) {
+                using GetClsFn = ::id (*)(Class, SEL);
+                using AllocFn = ::id (*)(Class, SEL);
+                using InitFn = ::id (*)(::id, SEL);
+                using SetIdFn = void (*)(::id, SEL, ::id);
+                using VoidFn = void (*)(::id, SEL);
+                ::id center = reinterpret_cast<GetClsFn>(objc_msgSend)(center_cls, sel_registerName("defaultUserNotificationCenter"));
+                ::id notif = reinterpret_cast<AllocFn>(objc_msgSend)(notif_cls, sel_registerName("alloc"));
+                if (notif) notif = reinterpret_cast<InitFn>(objc_msgSend)(notif, sel_registerName("init"));
+                if (center && notif) {
+                    const Str title_s = desc.title.length ? desc.title : str_lit("Notification");
+                    const Str body_s = desc.body.length ? desc.body : desc.title;
+                    reinterpret_cast<SetIdFn>(objc_msgSend)(notif, sel_registerName("setTitle:"), macos_menu_nsstring(title_s));
+                    reinterpret_cast<SetIdFn>(objc_msgSend)(notif, sel_registerName("setInformativeText:"), macos_menu_nsstring(body_s));
+                    if (desc.tag != 0u) {
+                        char tag_id[32] = {};
+                        const int n = std::snprintf(tag_id, sizeof(tag_id), "etch.notif.%u", desc.tag);
+                        if (n > 0) {
+                            reinterpret_cast<SetIdFn>(objc_msgSend)(
+                                notif, sel_registerName("setIdentifier:"),
+                                macos_menu_nsstring(Str{tag_id, static_cast<uint32_t>(n), false}));
+                        }
+                    }
+                    if (!desc.silent) {
+                        reinterpret_cast<SetIdFn>(objc_msgSend)(
+                            notif, sel_registerName("setSoundName:"), macos_menu_nsstring(str_lit("NSUserNotificationDefaultSoundName")));
+                    }
+                    reinterpret_cast<SetIdFn>(objc_msgSend)(center, sel_registerName("deliverNotification:"), notif);
+                    native_delivered = true;
+                }
+                if (notif) {
+                    reinterpret_cast<VoidFn>(objc_msgSend)(notif, sel_registerName("release"));
+                }
             }
         }
 #elif defined(__linux__) && !defined(__ANDROID__)
         // Linux: double-fork + waitpid(pid1) avoids zombie processes without touching SIGCHLD.
         char title_z[256] = {};
         char body_z[512] = {};
+        char tag_hint[192] = {};
         const uint32_t raw_tn = (desc.title.chars && desc.title.length > 0u) ? (desc.title.length < 255u ? desc.title.length : 255u) : 0u;
         const uint32_t raw_bn = (desc.body.chars && desc.body.length > 0u) ? (desc.body.length < 511u ? desc.body.length : 511u) : 0u;
         const uint32_t tn = raw_tn > 0u ? utf8_clamp_boundary(desc.title.chars, desc.title.length, raw_tn) : 0u;
         const uint32_t bn = raw_bn > 0u ? utf8_clamp_boundary(desc.body.chars, desc.body.length, raw_bn) : 0u;
         if (tn > 0u) std::memcpy(title_z, desc.title.chars, tn);
         if (bn > 0u) std::memcpy(body_z, desc.body.chars, bn);
+        bool has_tag = false;
+        if (desc.tag != 0u) {
+            std::snprintf(tag_hint, sizeof(tag_hint), "string:x-canonical-private-synchronous:etch-%u", desc.tag);
+            has_tag = true;
+        }
         bool spawn_ok = false;
         const pid_t pid1 = fork();
         if (pid1 == 0) {
             const pid_t pid2 = fork();
             if (pid2 == 0) {
-                char* const argv[] = {
-                    const_cast<char*>("notify-send"),
-                    tn > 0u ? title_z : const_cast<char*>("Notification"),
-                    bn > 0u ? body_z : const_cast<char*>(""),
-                    nullptr
-                };
+                char* argv[10] = {};
+                int argc = 0;
+                argv[argc++] = const_cast<char*>("notify-send");
+                if (desc.silent) {
+                    argv[argc++] = const_cast<char*>("-h");
+                    argv[argc++] = const_cast<char*>("boolean:suppress-sound:true");
+                }
+                if (has_tag) {
+                    argv[argc++] = const_cast<char*>("-h");
+                    argv[argc++] = tag_hint;
+                }
+                argv[argc++] = const_cast<char*>("--");
+                argv[argc++] = tn > 0u ? title_z : const_cast<char*>("Notification");
+                argv[argc++] = bn > 0u ? body_z : const_cast<char*>("");
+                argv[argc] = nullptr;
                 execvp("notify-send", argv);
                 _exit(127);
             }
@@ -1228,11 +1347,12 @@ bool notify_desktop(Context* ctx, const DesktopNotificationDesc& desc) noexcept 
             --target->desktop_notification_count;
             return false;
         }
+        native_delivered = true;
 #endif
-        if (target->window) {
+        if (target->window && !desc.silent) {
             (void)SDL_FlashWindow(target->window, SDL_FLASH_BRIEFLY);
         }
-        if (!desc.silent) {
+        if (!desc.silent && !native_delivered) {
             (void)system_beep();
         }
     }
@@ -1247,15 +1367,29 @@ uint32_t desktop_notification_count(const Context* ctx) noexcept {
 void shutdown_native_os_integration(Context* ctx) noexcept {
     if (!ctx) return;
 #if defined(_WIN32)
-    if (ctx->win32_notify_icon_added && ctx->win32_notify_hwnd) {
-        NOTIFYICONDATAW nid = {};
-        nid.cbSize = sizeof(nid);
-        nid.hWnd = static_cast<HWND>(ctx->win32_notify_hwnd);
-        nid.uID = 0x45544348u;
-        (void)Shell_NotifyIconW(NIM_DELETE, &nid);
+    if (ctx->win32_notify_hwnd) {
+        if (ctx->win32_notify_id_count > 0u && ctx->win32_notify_ids) {
+            for (uint32_t i = 0u; i < ctx->win32_notify_id_count; ++i) {
+                NOTIFYICONDATAW nid = {};
+                nid.cbSize = sizeof(nid);
+                nid.hWnd = static_cast<HWND>(ctx->win32_notify_hwnd);
+                nid.uID = ctx->win32_notify_ids[i];
+                (void)Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+        } else if (ctx->win32_notify_icon_added) {
+            NOTIFYICONDATAW nid = {};
+            nid.cbSize = sizeof(nid);
+            nid.hWnd = static_cast<HWND>(ctx->win32_notify_hwnd);
+            nid.uID = 0x45544348u;
+            (void)Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
         ctx->win32_notify_icon_added = false;
         ctx->win32_notify_hwnd = nullptr;
     }
+    std::free(ctx->win32_notify_ids);
+    ctx->win32_notify_ids = nullptr;
+    ctx->win32_notify_id_count = 0u;
+    ctx->win32_notify_id_cap = 0u;
     win32_detach_native_menu(ctx, false);
     std::free(ctx->native_menu_id_map);
     ctx->native_menu_id_map = nullptr;
@@ -1329,7 +1463,8 @@ void populate_tray_menu_recursive(
             continue;
         }
         char lbl[256] = {};
-        const uint32_t n = (it.label.chars && it.label.length > 0u) ? (it.label.length < 255u ? it.label.length : 255u) : 0u;
+        const uint32_t raw_n = (it.label.chars && it.label.length > 0u) ? (it.label.length < 255u ? it.label.length : 255u) : 0u;
+        const uint32_t n = raw_n > 0u ? utf8_clamp_boundary(it.label.chars, it.label.length, raw_n) : 0u;
         if (n > 0u) std::memcpy(lbl, it.label.chars, n);
         lbl[n] = '\0';
         if (!it.submenu.empty()) {
@@ -1371,7 +1506,8 @@ Tray* create_tray(Context* ctx, Str tooltip) noexcept {
     }
     if ((!target || !target->headless) && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
         char tip[256] = {};
-        const uint32_t n = (tooltip.chars && tooltip.length > 0u) ? (tooltip.length < 255u ? tooltip.length : 255u) : 0u;
+        const uint32_t raw_n = (tooltip.chars && tooltip.length > 0u) ? (tooltip.length < 255u ? tooltip.length : 255u) : 0u;
+        const uint32_t n = raw_n > 0u ? utf8_clamp_boundary(tooltip.chars, tooltip.length, raw_n) : 0u;
         if (n > 0u) std::memcpy(tip, tooltip.chars, n);
         tip[n] = '\0';
         t->sdl_tray = SDL_CreateTray(nullptr, n > 0u ? tip : nullptr);
@@ -1403,7 +1539,8 @@ bool tray_set_tooltip(Tray* tray, Str tooltip) noexcept {
     if (!tray) return false;
     if (tray->sdl_tray) {
         char tip[256] = {};
-        const uint32_t n = (tooltip.chars && tooltip.length > 0u) ? (tooltip.length < 255u ? tooltip.length : 255u) : 0u;
+        const uint32_t raw_n = (tooltip.chars && tooltip.length > 0u) ? (tooltip.length < 255u ? tooltip.length : 255u) : 0u;
+        const uint32_t n = raw_n > 0u ? utf8_clamp_boundary(tooltip.chars, tooltip.length, raw_n) : 0u;
         if (n > 0u) std::memcpy(tip, tooltip.chars, n);
         tip[n] = '\0';
         SDL_SetTrayTooltip(tray->sdl_tray, n > 0u ? tip : nullptr);
@@ -1547,6 +1684,8 @@ bool set_native_menu_bar(Context* ctx, SDL_Window* window, std::span<const MenuB
     }
 #else
     (void)window;
+    target->native_menu_item_count = 0u;
+    return false;
 #endif
     return true;
 }

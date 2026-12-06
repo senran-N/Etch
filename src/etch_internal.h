@@ -1090,6 +1090,7 @@ struct WidgetState {
     bool     is_multiline_input : 1 = false;
     bool     suppress_popup_keys : 1 = false;
     bool     accept_ghost_on_tab : 1 = false;
+    bool     capture_tab_key : 1 = false;
     bool     spring_initialized : 1 = false;
     bool     show_scrollbar : 1 = true;
     bool     is_scroll_x : 1 = false;
@@ -1919,6 +1920,7 @@ struct TableStackEntry {
     uint32_t* vis_order = nullptr;
     uint32_t count = 0;
     uint32_t cursor_row = 0; uint32_t end_row = 0; uint32_t col_cursor = 0;
+    Color row_bg = {};
     bool row_open = false; bool cell_open = false;
 };
 struct ModalFocusScope { uint32_t id = 0; uint32_t restore = 0; uint32_t seen = 0; };
@@ -2423,6 +2425,7 @@ struct Context {
     const VisualLayerNode* active_render_layer = nullptr;
     float time_scale = 1;
     float ui_zoom = 1.0f;
+    float default_font_size_px = 14.0f;
     bool reduced_motion = false;
     bool respect_system_reduced_motion = true;
     AppLifecycleState app_lifecycle = AppLifecycleState::Foreground;
@@ -2616,6 +2619,8 @@ struct Context {
     SDL_GPUTransferBuffer*   texture_upload_buf = nullptr; uint32_t texture_upload_cap = 0;
     SDL_GPUTexture**         mipmapped_textures = nullptr;
     uint32_t                 mipmapped_texture_count = 0u, mipmapped_texture_cap = 0u;
+    SDL_GPUTexture**         premultiplied_textures = nullptr;
+    uint32_t                 premultiplied_texture_count = 0u, premultiplied_texture_cap = 0u;
     uint32_t atlas_tbuf_size = 0;
     SDL_GPUBuffer*           slug_curve_gpu_buf = nullptr;
     uint32_t                 slug_curve_gpu_cap = 0;
@@ -2643,6 +2648,9 @@ struct Context {
     uint32_t      desktop_notification_count = 0u;
     bool          win32_notify_icon_added = false;
     void*         win32_notify_hwnd = nullptr;
+    uint32_t*     win32_notify_ids = nullptr;
+    uint32_t      win32_notify_id_count = 0u;
+    uint32_t      win32_notify_id_cap = 0u;
     void*         native_menu_handle = nullptr;
     void*         native_menu_hwnd = nullptr;
     void*         native_menu_target = nullptr;
@@ -3280,7 +3288,7 @@ bool a11y_commit_snapshot(Context* ctx) noexcept;
 bool a11y_take_any(uint32_t id, uint32_t mask, PendingA11yAction* out = nullptr) noexcept;
 bool a11y_take(uint32_t id, A11yAction action, PendingA11yAction* out = nullptr) noexcept;
 void a11y_toggle(uint32_t id, bool* open) noexcept;
-void a11y_semantic(uint32_t id, A11yRole role, Str label = {}, uint32_t states = 0, uint32_t actions = 0, float value = 0, float lo = 0, float hi = 0) noexcept;
+void a11y_semantic(uint32_t id, A11yRole role, Str label = {}, uint32_t states = 0, uint32_t actions = 0, float value = 0, float lo = 0, float hi = 0, Str value_text = {}) noexcept;
 
 // Cross-TU internals (etch_containers.cpp)
 VarVirtualListCache* find_vlist(WindowUiState* ui, uint32_t id) noexcept;
@@ -3423,6 +3431,11 @@ const SlugRawCurve* expand_vector_stroke( Context* ctx, Str svg_path_d, std::spa
 // Cross-TU internals (etch_surface.cpp)
 int32_t shader_surface_timeout(const Context* ctx, SDL_Window* window, bool all_windows, int32_t timeout) noexcept;
 bool surface_texture_premultiplied(const Context* ctx, SDL_GPUTexture* texture) noexcept;
+bool is_texture_premultiplied(const Context* ctx, SDL_GPUTexture* texture) noexcept;
+inline float resolve_default_font_px(const Context* ctx, float requested_px) noexcept {
+    if (requested_px > 0.0f) return requested_px;
+    return (ctx && ctx->default_font_size_px > 0.0f) ? ctx->default_font_size_px : 14.0f;
+}
 bool record_shader_surfaces(Context* ctx, SDL_GPUCommandBuffer* cmd) noexcept;
 void complete_shader_surfaces(Context* ctx, SDL_Window* window, bool submitted) noexcept;
 void detach_shader_surface_window(Context* ctx, SDL_Window* window) noexcept;

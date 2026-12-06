@@ -1694,6 +1694,120 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
             }
         }
 #endif
+
+        // Wave 4A P1 internal checks:
+        // 1. TextureDesc::premultiplied_alpha & debug_name -> PrimFlag_Premultiplied emitted on draw_image.
+        {
+            Context* gpu_ctx = create_context({.headless = true});
+            if (!gpu_ctx) {
+                fail("texture_premultiplied_gpu_ctx");
+            } else {
+                set_current_context(gpu_ctx);
+                const uint8_t px[16] = {128, 64, 32, 128, 128, 64, 32, 128, 128, 64, 32, 128, 128, 64, 32, 128};
+                const LoadedTexture lt_premul = create_texture_rgba(gpu_ctx, {.rgba_pixels = px, .width = 2u, .height = 2u, .debug_name = "w4a_premul", .premultiplied_alpha = true});
+                const LoadedTexture lt_straight = create_texture_rgba(gpu_ctx, {.rgba_pixels = px, .width = 2u, .height = 2u, .debug_name = "w4a_straight", .premultiplied_alpha = false});
+                if (!lt_premul.texture || !lt_straight.texture ||
+                    !is_texture_premultiplied(gpu_ctx, lt_premul.texture) || is_texture_premultiplied(gpu_ctx, lt_straight.texture))
+                {
+                    fail("texture_premultiplied_tracking");
+                } else {
+                    begin_frame(gpu_ctx, {.viewport_w = 200, .viewport_h = 120, .dt_seconds = 1.f/60.f});
+                    begin_box({.width = Sizing::fixed(200.0f), .height = Sizing::fixed(120.0f)});
+                    draw_image({.texture = lt_premul.texture, .rect = {0.0f, 0.0f, 32.0f, 32.0f}});
+                    draw_image({.texture = lt_straight.texture, .rect = {60.0f, 0.0f, 32.0f, 32.0f}});
+                    end_box();
+                    end_frame(gpu_ctx);
+                    bool saw_premul = false, saw_straight = false;
+                    for (uint32_t pi = 0u; pi < gpu_ctx->prim_count; ++pi) {
+                        const Prim& pr = gpu_ctx->prims[pi];
+                        const PrimKind pk = static_cast<PrimKind>(pr.style.x & 0xFu);
+                        if (pk != PrimKind::Texture) continue;
+                        const uint32_t fl = (pr.style.x >> 4u) & 0x3Fu;
+                        if (pr.bounds.x < 30.0f) {
+                            saw_premul = (fl & PrimFlag_Premultiplied) != 0u;
+                        } else if (pr.bounds.x > 40.0f) {
+                            saw_straight = (fl & PrimFlag_Premultiplied) == 0u;
+                        }
+                    }
+                    if (!saw_premul || !saw_straight) fail("texture_premultiplied_prim_flag");
+                }
+                if (lt_premul.texture) destroy_texture(gpu_ctx, lt_premul.texture);
+                if (lt_straight.texture) destroy_texture(gpu_ctx, lt_straight.texture);
+                if (is_texture_premultiplied(gpu_ctx, lt_premul.texture)) fail("texture_premultiplied_untrack");
+                destroy_context(gpu_ctx);
+                set_current_context(ctx);
+            }
+        }
+
+        // 2. LCD subpixel text inside blurred LayerDesc filter group falls back to grayscale SlugGlyph (not RGBA8 Glyph).
+        {
+            set_lcd_subpixel_text(ctx, true);
+            begin_frame(ctx, {.viewport_w = 240, .viewport_h = 120, .dt_seconds = 1.f/60.f});
+            text(str_lit("Prime LCD switch"), {.color = Color::white(), .font_size_px = 14.0f});
+            end_frame(ctx);
+            begin_frame(ctx, {.viewport_w = 240, .viewport_h = 120, .dt_seconds = 1.f/60.f});
+            push_layer({.blur_px = 4.0f});
+            text(str_lit("Blurred LCD Text"), {.color = Color::white(), .font_size_px = 14.0f});
+            pop_layer();
+            end_frame(ctx);
+            bool saw_filter_slug = false;
+            bool saw_filter_rgba_glyph = false;
+            for (uint32_t pi = 0u; pi < ctx->filter_prim_count; ++pi) {
+                const PrimKind pk = static_cast<PrimKind>(ctx->filter_prims[pi].style.x & 0xFu);
+                if (pk == PrimKind::SlugGlyph) saw_filter_slug = true;
+                if (pk == PrimKind::Glyph && !ctx->atlas.subpixel_is_r8) saw_filter_rgba_glyph = true;
+            }
+            if (ctx->atlas.subpixel_is_r8 || !saw_filter_slug || saw_filter_rgba_glyph) {
+                fail("lcd_filter_group_slug_fallback", ctx->filter_prim_count);
+            }
+            set_lcd_subpixel_text(ctx, false);
+            begin_frame(ctx, {.viewport_w = 240, .viewport_h = 120, .dt_seconds = 1.f/60.f});
+            end_frame(ctx);
+        }
+
+        // 3. Table frozen column paints AFTER scrolled non-frozen columns (higher prim index) with opaque background.
+        {
+            const TableColumnDesc cols[3] = {
+                {.id = id("w4a_fc0"), .title = str_lit("Frozen"), .width = 80.0f},
+                {.id = id("w4a_fc1"), .title = str_lit("ScrollA"), .width = 160.0f},
+                {.id = id("w4a_fc2"), .title = str_lit("ScrollB"), .width = 160.0f},
+            };
+            const uint32_t tbl_id = id("w4a_frozen_z_tbl");
+            const Color c_frozen = Color::rgba8(0x11, 0x22, 0x33, 0xFF);
+            const Color c_scroll = Color::rgba8(0x44, 0x55, 0x66, 0xFF);
+            auto run_tbl = [&]() noexcept {
+                begin_frame(ctx, {.viewport_w = 260, .viewport_h = 160, .dt_seconds = 1.f/60.f});
+                table_set_frozen_columns(tbl_id, 1u);
+                (void)begin_table({.id = tbl_id, .columns = cols, .item_count = 1u,
+                                   .width = Sizing::fixed(240.0f), .height = Sizing::fixed(140.0f)});
+                uint32_t row_idx = 0u;
+                while (table_next_row(&row_idx)) {
+                    table_next_column();
+                    box({.width = Sizing::fixed(20.0f), .height = Sizing::fixed(10.0f), .background = c_frozen});
+                    table_next_column();
+                    box({.width = Sizing::fixed(20.0f), .height = Sizing::fixed(10.0f), .background = c_scroll});
+                    table_next_column();
+                    text(str_lit("Tail"));
+                }
+                end_table();
+                end_frame(ctx);
+            };
+            run_tbl();
+            if (WidgetState* tws = state_map_find(&ctx->active_ui->states, id_index(tbl_id, 0x7400u))) {
+                tws->scroll_pos.x = 60.0f;
+            }
+            run_tbl();
+            int32_t idx_frozen = -1, idx_scroll = -1;
+            const uint32_t pf = c_frozen.pack_rgba8();
+            const uint32_t ps = c_scroll.pack_rgba8();
+            for (uint32_t pi = 0u; pi < ctx->prim_count; ++pi) {
+                if (ctx->prims[pi].style.y == pf) idx_frozen = static_cast<int32_t>(pi);
+                if (ctx->prims[pi].style.y == ps) idx_scroll = static_cast<int32_t>(pi);
+            }
+            if (idx_frozen < 0 || idx_scroll < 0 || idx_frozen <= idx_scroll) {
+                fail("table_frozen_column_z_order", static_cast<uint32_t>(idx_frozen < 0 ? 0 : idx_frozen));
+            }
+        }
     }
 
     destroy_context(ctx);

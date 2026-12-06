@@ -23,6 +23,8 @@ struct MacOsA11yItem {
     ::id ns_elem;
     uint32_t element_id;
     uint32_t seen_gen;
+    uint64_t last_value_hash;
+    bool has_value_hash;
 };
 
 struct MacOsA11ySlot {
@@ -346,10 +348,18 @@ CGRect macos_a11y_frame(::id self, SEL) noexcept {
     if (!an || !item || !item->slot || !item->slot->ns_window || !item->slot->content_view) {
         return CGRect{{0.0, 0.0}, {0.0, 0.0}};
     }
+    const WindowUiState* ui = (item->slot->ctx && item->slot->window) ? window_ui(item->slot->ctx, item->slot->window) : nullptr;
+    float density = item->slot->window ? SDL_GetWindowPixelDensity(item->slot->window) : 1.0f;
+    if (density <= 0.0f) density = 1.0f;
+    const double scale = static_cast<double>((ui && ui->dpi_scale > 0.0f) ? (ui->dpi_scale / density) : 1.0f);
     const CGRect view_bounds = macos_msg_rect(item->slot->content_view, sel_registerName("bounds"));
+    const double bx = static_cast<double>(an->bounds.x) * scale;
+    const double by = static_cast<double>(an->bounds.y) * scale;
+    const double bw = static_cast<double>(an->bounds.w) * scale;
+    const double bh = static_cast<double>(an->bounds.h) * scale;
     const CGRect local = {
-        {static_cast<double>(an->bounds.x), view_bounds.size.height - static_cast<double>(an->bounds.y + an->bounds.h)},
-        {static_cast<double>(an->bounds.w), static_cast<double>(an->bounds.h)},
+        {bx, view_bounds.size.height - (by + bh)},
+        {bw, bh},
     };
 #if defined(__aarch64__)
     using ConvertRectFn = CGRect (*)(::id, SEL, CGRect);
@@ -429,6 +439,24 @@ void macos_a11y_clear_items(MacOsA11ySlot* mac) noexcept {
     mac->item_count = 0u;
 }
 
+uint64_t macos_a11y_value_hash(const A11yNode& an) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_u32 = [&](uint32_t v) noexcept {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    uint32_t num_bits = 0u;
+    std::memcpy(&num_bits, &an.value_num, sizeof(num_bits));
+    mix_u32(num_bits);
+    mix_u32(an.state_flags & A11yState_Checked);
+    mix_u32(an.value_text.length);
+    if (an.value_text.chars && an.value_text.length > 0u) {
+        h ^= fnv1a_64(an.value_text.chars, an.value_text.length);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
 } // namespace
 
 void macos_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
@@ -474,6 +502,8 @@ void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
     sh *= 1099511628211ULL;
     for (uint32_t i = 0u; i < count; ++i) {
         sh ^= span[i].id;
+        sh *= 1099511628211ULL;
+        sh ^= span[i].parent_id;
         sh *= 1099511628211ULL;
         sh ^= static_cast<uint8_t>(span[i].role);
         sh *= 1099511628211ULL;
@@ -532,6 +562,8 @@ void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
             it.ns_elem = obj;
             it.element_id = an.id;
             it.seen_gen = gen;
+            it.last_value_hash = 0u;
+            it.has_value_hash = false;
             objc_setAssociatedObject(obj, &kMacOsA11yAssocKey, reinterpret_cast<::id>(&it), OBJC_ASSOCIATION_ASSIGN);
             macos_insert_id_hash(mac, an.id, new_idx);
         }
@@ -589,6 +621,22 @@ void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
         mac->has_prev_snapshot = true;
     }
 
+    if (g_macos_a11y.post_notification && g_macos_a11y.notif_value_changed) {
+        for (uint32_t i = 1u; i < count; ++i) {
+            const A11yNode& an = span[i];
+            if (an.id == 0u) continue;
+            const uint32_t idx = macos_find_item_index(mac, an.id);
+            if (idx >= mac->item_count) continue;
+            MacOsA11yItem& it = mac->items[idx];
+            const uint64_t vh = macos_a11y_value_hash(an);
+            if (it.has_value_hash && it.last_value_hash != vh && it.ns_elem) {
+                g_macos_a11y.post_notification(it.ns_elem, g_macos_a11y.notif_value_changed);
+            }
+            it.last_value_hash = vh;
+            it.has_value_hash = true;
+        }
+    }
+
     const uint32_t focus_id = slot->ui.focus_id;
     if (focus_id != mac->prev_focus_id) {
         mac->prev_focus_id = focus_id;
@@ -628,6 +676,24 @@ void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
         }
         slot->ui.a11y_announce_dirty = false;
     }
+}
+
+uint64_t macos_a11y_value_hash(const A11yNode& an) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix_u32 = [&](uint32_t v) noexcept {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    uint32_t num_bits = 0u;
+    std::memcpy(&num_bits, &an.value_num, sizeof(num_bits));
+    mix_u32(num_bits);
+    mix_u32(an.state_flags & A11yState_Checked);
+    mix_u32(an.value_text.length);
+    if (an.value_text.chars && an.value_text.length > 0u) {
+        h ^= fnv1a_64(an.value_text.chars, an.value_text.length);
+        h *= 1099511628211ULL;
+    }
+    return h;
 }
 
 } // namespace etch

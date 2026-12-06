@@ -169,12 +169,14 @@ void android_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept 
         if (!snapshot) return;
         *snapshot = {{1}, static_cast<uint32_t>(children.size()), window->generation, signature, {}, {}};
         if (inc_label.length > 0u) {
-            const uint32_t n = inc_label.length < 63u ? inc_label.length : 63u;
+            const uint32_t n = utf8_clamp_boundary(inc_label.chars, inc_label.length,
+                inc_label.length < 63u ? inc_label.length : 63u);
             std::memcpy(snapshot->increase_label, inc_label.chars, n);
             snapshot->increase_label[n] = '\0';
         }
         if (dec_label.length > 0u) {
-            const uint32_t n = dec_label.length < 63u ? dec_label.length : 63u;
+            const uint32_t n = utf8_clamp_boundary(dec_label.chars, dec_label.length,
+                dec_label.length < 63u ? dec_label.length : 63u);
             std::memcpy(snapshot->decrease_label, dec_label.chars, n);
             snapshot->decrease_label[n] = '\0';
         }

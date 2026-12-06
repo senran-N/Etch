@@ -609,8 +609,9 @@ ETCH_API EtchBoxDesc etch_box_desc_default(void) {
 
 ETCH_API EtchTextDesc etch_text_desc_default(void) {
     const etch::TextDesc d{};
+    const float def_px = etch::c_bridge_default_font_size_px(etch::current_context());
     return {static_cast<uint32_t>(sizeof(EtchTextDesc)),
-            from_cpp(d.color), d.font_size_px, d.font_id, d.letter_spacing, d.wrap, d.id,
+            from_cpp(d.color), def_px, d.font_id, d.letter_spacing, d.wrap, d.id,
             d.selectable, from_cpp(d.selection_color), d.line_height_px,
             static_cast<EtchAlignX>(d.align_x), d.ellipsis, d.max_lines,
             d.opentype_flags, nullptr, 0u};
@@ -627,8 +628,9 @@ ETCH_API EtchTextSpan etch_text_span_default(void) {
 
 ETCH_API EtchRichTextDesc etch_rich_text_desc_default(void) {
     const etch::RichTextDesc d{};
+    const float def_px = etch::c_bridge_default_font_size_px(etch::current_context());
     return {static_cast<uint32_t>(sizeof(EtchRichTextDesc)),
-            from_cpp(d.color), d.font_size_px, d.font_id, d.line_height_px, d.letter_spacing,
+            from_cpp(d.color), def_px, d.font_id, d.line_height_px, d.letter_spacing,
             static_cast<EtchAlignX>(d.align_x), d.wrap, d.id, d.selectable,
             from_cpp(d.selection_color), d.ellipsis, d.max_lines};
 }
@@ -726,7 +728,8 @@ ETCH_API EtchIconDrawDesc etch_icon_draw_desc_default(void) {
 
 ETCH_API EtchTextDrawDesc etch_text_draw_desc_default(void) {
     const etch::TextDrawDesc d{};
-    return {from_cpp(d.text), from_cpp(d.pos), d.font_id, d.size, from_cpp(d.color),
+    const float def_px = etch::c_bridge_default_font_size_px(etch::current_context());
+    return {from_cpp(d.text), from_cpp(d.pos), d.font_id, def_px, from_cpp(d.color),
             d.letter_spacing, static_cast<EtchAlignX>(d.align_x),
             static_cast<EtchAlignY>(d.align_y), d.foreground, d.max_width_px, d.ellipsis,
             d.has_wipe, from_cpp(d.color_end), d.wipe_x, d.wipe_feather_px,

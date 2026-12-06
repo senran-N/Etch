@@ -3572,6 +3572,10 @@ void optimize_render_batches(Context* ctx) noexcept {
     finish(out_prim_cursor);
 }
 
+float c_bridge_default_font_size_px(const Context* ctx) noexcept {
+    return resolve_default_font_px(ctx, 0.0f);
+}
+
 Context* create_context(const ContextDesc& desc) noexcept {
     if (is_mobile_platform() && !SDL_GetHint(SDL_HINT_TOUCH_MOUSE_EVENTS)) SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
     Context* ctx = static_cast<Context*>(std::calloc(1u, sizeof(Context)));
@@ -3590,6 +3594,9 @@ Context* create_context(const ContextDesc& desc) noexcept {
     ctx->prefer_high_performance_gpu = desc.prefer_high_performance_gpu;
     ctx->time_scale=1;
     ctx->ui_zoom=1.0f;
+    ctx->default_font_size_px = (std::isfinite(desc.font_size_px) && desc.font_size_px > 0.0f)
+        ? clamp_range(desc.font_size_px, 4.0f, 512.0f)
+        : 14.0f;
     init_context_locale(ctx);
     ctx->respect_system_reduced_motion = desc.respect_reduced_motion;
 #if ETCH_MOBILE_PLATFORM
@@ -3885,6 +3892,9 @@ void destroy_context(Context* ctx) noexcept {
     std::free(ctx->mipmapped_textures);
     ctx->mipmapped_textures = nullptr;
     ctx->mipmapped_texture_count = ctx->mipmapped_texture_cap = 0u;
+    std::free(ctx->premultiplied_textures);
+    ctx->premultiplied_textures = nullptr;
+    ctx->premultiplied_texture_count = ctx->premultiplied_texture_cap = 0u;
     arena_destroy(&ctx->opt_scratch);
     destroy_frame_arena(ctx);
 
@@ -4299,6 +4309,28 @@ void untrack_mipmapped_texture(Context* ctx, SDL_GPUTexture* tex) noexcept {
     }
 }
 
+void track_premultiplied_texture(Context* ctx, SDL_GPUTexture* tex) noexcept {
+    if (!ctx || !tex || is_texture_premultiplied(ctx, tex)) return;
+    if (ctx->premultiplied_texture_count == ctx->premultiplied_texture_cap) {
+        const uint32_t next_cap = ctx->premultiplied_texture_cap ? (ctx->premultiplied_texture_cap * 2u) : 16u;
+        void* p = std::realloc(ctx->premultiplied_textures, static_cast<size_t>(next_cap) * sizeof(SDL_GPUTexture*));
+        if (!p) return;
+        ctx->premultiplied_textures = static_cast<SDL_GPUTexture**>(p);
+        ctx->premultiplied_texture_cap = next_cap;
+    }
+    ctx->premultiplied_textures[ctx->premultiplied_texture_count++] = tex;
+}
+
+void untrack_premultiplied_texture(Context* ctx, SDL_GPUTexture* tex) noexcept {
+    if (!ctx || !tex) return;
+    for (uint32_t i = 0u; i < ctx->premultiplied_texture_count; ++i) {
+        if (ctx->premultiplied_textures[i] == tex) {
+            ctx->premultiplied_textures[i] = ctx->premultiplied_textures[--ctx->premultiplied_texture_count];
+            return;
+        }
+    }
+}
+
 void invalidate_surfaces_sampling_texture(Context* ctx, SDL_GPUTexture* texture) noexcept {
     for (ShaderSurfaceSlot& s : ctx->shader_surfaces) {
         if (!s.shader) continue;
@@ -4481,6 +4513,14 @@ uint32_t claimed_window_count(const Context* ctx) noexcept {
     return ctx ? ctx->claimed_window_count : 0u;
 }
 
+bool is_texture_premultiplied(const Context* ctx, SDL_GPUTexture* texture) noexcept {
+    if (!ctx || !texture) return false;
+    for (uint32_t i = 0u; i < ctx->premultiplied_texture_count; ++i) {
+        if (ctx->premultiplied_textures[i] == texture) return true;
+    }
+    return false;
+}
+
 LoadedTexture create_texture_rgba(Context* ctx, const TextureDesc& desc) noexcept {
     if (!ensure_gpu_device(ctx) || desc.width == 0u || desc.height == 0u) {
         return {};
@@ -4505,6 +4545,13 @@ LoadedTexture create_texture_rgba(Context* ctx, const TextureDesc& desc) noexcep
         }
     }
 
+    SDL_PropertiesID tex_props = 0u;
+    if (desc.debug_name && desc.debug_name[0] != '\0') {
+        tex_props = SDL_CreateProperties();
+        if (tex_props != 0u) {
+            SDL_SetStringProperty(tex_props, SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING, desc.debug_name);
+        }
+    }
     const SDL_GPUTextureCreateInfo tex_info = {
         .type = SDL_GPU_TEXTURETYPE_2D,
         .format = fmt,
@@ -4514,9 +4561,12 @@ LoadedTexture create_texture_rgba(Context* ctx, const TextureDesc& desc) noexcep
         .layer_count_or_depth = 1u,
         .num_levels = num_levels,
         .sample_count = SDL_GPU_SAMPLECOUNT_1,
-        .props = 0u,
+        .props = tex_props,
     };
     SDL_GPUTexture* tex = SDL_CreateGPUTexture(ctx->device, &tex_info);
+    if (tex_props != 0u) {
+        SDL_DestroyProperties(tex_props);
+    }
     if (!tex) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "SDL_CreateGPUTexture failed: %s", SDL_GetError());
         return {};
@@ -4533,6 +4583,9 @@ LoadedTexture create_texture_rgba(Context* ctx, const TextureDesc& desc) noexcep
     }
     if (num_levels > 1u) {
         track_mipmapped_texture(ctx, tex);
+    }
+    if (desc.premultiplied_alpha) {
+        track_premultiplied_texture(ctx, tex);
     }
 
     return LoadedTexture{
@@ -4687,6 +4740,7 @@ void destroy_texture(Context* ctx, LoadedTexture* tex) noexcept {
     }
     if (ctx && ctx->device && tex->texture) {
         untrack_mipmapped_texture(ctx, tex->texture);
+        untrack_premultiplied_texture(ctx, tex->texture);
         flush_texture_uploads(ctx);
         SDL_ReleaseGPUTexture(ctx->device, tex->texture);
     }
@@ -4698,6 +4752,7 @@ void destroy_texture(Context* ctx, LoadedTexture* tex) noexcept {
 void destroy_texture(Context* ctx, SDL_GPUTexture* tex) noexcept {
     if (ctx && ctx->device && tex) {
         untrack_mipmapped_texture(ctx, tex);
+        untrack_premultiplied_texture(ctx, tex);
         flush_texture_uploads(ctx);
         SDL_ReleaseGPUTexture(ctx->device, tex);
     }

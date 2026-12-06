@@ -706,6 +706,72 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
             if (win_a) SDL_DestroyWindow(win_a);
         }
     }
+    // Wave 4A P1 regressions: DockSpace metadata persistence across transfer & JSON + desktop reduced-motion sync.
+    {
+        const uint32_t md_src = id("w4a_meta_dock_src");
+        const uint32_t md_dst = id("w4a_meta_dock_dst");
+        const uint32_t mp1 = id("w4a_meta_pane1");
+        const uint32_t mp2 = id("w4a_meta_pane2");
+        const Color badge_c = Color::rgba8(220, 80, 40, 255);
+        begin_frame(test, {.viewport_w = 600, .viewport_h = 400, .dt_seconds = 1.f/60.f});
+        const uint32_t rs = dock_reset_root(md_src);
+        const uint32_t rd = dock_reset_root(md_dst);
+        check(rs != 0u && rd != 0u &&
+              dock_add_pane(md_src, rs, {.id = mp1, .title = str_lit("PinnedDirty"), .pinned = true, .dirty = true, .badge_color = badge_c}) &&
+              dock_add_pane(md_dst, rd, {.id = mp2, .title = str_lit("Anchor")}), __LINE__);
+        // Verify JSON save/load preserves pinned, dirty, and badge_color.
+        char djson[4096] = {};
+        const uint32_t dlen = dock_save_layout_json(md_src, djson, sizeof(djson));
+        check(dlen > 0u &&
+              std::strstr(djson, "\"pinned\":true") != nullptr &&
+              std::strstr(djson, "\"dirty\":true") != nullptr &&
+              std::strstr(djson, "\"badge_color\":") != nullptr, __LINE__);
+        check(dock_load_layout_json(md_src, Str{djson, dlen, false}) && dock_is_pane_pinned(md_src, mp1), __LINE__);
+        // Verify dock_transfer_pane preserves pinned/dirty/badge_color on destination dock!
+        check(dock_transfer_pane(md_src, md_dst, mp1, mp2, DockZone::Center), __LINE__);
+        check(dock_is_pane_pinned(md_dst, mp1), __LINE__);
+        char djson2[4096] = {};
+        const uint32_t dlen2 = dock_save_layout_json(md_dst, djson2, sizeof(djson2));
+        check(dlen2 > 0u &&
+              std::strstr(djson2, "\"pinned\":true") != nullptr &&
+              std::strstr(djson2, "\"dirty\":true") != nullptr &&
+              std::strstr(djson2, "\"badge_color\":") != nullptr, __LINE__);
+        end_frame(test);
+
+        // Desktop reduced-motion sync honors set_system_preferences_override when respect_reduced_motion = true,
+        // and ignores it when respect_reduced_motion = false.
+        {
+            const uint32_t sp_id = id("w4a_rm_spring");
+            const SystemPreferences rm_on = {.reduced_motion = true};
+            set_system_preferences_override(test, &rm_on);
+            apply_system_preferences(test, false, false, false);
+            begin_frame(test, {.viewport_w = 200, .viewport_h = 100, .dt_seconds = 1.f/60.f});
+            (void)spring(sp_id, 0.0f);
+            end_frame(test);
+            begin_frame(test, {.viewport_w = 200, .viewport_h = 100, .dt_seconds = 1.f/60.f});
+            const float settled = spring(sp_id, 100.0f);
+            end_frame(test);
+            check(std::fabs(settled - 100.0f) < 0.01f, __LINE__);
+            set_system_preferences_override(test, nullptr);
+
+            Context* no_rm = create_context({.headless = true, .respect_reduced_motion = false});
+            check(no_rm != nullptr, __LINE__);
+            if (no_rm) {
+                set_system_preferences_override(no_rm, &rm_on);
+                apply_system_preferences(no_rm, false, false, false);
+                begin_frame(no_rm, {.viewport_w = 200, .viewport_h = 100, .dt_seconds = 1.f/60.f});
+                (void)spring(sp_id, 0.0f);
+                end_frame(no_rm);
+                begin_frame(no_rm, {.viewport_w = 200, .viewport_h = 100, .dt_seconds = 1.f/60.f});
+                const float animating = spring(sp_id, 100.0f);
+                end_frame(no_rm);
+                check(animating > 0.0f && animating < 99.0f, __LINE__);
+                destroy_context(no_rm);
+                set_current_context(test);
+            }
+        }
+    }
+
     for(int i=0;i<80;++i) step();
     check(render_headless_png(test,800,800,"etch_desktop_check.png"),__LINE__);
     const auto stats=frame_stats(test);check(stats.draw_call_count>0 && stats.draw_call_count<=32 && stats.idle_sleeping,__LINE__);

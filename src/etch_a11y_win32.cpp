@@ -3259,12 +3259,14 @@ void uia_prune_nodes(WinUiaSlot& uia, std::span<const A11yNode> span) noexcept {
 void uia_refresh_reduced_motion(Context* ctx, SDL_Window* win, bool force_redraw) noexcept {
     if (!ctx) return;
     bool dirty = force_redraw;
-    BOOL anim_enabled = TRUE;
-    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0u, &anim_enabled, 0u)) {
-        const bool next_reduced = (anim_enabled == FALSE);
-        if (ctx->reduced_motion != next_reduced) {
-            ctx->reduced_motion = next_reduced;
-            dirty = true;
+    if (ctx->respect_system_reduced_motion && !ctx->has_sys_prefs_override) {
+        BOOL anim_enabled = TRUE;
+        if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0u, &anim_enabled, 0u)) {
+            const bool next_reduced = (anim_enabled == FALSE);
+            if (ctx->reduced_motion != next_reduced) {
+                ctx->reduced_motion = next_reduced;
+                dirty = true;
+            }
         }
     }
     if (dirty) {

@@ -1678,7 +1678,7 @@ enum OpenTypeFlags : uint32_t {
 
 struct TextDesc {
     Color color = Color::theme_auto();
-    float font_size_px = 14.0f;
+    float font_size_px = 0.0f; // 0.0f = ContextDesc::font_size_px (default 14.0f)
     uint16_t font_id = kFontSans;
     float letter_spacing = 0.0f;
     bool wrap = true;
@@ -1720,7 +1720,7 @@ struct TextSpan {
 
 struct RichTextDesc {
     Color    color = Color::theme_auto();
-    float    font_size_px = 14.0f;
+    float    font_size_px = 0.0f; // 0.0f = ContextDesc::font_size_px (default 14.0f)
     uint16_t font_id = kFontSans;
     float    line_height_px = 0.0f;  // 0.0f = auto from max span metrics
     float    letter_spacing = 0.0f;
@@ -1965,7 +1965,7 @@ struct TextDrawDesc {
     Str      text = {};
     Vec2     pos = {}; // Local to current open box top-left (logical px)
     uint16_t font_id = kFontSans;
-    float    size = 14.0f;
+    float    size = 0.0f; // 0.0f = ContextDesc::font_size_px (default 14.0f)
     Color    color = Color::theme_auto();
     float    letter_spacing = 0.0f;
     AlignX   align_x = AlignX::Left;
@@ -3187,8 +3187,8 @@ void draw_bezier(const BezierDesc& desc) noexcept;
 void draw_ring(const RingDesc& desc) noexcept;
 void draw_icon(const IconDrawDesc& desc) noexcept;
 struct FontMetrics {float ascent = 0, descent = 0, line_height = 0;};
-FontMetrics font_metrics(uint16_t font_id = kFontSans, float size = 14.0f) noexcept;
-Vec2 measure_text(Str text, uint16_t font_id = kFontSans, float size = 14.0f, float letter_spacing = 0.0f) noexcept;
+FontMetrics font_metrics(uint16_t font_id = kFontSans, float size = 0.0f) noexcept;
+Vec2 measure_text(Str text, uint16_t font_id = kFontSans, float size = 0.0f, float letter_spacing = 0.0f) noexcept;
 void draw_text(const TextDrawDesc& desc) noexcept;
 // Invoked at end_frame after layout, with local logical bounds from this frame.
 // The callback may measure/read state and call draw_*; it must not build layout or change UI state.

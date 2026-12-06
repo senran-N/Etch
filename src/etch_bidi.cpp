@@ -527,6 +527,17 @@ AsciiFastFont* ascii_fast_font_for_run(Context* ctx, uint16_t slot_idx, const ch
 std::span<const ShapedGlyph> shape_utf8_run(Context* ctx, uint16_t font_id, const char* utf8, uint32_t byte_len, bool* out_is_rtl) noexcept {
     if (out_is_rtl) *out_is_rtl = false;
     if (!byte_len || !ctx->atlas.font_valid) return {};
+    const bool tracing = ctx->trace_enabled;
+    const uint64_t t0 = tracing ? SDL_GetPerformanceCounter() : 0u;
+    auto record_shape_time = [&]() noexcept {
+        if (tracing) {
+            const uint64_t freq = SDL_GetPerformanceFrequency();
+            if (freq > 0u) {
+                ctx->trace_text_shape_us +=
+                    static_cast<double>(SDL_GetPerformanceCounter() - t0) * 1e6 / static_cast<double>(freq);
+            }
+        }
+    };
     const uint16_t slot = resolve_font_slot_idx(&ctx->atlas, font_id);
     const uint8_t base_rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl) ? 1u : 0u;
     if (AsciiFastFont* af = ascii_fast_font_for_run(ctx, slot, utf8, byte_len)) {
@@ -570,7 +581,11 @@ std::span<const ShapedGlyph> shape_utf8_run(Context* ctx, uint16_t font_id, cons
                         .y_offset_em = 0.0f,
                     };
                 }
-                if (ok) return {out, byte_len};
+                if (ok) {
+                    if (tracing) ++ctx->trace_shape_hits;
+                    record_shape_time();
+                    return {out, byte_len};
+                }
                 ctx->frame_arena.rewind(mark);
             }
         }
@@ -592,12 +607,19 @@ std::span<const ShapedGlyph> shape_utf8_run(Context* ctx, uint16_t font_id, cons
         bool hit_rtl = false;
         if (shape_cache_find_in_bank(cur, h, slot, font_rev, loc_hash, base_rtl, utf8, byte_len, &hit, &hit_rtl)) {
             if (out_is_rtl) *out_is_rtl = hit_rtl;
+            if (tracing) ++ctx->trace_shape_hits;
+            record_shape_time();
             return hit;
         }
         if (shape_cache_find_in_bank(prev, h, slot, font_rev, loc_hash, base_rtl, utf8, byte_len, &hit, &hit_rtl)) {
             if (out_is_rtl) *out_is_rtl = hit_rtl;
-            return shape_cache_insert(cur, h, slot, font_rev, loc_hash, base_rtl, utf8, byte_len, hit, hit_rtl);
+            if (tracing) ++ctx->trace_shape_hits;
+            const std::span<const ShapedGlyph> promoted =
+                shape_cache_insert(cur, h, slot, font_rev, loc_hash, base_rtl, utf8, byte_len, hit, hit_rtl);
+            record_shape_time();
+            return promoted;
         }
+        if (tracing) ++ctx->trace_shape_misses;
         const size_t arena_mark = ctx->frame_arena.mark();
         bool shaped_rtl = false;
         const std::span<const ShapedGlyph> shaped = shape_utf8_run_uncached(ctx, font_id, utf8, byte_len, &shaped_rtl);
@@ -609,11 +631,16 @@ std::span<const ShapedGlyph> shape_utf8_run(Context* ctx, uint16_t font_id, cons
             if (cached.data() != shaped.data()) {
                 ctx->frame_arena.rewind(arena_mark);
             }
+            record_shape_time();
             return cached;
         }
+        record_shape_time();
         return shaped;
     }
-    return shape_utf8_run_uncached(ctx, font_id, utf8, byte_len, out_is_rtl);
+    if (tracing) ++ctx->trace_shape_misses;
+    const std::span<const ShapedGlyph> uncached = shape_utf8_run_uncached(ctx, font_id, utf8, byte_len, out_is_rtl);
+    record_shape_time();
+    return uncached;
 }
 
 } // namespace etch

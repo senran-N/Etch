@@ -1820,6 +1820,9 @@ bool dock_transfer_pane(
             title_ptr = title_heap_copy;
         }
     }
+    const bool src_pinned = src_tab->pinned;
+    const bool src_dirty = src_tab->dirty;
+    const Color src_badge_color = src_tab->badge_color;
     const DockPaneDesc pane_desc = {
         .id = src_tab->id,
         .title = Str{title_ptr, src_title.length, false},
@@ -1874,6 +1877,13 @@ bool dock_transfer_pane(
                 }
             }
         }
+        if (added) {
+            if (DockTabSlot* dst_tab = dock_tab(dst_slot, pane_id)) {
+                dst_tab->pinned = src_pinned;
+                dst_tab->dirty = src_dirty;
+                dst_tab->badge_color = src_badge_color;
+            }
+        }
     }
     ctx->active_ui = saved_ui;
     std::free(title_heap_copy);
@@ -1911,6 +1921,9 @@ struct ParsedDockTab {
     uint16_t icon_id = kInvalidIcon;
     bool closable = true;
     bool open = true;
+    bool pinned = false;
+    bool dirty = false;
+    Color badge_color = {};
 };
 
 struct DockJsonParser {
@@ -2314,6 +2327,12 @@ uint32_t dock_save_layout_json(uint32_t dock_id, char* out_buf, uint32_t cap) no
                 w.append_cstr(tab.closable ? "true" : "false");
                 w.append_cstr(",\"icon_id\":");
                 w.append_u32(static_cast<uint32_t>(tab.icon_id));
+                w.append_cstr(",\"pinned\":");
+                w.append_cstr(tab.pinned ? "true" : "false");
+                w.append_cstr(",\"dirty\":");
+                w.append_cstr(tab.dirty ? "true" : "false");
+                w.append_cstr(",\"badge_color\":");
+                w.append_u32(tab.badge_color.pack_rgba8());
                 w.append_char('}');
             }
             w.append_cstr("]}");
@@ -2475,6 +2494,20 @@ bool dock_load_layout_json(uint32_t dock_id, Str json) noexcept {
                                                         uint32_t icon_u32 = 0u;
                                                         tok = parser.parse_u32(&icon_u32) && icon_u32 <= 0xFFFFu;
                                                         if (tok) t.icon_id = static_cast<uint16_t>(icon_u32);
+                                                    } else if (tkey_eq("pinned", 6u)) {
+                                                        tok = parser.parse_bool(&t.pinned);
+                                                    } else if (tkey_eq("dirty", 5u)) {
+                                                        tok = parser.parse_bool(&t.dirty);
+                                                    } else if (tkey_eq("badge_color", 11u)) {
+                                                        uint32_t packed = 0u;
+                                                        tok = parser.parse_u32(&packed);
+                                                        if (tok) {
+                                                            t.badge_color = Color::rgba8(
+                                                                static_cast<uint8_t>(packed & 0xFFu),
+                                                                static_cast<uint8_t>((packed >> 8) & 0xFFu),
+                                                                static_cast<uint8_t>((packed >> 16) & 0xFFu),
+                                                                static_cast<uint8_t>((packed >> 24) & 0xFFu));
+                                                        }
                                                     } else {
                                                         tok = parser.skip_value(0u);
                                                     }
@@ -2649,6 +2682,9 @@ bool dock_load_layout_json(uint32_t dock_id, Str json) noexcept {
         dt.icon_id = pt.icon_id;
         dt.closable = pt.closable;
         dt.open = pt.open;
+        dt.pinned = pt.pinned;
+        dt.dirty = pt.dirty;
+        dt.badge_color = pt.badge_color;
         if (pt.title_len >= sizeof(dt.title_inline)) {
             uint32_t tcap = 64u;
             while (tcap <= pt.title_len) tcap *= 2u;
@@ -2941,7 +2977,7 @@ void end_dock_space() noexcept {
     auto& ui = *ctx->active_ui;
     auto& c = ui.dock_cursor;
     if (c.pane_open) { end_box(); end_box(); }
-    while (c.depth) { auto& e = c.stack[--c.depth]; if (e.phase) end_split(); }
+    while (c.depth) { auto& e = c.stack[--c.depth]; if (e.phase) { if (e.split_pushed) end_split(); else end_box(); } }
     end_box();
     const uint32_t id = c.desc.id, pane = c.move_pane, target = c.target; const DockZone zone = c.zone;
     const uint32_t src_dock_id = c.source_dock_id;
@@ -3324,12 +3360,22 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
             result.sort_column = orig; result.sort_changed = true;
         }
         const bool pin_frozen = (vis < frozen_count && hscroll_x > 0.0f);
-        if (pin_frozen) push_layer({ .translate = { hscroll_x, 0.0f } });
+        Color hdr_frozen_bg = {};
+        if (pin_frozen) {
+            const Color base_bg = desc.background.a == 255u
+                ? desc.background
+                : Color::blend_over(thm.bg_canvas, desc.background);
+            hdr_frozen_bg = desc.header_background.a == 255u
+                ? desc.header_background
+                : Color::blend_over(base_bg, desc.header_background);
+            push_layer({ .translate = { hscroll_x, 0.0f } });
+        }
         begin_box({ .id = hid, .width = Sizing::grow(), .height = Sizing::grow(),
             .padding = {desc.cell_padding_x, desc.cell_padding_x + (col.sortable && result.sort_column == orig ? 18.0f : 0.0f), 0, 0},
             .align_x = col.align_x, .align_y = AlignY::Center,
-            .background = pin_frozen ? desc.header_background : Color{},
-            .clip_children = true, .focusable = true });
+            .background = pin_frozen ? hdr_frozen_bg : Color{},
+            .clip_children = true, .focusable = true,
+            .position_mode = pin_frozen ? PositionMode::Sticky : PositionMode::Flow });
         text(col.title, { .font_size_px = desc.header_font_size_px, .wrap = false, .ellipsis = true });
         auto* paint=ctx->frame_arena.alloc<TableHeaderPaint>();
         if (paint) {
@@ -3410,6 +3456,7 @@ bool table_next_row(uint32_t* out, Color bg, Color border) noexcept {
         .padding = {d.padding.left + (row_rtl ? row_gutter : 0.0f), d.padding.right + (row_rtl ? 0.0f : row_gutter), 0, 0},
         .background = row_color,
         .border_color = border, .border_width = border.a ? 1.0f : 0.0f, .grid_tracks = {t.tracks,t.count}, .shrink_width = true });
+    t.row_bg = bg;
     t.col_cursor = 0; t.row_open = true; return true;
 }
 TableRowResult table_row_result(uint32_t table_id, uint32_t row_index) noexcept {
@@ -3432,19 +3479,23 @@ bool table_next_column() noexcept {
     Color cell_bg = {};
     if (pin_frozen) {
         const auto& d = t.desc;
-        Color row_color = (row & 1u) ? d.zebra_color : Color{};
+        Color row_color = t.row_bg.a ? t.row_bg : ((row & 1u) ? d.zebra_color : Color{});
         const bool selected = table_row_selected(d.selection, row);
         if (selected) row_color = d.selected_row_color;
         if (hovered(rid)) {
             const Color under = row_color.a ? row_color : d.background;
             row_color = Color::blend_over(under, d.hover_row_color);
         }
-        cell_bg = row_color.a == 255u ? row_color : Color::blend_over(d.background, row_color);
+        const Color opaque_base = d.background.a == 255u
+            ? d.background
+            : Color::blend_over(active_theme(ctx).bg_canvas, d.background);
+        cell_bg = row_color.a == 255u ? row_color : Color::blend_over(opaque_base, row_color);
         push_layer({ .translate = { hscroll_x, 0.0f } });
     }
     begin_box({ .id = id_index(rid, orig), .width = Sizing::grow(), .height = Sizing::grow(),
         .padding = Padding::xy(t.desc.cell_padding_x, 0), .align_x = t.columns[vis].align_x, .align_y = AlignY::Center,
-        .background = cell_bg, .clip_children = true, .pointer_passthrough = true });
+        .background = cell_bg, .clip_children = true, .pointer_passthrough = true,
+        .position_mode = pin_frozen ? PositionMode::Sticky : PositionMode::Flow });
     t.cell_open = true; return true;
 }
 void end_table() noexcept {

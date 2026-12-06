@@ -1061,6 +1061,13 @@ void ensure_system_fallbacks_loaded(FontAtlas* atlas) noexcept {
         "seguisym.ttf",
 #elif defined(__ANDROID__)
         "NotoSansCJK-Regular.ttc",
+        "NotoNaskhArabic-Regular.ttf",
+        "NotoSansArabic-Regular.ttf",
+        "NotoSansHebrew-Regular.ttf",
+        "NotoSansDevanagari-Regular.ttf",
+        "NotoSansBengali-Regular.ttf",
+        "NotoSansTamil-Regular.ttf",
+        "NotoSansThai-Regular.ttf",
         "NotoSansSymbols-Regular.ttf",
         "NotoSansSymbols2-Regular.ttf",
 #elif defined(__APPLE__)
@@ -1083,9 +1090,23 @@ void ensure_system_fallbacks_loaded(FontAtlas* atlas) noexcept {
     }
 #if defined(__ANDROID__)
     visit_android_system_fonts([&](const char* path, int32_t face, uint16_t weight, bool italic, const char* locale) noexcept {
-        if (weight != 400u || italic || std::strstr(path, "Emoji") ||
-            !(std::strstr(path, "CJK") || std::strstr(path, "Symbol") ||
-              (locale && (std::strstr(locale, "zh") || std::strstr(locale, "ja") || std::strstr(locale, "ko"))))) return false;
+        if (weight != 400u || italic || !path || std::strstr(path, "Emoji")) return false;
+        const bool script_match =
+            std::strstr(path, "CJK") || std::strstr(path, "Symbol") ||
+            std::strstr(path, "Arabic") || std::strstr(path, "Naskh") ||
+            std::strstr(path, "Hebrew") || std::strstr(path, "Devanagari") ||
+            std::strstr(path, "Bengali") || std::strstr(path, "Gujarati") ||
+            std::strstr(path, "Gurmukhi") || std::strstr(path, "Kannada") ||
+            std::strstr(path, "Malayalam") || std::strstr(path, "Oriya") ||
+            std::strstr(path, "Tamil") || std::strstr(path, "Telugu") ||
+            std::strstr(path, "Thai") || std::strstr(path, "Lao") ||
+            std::strstr(path, "Myanmar") || std::strstr(path, "Khmer") ||
+            std::strstr(path, "Ethiopic") || std::strstr(path, "Georgian") ||
+            std::strstr(path, "Armenian") || std::strstr(path, "Sinhala") ||
+            std::strstr(path, "Tibetan") || std::strstr(path, "Cyrillic") ||
+            std::strstr(path, "Greek") ||
+            (locale && locale[0] != '\0' && std::strncmp(locale, "en", 2u) != 0);
+        if (!script_match) return false;
         if (font_has_source_hash(atlas, hash_font_path(path, face))) return false;
         const uint16_t slot = resolve_target_font_slot(atlas, kInvalidFont);
         if (slot == kInvalidFont) return true;
@@ -2145,7 +2166,98 @@ uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const
     }
     return result_slot;
 }
-#elif !defined(__APPLE__) && !defined(__ANDROID__)
+#elif defined(__ANDROID__)
+uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const char* locale) noexcept {
+    if (cp < 0x80u || fallback_miss_contains(atlas, cp)) return kInvalidFont;
+    struct AndroidFontMatcher;
+    struct AndroidMatcherFuncs {
+        bool probed = false;
+        void* lib = nullptr;
+        AndroidFontMatcher* (*create)() = nullptr;
+        void (*destroy)(AndroidFontMatcher*) = nullptr;
+        void (*set_locales)(AndroidFontMatcher*, const char*) = nullptr;
+        AndroidSystemFont* (*match)(const AndroidFontMatcher*, const char*, const uint16_t*, uint32_t, uint32_t*) = nullptr;
+        const char* (*get_path)(const AndroidSystemFont*) = nullptr;
+        size_t (*get_index)(const AndroidSystemFont*) = nullptr;
+        void (*font_close)(AndroidSystemFont*) = nullptr;
+    };
+    static AndroidMatcherFuncs am = {};
+    if (!am.probed) {
+        am.probed = true;
+        am.lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (am.lib) {
+            am.create = reinterpret_cast<AndroidFontMatcher* (*)()>(dlsym(am.lib, "AFontMatcher_create"));
+            am.destroy = reinterpret_cast<void (*)(AndroidFontMatcher*)>(dlsym(am.lib, "AFontMatcher_destroy"));
+            am.set_locales = reinterpret_cast<void (*)(AndroidFontMatcher*, const char*)>(dlsym(am.lib, "AFontMatcher_setLocales"));
+            am.match = reinterpret_cast<AndroidSystemFont* (*)(const AndroidFontMatcher*, const char*, const uint16_t*, uint32_t, uint32_t*)>(
+                dlsym(am.lib, "AFontMatcher_match"));
+            am.get_path = reinterpret_cast<const char* (*)(const AndroidSystemFont*)>(dlsym(am.lib, "AFont_getFontFilePath"));
+            am.get_index = reinterpret_cast<size_t (*)(const AndroidSystemFont*)>(dlsym(am.lib, "AFont_getCollectionIndex"));
+            am.font_close = reinterpret_cast<void (*)(AndroidSystemFont*)>(dlsym(am.lib, "AFont_close"));
+        }
+    }
+    if (!am.create || !am.destroy || !am.match || !am.get_path || !am.get_index || !am.font_close) {
+        fallback_miss_insert(atlas, cp);
+        return kInvalidFont;
+    }
+    uint16_t utf16[2] = {};
+    uint32_t utf16_len = 0u;
+    if (cp <= 0xFFFFu) {
+        utf16[0] = static_cast<uint16_t>(cp);
+        utf16_len = 1u;
+    } else if (cp <= 0x10FFFFu) {
+        const uint32_t adj = cp - 0x10000u;
+        utf16[0] = static_cast<uint16_t>(0xD800u + (adj >> 10u));
+        utf16[1] = static_cast<uint16_t>(0xDC00u + (adj & 0x3FFu));
+        utf16_len = 2u;
+    } else {
+        fallback_miss_insert(atlas, cp);
+        return kInvalidFont;
+    }
+    uint16_t result_slot = kInvalidFont;
+    if (AndroidFontMatcher* matcher = am.create()) {
+        if (am.set_locales && locale && locale[0] != '\0') {
+            am.set_locales(matcher, locale);
+        }
+        uint32_t run_len = 0u;
+        if (AndroidSystemFont* matched = am.match(matcher, "sans-serif", utf16, utf16_len, &run_len)) {
+            const char* path = am.get_path(matched);
+            const int32_t face_index = static_cast<int32_t>(am.get_index(matched));
+            if (path && path[0] != '\0') {
+                const uint64_t sh = hash_font_path(path, face_index);
+                hb_codepoint_t dummy = 0u;
+                bool already_loaded = false;
+                for (uint16_t i = 0u; i < atlas->slot_cap; ++i) {
+                    if (atlas->slots[i].loaded && atlas->slots[i].source_hash == sh) {
+                        already_loaded = true;
+                        if (hb_font_get_nominal_glyph(atlas->slots[i].hb_font, cp, &dummy)) {
+                            result_slot = i;
+                        }
+                        break;
+                    }
+                }
+                if (!already_loaded) {
+                    const uint16_t free_slot = resolve_target_font_slot(atlas, kInvalidFont);
+                    if (free_slot != kInvalidFont &&
+                        try_load_font_file_into_slot(atlas, free_slot, path, face_index))
+                    {
+                        rebuild_fallback_order(atlas);
+                        if (hb_font_get_nominal_glyph(atlas->slots[free_slot].hb_font, cp, &dummy)) {
+                            result_slot = free_slot;
+                        }
+                    }
+                }
+            }
+            am.font_close(matched);
+        }
+        am.destroy(matcher);
+    }
+    if (result_slot == kInvalidFont) {
+        fallback_miss_insert(atlas, cp);
+    }
+    return result_slot;
+}
+#elif !defined(__APPLE__)
 uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const char* locale) noexcept {
     if (cp < 0x80u || fallback_miss_contains(atlas, cp)) return kInvalidFont;
     struct FcFuncs {
@@ -2378,7 +2490,7 @@ uint16_t pick_fallback_slot_for_cluster(
         const uint16_t found_emoji = search_loaded_fallbacks();
         if (found_emoji != kInvalidFont) return finish(found_emoji);
     }
-#if defined(_WIN32) || (!defined(__APPLE__) && !defined(__ANDROID__))
+#if defined(_WIN32) || !defined(__APPLE__)
     for (uint32_t ci = 0u; ci < cp_count; ++ci) {
         const uint32_t cp = cps[ci];
         if (cp < 0x80u) continue;
@@ -2825,7 +2937,7 @@ std::span<const ShapedGlyph> shape_directional_run(
     if (has_missing && ctx->atlas.fallback_count <= 1u && !ctx->atlas.emoji_fallback_probed) {
         ensure_emoji_fallback_loaded(&ctx->atlas);
     }
-#if defined(_WIN32) || (!defined(__APPLE__) && !defined(__ANDROID__))
+#if defined(_WIN32) || !defined(__APPLE__)
     constexpr bool kHasDynamicOsFallback = true;
 #else
     constexpr bool kHasDynamicOsFallback = false;

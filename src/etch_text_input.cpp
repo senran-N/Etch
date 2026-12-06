@@ -1159,9 +1159,9 @@ void measure_text_content_and_ime(
     float wrap_w = 0.0f,
     bool wrap_affinity = false) noexcept
 {
-    const float base_px = (desc.font_size_px > 0.0f) ? desc.font_size_px : 14.0f;
+    const float base_px = (desc.font_size_px > 0.0f) ? desc.font_size_px : 13.0f;
     const float line_h = text_input_line_height_logical(ctx, desc);
-    const float line_adv = desc.multiline ? std::floor(line_h * 1.35f + 0.5f) : line_h;
+    const float line_adv = text_input_line_advance_logical(ctx, desc);
     const char* s = committed.chars ? committed.chars : "";
     const uint32_t len = committed.length;
     const uint32_t c_byte = utf8_clamp_boundary(s, len, cursor_byte);

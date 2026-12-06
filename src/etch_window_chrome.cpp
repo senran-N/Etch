@@ -688,7 +688,8 @@ bool win32_find_system_font_path(Str family_name, FontWeight weight, char* out_p
     }
     if (!g_fc.ok) return false;
     char fam_z[128] = {};
-    const uint32_t flen = family_name.length < 127u ? family_name.length : 127u;
+    const uint32_t flen = utf8_clamp_boundary(family_name.chars, family_name.length,
+        family_name.length < 127u ? family_name.length : 127u);
     std::memcpy(fam_z, family_name.chars, flen);
     fam_z[flen] = '\0';
     FcPattern* pat = g_fc.pat_create();

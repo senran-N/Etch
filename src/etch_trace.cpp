@@ -312,7 +312,7 @@ uint32_t trace_export_json(const Context* ctx, char* out_buf, uint32_t cap) noex
 
     append("[", 1u);
     const uint32_t n = trace_sample_count(ctx);
-    char entry[512];
+    char entry[640];
     for (uint32_t i = 0u; i < n; ++i) {
         FrameTraceSample s = {};
         if (!trace_get_sample(ctx, i, &s)) continue;
@@ -320,11 +320,13 @@ uint32_t trace_export_json(const Context* ctx, char* out_buf, uint32_t cap) noex
         const int len = std::snprintf(
             entry,
             sizeof(entry),
-            "{\"frame\":%llu,\"layout_us\":%.2f,\"gpu_upload_us\":%.2f,\"gpu_submit_us\":%.2f,"
+            "{\"frame\":%llu,\"layout_us\":%.2f,\"text_shape_us\":%.2f,\"gpu_upload_us\":%.2f,\"gpu_submit_us\":%.2f,"
             "\"ui_dc\":%u,\"total_dc\":%u,\"blur_passes\":%u,\"filter_passes\":%u,"
-            "\"prims\":%u,\"working_set\":%llu,\"private_commit\":%llu,\"est_vram\":%llu}",
+            "\"prims\":%u,\"shape_cache_hits\":%u,\"shape_cache_misses\":%u,"
+            "\"working_set\":%llu,\"private_commit\":%llu,\"est_vram\":%llu}",
             static_cast<unsigned long long>(s.frame_index),
             finite(s.layout_us),
+            finite(s.text_shape_us),
             finite(s.gpu_upload_us),
             finite(s.gpu_submit_us),
             s.ui_draw_calls,
@@ -332,6 +334,8 @@ uint32_t trace_export_json(const Context* ctx, char* out_buf, uint32_t cap) noex
             s.blur_passes,
             s.filter_passes,
             s.prim_count,
+            s.shape_cache_hits,
+            s.shape_cache_misses,
             static_cast<unsigned long long>(s.working_set_bytes),
             static_cast<unsigned long long>(s.private_commit_bytes),
             static_cast<unsigned long long>(s.estimated_vram_bytes));

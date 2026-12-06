@@ -782,8 +782,10 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             } else {
                 const WidgetState* tab_ws=state_map_find(&ctx->active_ui->states,ctx->active_ui->focus_id);
                 const bool tab_shift = (event.key.mod & SDL_KMOD_SHIFT) != 0u;
+                const bool tab_other_mods = (event.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI)) != 0u;
                 const bool tab_has_buf = tab_ws && tab_ws->cold && tab_ws->cold->edit_text_buffer != nullptr;
-                if (event.key.key == SDLK_TAB && !(tab_ws && (tab_has_buf || tab_ws->suppress_popup_keys || (tab_ws->accept_ghost_on_tab && !tab_shift)))) {
+                if (event.key.key == SDLK_TAB && !tab_other_mods &&
+                    !(tab_ws && (tab_has_buf || tab_ws->capture_tab_key || tab_ws->suppress_popup_keys || (tab_ws->accept_ghost_on_tab && !tab_shift)))) {
                     ctx->active_ui->pending_tab_delta += tab_shift ? -1 : 1;
                 } else {
                     push_pending_text_op(

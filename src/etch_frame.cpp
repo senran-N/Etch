@@ -4,6 +4,11 @@
 
 #if defined(__APPLE__) && defined(__MACH__)
 #include <CoreFoundation/CoreFoundation.h>
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 #endif
 
 namespace etch {
@@ -1284,7 +1289,8 @@ void end_frame(Context* ctx_arg) noexcept {
                         }
                         if (idesc.sprite_id != kInvalidSprite && !resolve_sprite_uv_rect(ctx, idesc.sprite_id, uv0, uv1, &uv0, &uv1)) break;
                         const uint8_t img_flags = static_cast<uint8_t>(
-                            ((idesc.sprite_id != kInvalidSprite || surface_texture_premultiplied(ctx, idesc.texture)) ? PrimFlag_Premultiplied : PrimFlag_None) |
+                            ((idesc.sprite_id != kInvalidSprite || surface_texture_premultiplied(ctx, idesc.texture) ||
+                              is_texture_premultiplied(ctx, idesc.texture)) ? PrimFlag_Premultiplied : PrimFlag_None) |
                             (idesc.continuous_corners ? PrimFlag_LinearGrad : PrimFlag_None));
                         push_prim(
                             ctx,
@@ -1933,7 +1939,22 @@ SystemPreferences system_preferences(const Context* ctx) noexcept {
         prefs.reduced_motion = mobile_query_reduced_motion_ios();
     }
 #else
-    prefs.reduced_motion = (c != nullptr) ? c->reduced_motion : false;
+    if (Class ws_cls = objc_getClass("NSWorkspace")) {
+        using SharedFn = ::id (*)(Class, SEL);
+        using RespFn = signed char (*)(::id, SEL, SEL);
+        using BoolFn = signed char (*)(::id, SEL);
+        if (::id ws = reinterpret_cast<SharedFn>(objc_msgSend)(ws_cls, sel_registerName("sharedWorkspace"))) {
+            const SEL sel_resp = sel_registerName("respondsToSelector:");
+            const SEL sel_rm = sel_registerName("accessibilityDisplayShouldReduceMotion");
+            if (reinterpret_cast<RespFn>(objc_msgSend)(ws, sel_resp, sel_rm)) {
+                prefs.reduced_motion = reinterpret_cast<BoolFn>(objc_msgSend)(ws, sel_rm) != 0;
+            }
+            const SEL sel_hc = sel_registerName("accessibilityDisplayShouldIncreaseContrast");
+            if (reinterpret_cast<RespFn>(objc_msgSend)(ws, sel_resp, sel_hc)) {
+                prefs.high_contrast = reinterpret_cast<BoolFn>(objc_msgSend)(ws, sel_hc) != 0;
+            }
+        }
+    }
 #endif
     if (CFArrayRef langs = CFLocaleCopyPreferredLanguages()) {
         if (CFArrayGetCount(langs) > 0) {
@@ -1975,7 +1996,29 @@ SystemPreferences system_preferences(const Context* ctx) noexcept {
         }
     }
 #else
-    prefs.reduced_motion = (c != nullptr) ? c->reduced_motion : false;
+    {
+        const char* gtk_anim = SDL_getenv("GTK_ENABLE_ANIMATIONS");
+        const char* etch_rm = SDL_getenv("ETCH_REDUCED_MOTION");
+        if ((gtk_anim && gtk_anim[0] == '0' && gtk_anim[1] == '\0') ||
+            (etch_rm && (etch_rm[0] == '1' || etch_rm[0] == 't' || etch_rm[0] == 'T')))
+        {
+            prefs.reduced_motion = true;
+        }
+        const char* etch_hc = SDL_getenv("ETCH_HIGH_CONTRAST");
+        const char* gtk_theme = SDL_getenv("GTK_THEME");
+        if ((etch_hc && (etch_hc[0] == '1' || etch_hc[0] == 't' || etch_hc[0] == 'T')) ||
+            (gtk_theme && (std::strstr(gtk_theme, "HighContrast") != nullptr || std::strstr(gtk_theme, "high-contrast") != nullptr)))
+        {
+            prefs.high_contrast = true;
+        }
+        if (const char* etch_ts = SDL_getenv("ETCH_TEXT_SCALE")) {
+            char* end_p = nullptr;
+            const float parsed = std::strtof(etch_ts, &end_p);
+            if (end_p != etch_ts && std::isfinite(parsed) && parsed >= 0.5f && parsed <= 4.0f) {
+                prefs.text_scale = parsed;
+            }
+        }
+    }
     const char* env_loc = SDL_getenv("LC_ALL");
     if (!env_loc || env_loc[0] == '\0') env_loc = SDL_getenv("LC_MESSAGES");
     if (!env_loc || env_loc[0] == '\0') env_loc = SDL_getenv("LANG");
@@ -2047,9 +2090,7 @@ bool update_effective_locale(Context* c, const char* next_locale) noexcept {
 
 void sync_system_preferences(Context* c) noexcept {
     const SystemPreferences prefs = system_preferences(c);
-#if ETCH_MOBILE_PLATFORM
     if (c->respect_system_reduced_motion) c->reduced_motion = prefs.reduced_motion;
-#endif
     const char* target_locale = (c->has_locale_override && c->locale_override[0] != '\0')
         ? c->locale_override
         : prefs.locale;

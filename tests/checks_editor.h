@@ -1803,9 +1803,14 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                 const MenuBarItemDesc menu_roots[1] = {
                     {.id = 100u, .label = str_lit("File"), .children = file_children},
                 };
+#if defined(_WIN32) || (defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE)
                 check(set_native_menu_bar(test, nullptr, menu_roots) &&
                       poll_native_menu_item(test) == 0u &&
                       set_native_menu_bar(test, nullptr, {}), __LINE__);
+#else
+                check(!set_native_menu_bar(test, nullptr, menu_roots) &&
+                      poll_native_menu_item(test) == 0u, __LINE__);
+#endif
 
                 // 10g. TextInput triple-click full-line selection + drag edge auto-scroll (single-line & multiline)
                 {
@@ -2212,6 +2217,227 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                         rd_out[rn] = '\0';
                         check(std::strcmp(rd_out, "Z") == 0, __LINE__);
                         free_text_buffer(&rdb);
+                    }
+
+                    // Wave 4A P1 regressions:
+                    // 1. ContextDesc::font_size_px wired as default font size across text()/measure_text().
+                    {
+                        Context* big_ctx = create_context({.font_size_px = 24.0f, .headless = true});
+                        check(big_ctx != nullptr, __LINE__);
+                        if (big_ctx) {
+                            set_current_context(big_ctx);
+                            const Vec2 def_m = measure_text(str_lit("Hello World"));
+                            const Vec2 m14 = measure_text(str_lit("Hello World"), kFontSans, 14.0f);
+                            const Vec2 m24 = measure_text(str_lit("Hello World"), kFontSans, 24.0f);
+                            check(def_m.x > m14.x * 1.4f && std::fabs(def_m.x - m24.x) < 0.5f &&
+                                  std::fabs(def_m.y - m24.y) < 0.5f, __LINE__);
+                            destroy_context(big_ctx);
+                            set_current_context(test);
+                        }
+                    }
+
+                    // 2. FrameTraceSample populates real text_shape_us / shape_cache_hits / shape_cache_misses + JSON export.
+                    {
+                        auto noop_read = +[](const uint8_t*, uint32_t, uint32_t, uint32_t, void*) -> bool { return true; };
+                        set_trace_enabled(test, true);
+                        const Str shaped_s = str_lit("Caf\xC3\xA9 na\xC3\xAFve \xCE\xB1\xCE\xB2\xCE\xB3 wave4a_trace_probe");
+                        begin_frame(test, {.viewport_w = 400, .viewport_h = 120, .dt_seconds = 1.f/60.f});
+                        text(shaped_s, {.color = Color::white(), .font_size_px = 14.0f});
+                        end_frame(test);
+                        check(render_headless_pixels(test, {.frame_width = 64u, .frame_height = 64u, .width = 1u, .height = 1u, .receive = noop_read}), __LINE__);
+                        const uint32_t sc1 = trace_sample_count(test);
+                        FrameTraceSample s1 = {};
+                        check(sc1 > 0u && trace_get_sample(test, sc1 - 1u, &s1), __LINE__);
+                        check(s1.shape_cache_misses > 0u, __LINE__);
+
+                        begin_frame(test, {.viewport_w = 400, .viewport_h = 120, .dt_seconds = 1.f/60.f});
+                        text(shaped_s, {.color = Color::white(), .font_size_px = 14.0f});
+                        end_frame(test);
+                        check(render_headless_pixels(test, {.frame_width = 64u, .frame_height = 64u, .width = 1u, .height = 1u, .receive = noop_read}), __LINE__);
+                        const uint32_t sc2 = trace_sample_count(test);
+                        FrameTraceSample s2 = {};
+                        check(sc2 > sc1 && trace_get_sample(test, sc2 - 1u, &s2), __LINE__);
+                        check(s2.shape_cache_hits > 0u, __LINE__);
+
+                        char tjson[4096] = {};
+                        const uint32_t tj_len = trace_export_json(test, tjson, sizeof(tjson));
+                        check(tj_len > 0u &&
+                              std::strstr(tjson, "\"text_shape_us\":") != nullptr &&
+                              std::strstr(tjson, "\"shape_cache_hits\":") != nullptr &&
+                              std::strstr(tjson, "\"shape_cache_misses\":") != nullptr, __LINE__);
+                        set_trace_enabled(test, false);
+                    }
+
+                    // 3. CodeInlayHint::col_byte inline positioning shifts text/hit-test right vs EOL hint + UTF-8 >512B clamp.
+                    {
+                        TextBuffer ib = {};
+                        check(init_text_buffer(&ib, str_lit("foo(42)")), __LINE__);
+                        const uint32_t ied_id = id("w4a_inlay_col_ed");
+                        CodeEditorResult ires = {};
+                        auto i_step = [&](Vec2 pt = {-1.0f, -1.0f}, bool down = false) noexcept {
+                            begin_frame(test, {.viewport_w = 500, .viewport_h = 160, .dt_seconds = 1.f/60.f,
+                                               .pointer_pos = pt, .pointer_down = down});
+                            ires = code_editor({.id = ied_id, .buffer = &ib, .width = Sizing::fixed(440.0f),
+                                                .height = Sizing::fixed(120.0f), .show_line_numbers = false});
+                            end_frame(test);
+                        };
+                        const CodeInlayHint eol_h[1] = {{.line_index = 0u, .col_byte = UINT32_MAX, .text = str_lit("arg_name:")}};
+                        code_editor_set_inlay_hints(ied_id, eol_h);
+                        i_step();
+                        const Rect ir = element_bounds(ied_id);
+                        const float click_y = ir.y + 14.0f;
+                        float x_for_col5_eol = -1.0f;
+                        for (float dx = 10.0f; dx < 200.0f; dx += 2.0f) {
+                            i_step({ir.x + dx, click_y}, true);
+                            i_step({ir.x + dx, click_y}, false);
+                            if (ires.cursor_byte == 5u) { x_for_col5_eol = dx; break; }
+                        }
+                        check(x_for_col5_eol > 0.0f, __LINE__);
+                        const CodeInlayHint inl_h[1] = {{.line_index = 0u, .col_byte = 4u, .text = str_lit("arg_name:")}};
+                        code_editor_set_inlay_hints(ied_id, inl_h);
+                        i_step();
+                        i_step({ir.x + x_for_col5_eol, click_y}, true);
+                        i_step({ir.x + x_for_col5_eol, click_y}, false);
+                        check(ires.cursor_byte == 4u, __LINE__);
+                        float x_for_col5_inline = -1.0f;
+                        for (float dx = x_for_col5_eol; dx < 280.0f; dx += 2.0f) {
+                            i_step({ir.x + dx, click_y}, true);
+                            i_step({ir.x + dx, click_y}, false);
+                            if (ires.cursor_byte == 5u) { x_for_col5_inline = dx; break; }
+                        }
+                        check(x_for_col5_inline > x_for_col5_eol + 20.0f, __LINE__);
+
+                        char mb_hint[602] = {};
+                        for (int k = 0; k < 300; ++k) { mb_hint[k * 2] = '\xC3'; mb_hint[k * 2 + 1] = '\xA9'; }
+                        const CodeInlayHint big_h[1] = {{.line_index = 0u, .col_byte = 0u, .text = Str{mb_hint, 600u, false}}};
+                        check(code_editor_set_inlay_hints(ied_id, big_h), __LINE__);
+                        i_step();
+                        code_editor_clear_inlay_hints(ied_id);
+                        free_text_buffer(&ib);
+                    }
+
+                    // 4. code_editor Up/Down skips collapsed fold ranges (unwrapped and word-wrapped).
+                    {
+                        TextBuffer fold_buf = {};
+                        check(init_text_buffer(&fold_buf, str_lit("L0\nL1\nL2\nL3\nL4\nL5\nL6\nL7")), __LINE__);
+                        for (int wrap_mode = 0; wrap_mode < 2; ++wrap_mode) {
+                            const uint32_t fed_id = id_index(id("w4a_fold_nav_ed"), static_cast<uint32_t>(wrap_mode));
+                            CodeEditorResult fres = {};
+                            auto f_step = [&](uint32_t key = 0u) noexcept {
+                                begin_frame(test, {.viewport_w = 400, .viewport_h = 200, .dt_seconds = 1.f/60.f,
+                                                   .key_pressed_code = key});
+                                fres = code_editor({.id = fed_id, .buffer = &fold_buf, .width = Sizing::fixed(360.0f),
+                                                    .height = Sizing::fixed(160.0f), .word_wrap = (wrap_mode == 1)});
+                                end_frame(test);
+                            };
+                            f_step();
+                            request_focus(fed_id);
+                            check(code_editor_set_fold(fed_id, 1u, 5u, true), __LINE__);
+                            code_editor_set_cursor(fed_id, 3u, 3u, false);
+                            f_step(SDLK_DOWN);
+                            check(fres.cursor_line == 6u, __LINE__);
+                            f_step(SDLK_UP);
+                            check(fres.cursor_line == 1u, __LINE__);
+                        }
+                        free_text_buffer(&fold_buf);
+                    }
+
+                    // 5. Multiline text_input auto_grow height matches text_input_line_advance (not 1.35x line_h drift).
+                    {
+                        char ml1[64] = "one";
+                        char ml3[64] = "one\ntwo\nthree";
+                        const uint32_t id1 = id("w4a_ml_ti_1");
+                        const uint32_t id3 = id("w4a_ml_ti_3");
+                        begin_frame(test, {.viewport_w = 400, .viewport_h = 200, .dt_seconds = 1.f/60.f});
+                        (void)text_input({.id = id1, .buffer = ml1, .capacity = sizeof(ml1),
+                                          .width = Sizing::fixed(240.0f), .font_size_px = 14.0f,
+                                          .multiline = true, .auto_grow = true, .min_height_px = 20.0f, .max_height_px = 300.0f});
+                        (void)text_input({.id = id3, .buffer = ml3, .capacity = sizeof(ml3),
+                                          .width = Sizing::fixed(240.0f), .font_size_px = 14.0f,
+                                          .multiline = true, .auto_grow = true, .min_height_px = 20.0f, .max_height_px = 300.0f});
+                        end_frame(test);
+                        const Rect r1 = element_bounds(id1);
+                        const Rect r3 = element_bounds(id3);
+                        const FontMetrics fm = font_metrics(kFontSans, 14.0f);
+                        const float expected_adv = std::floor(std::fmax(fm.line_height * 1.15f, 14.0f * 1.35f) + 0.5f);
+                        const float actual_delta = r3.h - r1.h;
+                        check(std::fabs(actual_delta - 2.0f * expected_adv) <= 1.5f, __LINE__);
+                    }
+
+                    // 6. terminal_grid: Tab stays in terminal, Ctrl+Tab not stolen by focus traversal, right-press/drag + middle-press mouse reporting.
+                    {
+                        TerminalCell w4a_cells[80] = {};
+                        for (uint32_t ci = 0u; ci < 80u; ++ci) w4a_cells[ci].codepoint = ' ';
+                        const uint32_t term_id = id("w4a_term_grid");
+                        const uint32_t btn_id = id("w4a_term_neighbor_btn");
+                        TerminalGridResult w4a_tres = {};
+                        auto t_step = [&](uint32_t key = 0u, uint16_t mods = 0u, Vec2 pt = {-1.0f, -1.0f}) noexcept {
+                            begin_frame(test, {.viewport_w = 400, .viewport_h = 200, .dt_seconds = 1.f/60.f,
+                                               .pointer_pos = pt, .key_mods = mods, .key_pressed_code = key});
+                            begin_box({.axis = Axis::Col, .gap = 4.0f});
+                            w4a_tres = terminal_grid({.id = term_id, .cells = w4a_cells, .columns = 20u, .rows = 4u,
+                                                      .cell_width_px = 12.0f, .line_height_px = 24.0f,
+                                                      .focusable = true, .capture_keyboard_input = true, .mouse_reporting = true});
+                            (void)button({.id = btn_id, .label = str_lit("Other")});
+                            end_box();
+                            end_frame(test);
+                        };
+                        t_step();
+                        const Rect tr = element_bounds(term_id);
+                        request_focus(term_id);
+                        t_step();
+                        check(focused(term_id), __LINE__);
+                        t_step(SDLK_TAB, 0u);
+                        check(focused(term_id) && w4a_tres.key_pressed == SDLK_TAB, __LINE__);
+                        t_step(SDLK_TAB, Mod_Ctrl);
+                        check(focused(term_id), __LINE__);
+
+                        auto send_term_btn = [&](uint32_t type, uint8_t btn, float x, float y) noexcept {
+                            SDL_Event ev = {};
+                            ev.type = type;
+                            ev.button.button = btn;
+                            ev.button.x = x;
+                            ev.button.y = y;
+                            ev.button.clicks = 1u;
+                            process_event(test, ev);
+                        };
+                        send_term_btn(SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_RIGHT, tr.x + 24.0f, tr.y + 18.0f);
+                        t_step(0u, 0u, {tr.x + 24.0f, tr.y + 18.0f});
+                        check(w4a_tres.mouse_down && w4a_tres.mouse_button == 3u, __LINE__);
+                        {
+                            SDL_Event mv = {};
+                            mv.type = SDL_EVENT_MOUSE_MOTION;
+                            mv.motion.x = tr.x + 84.0f;
+                            mv.motion.y = tr.y + 18.0f;
+                            process_event(test, mv);
+                        }
+                        t_step(0u, 0u, {tr.x + 84.0f, tr.y + 18.0f});
+                        check(w4a_tres.mouse_moved && w4a_tres.mouse_button == 3u, __LINE__);
+                        send_term_btn(SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_RIGHT, tr.x + 84.0f, tr.y + 18.0f);
+                        t_step(0u, 0u, {tr.x + 84.0f, tr.y + 18.0f});
+                        check(w4a_tres.mouse_released && w4a_tres.mouse_button == 3u, __LINE__);
+
+                        send_term_btn(SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_BUTTON_MIDDLE, tr.x + 24.0f, tr.y + 18.0f);
+                        t_step(0u, 0u, {tr.x + 24.0f, tr.y + 18.0f});
+                        check(w4a_tres.mouse_down && w4a_tres.mouse_button == 2u, __LINE__);
+                        send_term_btn(SDL_EVENT_MOUSE_BUTTON_UP, SDL_BUTTON_MIDDLE, tr.x + 24.0f, tr.y + 18.0f);
+                        t_step(0u, 0u, {tr.x + 24.0f, tr.y + 18.0f});
+                        check(w4a_tres.mouse_released && w4a_tres.mouse_button == 2u, __LINE__);
+                    }
+
+                    // 7. ComboBox publishes selected item label as A11y value_text + DesktopNotificationDesc tag/silent.
+                    {
+                        const Str cb_items[3] = {str_lit("Alpha"), str_lit("Beta"), str_lit("Gamma")};
+                        int cb_sel = 1;
+                        const uint32_t cb_id = id("w4a_combo_a11y");
+                        begin_frame(test, {.viewport_w = 400, .viewport_h = 160, .dt_seconds = 1.f/60.f});
+                        (void)combo_box({.id = cb_id, .label = str_lit("Mode"), .selected_index = &cb_sel, .items = cb_items});
+                        end_frame(test);
+                        const A11yNode* cn = find_a11y_node(cb_id, test);
+                        check(cn != nullptr && cn->role == A11yRole::ComboBox &&
+                              cn->value_text.length == 4u && std::memcmp(cn->value_text.chars, "Beta", 4u) == 0, __LINE__);
+                        check(notify_desktop(test, {.title = str_lit("Etch"), .body = str_lit("Ready"),
+                                                    .tag = 42u, .silent = true}), __LINE__);
                     }
                 }
             }

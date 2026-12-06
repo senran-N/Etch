@@ -59,6 +59,8 @@ struct LinuxDBusApi {
     void (*error_free)(DBusError*);
     DBusConnection* (*bus_get)(int, DBusError*);
     DBusConnection* (*conn_open)(const char*, DBusError*);
+    DBusConnection* (*conn_open_private)(const char*, DBusError*);
+    void (*conn_close)(DBusConnection*);
     int (*bus_register)(DBusConnection*, DBusError*);
     const char* (*bus_get_unique_name)(DBusConnection*);
     void (*conn_unref)(DBusConnection*);
@@ -97,6 +99,7 @@ struct LinuxAtSpiSlot {
     uint64_t prev_struct_hash;
     uint32_t prev_focus_id;
     bool has_prev_snapshot;
+    bool is_private;
 };
 
 template <typename Fn>
@@ -114,6 +117,8 @@ bool ensure_linux_dbus_api() noexcept {
     g_linux_dbus.error_free = linux_load_sym<decltype(g_linux_dbus.error_free)>(g_linux_dbus.so, "dbus_error_free");
     g_linux_dbus.bus_get = linux_load_sym<decltype(g_linux_dbus.bus_get)>(g_linux_dbus.so, "dbus_bus_get");
     g_linux_dbus.conn_open = linux_load_sym<decltype(g_linux_dbus.conn_open)>(g_linux_dbus.so, "dbus_connection_open");
+    g_linux_dbus.conn_open_private = linux_load_sym<decltype(g_linux_dbus.conn_open_private)>(g_linux_dbus.so, "dbus_connection_open_private");
+    g_linux_dbus.conn_close = linux_load_sym<decltype(g_linux_dbus.conn_close)>(g_linux_dbus.so, "dbus_connection_close");
     g_linux_dbus.bus_register = linux_load_sym<decltype(g_linux_dbus.bus_register)>(g_linux_dbus.so, "dbus_bus_register");
     g_linux_dbus.bus_get_unique_name = linux_load_sym<decltype(g_linux_dbus.bus_get_unique_name)>(g_linux_dbus.so, "dbus_bus_get_unique_name");
     g_linux_dbus.conn_unref = linux_load_sym<decltype(g_linux_dbus.conn_unref)>(g_linux_dbus.so, "dbus_connection_unref");
@@ -196,9 +201,18 @@ uint32_t etch_to_atspi_role(A11yRole role) noexcept {
     }
 }
 
+void linux_atspi_format_path(char* out, size_t cap, uint32_t elem_id, uint32_t root_id) noexcept {
+    if (elem_id == 0u || elem_id == root_id) {
+        std::snprintf(out, cap, "/org/a11y/atspi/accessible/root");
+    } else {
+        std::snprintf(out, cap, "/org/a11y/atspi/accessible/etch_%08X", elem_id);
+    }
+}
+
 void linux_atspi_emit_object_signal(
     DBusConnection* conn,
     uint32_t elem_id,
+    uint32_t root_id,
     const char* member,
     const char* detail,
     int32_t detail1,
@@ -206,7 +220,7 @@ void linux_atspi_emit_object_signal(
 {
     if (!conn || !g_linux_dbus.ok) return;
     char path[64];
-    std::snprintf(path, sizeof(path), "/org/a11y/atspi/accessible/etch_%08X", elem_id);
+    linux_atspi_format_path(path, sizeof(path), elem_id, root_id);
     DBusMessage* sig = g_linux_dbus.msg_new_signal(path, "org.a11y.atspi.Event.Object", member);
     if (!sig) return;
     DBusMessageIter it = {};
@@ -220,6 +234,38 @@ void linux_atspi_emit_object_signal(
     if (g_linux_dbus.msg_iter_open_container(&it, 'v', "i", &var)) {
         const int32_t zero = 0;
         g_linux_dbus.msg_iter_append_basic(&var, 'i', &zero);
+        g_linux_dbus.msg_iter_close_container(&it, &var);
+    }
+    if (g_linux_dbus.msg_iter_open_container(&it, 'a', "{sv}", &dict)) {
+        g_linux_dbus.msg_iter_close_container(&it, &dict);
+    }
+    g_linux_dbus.conn_send(conn, sig, nullptr);
+    g_linux_dbus.msg_unref(sig);
+}
+
+void linux_atspi_emit_announcement(
+    DBusConnection* conn,
+    uint32_t elem_id,
+    uint32_t root_id,
+    const char* text,
+    int32_t politeness) noexcept
+{
+    if (!conn || !g_linux_dbus.ok || !text || text[0] == '\0') return;
+    char path[64];
+    linux_atspi_format_path(path, sizeof(path), elem_id, root_id);
+    DBusMessage* sig = g_linux_dbus.msg_new_signal(path, "org.a11y.atspi.Event.Object", "Announcement");
+    if (!sig) return;
+    DBusMessageIter it = {};
+    DBusMessageIter var = {};
+    DBusMessageIter dict = {};
+    g_linux_dbus.msg_iter_init_append(sig, &it);
+    const char* empty = "";
+    const int32_t zero = 0;
+    g_linux_dbus.msg_iter_append_basic(&it, 's', &empty);
+    g_linux_dbus.msg_iter_append_basic(&it, 'i', &politeness);
+    g_linux_dbus.msg_iter_append_basic(&it, 'i', &zero);
+    if (g_linux_dbus.msg_iter_open_container(&it, 'v', "s", &var)) {
+        g_linux_dbus.msg_iter_append_basic(&var, 's', &text);
         g_linux_dbus.msg_iter_close_container(&it, &var);
     }
     if (g_linux_dbus.msg_iter_open_container(&it, 'a', "{sv}", &dict)) {
@@ -267,14 +313,6 @@ const char* etch_to_atspi_role_name(A11yRole role) noexcept {
         case A11yRole::Alert:       return "alert";
         case A11yRole::Status:      return "status bar";
         default:                    return "invalid";
-    }
-}
-
-void linux_atspi_format_path(char* out, size_t cap, uint32_t elem_id, uint32_t root_id) noexcept {
-    if (elem_id == 0u || elem_id == root_id) {
-        std::snprintf(out, cap, "/org/a11y/atspi/accessible/root");
-    } else {
-        std::snprintf(out, cap, "/org/a11y/atspi/accessible/etch_%08X", elem_id);
     }
 }
 
@@ -335,15 +373,19 @@ void linux_atspi_drain_conn(DBusConnection* conn) noexcept {
     g_linux_dbus.conn_flush(conn);
 }
 
-void linux_atspi_node_extents(SDL_Window* win, const A11yNode& an, int32_t* x, int32_t* y, int32_t* w, int32_t* h, uint32_t coord_type) noexcept {
+void linux_atspi_node_extents(const Context* ctx, SDL_Window* win, const A11yNode& an, int32_t* x, int32_t* y, int32_t* w, int32_t* h, uint32_t coord_type) noexcept {
     int wx = 0, wy = 0;
     if (win && coord_type == 0u) { // ATSPI_COORD_TYPE_SCREEN = 0
         SDL_GetWindowPosition(win, &wx, &wy);
     }
-    *x = wx + static_cast<int32_t>(std::lround(an.bounds.x));
-    *y = wy + static_cast<int32_t>(std::lround(an.bounds.y));
-    *w = static_cast<int32_t>(std::lround(an.bounds.w));
-    *h = static_cast<int32_t>(std::lround(an.bounds.h));
+    const WindowUiState* ui = (ctx && win) ? window_ui(ctx, win) : nullptr;
+    float density = win ? SDL_GetWindowPixelDensity(win) : 1.0f;
+    if (density <= 0.0f) density = 1.0f;
+    const float scale = (ui && ui->dpi_scale > 0.0f) ? (ui->dpi_scale / density) : 1.0f;
+    *x = wx + static_cast<int32_t>(std::lround(an.bounds.x * scale));
+    *y = wy + static_cast<int32_t>(std::lround(an.bounds.y * scale));
+    *w = static_cast<int32_t>(std::lround(an.bounds.w * scale));
+    *h = static_cast<int32_t>(std::lround(an.bounds.h * scale));
 }
 
 DBusHandlerResult linux_atspi_filter(DBusConnection* conn, DBusMessage* msg, void* userdata) noexcept {
@@ -390,13 +432,31 @@ DBusHandlerResult linux_atspi_filter(DBusConnection* conn, DBusMessage* msg, voi
                 if (std::strcmp(iface, "org.a11y.atspi.Accessible") == 0) {
                     if (std::strcmp(prop, "Name") == 0) {
                         char name_buf[512];
-                        linux_atspi_fill_cstr(an ? an->label : Str{}, name_buf, sizeof(name_buf));
+                        char* heap_name = nullptr;
                         const char* p = name_buf;
+                        const Str lbl = an ? an->label : Str{};
+                        if (!lbl.chars || lbl.length == 0u) {
+                            name_buf[0] = '\0';
+                        } else if (lbl.length < sizeof(name_buf)) {
+                            std::memcpy(name_buf, lbl.chars, lbl.length);
+                            name_buf[lbl.length] = '\0';
+                        } else {
+                            heap_name = static_cast<char*>(std::malloc(size_t(lbl.length) + 1u));
+                            if (heap_name) {
+                                std::memcpy(heap_name, lbl.chars, lbl.length);
+                                heap_name[lbl.length] = '\0';
+                                p = heap_name;
+                            } else {
+                                linux_atspi_fill_cstr(lbl, name_buf, sizeof(name_buf));
+                            }
+                        }
                         if (g_linux_dbus.msg_iter_open_container(&it, 'v', "s", &var)) {
                             g_linux_dbus.msg_iter_append_basic(&var, 's', &p);
                             g_linux_dbus.msg_iter_close_container(&it, &var);
                         }
-                        return send_reply(rep);
+                        const DBusHandlerResult res = send_reply(rep);
+                        std::free(heap_name);
+                        return res;
                     }
                     if (std::strcmp(prop, "Description") == 0 || std::strcmp(prop, "Locale") == 0) {
                         const char* empty = "";
@@ -651,7 +711,7 @@ DBusHandlerResult linux_atspi_filter(DBusConnection* conn, DBusMessage* msg, voi
             g_linux_dbus.msg_iter_get_basic(&arg, &coord_type);
         }
         int32_t rx = 0, ry = 0, rw = 0, rh = 0;
-        if (an) linux_atspi_node_extents(ats->window, *an, &rx, &ry, &rw, &rh, coord_type);
+        if (an) linux_atspi_node_extents(ats->ctx, ats->window, *an, &rx, &ry, &rw, &rh, coord_type);
         if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
             DBusMessageIter it = {}, st = {};
             g_linux_dbus.msg_iter_init_append(rep, &it);
@@ -682,7 +742,7 @@ DBusHandlerResult linux_atspi_filter(DBusConnection* conn, DBusMessage* msg, voi
         uint32_t inside = 0u;
         if (an) {
             int32_t rx = 0, ry = 0, rw = 0, rh = 0;
-            linux_atspi_node_extents(ats->window, *an, &rx, &ry, &rw, &rh, coord_type);
+            linux_atspi_node_extents(ats->ctx, ats->window, *an, &rx, &ry, &rw, &rh, coord_type);
             inside = (px >= rx && py >= ry && px < rx + rw && py < ry + rh) ? 1u : 0u;
         }
         if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {
@@ -833,6 +893,7 @@ void linux_atspi_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
     }
     DBusMessage* req = g_linux_dbus.msg_new_call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress");
     DBusConnection* a11y_conn = nullptr;
+    bool conn_is_private = false;
     if (req) {
         DBusMessage* rep = g_linux_dbus.conn_send_block(session, req, 250, &err);
         g_linux_dbus.msg_unref(req);
@@ -842,15 +903,24 @@ void linux_atspi_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
                 const char* addr = nullptr;
                 g_linux_dbus.msg_iter_get_basic(&it, &addr);
                 if (addr && addr[0] != '\0') {
-                    a11y_conn = g_linux_dbus.conn_open(addr, &err);
+                    if (g_linux_dbus.conn_open_private && g_linux_dbus.conn_close) {
+                        a11y_conn = g_linux_dbus.conn_open_private(addr, &err);
+                        conn_is_private = (a11y_conn != nullptr);
+                    } else {
+                        a11y_conn = g_linux_dbus.conn_open(addr, &err);
+                    }
                     if (a11y_conn && !g_linux_dbus.error_is_set(&err)) {
                         if (!g_linux_dbus.bus_register(a11y_conn, &err) || g_linux_dbus.error_is_set(&err)) {
+                            if (conn_is_private) g_linux_dbus.conn_close(a11y_conn);
                             g_linux_dbus.conn_unref(a11y_conn);
                             a11y_conn = nullptr;
+                            conn_is_private = false;
                         }
                     } else if (a11y_conn) {
+                        if (conn_is_private) g_linux_dbus.conn_close(a11y_conn);
                         g_linux_dbus.conn_unref(a11y_conn);
                         a11y_conn = nullptr;
+                        conn_is_private = false;
                     }
                 }
             }
@@ -863,6 +933,7 @@ void linux_atspi_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
 
     auto* ats = static_cast<LinuxAtSpiSlot*>(std::calloc(1u, sizeof(LinuxAtSpiSlot)));
     if (!ats) {
+        if (conn_is_private) g_linux_dbus.conn_close(a11y_conn);
         g_linux_dbus.conn_unref(a11y_conn);
         return;
     }
@@ -870,6 +941,7 @@ void linux_atspi_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
     ats->claimed = slot;
     ats->window = slot->window;
     ats->a11y_conn = a11y_conn;
+    ats->is_private = conn_is_private;
     if (const char* uname = g_linux_dbus.bus_get_unique_name(a11y_conn)) {
         std::snprintf(ats->unique_name, sizeof(ats->unique_name), "%s", uname);
     }
@@ -896,6 +968,9 @@ void linux_atspi_detach_window(ClaimedWindowSlot* slot) noexcept {
     slot->os_a11y = nullptr;
     if (ats->a11y_conn && g_linux_dbus.ok) {
         g_linux_dbus.conn_remove_filter(ats->a11y_conn, linux_atspi_filter, ats);
+        if (ats->is_private && g_linux_dbus.conn_close) {
+            g_linux_dbus.conn_close(ats->a11y_conn);
+        }
         g_linux_dbus.conn_unref(ats->a11y_conn);
     }
     std::free(ats);
@@ -907,16 +982,19 @@ void linux_atspi_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
     if (!ats->a11y_conn || !g_linux_dbus.ok) return;
     const auto span = frame_a11y_nodes(ctx, slot->window);
     const uint32_t count = static_cast<uint32_t>(span.size());
+    const uint32_t root_id = (count > 0u) ? span[0].id : 0u;
     uint64_t sh = 14695981039346656037ULL ^ count;
     sh *= 1099511628211ULL;
     for (uint32_t i = 0u; i < count; ++i) {
         sh ^= span[i].id;
         sh *= 1099511628211ULL;
+        sh ^= span[i].parent_id;
+        sh *= 1099511628211ULL;
         sh ^= static_cast<uint8_t>(span[i].role);
         sh *= 1099511628211ULL;
     }
     if (ats->has_prev_snapshot && sh != ats->prev_struct_hash && count > 0u) {
-        linux_atspi_emit_object_signal(ats->a11y_conn, span[0].id, "ChildrenChanged", "add", 0, 0);
+        linux_atspi_emit_object_signal(ats->a11y_conn, root_id, root_id, "ChildrenChanged", "add", 0, 0);
     }
     ats->prev_struct_hash = sh;
     ats->has_prev_snapshot = true;
@@ -924,17 +1002,17 @@ void linux_atspi_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
     const uint32_t focus_id = slot->ui.focus_id;
     if (focus_id != ats->prev_focus_id) {
         if (ats->prev_focus_id != 0u) {
-            linux_atspi_emit_object_signal(ats->a11y_conn, ats->prev_focus_id, "StateChanged", "focused", 0, 0);
+            linux_atspi_emit_object_signal(ats->a11y_conn, ats->prev_focus_id, root_id, "StateChanged", "focused", 0, 0);
         }
         ats->prev_focus_id = focus_id;
         if (focus_id != 0u) {
-            linux_atspi_emit_object_signal(ats->a11y_conn, focus_id, "StateChanged", "focused", 1, 0);
+            linux_atspi_emit_object_signal(ats->a11y_conn, focus_id, root_id, "StateChanged", "focused", 1, 0);
         }
     }
     if (slot->ui.a11y_announce_dirty) {
         if (count > 0u && slot->ui.a11y_announce_len > 0u) {
             const int32_t politeness = (slot->ui.a11y_announce_priority == A11yLiveMode::Assertive) ? 2 : 1;
-            linux_atspi_emit_object_signal(ats->a11y_conn, span[0].id, "Announcement", slot->ui.a11y_announce_buf, politeness, 0);
+            linux_atspi_emit_announcement(ats->a11y_conn, root_id, root_id, slot->ui.a11y_announce_buf, politeness);
         }
         slot->ui.a11y_announce_dirty = false;
     }

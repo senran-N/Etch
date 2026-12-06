@@ -775,17 +775,21 @@ void a11y_toggle(uint32_t id,bool* open) noexcept {
     if(a11y_take_any(id,50u,&c))*open=(c.action==A11yAction::Press)?!*open:(c.action==A11yAction::Expand);
 }
 
-void a11y_semantic(uint32_t id,A11yRole role,Str label,uint32_t states,uint32_t actions,float value,float lo,float hi) noexcept {
+void a11y_semantic(uint32_t id,A11yRole role,Str label,uint32_t states,uint32_t actions,float value,float lo,float hi,Str value_text) noexcept {
     auto* ctx=current_context();
     auto* entry=a11y_index(ctx,id);
     if(auto* b=entry ? entry->build : nullptr) {
         if (role == A11yRole::Table) actions |= (b->node.actions_mask & (12u | kA11yScrollActionBits));
         b->node.role=role;b->node.label=ctx->frame_arena.push_str(label.chars,label.length);
+        if (value_text.chars && value_text.length > 0u) {
+            b->node.value_text = ctx->frame_arena.push_str(value_text.chars, value_text.length);
+        }
         b->node.state_flags|=states;b->node.actions_mask=actions;b->node.value_num=value;b->node.min_value=lo;b->node.max_value=hi;
         for(auto* p=entry->patches;p;p=p->next)a11y_patch(b->node,p->desc);
         return;
     }
-    set_a11y_override({.element_id=id,.role=role,.label=label,.add_states=states,.actions_mask=actions,.has_role=true,.has_label=true,.has_actions_mask=true});
+    const bool has_vt = (value_text.chars != nullptr && value_text.length > 0u);
+    set_a11y_override({.element_id=id,.role=role,.label=label,.value_text=value_text,.add_states=states,.actions_mask=actions,.has_role=true,.has_label=true,.has_value_text=has_vt,.has_actions_mask=true});
 }
 
 namespace {

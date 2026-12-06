@@ -800,7 +800,8 @@ void emit_draw_list_command(
                 if (ctx->active_ui->pixel_snap && !layer_rot) target_px = snap_pixel_rect(target_px);
                 if (im.sprite_id != kInvalidSprite && !resolve_sprite_uv_rect(ctx, im.sprite_id, uv_min, uv_max, &uv_min, &uv_max)) break;
                 const uint8_t img_flags = static_cast<uint8_t>(
-                    ((im.sprite_id != kInvalidSprite || surface_texture_premultiplied(ctx, im.texture)) ? PrimFlag_Premultiplied : PrimFlag_None) |
+                    ((im.sprite_id != kInvalidSprite || surface_texture_premultiplied(ctx, im.texture) ||
+                      is_texture_premultiplied(ctx, im.texture)) ? PrimFlag_Premultiplied : PrimFlag_None) |
                     (im.continuous_corners ? PrimFlag_LinearGrad : PrimFlag_None));
                 push_prim(
                     ctx,
@@ -1218,8 +1219,10 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         if (ctx->active_ui->ime_comp_len == 0u) {
             const WidgetState* tab_ws=state_map_find(&ctx->active_ui->states,ctx->active_ui->focus_id);
             const bool tab_shift = (ctx->active_ui->frame_key_mods & Mod_Shift) != 0u;
+            const bool tab_other_mods = (ctx->active_ui->frame_key_mods & (Mod_Ctrl | Mod_Alt | Mod_Super)) != 0u;
             const bool tab_has_buf = tab_ws && tab_ws->cold && tab_ws->cold->edit_text_buffer != nullptr;
-            if (desc.key_pressed_code == SDLK_TAB && !(tab_ws && (tab_has_buf || tab_ws->suppress_popup_keys || (tab_ws->accept_ghost_on_tab && !tab_shift)))) {
+            if (desc.key_pressed_code == SDLK_TAB && !tab_other_mods &&
+                !(tab_ws && (tab_has_buf || tab_ws->capture_tab_key || tab_ws->suppress_popup_keys || (tab_ws->accept_ghost_on_tab && !tab_shift)))) {
                 ctx->active_ui->pending_tab_delta += tab_shift ? -1 : 1;
             } else if (reserve_text_ops(input_ui.frame_text_ops, input_ui.frame_text_op_capacity,
                                         input_ui.frame_text_op_count)) {
@@ -2626,7 +2629,7 @@ void text(Str content, const TextDesc& desc) noexcept {
 
     const float wscale = current_world_scale(ctx);
     const float tscale = ctx->auto_sys_text_scale ? ctx->effective_text_scale : 1.0f;
-    const float raw_px = (desc.font_size_px > 0.0f) ? desc.font_size_px : 14.0f;
+    const float raw_px = resolve_default_font_px(ctx, desc.font_size_px);
     const float clamped_px = clamp_range(raw_px * wscale * tscale, 0.25f, 65535.0f);
 
     const Color eff_color = desc.color.is_theme_auto() ? active_theme(ctx).text_primary : desc.color;
@@ -2734,7 +2737,7 @@ void text_spans(std::span<const TextSpan> spans, const RichTextDesc& desc) noexc
     const float wscale = current_world_scale(ctx);
     const float tscale = ctx->auto_sys_text_scale ? ctx->effective_text_scale : 1.0f;
     const float base_px = clamp_range(
-        ((desc.font_size_px > 0.0f) ? desc.font_size_px : 14.0f) * wscale * tscale,
+        resolve_default_font_px(ctx, desc.font_size_px) * wscale * tscale,
         0.25f,
         4096.0f);
 
@@ -3273,19 +3276,21 @@ void draw_icon(const IconDrawDesc& desc) noexcept {
 
 FontMetrics font_metrics(uint16_t font_id, float size) noexcept {
     Context* ctx = current_context();
-    if (!ctx || !ctx->atlas.font_valid || !std::isfinite(size) || size <= 0) return {};
+    if (!ctx || !ctx->atlas.font_valid || !std::isfinite(size) || size < 0.0f) return {};
+    const float eff_size = resolve_default_font_px(ctx, size);
     const uint16_t slot = resolve_font_slot_idx(&ctx->atlas,font_id);
     if (slot == kInvalidFont) return {};
     const auto& font = ctx->atlas.slots[slot];
-    return {font.ascent_em*size,std::abs(font.descent_em)*size,font.line_height_em*size};
+    return {font.ascent_em*eff_size,std::abs(font.descent_em)*eff_size,font.line_height_em*eff_size};
 }
 
 Vec2 measure_text(Str text, uint16_t font_id, float size, float letter_spacing) noexcept {
     Context* ctx = current_context();
-    if (!ctx || size <= 0.0f) {
+    if (!ctx || !std::isfinite(size) || size < 0.0f) {
         return Vec2{};
     }
-    return measure_multiline_text_metrics(ctx, text, font_id, size, letter_spacing, nullptr, nullptr);
+    const float eff_size = resolve_default_font_px(ctx, size);
+    return measure_multiline_text_metrics(ctx, text, font_id, eff_size, letter_spacing, nullptr, nullptr);
 }
 
 void draw_after_layout(LayoutDrawFn callback, void* user_data, bool foreground) noexcept {
@@ -3302,10 +3307,11 @@ void draw_after_layout(LayoutDrawFn callback, void* user_data, bool foreground) 
 
 void draw_text(const TextDrawDesc& desc) noexcept {
     Context* ctx = current_context();
-    if (!ctx || !desc.text.chars || desc.text.length == 0u || !std::isfinite(desc.size) || desc.size <= 0.0f || !std::isfinite(desc.max_width_px) || desc.max_width_px < 0) {
+    if (!ctx || !desc.text.chars || desc.text.length == 0u || !std::isfinite(desc.size) || desc.size < 0.0f || !std::isfinite(desc.max_width_px) || desc.max_width_px < 0) {
         return;
     }
     TextDrawDesc copied = desc;
+    copied.size = resolve_default_font_px(ctx, desc.size);
     copied.color = resolve_theme_color(desc.color, active_theme(ctx).text_primary);
     if (copied.has_wipe) {
         copied.color_end = resolve_theme_color(desc.color_end, active_theme(ctx).text_primary);

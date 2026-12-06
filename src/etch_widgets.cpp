@@ -888,11 +888,13 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
         }
     }
     const bool active_border = !d.disabled && (focused(d.id) || pop_open_now);
-    Str label=*d.selected_index>=0 && size_t(*d.selected_index)<d.items.size() ? d.items[size_t(*d.selected_index)] : d.label;
+    const Str selected_text = (*d.selected_index >= 0 && size_t(*d.selected_index) < d.items.size())
+        ? d.items[size_t(*d.selected_index)] : Str{};
+    Str label = selected_text.length > 0u ? selected_text : d.label;
     begin_box({.id=d.id,.width=d.width,.height=Sizing::fixed(d.height_px),.padding=Padding::xy(10,0),.gap=8,.align_y=AlignY::Center,
         .background=trigger_bg,.border_color=active_border ? focus_border_c : border_c,.border_width=bw,
         .radius=Corners::all(thm.radius_control_px),.focusable=!d.disabled});
-    a11y_semantic(d.id,A11yRole::ComboBox,d.label,d.disabled?A11yState_Disabled:0u,51u);
+    a11y_semantic(d.id,A11yRole::ComboBox,d.label,d.disabled?A11yState_Disabled:0u,51u,0.0f,0.0f,0.0f,selected_text);
     begin_box({.width=Sizing::grow(),.height=Sizing::fit(),.clip_children=true,.shrink_width=true});
     text(label,{.color=d.disabled ? thm.text_disabled : fg,.font_size_px=13,.font_id=kFontSans,.wrap=false,.ellipsis=true});
     end_box();
@@ -979,7 +981,9 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
             end_virtual_list();end_popup();
         }
     }
-    a11y_semantic(d.id,A11yRole::ComboBox,d.label,is_popup_open(pop)?A11yState_Expanded:0u,51u);
+    const Str final_selected_text = (*d.selected_index >= 0 && size_t(*d.selected_index) < d.items.size())
+        ? d.items[size_t(*d.selected_index)] : Str{};
+    a11y_semantic(d.id,A11yRole::ComboBox,d.label,is_popup_open(pop)?A11yState_Expanded:0u,51u,0.0f,0.0f,0.0f,final_selected_text);
     return changed;
 }
 static bool point_in_tooltip_bridge(Vec2 p, Rect target_b, Rect tip_b) noexcept {

@@ -409,24 +409,32 @@ TerminalGridResult terminal_grid_run(const TerminalGridDesc& d,const void* cells
     if (d.focusable) {
         if (WidgetState* fws = state_map_find(&ui.states, d.id)) {
             fws->is_text_input_writable = true;
+            fws->capture_tab_key = d.capture_keyboard_input;
         }
     }
     if (d.mouse_reporting && term_ws && term_cold) {
         const bool ldown = term_ws->pressed_down;
-        const bool rdown = ui.prev_right_down && res.hovered;
-        const uint8_t cur_btn = ldown ? 1u : (rdown ? 3u : 0u);
-        if (res.hovered && (term_ws->pressed_this_frame || res.right_clicked)) {
+        const bool mdown = ui.event_middle_down;
+        const bool rdown = ui.prev_right_down;
+        const uint8_t pressed_btn = term_ws->pressed_this_frame
+            ? 1u
+            : (ui.middle_pressed_this_frame ? 2u : (ui.right_pressed_this_frame ? 3u : 0u));
+        const bool active_still_down =
+            (term_cold->term_mouse_btn == 1u && ldown) ||
+            (term_cold->term_mouse_btn == 2u && mdown) ||
+            (term_cold->term_mouse_btn == 3u && rdown);
+        if (res.hovered && pressed_btn != 0u) {
             res.mouse_down = true;
-            res.mouse_button = term_ws->pressed_this_frame ? 1u : 3u;
+            res.mouse_button = pressed_btn;
             term_cold->term_mouse_down = true;
-            term_cold->term_mouse_btn = res.mouse_button;
-        } else if (term_cold->term_mouse_down && cur_btn == 0u) {
+            term_cold->term_mouse_btn = pressed_btn;
+        } else if (term_cold->term_mouse_down && !active_still_down) {
             res.mouse_released = true;
             res.mouse_button = term_cold->term_mouse_btn;
             term_cold->term_mouse_down = false;
             term_cold->term_mouse_btn = 0u;
         }
-        if (res.hovered && res.hovered_col >= 0 && res.hovered_row >= 0 &&
+        if ((res.hovered || term_cold->term_mouse_down) && res.hovered_col >= 0 && res.hovered_row >= 0 &&
             (res.hovered_col != term_cold->term_last_col || res.hovered_row != term_cold->term_last_row)) {
             res.mouse_moved = true;
             if (!res.mouse_down && !res.mouse_released) {
