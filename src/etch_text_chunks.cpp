@@ -34,6 +34,9 @@ struct TextChunkStore {
     TextChunkNode* free_branches;
     uint32_t free_branch_count;
     mutable TextChunkBorrow* borrowed;
+    mutable TextChunkBorrow** borrow_slots;
+    mutable uint32_t borrow_cap;
+    mutable uint32_t borrow_count;
     mutable TextChunkLineIndex line_index;
 };
 
@@ -365,6 +368,45 @@ void tc_clear_borrows(TextChunkStore& store) noexcept {
         store.borrowed = current->next;
         std::free(current);
     }
+    std::free(store.borrow_slots);
+    store.borrow_slots = nullptr;
+    store.borrow_cap = 0u;
+    store.borrow_count = 0u;
+}
+
+inline uint64_t tc_borrow_hash(uint32_t first, uint32_t length) noexcept {
+    return hash_u64((uint64_t(first) << 32u) | uint64_t(length));
+}
+
+void tc_borrow_index_insert(const TextChunkStore* store, TextChunkBorrow* item) noexcept {
+    if (!store->borrow_slots || (store->borrow_count + 1u) * 2u > store->borrow_cap) {
+        uint32_t next_cap = store->borrow_cap ? (store->borrow_cap * 2u) : 64u;
+        while (next_cap < store->borrow_count * 2u + 2u) {
+            if (next_cap > (UINT32_MAX >> 1u)) return;
+            next_cap <<= 1u;
+        }
+        auto** next = static_cast<TextChunkBorrow**>(std::calloc(next_cap, sizeof(TextChunkBorrow*)));
+        if (!next) {
+            std::free(store->borrow_slots);
+            store->borrow_slots = nullptr;
+            store->borrow_cap = 0u;
+            return;
+        }
+        const uint32_t mask = next_cap - 1u;
+        for (auto* b = store->borrowed; b; b = b->next) {
+            uint32_t slot = static_cast<uint32_t>(tc_borrow_hash(b->first, b->length)) & mask;
+            while (next[slot]) slot = (slot + 1u) & mask;
+            next[slot] = b;
+        }
+        std::free(store->borrow_slots);
+        store->borrow_slots = next;
+        store->borrow_cap = next_cap;
+        return;
+    }
+    const uint32_t mask = store->borrow_cap - 1u;
+    uint32_t slot = static_cast<uint32_t>(tc_borrow_hash(item->first, item->length)) & mask;
+    while (store->borrow_slots[slot]) slot = (slot + 1u) & mask;
+    store->borrow_slots[slot] = item;
 }
 
 void tc_collect_line_starts(const TextChunkNode* node, uint32_t byte, uint32_t* out) noexcept {
@@ -578,8 +620,21 @@ Str text_chunks_borrow(const TextChunkStore* store, uint32_t first, uint32_t end
     const uint32_t length = end - first;
     const Str direct = text_chunks_span(store, first);
     if (length <= direct.length) return {direct.chars, length};
-    for (const auto* item = store->borrowed; item; item = item->next) {
-        if (item->first == first && item->length == length) return {reinterpret_cast<const char*>(item + 1), length};
+    if (store->borrow_slots && store->borrow_cap > 0u) {
+        const uint32_t mask = store->borrow_cap - 1u;
+        uint32_t slot = static_cast<uint32_t>(tc_borrow_hash(first, length)) & mask;
+        for (;;) {
+            const auto* item = store->borrow_slots[slot];
+            if (!item) break;
+            if (item->first == first && item->length == length) {
+                return {reinterpret_cast<const char*>(item + 1), length};
+            }
+            slot = (slot + 1u) & mask;
+        }
+    } else {
+        for (const auto* item = store->borrowed; item; item = item->next) {
+            if (item->first == first && item->length == length) return {reinterpret_cast<const char*>(item + 1), length};
+        }
     }
 #if SIZE_MAX <= UINT32_MAX
     if (length > SIZE_MAX - sizeof(TextChunkBorrow) - 1u) return {};
@@ -591,6 +646,10 @@ Str text_chunks_borrow(const TextChunkStore* store, uint32_t first, uint32_t end
     text[length] = '\0';
     *item = {store->borrowed, first, length};
     store->borrowed = item;
+    ++store->borrow_count;
+    if (store->borrow_count >= 8u || store->borrow_slots) {
+        tc_borrow_index_insert(store, item);
+    }
     return {text, length};
 }
 } // namespace etch
