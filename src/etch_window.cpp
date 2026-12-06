@@ -67,8 +67,6 @@ void sync_desktop_window(SDL_Window* window, Context* ctx) noexcept {
         static_cast<int>(std::round(h * scale / old_scale)));
 }
 
-namespace {
-}
 SDL_Window* create_desktop_window_on_display(const char* title, float logical_w, float logical_h, uint32_t display_id, uint64_t flags) noexcept {
     if (!title || !std::isfinite(logical_w) || !std::isfinite(logical_h) || logical_w < 1 || logical_h < 1 || logical_w > 32768 || logical_h > 32768) return nullptr;
     const SDL_DisplayID display = display_id ? display_id : SDL_GetPrimaryDisplay();
@@ -419,8 +417,6 @@ void inject_file_dialog_result(Context* ctx, uint32_t request_tag, std::span<con
 
 namespace {
 
-constexpr uint32_t kMaxClipboardMimeEntries = 16u;
-
 struct OwnedMimeEntry {
     char* mime = nullptr;
     uint32_t mime_len = 0u;
@@ -429,8 +425,8 @@ struct OwnedMimeEntry {
 };
 
 struct OwnedMimeBundle {
-    OwnedMimeEntry entries[kMaxClipboardMimeEntries] = {};
-    const char* mime_ptrs[kMaxClipboardMimeEntries] = {};
+    OwnedMimeEntry* entries = nullptr;
+    const char** mime_ptrs = nullptr;
     uint32_t count = 0u;
     bool* sync_cleaned = nullptr;
 };
@@ -440,11 +436,17 @@ OwnedMimeBundle g_clipboard_mime_store = {};
 bool g_clipboard_mime_atexit_registered = false;
 
 void free_mime_bundle_contents(OwnedMimeBundle* b) noexcept {
-    for (uint32_t i = 0u; i < b->count; ++i) {
-        SDL_free(b->entries[i].mime);
-        SDL_free(b->entries[i].bytes);
-        b->entries[i] = {};
-        b->mime_ptrs[i] = nullptr;
+    if (b->entries) {
+        for (uint32_t i = 0u; i < b->count; ++i) {
+            SDL_free(b->entries[i].mime);
+            SDL_free(b->entries[i].bytes);
+        }
+        SDL_free(b->entries);
+        b->entries = nullptr;
+    }
+    if (b->mime_ptrs) {
+        SDL_free(b->mime_ptrs);
+        b->mime_ptrs = nullptr;
     }
     b->count = 0u;
 }
@@ -459,9 +461,16 @@ void cleanup_global_clipboard_mime_store() noexcept {
 }
 
 bool clone_mime_bundle(std::span<const MimeDragEntry> src, OwnedMimeBundle* dst) noexcept {
-    const uint32_t n = (src.size() > kMaxClipboardMimeEntries)
-        ? kMaxClipboardMimeEntries
-        : static_cast<uint32_t>(src.size());
+    if (src.empty() || src.size() > 65536u) {
+        return false;
+    }
+    const uint32_t n = static_cast<uint32_t>(src.size());
+    dst->entries = static_cast<OwnedMimeEntry*>(SDL_calloc(n, sizeof(OwnedMimeEntry)));
+    dst->mime_ptrs = static_cast<const char**>(SDL_calloc(n, sizeof(const char*)));
+    if (!dst->entries || !dst->mime_ptrs) {
+        free_mime_bundle_contents(dst);
+        return false;
+    }
     for (uint32_t i = 0u; i < n; ++i) {
         const MimeDragEntry& e = src[i];
         if (!e.mime_type.chars || e.mime_type.length == 0u || (e.size > 0u && !e.bytes)) {
@@ -929,7 +938,7 @@ uint16_t win32_register_menu_slot(Context* ctx, uint32_t etch_id) noexcept {
 HMENU build_win32_menu_recursive(
     Context* ctx, std::span<const MenuBarItemDesc> items, bool top_level, uint32_t depth, bool* out_ok) noexcept
 {
-    if (depth > 4u) return nullptr;
+    if (depth > 16u) return nullptr;
     HMENU menu = top_level ? CreateMenu() : CreatePopupMenu();
     if (!menu) {
         if (out_ok) *out_ok = false;
@@ -1089,7 +1098,7 @@ void parse_macos_menu_shortcut(Str shortcut, char (&out_key)[8], unsigned long* 
 ::id build_macos_menu_recursive(
     std::span<const MenuBarItemDesc> items, Str title, ::id target_obj, uint32_t depth) noexcept
 {
-    if (depth > 4u) return nullptr;
+    if (depth > 16u) return nullptr;
     Class menu_cls = objc_getClass("NSMenu");
     Class item_cls = objc_getClass("NSMenuItem");
     if (!menu_cls || !item_cls) return nullptr;
@@ -1435,11 +1444,17 @@ void SDLCALL tray_entry_cb(void* userdata, SDL_TrayEntry* entry) {
     if (t->mutex) SDL_UnlockMutex(t->mutex);
     if (t->ctx) wake_up(t->ctx);
 }
+constexpr uint32_t kMaxMenuTreeItems = 65534u;
 uint32_t count_tray_tree_items(std::span<const TrayItemDesc> items, uint32_t depth) noexcept {
-    if (depth > 4u) return 0u;
+    if (depth > 16u) return 0u;
+    if (items.size() > kMaxMenuTreeItems) return kMaxMenuTreeItems + 1u;
     uint32_t n = static_cast<uint32_t>(items.size());
     for (const TrayItemDesc& it : items) {
-        if (!it.submenu.empty()) n += count_tray_tree_items(it.submenu, depth + 1u);
+        if (!it.submenu.empty()) {
+            const uint32_t sub = count_tray_tree_items(it.submenu, depth + 1u);
+            if (sub > kMaxMenuTreeItems - n) return kMaxMenuTreeItems + 1u;
+            n += sub;
+        }
     }
     return n;
 }
@@ -1447,7 +1462,7 @@ void populate_tray_menu_recursive(
     Tray* tray, SDL_TrayMenu* menu, std::span<const TrayItemDesc> items,
     uint32_t* cookie_cursor, uint32_t depth) noexcept
 {
-    if (!tray || depth > 4u) return;
+    if (!tray || depth > 16u) return;
     for (const TrayItemDesc& it : items) {
         if (*cookie_cursor >= tray->cookie_count) break;
         const uint32_t ci = (*cookie_cursor)++;
@@ -1485,10 +1500,15 @@ void populate_tray_menu_recursive(
     }
 }
 uint32_t count_menu_bar_items(std::span<const MenuBarItemDesc> items, uint32_t depth) noexcept {
-    if (depth > 4u) return 0u;
+    if (depth > 16u) return 0u;
+    if (items.size() > kMaxMenuTreeItems) return kMaxMenuTreeItems + 1u;
     uint32_t total = static_cast<uint32_t>(items.size());
     for (const MenuBarItemDesc& it : items) {
-        if (!it.children.empty()) total += count_menu_bar_items(it.children, depth + 1u);
+        if (!it.children.empty()) {
+            const uint32_t sub = count_menu_bar_items(it.children, depth + 1u);
+            if (sub > kMaxMenuTreeItems - total) return kMaxMenuTreeItems + 1u;
+            total += sub;
+        }
     }
     return total;
 }
@@ -1564,9 +1584,9 @@ bool tray_set_icon_rgba(Tray* tray, const uint8_t* rgba_pixels, uint32_t width, 
 }
 
 bool tray_set_menu(Tray* tray, std::span<const TrayItemDesc> items) noexcept {
-    if (!tray || items.size() > 64u) return false;
+    if (!tray) return false;
     const uint32_t total = count_tray_tree_items(items, 0u);
-    if (total > 256u) return false;
+    if (total > kMaxMenuTreeItems) return false;
     if (tray->sdl_menu) {
         int existing_count = 0;
         const SDL_TrayEntry** existing = SDL_GetTrayEntries(tray->sdl_menu, &existing_count);
@@ -1603,9 +1623,9 @@ uint32_t tray_poll_clicked_item(Tray* tray) noexcept {
 
 bool set_native_menu_bar(Context* ctx, SDL_Window* window, std::span<const MenuBarItemDesc> menus) noexcept {
     Context* target = ctx ? ctx : current_context();
-    if (!target || menus.size() > 32u) return false;
+    if (!target) return false;
     const uint32_t total = count_menu_bar_items(menus, 0u);
-    if (total > 512u) return false;
+    if (total > kMaxMenuTreeItems) return false;
     target->native_menu_item_count = total;
     target->native_menu_head = 0u;
     target->native_menu_count = 0u;

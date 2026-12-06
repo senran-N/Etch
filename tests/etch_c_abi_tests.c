@@ -2469,8 +2469,12 @@ int main(void) {
         etch_tray_destroy(r4_tray);
         EtchMenuBarItemDesc r4_mch[1] = {{ 50u, ETCH_STR_LIT("About"), ETCH_STR_LIT("F1"), false, false, false, NULL, 0u }};
         EtchMenuBarItemDesc r4_mroot[1] = {{ 49u, ETCH_STR_LIT("Help"), ETCH_STR_LIT(""), false, false, false, r4_mch, 1u }};
+#if defined(_WIN32) || defined(__APPLE__)
         const bool r4_menu_ok = etch_set_native_menu_bar(ctx, NULL, r4_mroot, 1u) && etch_poll_native_menu_item(ctx) == 0u &&
             etch_set_native_menu_bar(ctx, NULL, NULL, 0u);
+#else
+        const bool r4_menu_ok = !etch_set_native_menu_bar(ctx, NULL, r4_mroot, 1u) && etch_poll_native_menu_item(ctx) == 0u;
+#endif
         ok_ade_c99 = ok_ade_c99 && r4_st1 && r4_st2 && r4_fc == 2u && r4_rc == 2u && r4_tray_ok && r4_menu_ok;
     }
     bool ok_svg_webp = false;

@@ -2258,27 +2258,27 @@ uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const
     return result_slot;
 }
 #elif !defined(__APPLE__)
-uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const char* locale) noexcept {
-    if (cp < 0x80u || fallback_miss_contains(atlas, cp)) return kInvalidFont;
-    struct FcFuncs {
-        bool probed = false;
-        void* lib = nullptr;
-        void* (*init_load)() = nullptr;
-        void* (*pat_create)() = nullptr;
-        void (*pat_destroy)(void*) = nullptr;
-        void* (*cs_create)() = nullptr;
-        void (*cs_destroy)(void*) = nullptr;
-        int (*cs_add)(void*, uint32_t) = nullptr;
-        int (*pat_add_cs)(void*, const char*, const void*) = nullptr;
-        int (*pat_add_str)(void*, const char*, const unsigned char*) = nullptr;
-        int (*cfg_subst)(void*, void*, int) = nullptr;
-        void (*def_subst)(void*) = nullptr;
-        void* (*font_match)(void*, void*, int*) = nullptr;
-        int (*pat_get_str)(const void*, const char*, int, unsigned char**) = nullptr;
-        int (*pat_get_int)(const void*, const char*, int, int*) = nullptr;
-        void* cfg = nullptr;
-    };
-    static FcFuncs fc = {};
+struct LinuxFontconfigApi {
+    bool probed = false;
+    void* lib = nullptr;
+    void* (*init_load)() = nullptr;
+    void* (*pat_create)() = nullptr;
+    void (*pat_destroy)(void*) = nullptr;
+    void* (*cs_create)() = nullptr;
+    void (*cs_destroy)(void*) = nullptr;
+    int (*cs_add)(void*, uint32_t) = nullptr;
+    int (*pat_add_cs)(void*, const char*, const void*) = nullptr;
+    int (*pat_add_str)(void*, const char*, const unsigned char*) = nullptr;
+    int (*pat_add_int)(void*, const char*, int) = nullptr;
+    int (*cfg_subst)(void*, void*, int) = nullptr;
+    void (*def_subst)(void*) = nullptr;
+    void* (*font_match)(void*, void*, int*) = nullptr;
+    int (*pat_get_str)(const void*, const char*, int, unsigned char**) = nullptr;
+    int (*pat_get_int)(const void*, const char*, int, int*) = nullptr;
+    void* cfg = nullptr;
+};
+LinuxFontconfigApi& ensure_linux_fontconfig() noexcept {
+    static LinuxFontconfigApi fc = {};
     if (!fc.probed) {
         fc.probed = true;
         fc.lib = dlopen("libfontconfig.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -2291,19 +2291,25 @@ uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const
             fc.cs_add      = reinterpret_cast<int (*)(void*, uint32_t)>(dlsym(fc.lib, "FcCharSetAddChar"));
             fc.pat_add_cs  = reinterpret_cast<int (*)(void*, const char*, const void*)>(dlsym(fc.lib, "FcPatternAddCharSet"));
             fc.pat_add_str = reinterpret_cast<int (*)(void*, const char*, const unsigned char*)>(dlsym(fc.lib, "FcPatternAddString"));
+            fc.pat_add_int = reinterpret_cast<int (*)(void*, const char*, int)>(dlsym(fc.lib, "FcPatternAddInteger"));
             fc.cfg_subst   = reinterpret_cast<int (*)(void*, void*, int)>(dlsym(fc.lib, "FcConfigSubstitute"));
             fc.def_subst   = reinterpret_cast<void (*)(void*)>(dlsym(fc.lib, "FcDefaultSubstitute"));
             fc.font_match  = reinterpret_cast<void* (*)(void*, void*, int*)>(dlsym(fc.lib, "FcFontMatch"));
             fc.pat_get_str = reinterpret_cast<int (*)(const void*, const char*, int, unsigned char**)>(dlsym(fc.lib, "FcPatternGetString"));
             fc.pat_get_int = reinterpret_cast<int (*)(const void*, const char*, int, int*)>(dlsym(fc.lib, "FcPatternGetInteger"));
             if (fc.init_load && fc.pat_create && fc.pat_destroy && fc.cs_create && fc.cs_destroy &&
-                fc.cs_add && fc.pat_add_cs && fc.pat_add_str && fc.cfg_subst && fc.def_subst &&
-                fc.font_match && fc.pat_get_str && fc.pat_get_int)
+                fc.cs_add && fc.pat_add_cs && fc.pat_add_str && fc.pat_add_int && fc.cfg_subst &&
+                fc.def_subst && fc.font_match && fc.pat_get_str && fc.pat_get_int)
             {
                 fc.cfg = fc.init_load();
             }
         }
     }
+    return fc;
+}
+uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const char* locale) noexcept {
+    if (cp < 0x80u || fallback_miss_contains(atlas, cp)) return kInvalidFont;
+    LinuxFontconfigApi& fc = ensure_linux_fontconfig();
     if (!fc.cfg) {
         fallback_miss_insert(atlas, cp);
         return kInvalidFont;
@@ -2574,6 +2580,72 @@ uint32_t build_hb_default_features(const FontSlot& primary, hb_feature_t* out, u
 }
 
 } // namespace
+
+#if defined(__linux__) && !defined(__ANDROID__)
+bool linux_fontconfig_find_family(
+    Str family_name,
+    FontWeight weight,
+    char* out_path,
+    size_t out_cap,
+    int32_t* out_face_index) noexcept
+{
+    if (out_face_index) *out_face_index = 0;
+    if (!family_name.chars || family_name.length == 0u || !out_path || out_cap == 0u) return false;
+    LinuxFontconfigApi& fc = ensure_linux_fontconfig();
+    if (!fc.cfg) return false;
+    char stack_fam[256] = {};
+    char* heap_fam = nullptr;
+    const char* fam_cstr = stack_fam;
+    if (family_name.length < sizeof(stack_fam)) {
+        std::memcpy(stack_fam, family_name.chars, family_name.length);
+        stack_fam[family_name.length] = '\0';
+    } else {
+        heap_fam = static_cast<char*>(std::malloc(size_t(family_name.length) + 1u));
+        if (!heap_fam) return false;
+        std::memcpy(heap_fam, family_name.chars, family_name.length);
+        heap_fam[family_name.length] = '\0';
+        fam_cstr = heap_fam;
+    }
+    void* pat = fc.pat_create();
+    if (!pat) {
+        std::free(heap_fam);
+        return false;
+    }
+    fc.pat_add_str(pat, "family", reinterpret_cast<const unsigned char*>(fam_cstr));
+    // Standard Fontconfig constants: FC_WEIGHT_REGULAR=80, MEDIUM=100, DEMIBOLD=180, BOLD=200; FC_SLANT_ITALIC=100; FC_MONO=100.
+    int fc_weight = 80;
+    int fc_slant = 0;
+    if (weight == FontWeight::Medium) fc_weight = 100;
+    else if (weight == FontWeight::SemiBold) fc_weight = 180;
+    else if (weight == FontWeight::Bold) fc_weight = 200;
+    else if (weight == FontWeight::Italic) fc_slant = 100;
+    else if (weight == FontWeight::Mono) fc.pat_add_int(pat, "spacing", 100);
+    fc.pat_add_int(pat, "weight", fc_weight);
+    fc.pat_add_int(pat, "slant", fc_slant);
+    fc.cfg_subst(fc.cfg, pat, 0);
+    fc.def_subst(pat);
+    int match_res = 0;
+    void* matched = fc.font_match(fc.cfg, pat, &match_res);
+    bool ok = false;
+    if (matched) {
+        unsigned char* file = nullptr;
+        int face_idx = 0;
+        if (fc.pat_get_str(matched, "file", 0, &file) == 0 && file && file[0] != '\0') {
+            (void)fc.pat_get_int(matched, "index", 0, &face_idx);
+            const size_t n = std::strlen(reinterpret_cast<const char*>(file));
+            if (n > 0u && n < out_cap) {
+                std::memcpy(out_path, file, n + 1u);
+                if (out_face_index) *out_face_index = face_idx;
+                ok = true;
+            }
+        }
+        fc.pat_destroy(matched);
+    }
+    fc.pat_destroy(pat);
+    std::free(heap_fam);
+    return ok;
+}
+#endif
 
 AsciiFastFont* ensure_ascii_fast_font(Context* ctx, uint16_t slot_idx) noexcept {
     if (!ctx || slot_idx >= ctx->atlas.slot_cap) return nullptr;
@@ -3279,10 +3351,11 @@ uint16_t load_system_font(
             }
         }
 #endif
-        if (win32_find_system_font_path(family_name, weight, reg_path, sizeof(reg_path))) {
+        int32_t reg_face = 0;
+        if (win32_find_system_font_path(family_name, weight, reg_path, sizeof(reg_path), &reg_face)) {
             const bool is_abs = (reg_path[0] && reg_path[1] == ':') || reg_path[0] == '\\' || reg_path[0] == '/';
             const uint16_t s = is_abs
-                ? load_font_file(ctx, reg_path, slot_hint, 0)
+                ? load_font_file(ctx, reg_path, slot_hint, reg_face)
                 : try_load_system_filename(ctx, reg_path, slot_hint);
             if (s != kInvalidFont) return s;
         }

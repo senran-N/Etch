@@ -2094,12 +2094,16 @@ ETCH_API bool etch_tray_set_icon_rgba(EtchTray* tray, const uint8_t* rgba_pixels
     return etch::tray_set_icon_rgba(reinterpret_cast<etch::Tray*>(tray), rgba_pixels, width, height);
 }
 namespace {
+constexpr uint32_t kMaxCMenuTreeItems = 65534u;
 uint32_t count_c_tray_items(const EtchTrayItemDesc* items, uint32_t count, uint32_t depth) noexcept {
-    if (!items || count == 0u || depth > 4u) return 0u;
+    if (!items || count == 0u || depth > 16u) return 0u;
+    if (count > kMaxCMenuTreeItems) return kMaxCMenuTreeItems + 1u;
     uint32_t total = count;
     for (uint32_t i = 0u; i < count; ++i) {
         if (items[i].submenu_items && items[i].submenu_count > 0u) {
-            total += count_c_tray_items(items[i].submenu_items, items[i].submenu_count, depth + 1u);
+            const uint32_t sub = count_c_tray_items(items[i].submenu_items, items[i].submenu_count, depth + 1u);
+            if (sub > kMaxCMenuTreeItems - total) return kMaxCMenuTreeItems + 1u;
+            total += sub;
         }
     }
     return total;
@@ -2108,7 +2112,7 @@ std::span<const etch::TrayItemDesc> convert_c_tray_items(
     const EtchTrayItemDesc* src, uint32_t count,
     etch::TrayItemDesc* pool, uint32_t* used, uint32_t cap, uint32_t depth) noexcept
 {
-    if (!src || count == 0u || depth > 4u || *used + count > cap) return {};
+    if (!src || count == 0u || depth > 16u || *used + count > cap) return {};
     const uint32_t base = *used;
     *used += count;
     for (uint32_t i = 0u; i < count; ++i) {
@@ -2122,11 +2126,14 @@ std::span<const etch::TrayItemDesc> convert_c_tray_items(
     return std::span<const etch::TrayItemDesc>(pool + base, count);
 }
 uint32_t count_c_menu_items(const EtchMenuBarItemDesc* items, uint32_t count, uint32_t depth) noexcept {
-    if (!items || count == 0u || depth > 4u) return 0u;
+    if (!items || count == 0u || depth > 16u) return 0u;
+    if (count > kMaxCMenuTreeItems) return kMaxCMenuTreeItems + 1u;
     uint32_t total = count;
     for (uint32_t i = 0u; i < count; ++i) {
         if (items[i].children && items[i].child_count > 0u) {
-            total += count_c_menu_items(items[i].children, items[i].child_count, depth + 1u);
+            const uint32_t sub = count_c_menu_items(items[i].children, items[i].child_count, depth + 1u);
+            if (sub > kMaxCMenuTreeItems - total) return kMaxCMenuTreeItems + 1u;
+            total += sub;
         }
     }
     return total;
@@ -2135,7 +2142,7 @@ std::span<const etch::MenuBarItemDesc> convert_c_menu_items(
     const EtchMenuBarItemDesc* src, uint32_t count,
     etch::MenuBarItemDesc* pool, uint32_t* used, uint32_t cap, uint32_t depth) noexcept
 {
-    if (!src || count == 0u || depth > 4u || *used + count > cap) return {};
+    if (!src || count == 0u || depth > 16u || *used + count > cap) return {};
     const uint32_t base = *used;
     *used += count;
     for (uint32_t i = 0u; i < count; ++i) {
@@ -2153,13 +2160,22 @@ ETCH_API bool etch_tray_set_menu(EtchTray* tray, const EtchTrayItemDesc* items, 
     if (item_count == 0u) {
         return etch::tray_set_menu(reinterpret_cast<etch::Tray*>(tray), {});
     }
-    if (!items || item_count > 64u) return false;
+    if (!items) return false;
     const uint32_t total = count_c_tray_items(items, item_count, 0u);
-    if (total == 0u || total > 256u) return false;
-    etch::TrayItemDesc pool[256] = {};
+    if (total == 0u || total > kMaxCMenuTreeItems) return false;
+    etch::TrayItemDesc stack_pool[64] = {};
+    etch::TrayItemDesc* heap_pool = nullptr;
+    etch::TrayItemDesc* pool = stack_pool;
+    if (total > 64u) {
+        heap_pool = static_cast<etch::TrayItemDesc*>(std::calloc(total, sizeof(etch::TrayItemDesc)));
+        if (!heap_pool) return false;
+        pool = heap_pool;
+    }
     uint32_t used = 0u;
     const auto span = convert_c_tray_items(items, item_count, pool, &used, total, 0u);
-    return etch::tray_set_menu(reinterpret_cast<etch::Tray*>(tray), span);
+    const bool ok = etch::tray_set_menu(reinterpret_cast<etch::Tray*>(tray), span);
+    std::free(heap_pool);
+    return ok;
 }
 ETCH_API uint32_t etch_tray_poll_clicked_item(EtchTray* tray) {
     return etch::tray_poll_clicked_item(reinterpret_cast<etch::Tray*>(tray));
@@ -2168,9 +2184,9 @@ ETCH_API bool etch_set_native_menu_bar(EtchContext* ctx, struct SDL_Window* wind
     if (menu_count == 0u) {
         return etch::set_native_menu_bar(to_ctx(ctx), window, {});
     }
-    if (!menus || menu_count > 32u) return false;
+    if (!menus) return false;
     const uint32_t total = count_c_menu_items(menus, menu_count, 0u);
-    if (total == 0u || total > 512u) return false;
+    if (total == 0u || total > kMaxCMenuTreeItems) return false;
     auto* pool = static_cast<etch::MenuBarItemDesc*>(std::calloc(total, sizeof(etch::MenuBarItemDesc)));
     if (!pool) return false;
     uint32_t used = 0u;

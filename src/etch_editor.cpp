@@ -3943,7 +3943,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     bool replaced_by_a11y = false;
     PendingA11yAction command = {};
     while (!d.read_only && a11y_take(d.id, A11yAction::SetValue, &command)) {
-        if (text_buffer_replace(b, 0u, tb_len(b), { command.text, command.length }, true, c, a, command.length, command.length, 0u, ui.elapsed_seconds)) {
+        if (text_buffer_replace(b, 0u, tb_len(b), { command.text_ptr(), command.length }, true, c, a, command.length, command.length, 0u, ui.elapsed_seconds)) {
             changed = true;
             c = a = tb_len(b);
             cold->editor_reveal = true;

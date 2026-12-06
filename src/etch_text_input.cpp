@@ -3079,7 +3079,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
     bool replaced_by_a11y = false;
     PendingA11yAction command = {};
     while (writable && a11y_take(desc.id, A11yAction::SetValue, &command)) {
-        cursor = anchor = insert_utf8_filtered(buf, cap, &len, 0u, len, Str{command.text, command.length}, desc.multiline);
+        cursor = anchor = insert_utf8_filtered(buf, cap, &len, 0u, len, Str{command.text_ptr(), command.length}, desc.multiline);
         record_edit(0u);
         if (cold) {
             cold->edit_preferred_x = -1.0f;

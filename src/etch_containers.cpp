@@ -4092,9 +4092,9 @@ struct MimeDragEntryOwned {
 };
 
 struct MimeDragStorage {
-    static constexpr uint32_t kMaxEntries = 16u;
-    MimeDragEntryOwned entries[kMaxEntries] = {};
+    MimeDragEntryOwned* entries = nullptr;
     uint32_t count = 0u;
+    uint32_t cap = 0u;
 };
 
 namespace {
@@ -4102,10 +4102,12 @@ namespace {
 constexpr uint32_t kInternalMimeDragKind = 0x4D494D45u;
 
 void clear_mime_drag_entries(MimeDragStorage* st) noexcept {
-    for (uint32_t i = 0u; i < st->count; ++i) {
-        std::free(st->entries[i].mime);
-        std::free(st->entries[i].bytes);
-        st->entries[i] = {};
+    if (st->entries) {
+        for (uint32_t i = 0u; i < st->count; ++i) {
+            std::free(st->entries[i].mime);
+            std::free(st->entries[i].bytes);
+            st->entries[i] = {};
+        }
     }
     st->count = 0u;
 }
@@ -4127,18 +4129,19 @@ bool mime_types_equal(Str a, const char* b, uint32_t b_len) noexcept {
 void free_mime_drag_storage(Context* ctx) noexcept {
     if (!ctx || !ctx->mime_drag) return;
     clear_mime_drag_entries(ctx->mime_drag);
+    std::free(ctx->mime_drag->entries);
     std::free(ctx->mime_drag);
     ctx->mime_drag = nullptr;
 }
 
 bool begin_mime_drag_payload(uint32_t source_id, Str label, std::span<const MimeDragEntry> entries) noexcept {
     Context* ctx = current_context();
-    if (!ctx || !ctx->in_frame || !ctx->active_ui || entries.empty()) return false;
+    if (!ctx || !ctx->in_frame || !ctx->active_ui || entries.empty() || entries.size() > 65536u) return false;
     uint32_t valid_count = 0u;
     for (const MimeDragEntry& e : entries) {
         if (e.size > (1u << 20) || (e.size > 0u && !e.bytes)) return false;
         if (e.mime_type.chars && e.mime_type.length > 0u) {
-            if (valid_count < MimeDragStorage::kMaxEntries) ++valid_count;
+            ++valid_count;
         }
     }
     if (valid_count == 0u) return false;
@@ -4153,10 +4156,20 @@ bool begin_mime_drag_payload(uint32_t source_id, Str label, std::span<const Mime
     }
     MimeDragStorage* st = ctx->mime_drag;
     clear_mime_drag_entries(st);
+    if (valid_count > st->cap) {
+        uint32_t next_cap = st->cap ? st->cap : 16u;
+        while (next_cap < valid_count) next_cap *= 2u;
+        auto* grown = static_cast<MimeDragEntryOwned*>(std::realloc(st->entries, size_t(next_cap) * sizeof(MimeDragEntryOwned)));
+        if (!grown) {
+            ctx->drag.active = false;
+            return false;
+        }
+        st->entries = grown;
+        st->cap = next_cap;
+    }
 
     for (const MimeDragEntry& e : entries) {
         if (!e.mime_type.chars || e.mime_type.length == 0u) continue;
-        if (st->count >= MimeDragStorage::kMaxEntries) break;
         char* mime_copy = static_cast<char*>(std::malloc(size_t(e.mime_type.length) + 1u));
         if (!mime_copy) {
             clear_mime_drag_entries(st);

@@ -547,10 +547,23 @@ A11yBuild* a11y_emit(Context* ctx,uint32_t id,A11yRole role,Str label,Str value,
 
 void a11y_begin(Context* ctx) noexcept {
     auto& ui=*ctx->active_ui;
+    if (ui.frame_a11y_actions && ui.frame_a11y_action_count > 0u) {
+        for (uint32_t i = 0u; i < ui.frame_a11y_action_count; ++i) {
+            std::free(ui.frame_a11y_actions[i].heap_text);
+            ui.frame_a11y_actions[i].heap_text = nullptr;
+        }
+    }
     if(ui.a11y_action_count>0u && ui.a11y_actions && ensure_frame_a11y_actions(&ui)) {
         ui.frame_a11y_action_count=ui.a11y_action_count;
         std::memcpy(ui.frame_a11y_actions,ui.a11y_actions,size_t(ui.a11y_action_count)*sizeof(PendingA11yAction));
+        for (uint32_t i = 0u; i < ui.a11y_action_count; ++i) ui.a11y_actions[i].heap_text = nullptr;
     } else {
+        if (ui.a11y_actions) {
+            for (uint32_t i = 0u; i < ui.a11y_action_count; ++i) {
+                std::free(ui.a11y_actions[i].heap_text);
+                ui.a11y_actions[i].heap_text = nullptr;
+            }
+        }
         ui.frame_a11y_action_count=0u;
     }
     ui.a11y_action_count=0;
@@ -604,30 +617,47 @@ void a11y_finish_actions(Context* ctx,bool snapshot_updated) noexcept {
     PendingA11yAction kept[WindowUiState::kMaxPendingA11yActions]={};uint32_t keep_count=0;
     for(uint32_t i=0;i<ui.frame_a11y_action_count;++i) {
         auto act=ui.frame_a11y_actions[i];
-        if(act.consumed || !act.id)continue;
-        bool progress=false;
-        for(uint32_t j=0;j<ui.frame_a11y_action_count;++j)
-            if(ui.frame_a11y_actions[j].consumed && ui.frame_a11y_actions[j].id==act.id){progress=true;break;}
-        bool alive=true;
-        if(snapshot_updated) {
-            alive=false;
-            for(uint32_t k=0;k<ui.a11y_node_count;++k) {
-                const auto& n=ui.a11y_nodes[k];
-                if(n.id==act.id){alive=!(n.state_flags&A11yState_Disabled) && (n.actions_mask&a11y_action_bit(act.action))!=0u;break;}
+        bool keep=false;
+        if(!act.consumed && act.id) {
+            bool progress=false;
+            for(uint32_t j=0;j<ui.frame_a11y_action_count;++j)
+                if(ui.frame_a11y_actions[j].consumed && ui.frame_a11y_actions[j].id==act.id){progress=true;break;}
+            bool alive=true;
+            if(snapshot_updated) {
+                alive=false;
+                for(uint32_t k=0;k<ui.a11y_node_count;++k) {
+                    const auto& n=ui.a11y_nodes[k];
+                    if(n.id==act.id){alive=!(n.state_flags&A11yState_Disabled) && (n.actions_mask&a11y_action_bit(act.action))!=0u;break;}
+                }
+            }
+            if(alive && (progress || act.age==0u) && keep_count<ETCH_COUNTOF(kept)) {
+                act.age=static_cast<uint8_t>(progress?0u:1u);
+                kept[keep_count++]=act;
+                ui.frame_a11y_actions[i].heap_text=nullptr;
+                keep=true;
             }
         }
-        if(!alive || (!progress && act.age!=0u))continue;
-        act.age=static_cast<uint8_t>(progress?0u:1u);
-        if(keep_count<ETCH_COUNTOF(kept))kept[keep_count++]=act;
+        if(!keep) {
+            std::free(ui.frame_a11y_actions[i].heap_text);
+            ui.frame_a11y_actions[i].heap_text=nullptr;
+        }
     }
-    if(keep_count>0u && ensure_a11y_actions(&ui)) {
-        const uint32_t room=WindowUiState::kMaxPendingA11yActions-keep_count;
-        const uint32_t tail=(ui.a11y_action_count<room)?ui.a11y_action_count:room;
-        if(tail>0u)std::memmove(ui.a11y_actions+keep_count,ui.a11y_actions,size_t(tail)*sizeof(PendingA11yAction));
-        std::memcpy(ui.a11y_actions,kept,size_t(keep_count)*sizeof(PendingA11yAction));
-        ui.a11y_action_count=keep_count+tail;
-        if(ui.redraw_budget<2u)ui.redraw_budget=2u;
-        request_redraw(ctx);
+    if(keep_count>0u) {
+        if(ensure_a11y_actions(&ui)) {
+            const uint32_t room=WindowUiState::kMaxPendingA11yActions-keep_count;
+            const uint32_t tail=(ui.a11y_action_count<room)?ui.a11y_action_count:room;
+            for(uint32_t d=tail;d<ui.a11y_action_count;++d) {
+                std::free(ui.a11y_actions[d].heap_text);
+                ui.a11y_actions[d].heap_text=nullptr;
+            }
+            if(tail>0u)std::memmove(ui.a11y_actions+keep_count,ui.a11y_actions,size_t(tail)*sizeof(PendingA11yAction));
+            std::memcpy(ui.a11y_actions,kept,size_t(keep_count)*sizeof(PendingA11yAction));
+            ui.a11y_action_count=keep_count+tail;
+            if(ui.redraw_budget<2u)ui.redraw_budget=2u;
+            request_redraw(ctx);
+        } else {
+            for(uint32_t k=0u;k<keep_count;++k) std::free(kept[k].heap_text);
+        }
     }
     ui.frame_a11y_action_count=0;
 }
@@ -792,8 +822,6 @@ void a11y_semantic(uint32_t id,A11yRole role,Str label,uint32_t states,uint32_t 
     set_a11y_override({.element_id=id,.role=role,.label=label,.value_text=value_text,.add_states=states,.actions_mask=actions,.has_role=true,.has_label=true,.has_value_text=has_vt,.has_actions_mask=true});
 }
 
-namespace {
-}
 void set_a11y_override(const A11yOverrideDesc& desc) noexcept {
     auto* ctx=current_context();if(!ctx || !ctx->in_frame || !desc.element_id || (desc.label.length && !desc.label.chars) || (desc.value_text.length && !desc.value_text.chars))return;
     auto* p=ctx->frame_arena.alloc<A11yPatch>();if(!p)return;p->desc=desc;p->next=nullptr;
@@ -828,8 +856,21 @@ bool perform_a11y_action(uint32_t id,A11yAction action,float number,Str text,Con
     if(!ctx) { ctx=current_context(); } if(!ctx || !id || static_cast<uint8_t>(action)>static_cast<uint8_t>(A11yAction::ScrollDown) || !std::isfinite(number) || (text.length && !text.chars)) { return false; }
     auto* ui=(!window && ctx->headless)?ctx->headless_ui:window_ui(ctx,window);const auto* n=find_a11y_node(id,ctx,window);
     if(!ui || !n || (n->state_flags&A11yState_Disabled) || !(n->actions_mask&a11y_action_bit(action)) || ui->a11y_action_count==WindowUiState::kMaxPendingA11yActions || !ensure_a11y_actions(ui))return false;
+    char* heap_copy = nullptr;
+    if (text.length >= sizeof(PendingA11yAction::text)) {
+        heap_copy = static_cast<char*>(std::malloc(size_t(text.length) + 1u));
+        if (!heap_copy) return false;
+        std::memcpy(heap_copy, text.chars, text.length);
+        heap_copy[text.length] = '\0';
+    }
     auto& c=ui->a11y_actions[ui->a11y_action_count++];c={};c.id=id;c.action=action;c.number=number;
-    c.length=utf8_clamp_boundary(text.chars,text.length,text.length<1023?text.length:1023);if(c.length)std::memcpy(c.text,text.chars,c.length);
+    c.length=text.length;
+    if (heap_copy) {
+        c.heap_text = heap_copy;
+    } else if (text.length > 0u) {
+        std::memcpy(c.text, text.chars, text.length);
+        c.text[text.length] = '\0';
+    }
     ui->redraw_budget=2;request_redraw(ctx);wake_up(ctx);
     return true;
 }

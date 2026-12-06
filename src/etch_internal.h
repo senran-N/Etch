@@ -1961,7 +1961,17 @@ struct DesktopPopup {
     bool     open_highlighted_sub = false;
 };
 struct DropRecord { uint32_t offset, length; };
-struct PendingA11yAction { uint32_t id = 0; A11yAction action = {}; bool consumed = false; uint8_t age = 0; float number = 0; uint32_t length = 0; char text[1024] = {}; };
+struct PendingA11yAction {
+    uint32_t id = 0;
+    A11yAction action = {};
+    bool consumed = false;
+    uint8_t age = 0;
+    float number = 0;
+    uint32_t length = 0;
+    char* heap_text = nullptr;
+    char text[1024] = {};
+    const char* text_ptr() const noexcept { return heap_text ? heap_text : text; }
+};
 inline constexpr uint32_t kA11yIndexInitialCapacity = 32u;
 struct A11yBuild { A11yNode node = {}; A11yBuild* next = nullptr; A11yBuild* parent = nullptr; uint32_t index = 0, elem_id = 0, layout_node_idx = kLayoutInvalidNode; bool has_explicit_bounds = false; bool is_cached_range = false; };
 struct A11yCachedRange { A11yBuild marker = {}; const SubtreeMeta* meta = nullptr; A11yBuild* edits = nullptr; };
@@ -2107,6 +2117,7 @@ struct WindowUiState {
     uint32_t focus_scope_depth = 0;
     uint32_t command_scopes[32] = {};
     uint32_t command_scope_depth = 0;
+    uint32_t command_scope_overflow = 0;
     uint32_t focus_restore_stack[16] = {};
     uint32_t focus_restore_depth = 0;
     uint32_t modal_scope = 0;
@@ -2209,7 +2220,6 @@ struct WindowUiState {
     bool        debug_hud_open = false;
     bool        debug_wireframe_open = false;
     float       layout_us_hist[kHudHistorySamples] = {};
-    float       gpu_us_hist[kHudHistorySamples] = {};
     uint32_t    hud_hist_cursor = 0;
     uint32_t    hud_hist_count = 0;
 
@@ -2374,7 +2384,6 @@ struct ClaimedWindowSlot {
     uintptr_t native_chrome_style = 0; bool native_frame_applied = false;
     Context* chrome_context = nullptr;
     bool native_max_press = false, native_max_hover = false;
-    bool in_win32_sizemove = false, in_win32_sizing = false;
     bool dwm_attrs_initialized = false;
     bool applied_dark = false;
     uint32_t applied_border_ref = 0xFFFFFFFFu;
@@ -3499,6 +3508,9 @@ void apply_win32_chrome(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void detach_win32_chrome(ClaimedWindowSlot* slot) noexcept;
 void macos_apply_window_backdrop(ClaimedWindowSlot* slot, WindowBackdrop backdrop, bool dark) noexcept;
 void detach_macos_chrome(ClaimedWindowSlot* slot) noexcept;
-bool win32_find_system_font_path(Str family_name, FontWeight weight, char* out_path, size_t out_cap) noexcept;
+bool win32_find_system_font_path(Str family_name, FontWeight weight, char* out_path, size_t out_cap, int32_t* out_face_index = nullptr) noexcept;
+#if defined(__linux__) && !defined(__ANDROID__)
+bool linux_fontconfig_find_family(Str family_name, FontWeight weight, char* out_path, size_t out_cap, int32_t* out_face_index) noexcept;
+#endif
 
 } // namespace etch

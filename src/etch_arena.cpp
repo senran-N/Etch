@@ -185,8 +185,14 @@ void free_table_metadata(TableMetadata* m) noexcept {
 
 void free_window_ui_cold_arrays(WindowUiState* ui) noexcept {
     if (!ui) return;
-    std::free(ui->a11y_actions); ui->a11y_actions = nullptr; ui->a11y_action_count = 0;
-    std::free(ui->frame_a11y_actions); ui->frame_a11y_actions = nullptr; ui->frame_a11y_action_count = 0;
+    if (ui->a11y_actions) {
+        for (uint32_t i = 0u; i < ui->a11y_action_count; ++i) std::free(ui->a11y_actions[i].heap_text);
+        std::free(ui->a11y_actions); ui->a11y_actions = nullptr; ui->a11y_action_count = 0;
+    }
+    if (ui->frame_a11y_actions) {
+        for (uint32_t i = 0u; i < ui->frame_a11y_action_count; ++i) std::free(ui->frame_a11y_actions[i].heap_text);
+        std::free(ui->frame_a11y_actions); ui->frame_a11y_actions = nullptr; ui->frame_a11y_action_count = 0;
+    }
     std::free(ui->table_stack); ui->table_stack = nullptr; ui->table_depth = 0;
     std::free(ui->split_stack); ui->split_stack = nullptr; ui->split_depth = 0;
     ui->chrome_drag_rects.destroy();

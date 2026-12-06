@@ -1477,6 +1477,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->prev_pan_button_down = middle_down;
     ctx->active_ui->middle_pressed_this_frame = middle_pressed_this_frame;
     ctx->active_ui->command_scope_depth = 0u;
+    ctx->active_ui->command_scope_overflow = 0u;
 
     const bool had_right_press = ctx->active_ui->event_right_pressed_edge;
     const bool had_right_release = ctx->active_ui->event_right_released_edge;

@@ -79,17 +79,6 @@ LRESULT CALLBACK chrome_subclass_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
     if (slot->native_frame_applied && msg == WM_ERASEBKGND) {
         return 1;
     }
-    if (msg == WM_ENTERSIZEMOVE) {
-        slot->in_win32_sizemove = true;
-        slot->in_win32_sizing = false;
-    } else if (msg == WM_SIZING) {
-        slot->in_win32_sizing = true;
-    } else if (msg == WM_MOVING) {
-        slot->in_win32_sizing = false;
-    } else if (msg == WM_EXITSIZEMOVE) {
-        slot->in_win32_sizemove = false;
-        slot->in_win32_sizing = false;
-    }
     if (slot->native_frame_applied && msg == WM_NCCALCSIZE && wparam && !IsIconic(hwnd)) {
         if (IsZoomed(hwnd)) {
             auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
@@ -206,8 +195,6 @@ LRESULT CALLBACK chrome_subclass_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM
         slot->ui.prev_pointer_down = false; slot->ui.active_id = 0; slot->ui.redraw_budget = 2;
     }
     if (msg == WM_NCDESTROY) {
-        slot->in_win32_sizemove = false;
-        slot->in_win32_sizing = false;
         slot->chrome_subclass_attached = false;
         RemoveWindowSubclass(hwnd, chrome_subclass_proc, uIdSubclass);
     }
@@ -293,8 +280,6 @@ void detach_win32_chrome(ClaimedWindowSlot* slot) noexcept {
         RemoveWindowSubclass(hwnd, chrome_subclass_proc, kChromeSubclassId);
     }
     slot->chrome_subclass_attached = false;
-    slot->in_win32_sizemove = false;
-    slot->in_win32_sizing = false;
     slot->dwm_attrs_initialized = false;
 #else
     (void)slot;
@@ -486,7 +471,8 @@ bool wstr_ends_with_font_ext(const wchar_t* lower_s) noexcept {
 
 } // namespace
 
-bool win32_find_system_font_path(Str family_name, FontWeight weight, char* out_path, size_t out_cap) noexcept {
+bool win32_find_system_font_path(Str family_name, FontWeight weight, char* out_path, size_t out_cap, int32_t* out_face_index) noexcept {
+    if (out_face_index) *out_face_index = 0;
 #if defined(_WIN32)
     if (!family_name.chars || family_name.length == 0u || !out_path || out_cap == 0u) return false;
     wchar_t fam_raw[128] = {};
@@ -647,84 +633,9 @@ bool win32_find_system_font_path(Str family_name, FontWeight weight, char* out_p
     CFRelease(fam);
     return ok && out_path[0] != '\0';
 #elif defined(__linux__) && !defined(__ANDROID__)
-    if (!family_name.chars || family_name.length == 0u || !out_path || out_cap == 0u) return false;
-    struct FcConfig;
-    struct FcPattern;
-    enum FcMatchKind : int { FcMatchPattern = 0 };
-    enum FcResult : int { FcResultMatch = 0 };
-    struct FcApi {
-        void* so;
-        bool loaded;
-        bool ok;
-        int (*init)();
-        FcPattern* (*pat_create)();
-        void (*pat_destroy)(FcPattern*);
-        int (*pat_add_string)(FcPattern*, const char*, const unsigned char*);
-        int (*pat_add_int)(FcPattern*, const char*, int);
-        int (*cfg_sub)(FcConfig*, FcPattern*, FcMatchKind);
-        void (*def_sub)(FcPattern*);
-        FcPattern* (*font_match)(FcConfig*, FcPattern*, FcResult*);
-        FcResult (*pat_get_str)(const FcPattern*, const char*, int, unsigned char**);
-    };
-    static FcApi g_fc = {};
-    if (!g_fc.loaded) {
-        g_fc.loaded = true;
-        g_fc.so = dlopen("libfontconfig.so.1", RTLD_LAZY | RTLD_LOCAL);
-        if (g_fc.so) {
-            auto sym = [](void* h, const char* s) noexcept { return dlsym(h, s); };
-            g_fc.init = reinterpret_cast<decltype(g_fc.init)>(sym(g_fc.so, "FcInit"));
-            g_fc.pat_create = reinterpret_cast<decltype(g_fc.pat_create)>(sym(g_fc.so, "FcPatternCreate"));
-            g_fc.pat_destroy = reinterpret_cast<decltype(g_fc.pat_destroy)>(sym(g_fc.so, "FcPatternDestroy"));
-            g_fc.pat_add_string = reinterpret_cast<decltype(g_fc.pat_add_string)>(sym(g_fc.so, "FcPatternAddString"));
-            g_fc.pat_add_int = reinterpret_cast<decltype(g_fc.pat_add_int)>(sym(g_fc.so, "FcPatternAddInteger"));
-            g_fc.cfg_sub = reinterpret_cast<decltype(g_fc.cfg_sub)>(sym(g_fc.so, "FcConfigSubstitute"));
-            g_fc.def_sub = reinterpret_cast<decltype(g_fc.def_sub)>(sym(g_fc.so, "FcDefaultSubstitute"));
-            g_fc.font_match = reinterpret_cast<decltype(g_fc.font_match)>(sym(g_fc.so, "FcFontMatch"));
-            g_fc.pat_get_str = reinterpret_cast<decltype(g_fc.pat_get_str)>(sym(g_fc.so, "FcPatternGetString"));
-            g_fc.ok = (g_fc.init && g_fc.pat_create && g_fc.pat_destroy && g_fc.pat_add_string &&
-                       g_fc.pat_add_int && g_fc.cfg_sub && g_fc.def_sub && g_fc.font_match && g_fc.pat_get_str);
-            if (g_fc.ok) (void)g_fc.init();
-        }
-    }
-    if (!g_fc.ok) return false;
-    char fam_z[128] = {};
-    const uint32_t flen = utf8_clamp_boundary(family_name.chars, family_name.length,
-        family_name.length < 127u ? family_name.length : 127u);
-    std::memcpy(fam_z, family_name.chars, flen);
-    fam_z[flen] = '\0';
-    FcPattern* pat = g_fc.pat_create();
-    if (!pat) return false;
-    g_fc.pat_add_string(pat, "family", reinterpret_cast<const unsigned char*>(fam_z));
-    // Standard Fontconfig constants: FC_WEIGHT_REGULAR=80, MEDIUM=100, DEMIBOLD=180, BOLD=200; FC_SLANT_ITALIC=100; FC_MONO=100.
-    int fc_weight = 80;
-    int fc_slant = 0;
-    if (weight == FontWeight::Medium) fc_weight = 100;
-    else if (weight == FontWeight::SemiBold) fc_weight = 180;
-    else if (weight == FontWeight::Bold) fc_weight = 200;
-    else if (weight == FontWeight::Italic) fc_slant = 100;
-    else if (weight == FontWeight::Mono) g_fc.pat_add_int(pat, "spacing", 100);
-    g_fc.pat_add_int(pat, "weight", fc_weight);
-    g_fc.pat_add_int(pat, "slant", fc_slant);
-    g_fc.cfg_sub(nullptr, pat, FcMatchPattern);
-    g_fc.def_sub(pat);
-    FcResult res = FcResultMatch;
-    FcPattern* match = g_fc.font_match(nullptr, pat, &res);
-    bool ok = false;
-    if (match) {
-        unsigned char* file = nullptr;
-        if (g_fc.pat_get_str(match, "file", 0, &file) == FcResultMatch && file && file[0] != '\0') {
-            const size_t n = std::strlen(reinterpret_cast<const char*>(file));
-            if (n > 0u && n < out_cap) {
-                std::memcpy(out_path, file, n + 1u);
-                ok = true;
-            }
-        }
-        g_fc.pat_destroy(match);
-    }
-    g_fc.pat_destroy(pat);
-    return ok;
+    return linux_fontconfig_find_family(family_name, weight, out_path, out_cap, out_face_index);
 #else
-    (void)family_name; (void)weight; (void)out_path; (void)out_cap;
+    (void)family_name; (void)weight; (void)out_path; (void)out_cap; (void)out_face_index;
     return false;
 #endif
 }

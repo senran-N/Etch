@@ -74,8 +74,6 @@ bool advance_motion(Context* ctx, float* pos, float* vel, float target, SpringSp
     return moving;
 }
 
-namespace {
-}
 void push_layer(const LayerDesc& desc) noexcept {
     Context* ctx=current_context();
     if(!ctx || !ctx->in_frame) return;
@@ -338,9 +336,6 @@ Rect layer_rect(Context* ctx, Rect r) noexcept {
     return r;
 }
 
-namespace {
-
-}
 float eval_easing(EasingSpec spec, float t) noexcept {
     if (!std::isfinite(t) || t <= 0.0f) return 0.0f;
     if (t >= 1.0f) return 1.0f;

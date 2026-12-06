@@ -178,11 +178,7 @@ bool SDLCALL etch_sdl_event_watch(void* userdata, SDL_Event* event) noexcept {
         }
         const bool scale_changed = std::fabs(scale - slot->ui.dpi_scale) > 1e-4f;
         if (!size_changed && !scale_changed) {
-            // Pure Win32 move (in_win32_sizemove && !in_win32_sizing) or unchanged modal-loop timer EXPOSED:
-            // DWM composites the existing swapchain surface at native refresh rate without sync redraw stalls.
-            if (slot->in_win32_sizemove && !slot->in_win32_sizing) {
-                return true;
-            }
+            // Unchanged EXPOSED event: compositor presents the existing swapchain surface without sync redraw stalls.
             return true;
         }
     }

@@ -1559,7 +1559,6 @@ void end_frame(Context* ctx_arg) noexcept {
         : 0.0;
 
     ctx->active_ui->layout_us_hist[ctx->active_ui->hud_hist_cursor] = static_cast<float>(layout_ms * 1000.0);
-    ctx->active_ui->gpu_us_hist[ctx->active_ui->hud_hist_cursor] = static_cast<float>(ctx->stats.gpu_submit_ms * 1000.0);
     ctx->active_ui->hud_hist_cursor = (ctx->active_ui->hud_hist_cursor + 1u) % kHudHistorySamples;
     if (ctx->active_ui->hud_hist_count < kHudHistorySamples) {
         ++ctx->active_ui->hud_hist_count;

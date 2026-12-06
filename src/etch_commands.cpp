@@ -415,13 +415,22 @@ bool get_command(const Context* ctx, uint32_t index, CommandDesc* out_desc) noex
 
 void push_command_scope(uint32_t scope_id) noexcept {
     Context* c = current_context();
-    if (!c || !c->active_ui || scope_id == 0u || c->active_ui->command_scope_depth >= 32u) return;
+    if (!c || !c->active_ui || scope_id == 0u) return;
+    if (c->active_ui->command_scope_depth >= 32u) {
+        ++c->active_ui->command_scope_overflow;
+        return;
+    }
     c->active_ui->command_scopes[c->active_ui->command_scope_depth++] = scope_id;
 }
 
 void pop_command_scope() noexcept {
     Context* c = current_context();
-    if (!c || !c->active_ui || c->active_ui->command_scope_depth == 0u) return;
+    if (!c || !c->active_ui) return;
+    if (c->active_ui->command_scope_overflow > 0u) {
+        --c->active_ui->command_scope_overflow;
+        return;
+    }
+    if (c->active_ui->command_scope_depth == 0u) return;
     --c->active_ui->command_scope_depth;
 }
 

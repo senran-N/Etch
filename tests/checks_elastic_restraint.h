@@ -964,6 +964,101 @@ inline bool verify_elastic_restraint_gpu() noexcept {
         check(total_ok == 200, __LINE__);
     }
 
+    // 6. Wave 4A P2 elastic-restraint cap lifts:
+    //    (a) >16 MIME clipboard entries & >16 MIME drag entries
+    //    (b) >32 nested push_command_scope/pop_command_scope balanced overflow tracking
+    //    (c) >1023-byte PendingA11yAction SetValue text without truncation
+    //    (d) >64/>256 tray menu items & >32/>512 native menu bar items
+    {
+        // (a) 24 MIME entries in clipboard AND MIME drag payload (previously capped at 16).
+        char mime_names[24][32] = {};
+        uint8_t mime_payloads[24][4] = {};
+        MimeDragEntry mime_entries[24] = {};
+        for (uint32_t i = 0u; i < 24u; ++i) {
+            const int n = std::snprintf(mime_names[i], sizeof(mime_names[i]), "application/x-etch-m%02u", i);
+            mime_payloads[i][0] = static_cast<uint8_t>('A' + (i % 26u));
+            mime_payloads[i][1] = static_cast<uint8_t>('0' + (i / 10u));
+            mime_payloads[i][2] = static_cast<uint8_t>('0' + (i % 10u));
+            mime_payloads[i][3] = '!';
+            mime_entries[i] = {
+                .mime_type = Str{mime_names[i], static_cast<uint32_t>(n), false},
+                .bytes = mime_payloads[i],
+                .size = 4u,
+            };
+        }
+        check(set_clipboard_mime(mime_entries), __LINE__);
+        begin_frame(ctx, {.viewport_w = 320, .viewport_h = 160, .dt_seconds = 1.f/60.f,
+                          .pointer_pos = {10.0f, 10.0f}, .pointer_down = true});
+        const ClipboardMimeData got0 = get_clipboard_mime(str_lit("application/x-etch-m00"));
+        const ClipboardMimeData got23 = get_clipboard_mime(str_lit("application/x-etch-m23"));
+        check(got0.size_bytes == 4u && got0.bytes && std::memcmp(got0.bytes, mime_payloads[0], 4u) == 0 &&
+              got23.size_bytes == 4u && got23.bytes && std::memcmp(got23.bytes, mime_payloads[23], 4u) == 0, __LINE__);
+        check(begin_mime_drag_payload(id("w4a_mime_drag_src"), str_lit("24 Mimes"), mime_entries), __LINE__);
+        MimeDragEntry peek23 = {};
+        check(mime_drag_format_count() == 24u &&
+              peek_mime_drag_entry(str_lit("application/x-etch-m23"), &peek23) &&
+              peek23.size == 4u && peek23.bytes && std::memcmp(peek23.bytes, mime_payloads[23], 4u) == 0, __LINE__);
+        end_frame(ctx);
+        (void)set_clipboard_mime({});
+
+        // (b) >32 nested push_command_scope/pop_command_scope preserves outer scope balance.
+        const uint32_t outer_sc = id("w4a_cmd_scope_outer");
+        const uint32_t cmd_id = id("w4a_cmd_scope_cmd");
+        check(register_command(ctx, {.id = cmd_id, .name = str_lit("w4a.scope"), .title = str_lit("W4A Scope"),
+                                     .shortcut_mods = Mod_Ctrl, .shortcut_keycode = SDLK_F9, .scope_id = outer_sc}), __LINE__);
+        begin_frame(ctx, {.viewport_w = 320, .viewport_h = 160, .dt_seconds = 1.f/60.f,
+                          .key_mods = Mod_Ctrl, .key_pressed_code = SDLK_F9});
+        push_command_scope(outer_sc);
+        for (uint32_t k = 0u; k < 36u; ++k) push_command_scope(id_index(id("w4a_filler_sc"), k));
+        for (uint32_t k = 0u; k < 36u; ++k) pop_command_scope();
+        check(poll_triggered_command(ctx) == cmd_id, __LINE__);
+        pop_command_scope();
+        end_frame(ctx);
+        unregister_command(ctx, cmd_id);
+
+        // (c) >1023-byte A11y SetValue text delivered losslessly (no 1023B truncation).
+        {
+            TextBuffer ab = {};
+            check(init_text_buffer(&ab, str_lit("init")), __LINE__);
+            const uint32_t aed_id = id("w4a_a11y_big_ed");
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 200, .dt_seconds = 1.f/60.f});
+            (void)code_editor({.id = aed_id, .buffer = &ab, .width = Sizing::fixed(360.0f), .height = Sizing::fixed(160.0f)});
+            end_frame(ctx);
+            char big_val[2501] = {};
+            for (uint32_t i = 0u; i < 2500u; ++i) big_val[i] = static_cast<char>('a' + (i % 26u));
+            big_val[2500] = '\0';
+            check(perform_a11y_action(aed_id, A11yAction::SetValue, 0.0f, Str{big_val, 2500u, false}, ctx), __LINE__);
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 200, .dt_seconds = 1.f/60.f});
+            (void)code_editor({.id = aed_id, .buffer = &ab, .width = Sizing::fixed(360.0f), .height = Sizing::fixed(160.0f)});
+            end_frame(ctx);
+            char out_val[2501] = {};
+            const uint32_t copied = text_buffer_copy_range(&ab, 0u, UINT32_MAX, out_val, 2500u);
+            check(copied == 2500u && std::memcmp(out_val, big_val, 2500u) == 0, __LINE__);
+            free_text_buffer(&ab);
+        }
+
+        // (d) >64 top-level / >256 total tray items AND >32 top-level / >512 total native menu items.
+        {
+            Tray* big_tray = create_tray(ctx, str_lit("BigTray"));
+            TrayItemDesc sub5[5] = {};
+            for (uint32_t j = 0u; j < 5u; ++j) sub5[j] = {.id = 1000u + j, .label = str_lit("Sub")};
+            TrayItemDesc top70[70] = {};
+            for (uint32_t i = 0u; i < 70u; ++i) top70[i] = {.id = 1u + i, .label = str_lit("Top"), .submenu = sub5};
+            check(big_tray != nullptr && tray_set_menu(big_tray, top70), __LINE__);
+            destroy_tray(big_tray);
+
+            MenuBarItemDesc ch16[16] = {};
+            for (uint32_t j = 0u; j < 16u; ++j) ch16[j] = {.id = 2000u + j, .label = str_lit("Action")};
+            MenuBarItemDesc roots35[35] = {};
+            for (uint32_t i = 0u; i < 35u; ++i) roots35[i] = {.id = 100u + i, .label = str_lit("Menu"), .children = ch16};
+#if defined(_WIN32) || (defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE)
+            check(set_native_menu_bar(ctx, nullptr, roots35) && set_native_menu_bar(ctx, nullptr, {}), __LINE__);
+#else
+            check(!set_native_menu_bar(ctx, nullptr, roots35), __LINE__);
+#endif
+        }
+    }
+
     destroy_context(ctx);
     set_current_context(nullptr);
     return ok;

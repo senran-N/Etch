@@ -1016,7 +1016,6 @@ void linux_atspi_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
         }
         slot->ui.a11y_announce_dirty = false;
     }
-    g_linux_dbus.conn_flush(ats->a11y_conn);
     linux_atspi_drain_conn(ats->a11y_conn);
 }
 
