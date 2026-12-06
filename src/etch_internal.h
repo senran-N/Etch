@@ -1038,6 +1038,7 @@ struct WidgetCold {
     float    vlist_stride = 28.0f;
     float    vscrollbar_right_edge_x = 0.0f;
     float    vscrollbar_left_edge_x = 0.0f;
+    bool     has_vscrollbar_left_edge = false;
     AlignY   vlist_pending_scroll_align = AlignY::Top;
     bool     vlist_pending_scroll = false;
     bool     vlist_stick_initialized = false;
@@ -2249,7 +2250,9 @@ struct WindowUiState {
     uint32_t      caret_blink_cycles = 0;
     uint64_t      caret_blink_tick = 0;
 
-    uint32_t      applied_font_revision = 0;
+    uint32_t        applied_font_revision = 0;
+    uint32_t        applied_locale_hash = 0;
+    LayoutDirection applied_layout_direction = LayoutDirection::Ltr;
 
     // Frameless Custom Window Chrome (double-buffered for SDL_HitTest callback safety)
     WindowChromeDesc chrome_desc = {};
@@ -3357,6 +3360,7 @@ uint32_t utf8_decode_at(const char* s, uint32_t len, uint32_t pos) noexcept;
 // Cross-TU internals (etch_slug.cpp)
 uint16_t resolve_font_slot_idx(FontAtlas* atlas, uint16_t font_id) noexcept;
 AsciiFastFont* ensure_ascii_fast_font(Context* ctx, uint16_t slot_idx) noexcept;
+AsciiFastFont* ascii_fast_font_for_run(Context* ctx, uint16_t slot_idx, const char* utf8, uint32_t byte_len) noexcept;
 int16_t ascii_fast_pair_kern(Context* ctx, uint16_t slot_idx, AsciiFastFont* af, uint8_t a, uint8_t b) noexcept;
 float scaled_font_span_px(Context* ctx, uint16_t font_id, float logical_font_px) noexcept;
 SlugColrLayers slug_get_colr_layers(const FontSlot& s, uint32_t glyph) noexcept;
@@ -3402,7 +3406,7 @@ void emit_selection_bands( Context* ctx, uint16_t font_id, const char* seg, uint
 void emit_text_input_command( Context* ctx, const TextInputExtra* ti, Rect bounds_logical, Rect box_px, const ClipEntry& outer_clip, float dpi) noexcept;
 WidgetState* find_topmost_user_element( Context* ctx, std::span<const uint32_t> over, uint32_t hovered_span_id) noexcept;
 bool is_single_nonbreak_utf8_codepoint(Str ins) noexcept;
-bool line_is_base_rtl(const char* line, uint32_t line_len) noexcept;
+bool line_is_base_rtl(const char* line, uint32_t line_len, LayoutDirection fallback_dir = LayoutDirection::Ltr) noexcept;
 BidiVisualStep bidi_visual_step_line( Context* ctx, const char* line, uint32_t line_len, uint32_t col_byte, bool move_right, bool word_mod) noexcept;
 uint32_t text_input_menu(const TextInputDesc& d, uint32_t length, bool selection) noexcept;
 

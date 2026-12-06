@@ -309,17 +309,56 @@ bool replay_cached_hitboxes(Context* ctx, const SubtreeCacheEntry& entry,
 
 bool locale_is_rtl(const char* locale) noexcept {
     if (!locale || locale[0] == '\0') return false;
+    auto to_lower = [](char c) noexcept -> char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+    };
+    auto eq4 = [](const char* s, const char* lit) noexcept -> bool {
+        return s[0] == lit[0] && s[1] == lit[1] && s[2] == lit[2] && s[3] == lit[3];
+    };
     char lang[8] = {};
-    uint32_t len = 0u;
-    while (locale[len] != '\0' && locale[len] != '-' && locale[len] != '_' &&
-           locale[len] != '.' && locale[len] != '@' && len < 7u)
+    uint32_t lang_len = 0u;
+    uint32_t pos = 0u;
+    while (locale[pos] != '\0' && locale[pos] != '-' && locale[pos] != '_' &&
+           locale[pos] != '.' && locale[pos] != '@')
     {
-        char c = locale[len];
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
-        lang[len++] = c;
+        if (lang_len < 7u) lang[lang_len++] = to_lower(locale[pos]);
+        ++pos;
     }
-    lang[len] = '\0';
-    if (len != 2u) return false;
+    lang[lang_len] = '\0';
+
+    // Explicit BCP-47 4-letter ISO 15924 script subtag overrides the primary language default.
+    while (locale[pos] == '-' || locale[pos] == '_') {
+        ++pos;
+        const uint32_t start = pos;
+        char sub[8] = {};
+        uint32_t sub_len = 0u;
+        bool all_alpha = true;
+        while (locale[pos] != '\0' && locale[pos] != '-' && locale[pos] != '_' &&
+               locale[pos] != '.' && locale[pos] != '@')
+        {
+            const char lc = to_lower(locale[pos]);
+            if (lc < 'a' || lc > 'z') all_alpha = false;
+            if (sub_len < 7u) sub[sub_len++] = lc;
+            ++pos;
+        }
+        const uint32_t raw_len = pos - start;
+        if (raw_len == 4u && all_alpha) {
+            if (eq4(sub, "arab") || eq4(sub, "hebr") || eq4(sub, "syrc") || eq4(sub, "thaa") ||
+                eq4(sub, "nkoo") || eq4(sub, "adlm") || eq4(sub, "mend") || eq4(sub, "rohg"))
+            {
+                return true;
+            }
+            if (eq4(sub, "latn") || eq4(sub, "cyrl") || eq4(sub, "grek") || eq4(sub, "deva") ||
+                eq4(sub, "hans") || eq4(sub, "hant") || eq4(sub, "kana") || eq4(sub, "hang") ||
+                eq4(sub, "armn") || eq4(sub, "geor"))
+            {
+                return false;
+            }
+            break;
+        }
+    }
+
+    if (lang_len != 2u) return false;
     return (lang[0] == 'a' && lang[1] == 'r') ||
            (lang[0] == 'h' && lang[1] == 'e') ||
            (lang[0] == 'i' && lang[1] == 'w') ||
@@ -327,7 +366,10 @@ bool locale_is_rtl(const char* locale) noexcept {
            (lang[0] == 'u' && lang[1] == 'r') ||
            (lang[0] == 'y' && lang[1] == 'i') ||
            (lang[0] == 'p' && lang[1] == 's') ||
-           (lang[0] == 's' && lang[1] == 'd');
+           (lang[0] == 's' && lang[1] == 'd') ||
+           (lang[0] == 'u' && lang[1] == 'g') ||
+           (lang[0] == 'd' && lang[1] == 'v') ||
+           (lang[0] == 'k' && lang[1] == 'u');
 }
 
 #if defined(_WIN32)
@@ -1930,7 +1972,7 @@ SystemPreferences system_preferences(const Context* ctx) noexcept {
     const char* env_loc = SDL_getenv("LC_ALL");
     if (!env_loc || env_loc[0] == '\0') env_loc = SDL_getenv("LC_MESSAGES");
     if (!env_loc || env_loc[0] == '\0') env_loc = SDL_getenv("LANG");
-    if (env_loc && env_loc[0] != '\0' && std::strcmp(env_loc, "C") != 0 && std::strcmp(env_loc, "POSIX") != 0) {
+    if (env_loc && env_loc[0] != '\0') {
         uint32_t j = 0u;
         while (env_loc[j] != '\0' && env_loc[j] != '.' && env_loc[j] != '@' &&
                j < static_cast<uint32_t>(sizeof(prefs.locale) - 1u))
@@ -1939,6 +1981,9 @@ SystemPreferences system_preferences(const Context* ctx) noexcept {
             ++j;
         }
         prefs.locale[j] = '\0';
+        if (std::strcmp(prefs.locale, "C") == 0 || std::strcmp(prefs.locale, "POSIX") == 0) {
+            prefs.locale[0] = '\0';
+        }
     }
 #endif
     if (prefs.locale[0] == '\0') {
@@ -1974,7 +2019,7 @@ bool update_effective_locale(Context* c, const char* next_locale) noexcept {
         ++len;
     }
     normalized[len] = '\0';
-    if (len == 0u) {
+    if (len == 0u || std::strcmp(normalized, "C") == 0 || std::strcmp(normalized, "POSIX") == 0) {
         std::memcpy(normalized, "en-US", 6u);
         len = 5u;
     }
@@ -1985,6 +2030,10 @@ bool update_effective_locale(Context* c, const char* next_locale) noexcept {
         uint32_t h = static_cast<uint32_t>(fnv1a_64(c->effective_locale, len));
         if (h == 0u) h = 1u;
         c->active_locale_hash = h;
+        if (changed) {
+            c->atlas.fallback_miss_count = 0u;
+            std::memset(c->atlas.fallback_miss_cps, 0, sizeof(c->atlas.fallback_miss_cps));
+        }
     }
     return changed;
 }

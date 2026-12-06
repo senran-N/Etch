@@ -973,17 +973,17 @@ bool init_variation_into_slot(
 }
 
 bool try_init_weight_variation_from_sans(FontAtlas* atlas, uint16_t target_slot, float wght) noexcept {
-    if (!atlas || !atlas->slots[kFontSans].loaded || atlas->slots[kFontSans].is_variation) return false;
-    const FontSlot& root = atlas->slots[kFontSans];
-    if (!root.hb_face || !hb_ot_var_has_data(root.hb_face)) return false;
+    if (!atlas || atlas->slot_cap <= kFontSans || !atlas->slots[kFontSans].loaded || atlas->slots[kFontSans].is_variation) return false;
+    hb_face_t* root_face = atlas->slots[kFontSans].hb_face;
+    if (!root_face || !hb_ot_var_has_data(root_face)) return false;
     hb_ot_var_axis_info_t wght_info = {};
-    if (!hb_ot_var_find_axis_info(root.hb_face, kAxisWeight, &wght_info)) return false;
+    if (!hb_ot_var_find_axis_info(root_face, kAxisWeight, &wght_info)) return false;
     if (wght < wght_info.min_value || wght > wght_info.max_value) return false;
 
     FontAxisValue axes[2] = {};
     uint8_t count = 0u;
     hb_ot_var_axis_info_t opsz_info = {};
-    if (hb_ot_var_find_axis_info(root.hb_face, kAxisOptical, &opsz_info)) {
+    if (hb_ot_var_find_axis_info(root_face, kAxisOptical, &opsz_info)) {
         const float opt = (12.0f < opsz_info.min_value) ? opsz_info.min_value
                         : ((12.0f > opsz_info.max_value) ? opsz_info.max_value : 12.0f);
         axes[count++] = FontAxisValue{ kAxisOptical, opt };
@@ -2742,7 +2742,8 @@ std::span<const ShapedGlyph> shape_directional_run(
     }
 
     if (!item_end) item_end = byte_len;
-    const FontSlot& primary = ctx->atlas.slots[primary_slot];
+    const float primary_scale_1px = ctx->atlas.slots[primary_slot].scale_1px;
+    const bool primary_has_color_emoji = ctx->atlas.slots[primary_slot].has_color_emoji;
     hb_buffer_t* buf = ctx->atlas.hb_buf;
     hb_buffer_clear_contents(buf);
     hb_buffer_set_cluster_level(buf, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
@@ -2754,8 +2755,12 @@ std::span<const ShapedGlyph> shape_directional_run(
     }
 
     hb_feature_t features[32];
-    const uint32_t feat_count = build_hb_features(ctx, primary, features, 32u);
-    hb_shape(primary.hb_font, buf, features, feat_count);
+    uint32_t feat_count = 0u;
+    {
+        const FontSlot& primary = ctx->atlas.slots[primary_slot];
+        feat_count = build_hb_features(ctx, primary, features, 32u);
+        hb_shape(primary.hb_font, buf, features, feat_count);
+    }
 
     hb_segment_properties_t seg_props = {};
     hb_buffer_get_segment_properties(buf, &seg_props);
@@ -2779,7 +2784,7 @@ std::span<const ShapedGlyph> shape_directional_run(
         }
     }
 
-    const bool run_wants_emoji = !primary.has_color_emoji && wants_emoji(utf8 + item_start, item_end - item_start);
+    const bool run_wants_emoji = !primary_has_color_emoji && wants_emoji(utf8 + item_start, item_end - item_start);
     has_missing = has_missing || run_wants_emoji;
     if (run_wants_emoji && !ctx->atlas.emoji_fallback_probed) ensure_emoji_fallback_loaded(&ctx->atlas);
     if (has_missing && !ctx->atlas.fallbacks_probed) ensure_system_fallbacks_loaded(&ctx->atlas);
@@ -2803,7 +2808,7 @@ std::span<const ShapedGlyph> shape_directional_run(
                 .font_slot = primary_slot,
                 .is_rtl = static_cast<uint8_t>(is_rtl),
                 .cluster_end = item_end,
-                .x_advance_1px = static_cast<float>(pos[i].x_advance) * primary.scale_1px,
+                .x_advance_1px = static_cast<float>(pos[i].x_advance) * primary_scale_1px,
                 .x_offset_em = static_cast<float>(pos[i].x_offset),
                 .y_offset_em = static_cast<float>(pos[i].y_offset),
             };
@@ -2853,7 +2858,7 @@ std::span<const ShapedGlyph> shape_directional_run(
             ? infos[logical_idx(step_end)].cluster
             : item_end;
 
-        const uint16_t chosen_slot = (cluster_missing || (!primary.has_color_emoji && wants_emoji(utf8 + c_start, c_end - c_start)))
+        const uint16_t chosen_slot = (cluster_missing || (!primary_has_color_emoji && wants_emoji(utf8 + c_start, c_end - c_start)))
             ? pick_fallback_slot_for_cluster(&ctx->atlas, primary_slot, utf8 + c_start, c_end - c_start, ctx->effective_locale)
             : primary_slot;
 

@@ -75,7 +75,8 @@ uint8_t utf8_char_class(uint32_t cp) noexcept {
         return 0u;
     }
     if (cp == 0x00D7u || cp == 0x00F7u ||
-        cp == 0x060Cu || cp == 0x061Bu || cp == 0x061Fu ||
+        cp == 0x060Cu || cp == 0x060Du || cp == 0x061Bu || cp == 0x061Eu || cp == 0x061Fu ||
+        (cp >= 0x066Au && cp <= 0x066Du) || cp == 0x06D4u ||
         cp == 0x0964u || cp == 0x0965u ||
         (cp >= 0x2000u && cp <= 0x206Fu) || (cp >= 0x3001u && cp <= 0x303Fu) ||
         (cp >= 0xFF01u && cp <= 0xFF0Fu) || (cp >= 0xFF1Au && cp <= 0xFF20u) ||
@@ -2443,8 +2444,8 @@ static bool line_has_rtl_chars(const char* line, uint32_t line_len) noexcept {
     return false;
 }
 
-bool line_is_base_rtl(const char* line, uint32_t line_len) noexcept {
-    if (!line || line_len == 0u) return false;
+bool line_is_base_rtl(const char* line, uint32_t line_len, LayoutDirection fallback_dir) noexcept {
+    if (!line || line_len == 0u) return fallback_dir == LayoutDirection::Rtl;
     const char* p = line;
     const char* end = line + line_len;
     while (p < end) {
@@ -2453,7 +2454,7 @@ bool line_is_base_rtl(const char* line, uint32_t line_len) noexcept {
         if (cls == BiL) return false;
         if (cls == BiR || cls == BiAL) return true;
     }
-    return false;
+    return fallback_dir == LayoutDirection::Rtl;
 }
 
 BidiVisualStep bidi_visual_step_line(
@@ -2464,9 +2465,10 @@ BidiVisualStep bidi_visual_step_line(
     bool move_right,
     bool word_mod) noexcept
 {
-    if (!line || line_len == 0u) return {0u, false, false};
+    const LayoutDirection fallback_dir = ctx ? ctx->effective_layout_direction : LayoutDirection::Ltr;
+    if (!line || line_len == 0u) return {0u, false, fallback_dir == LayoutDirection::Rtl};
     if (col_byte > line_len) col_byte = line_len;
-    if (!line_has_rtl_chars(line, line_len)) {
+    if (fallback_dir != LayoutDirection::Rtl && !line_has_rtl_chars(line, line_len)) {
         if (move_right) {
             if (col_byte >= line_len) return {line_len, false, false};
             return {word_mod ? utf8_word_right(line, line_len, col_byte) : utf8_next_grapheme(line, line_len, col_byte), true, false};
@@ -2481,7 +2483,7 @@ BidiVisualStep bidi_visual_step_line(
     uint8_t base = 0u;
     if (!bidi_resolve_visual_runs(ctx, line, line_len, &runs, &nr, &base) || nr == 0u) {
         ctx->frame_arena.rewind(mark);
-        const bool brtl = line_is_base_rtl(line, line_len);
+        const bool brtl = line_is_base_rtl(line, line_len, fallback_dir);
         const bool logical_forward = (move_right != brtl);
         if (logical_forward) {
             if (col_byte >= line_len) return {line_len, false, brtl};
@@ -2691,10 +2693,10 @@ uint32_t text_input_menu(const TextInputDesc& d, uint32_t length, bool selection
     uint32_t key=0;
     if (begin_popup({.id=popup,.trigger_id=d.id})) {
 #if defined(__APPLE__)
-        constexpr Str kCutKey = str_lit("\xE2\x8C\x98X");
-        constexpr Str kCopyKey = str_lit("\xE2\x8C\x98C");
-        constexpr Str kPasteKey = str_lit("\xE2\x8C\x98V");
-        constexpr Str kSelectAllKey = str_lit("\xE2\x8C\x98A");
+        constexpr Str kCutKey = str_lit("\xE2\x8C\x98" "X");
+        constexpr Str kCopyKey = str_lit("\xE2\x8C\x98" "C");
+        constexpr Str kPasteKey = str_lit("\xE2\x8C\x98" "V");
+        constexpr Str kSelectAllKey = str_lit("\xE2\x8C\x98" "A");
 #else
         constexpr Str kCutKey = str_lit("Ctrl+X");
         constexpr Str kCopyKey = str_lit("Ctrl+C");
@@ -3232,7 +3234,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     uint32_t ls = 0u, le = len;
                     if (desc.multiline) line_bounds_at(buf, len, cursor, &ls, &le);
                     const uint32_t line_len = le - ls;
-                    const bool brtl = (!desc.password) && line_is_base_rtl(buf + ls, line_len);
+                    const bool brtl = (!desc.password) && line_is_base_rtl(buf + ls, line_len, ctx->effective_layout_direction);
                     if (has_sel && !shift && !word_mod) {
                         const uint32_t target_edge = (move_right != brtl) ? sel_max : sel_min;
                         cursor = target_edge;

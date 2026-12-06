@@ -1459,6 +1459,97 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
         end_frame(ctx);
     }
 
+    // 6. Tier 1A audit regressions: POSIX C.UTF-8 normalization, BCP-47 script RTL,
+    //    fallback_miss_cps + LayoutEngine text_cache invalidation, AsciiFastFont RTL guard,
+    //    neutral line_is_base_rtl fallback, and extended Arabic punctuation.
+    {
+        // C.UTF-8 / POSIX.UTF-8 normalize to "en-US".
+        set_locale(ctx, str_lit("C.UTF-8"));
+        const Str loc_c = active_locale(ctx);
+        set_locale(ctx, str_lit("POSIX.UTF-8"));
+        const Str loc_p = active_locale(ctx);
+        if (loc_c.length != 5u || std::memcmp(loc_c.chars, "en-US", 5u) != 0 ||
+            loc_p.length != 5u || std::memcmp(loc_p.chars, "en-US", 5u) != 0)
+        {
+            fail("posix_c_utf8_normalization");
+        }
+
+        // BCP-47 script subtags override language defaults (az-Arab -> RTL, ar-Latn -> LTR, ku/ug/dv -> RTL).
+        reset_layout_direction(ctx);
+        apply_system_preferences(ctx, false, false, true);
+        set_locale(ctx, str_lit("az-Arab"));
+        if (active_layout_direction(ctx) != LayoutDirection::Rtl) fail("locale_az_arab_rtl");
+        set_locale(ctx, str_lit("ar-Latn"));
+        if (active_layout_direction(ctx) != LayoutDirection::Ltr) fail("locale_ar_latn_ltr");
+        set_locale(ctx, str_lit("az-Latn"));
+        if (active_layout_direction(ctx) != LayoutDirection::Ltr) fail("locale_az_latn_ltr");
+        set_locale(ctx, str_lit("ug-CN"));
+        if (active_layout_direction(ctx) != LayoutDirection::Rtl) fail("locale_ug_rtl");
+        set_locale(ctx, str_lit("ku-IQ"));
+        if (active_layout_direction(ctx) != LayoutDirection::Rtl) fail("locale_ku_rtl");
+        set_locale(ctx, str_lit("dv-MV"));
+        if (active_layout_direction(ctx) != LayoutDirection::Rtl) fail("locale_dv_rtl");
+        apply_system_preferences(ctx, false, false, false);
+        reset_layout_direction(ctx);
+
+        // Locale switch clears fallback_miss_count and triggers LayoutEngine text_cache reset.
+        ctx->atlas.fallback_miss_cps[0] = 0x10FFFDu;
+        ctx->atlas.fallback_miss_count = 1u;
+        set_locale(ctx, str_lit("zh-Hans"));
+        if (ctx->atlas.fallback_miss_count != 0u || ctx->atlas.fallback_miss_cps[0] != 0u) {
+            fail("locale_switch_clears_fallback_misses");
+        }
+        begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 200u});
+        text(str_lit("Cache invalidation probe"));
+        end_frame(ctx);
+        const uint32_t loc_hash_before = ctx->active_ui->applied_locale_hash;
+        set_locale(ctx, str_lit("ja-JP"));
+        begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 200u});
+        text(str_lit("Cache invalidation probe"));
+        end_frame(ctx);
+        if (ctx->active_ui->applied_locale_hash == loc_hash_before ||
+            ctx->active_ui->applied_locale_hash != ctx->active_locale_hash)
+        {
+            fail("layout_text_cache_locale_invalidation");
+        }
+
+        // AsciiFastFont must NOT accept neutral-only ASCII in RTL mode.
+        set_locale(ctx, str_lit("en-US"));
+        set_layout_direction(ctx, LayoutDirection::Rtl);
+        begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 200u});
+        if (ascii_fast_font_for_run(ctx, kFontSans, "123 - 456", 9u) != nullptr) {
+            fail("ascii_fast_rtl_neutral_bypass");
+        }
+        if (ctx->active_ui->applied_layout_direction != LayoutDirection::Rtl) {
+            fail("layout_text_cache_dir_invalidation");
+        }
+        end_frame(ctx);
+
+        // line_is_base_rtl neutral fallback matches effective_layout_direction.
+        if (!line_is_base_rtl("123 - 456", 9u, LayoutDirection::Rtl) ||
+            line_is_base_rtl("123 - 456", 9u, LayoutDirection::Ltr) ||
+            line_is_base_rtl("abc", 3u, LayoutDirection::Rtl))
+        {
+            fail("line_is_base_rtl_fallback");
+        }
+        reset_layout_direction(ctx);
+        set_locale(ctx, {});
+
+        // Extended Arabic punctuation (0x060D, 0x061E, 0x066A..0x066D, 0x06D4) classified as punctuation (3u).
+        const uint32_t ar_punct_cps[] = {0x060Cu, 0x060Du, 0x061Bu, 0x061Eu, 0x061Fu, 0x066Au, 0x066Bu, 0x066Cu, 0x066Du, 0x06D4u};
+        for (uint32_t cp : ar_punct_cps) {
+            if (utf8_char_class(cp) != 3u) {
+                fail("arabic_punct_char_class", cp);
+                break;
+            }
+        }
+        // "مرحبا۔" = Arabic word (10B) + Arabic full stop U+06D4 (2B)
+        const char ar_stop[] = "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7\xDB\x94";
+        if (utf8_word_right(ar_stop, 12u, 0u) != 10u) {
+            fail("word_bounds_arabic_full_stop");
+        }
+    }
+
     destroy_context(ctx);
     set_current_context(restore);
     return ok;

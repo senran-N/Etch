@@ -3188,7 +3188,8 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
         }
     }
     const uint32_t outer_id = id_index(desc.id, kTableOuterTag);
-    const float gutter = desc.show_scrollbar ? 10.0f : 0;
+    const bool table_rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
+    const float gutter = desc.show_scrollbar ? (table_rtl ? (kSbHitWidth + kSbMargin) : 10.0f) : 0.0f;
     bool resizing = false;
     for (uint32_t vis = 0u; vis < t.count; ++vis) {
         const uint32_t orig = vis_order[vis];
@@ -3230,7 +3231,6 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
         .clip_children = true, .scroll_x=desc.horizontal_scroll,.show_scrollbar=desc.show_scrollbar, .shrink_height = true });
     const float hscroll_x = table_hscroll_x(ctx, desc);
     const uint32_t frozen_count = table_effective_frozen(ctx, t);
-    const bool table_rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
     begin_box({ .id = id_index(desc.id, kTableHeaderTag), .width = Sizing::grow(content_min), .height = Sizing::fixed(desc.header_height_px),
         .padding = {desc.padding.left + (table_rtl ? gutter : 0.0f), desc.padding.right + (table_rtl ? 0.0f : gutter), 0, 0},
         .background = desc.header_background, .grid_tracks = {t.tracks,t.count}, .shrink_width = true });
@@ -3290,12 +3290,14 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
     ws=state_map_find(&ctx->active_ui->states,desc.id);
     const WidgetState* outer_ws = desc.horizontal_scroll ? state_map_find(&ctx->active_ui->states, outer_id) : nullptr;
     if (WidgetCold* tcold = ensure_widget_cold(ws)) {
-        tcold->vscrollbar_right_edge_x = (outer_ws && outer_ws->last_box_logical.w > 1.0f)
+        const bool has_outer = (outer_ws && outer_ws->last_box_logical.w > 1.0f);
+        tcold->vscrollbar_right_edge_x = has_outer
             ? (outer_ws->last_box_logical.x + outer_ws->last_box_logical.w)
             : 0.0f;
-        tcold->vscrollbar_left_edge_x = (outer_ws && outer_ws->last_box_logical.w > 1.0f)
+        tcold->vscrollbar_left_edge_x = has_outer
             ? outer_ws->last_box_logical.x
             : 0.0f;
+        tcold->has_vscrollbar_left_edge = has_outer;
     }
     ws->is_focusable=desc.keyboard_navigation;
     if(desc.keyboard_navigation && reserve_focus(ctx->active_ui)) ctx->active_ui->focus_order[ctx->active_ui->focus_count++]=desc.id;
@@ -3325,7 +3327,7 @@ bool table_next_row(uint32_t* out, Color bg, Color border) noexcept {
         row_color = Color::blend_over(under,d.hover_row_color);
     }
     const bool row_rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
-    const float row_gutter = d.show_scrollbar ? 10.0f : 0.0f;
+    const float row_gutter = d.show_scrollbar ? (row_rtl ? (kSbHitWidth + kSbMargin) : 10.0f) : 0.0f;
     begin_box({ .id = rid, .width = Sizing::grow(), .height = Sizing::fixed(d.row_height_px),
         .padding = {d.padding.left + (row_rtl ? row_gutter : 0.0f), d.padding.right + (row_rtl ? 0.0f : row_gutter), 0, 0},
         .background = row_color,

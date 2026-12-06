@@ -2833,7 +2833,22 @@ int main(void) {
         mq.label_contains = ETCH_STR_LIT("Ausschneiden");
         ok_i18n_c99 = ok_i18n_c99 && etch_automation_assert_node(ctx, &mq, NULL, NULL);
 
+        /* Invalid struct_size (0 < sz < sizeof(uint32_t)) must be ignored WITHOUT clearing existing overrides. */
+        EtchUiStringsDesc bad_ui_str = etch_ui_strings_desc_default();
+        bad_ui_str.struct_size = 2u;
+        etch_set_ui_strings(ctx, &bad_ui_str);
+        etch_begin_frame(ctx, &fd);
+        (void)etch_text_input(&tid);
+        etch_end_frame(ctx);
+        ok_i18n_c99 = ok_i18n_c99 && etch_automation_assert_node(ctx, &mq, NULL, NULL);
+
+        /* Explicit NULL resets overrides back to English defaults. */
         etch_set_ui_strings(ctx, NULL);
+        etch_begin_frame(ctx, &fd);
+        (void)etch_text_input(&tid);
+        etch_end_frame(ctx);
+        mq.label_contains = ETCH_STR_LIT("Cut");
+        ok_i18n_c99 = ok_i18n_c99 && etch_automation_assert_node(ctx, &mq, NULL, NULL);
         etch_close_popup(0u);
     }
 

@@ -74,7 +74,7 @@ ScrollbarGeom compute_vscrollbar_geom(const WidgetState* ws, bool rtl) noexcept 
     const float track_y = b.y + kSbMargin;
 
     if (rtl) {
-        const float vleft = c ? c->vscrollbar_left_edge_x : 0.0f;
+        const float vleft = (c && c->has_vscrollbar_left_edge) ? c->vscrollbar_left_edge_x : b.x;
         const float left_edge = (vleft > b.x && vleft < b.x + b.w - kSbHitWidth - 4.0f)
             ? vleft
             : b.x;
@@ -217,13 +217,14 @@ void measure_line_segment_x(
         return;
     }
 
-    const FontSlot& primary = ctx->atlas.slots[slot_idx];
-    if (!mask_bullets && !visit && !out_xa && !out_xb &&
-        ctx->active_ot_flags == 0u && ctx->active_ot_feature_count == 0u && seg_len > 0u)
+    const float primary_scale_1px = ctx->atlas.slots[slot_idx].scale_1px;
+    const float primary_bullet_adv_em = ctx->atlas.slots[slot_idx].bullet_advance_em;
+    const float primary_space_adv_em = ctx->atlas.slots[slot_idx].space_advance_em;
+    if (!mask_bullets && !visit && !out_xa && !out_xb && seg_len > 0u)
     {
-        if (AsciiFastFont* af = ensure_ascii_fast_font(ctx, slot_idx); af && !af->disabled) {
+        if (AsciiFastFont* af = ascii_fast_font_for_run(ctx, slot_idx, seg, seg_len)) {
             const bool has_kern = af->has_kern_table != 0u;
-            const float scale_1px = primary.scale_1px;
+            const float scale_1px = primary_scale_1px;
             float w = 0.0f;
             bool ok = true;
             AsciiCharClass prev_cls = AsciiCharClass::Unsupported;
@@ -258,7 +259,7 @@ void measure_line_segment_x(
         }
     }
     if (mask_bullets) {
-        const float bullet_adv = primary.bullet_advance_em * base_px;
+        const float bullet_adv = primary_bullet_adv_em * base_px;
         const char* p = seg;
         const char* end = seg + seg_len;
         while (p < end) {
@@ -282,7 +283,7 @@ void measure_line_segment_x(
     uint32_t pos = 0u;
     while (pos < seg_len) {
         if (seg[pos] == '\t') {
-            const float adv = static_cast<float>(tab_width) * primary.space_advance_em * base_px + next_spacing();
+            const float adv = static_cast<float>(tab_width) * primary_space_adv_em * base_px + next_spacing();
             if (visit) visit(visit_data, pos, pos + 1u, total_w, adv, false);
             if (pos < stop_a) xa = total_w + adv;
             if (pos < stop_b) xb = total_w + adv;
@@ -477,8 +478,8 @@ bool etch_measure_ascii_fast_layout(
     }
     const uint16_t slot_idx = resolve_font_slot_idx(&ctx->atlas, req_font_id);
     if (slot_idx == kInvalidFont) return false;
-    AsciiFastFont* af = ensure_ascii_fast_font(ctx, slot_idx);
-    if (!af || af->disabled) return false;
+    AsciiFastFont* af = ascii_fast_font_for_run(ctx, slot_idx, text.chars, text.length);
+    if (!af) return false;
 
     const FontSlot& slot = ctx->atlas.slots[slot_idx];
     const float scale_1px = slot.scale_1px;
@@ -2523,7 +2524,9 @@ void emit_rich_text_command(
                 pen_logical += ((cp == '\t') ? 4.0f * cp_w : cp_w) + next_spacing();
             }
         } else {
-            const FontSlot& primary = ctx->atlas.slots[slot_idx];
+            const float primary_space_adv_em = ctx->atlas.slots[slot_idx].space_advance_em;
+            const float primary_scale_1px = ctx->atlas.slots[slot_idx].scale_1px;
+            const bool primary_has_color_emoji = ctx->atlas.slots[slot_idx].has_color_emoji;
             uint32_t pos = text_start;
             while (pos < ov1) {
                 if (base[pos] == '\t') {
@@ -2533,7 +2536,7 @@ void emit_rich_text_command(
                     }
                     const uint32_t tc = t_end - pos;
                     for (uint32_t k = 0u; k < tc; ++k) {
-                        pen_logical += 4.0f * primary.space_advance_em * sp.font_size_px + next_spacing();
+                        pen_logical += 4.0f * primary_space_adv_em * sp.font_size_px + next_spacing();
                     }
                     pos = t_end;
                     continue;
@@ -2546,13 +2549,12 @@ void emit_rich_text_command(
                 const bool first_has_ls = (!is_last_on_line || glyph_idx > 0u);
                 const uint32_t run_len = run_end - pos;
                 bool used_ascii_fast = false;
-                if (!cmd->text_truncated && !sp.has_wipe && !primary.has_color_emoji &&
-                    ctx->active_ot_flags == 0u && ctx->active_ot_feature_count == 0u && run_len > 0u)
+                if (!cmd->text_truncated && !sp.has_wipe && !primary_has_color_emoji && run_len > 0u)
                 {
-                    if (AsciiFastFont* af = ensure_ascii_fast_font(ctx, slot_idx); af && !af->disabled) {
+                    const char* seg = base + pos;
+                    if (AsciiFastFont* af = ascii_fast_font_for_run(ctx, slot_idx, seg, run_len)) {
                         const bool has_kern = af->has_kern_table != 0u;
-                        const float scale_1px = primary.scale_1px;
-                        const char* seg = base + pos;
+                        const float scale_1px = primary_scale_1px;
                         float run_w = 0.0f;
                         bool ok = true;
                         AsciiCharClass prev_cls = AsciiCharClass::Unsupported;
@@ -2937,7 +2939,7 @@ void emit_text_command(
     float pen_x = snap_text ? std::round(cmd->bounds.x * dpi) : (cmd->bounds.x * dpi);
     const uint32_t ulen = static_cast<uint32_t>(len);
     if (flat_hinted && !primary.has_color_emoji && td.opentype_flags == 0u && td.font_feature_count == 0u) {
-        if (AsciiFastFont* af = ensure_ascii_fast_font(ctx, primary_slot); af && !af->disabled) {
+        if (AsciiFastFont* af = ascii_fast_font_for_run(ctx, primary_slot, chars, ulen)) {
             bool ascii_ok = true;
             AsciiCharClass prev_cls = AsciiCharClass::Unsupported;
             const bool has_kern = af->has_kern_table != 0u;

@@ -3494,7 +3494,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                 }
                 const bool move_right = (op.key == SDLK_RIGHT);
                 const auto visual_step_cursor = [&](uint32_t cur_byte, uint32_t cur_lo, uint32_t cur_hi, const TextLineCol& clc, uint32_t lstart, Str lstr) noexcept -> uint32_t {
-                    const bool brtl = line_is_base_rtl(lstr.chars, lstr.length);
+                    const bool brtl = line_is_base_rtl(lstr.chars, lstr.length, ctx->effective_layout_direction);
                     if (cur_lo != cur_hi && !shift && !word) {
                         return (move_right != brtl) ? cur_hi : cur_lo;
                     }

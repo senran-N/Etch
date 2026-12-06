@@ -1929,9 +1929,14 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
 
     integrate_scroll_inertia(ctx);
 
-    if (ctx->active_ui->applied_font_revision != ctx->atlas.font_revision) {
+    if (ctx->active_ui->applied_font_revision != ctx->atlas.font_revision ||
+        ctx->active_ui->applied_locale_hash != ctx->active_locale_hash ||
+        ctx->active_ui->applied_layout_direction != ctx->effective_layout_direction)
+    {
         layout_engine_reset_text_cache(ctx->active_ui->layout);
         ctx->active_ui->applied_font_revision = ctx->atlas.font_revision;
+        ctx->active_ui->applied_locale_hash = ctx->active_locale_hash;
+        ctx->active_ui->applied_layout_direction = ctx->effective_layout_direction;
     }
 
     layout_begin(ctx->active_ui->layout, logical_w, logical_h);

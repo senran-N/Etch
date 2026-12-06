@@ -282,6 +282,72 @@ inline bool verify_i18n_checks() noexcept {
         const Rect cc = element_bounds(child_chev);
         if (!(cc.x < rc.x - 15.0f)) fail("tree_node_rtl_indent_mirror");
 
+        // RTL Table: column 0 header + cells + frozen column clear the left vertical scrollbar gutter (thumb + hit track).
+        {
+            const uint32_t tbl_id = id("i18n_rtl_table");
+            const uint32_t col0_id = id("i18n_rtl_col0");
+            const uint32_t col1_id = id("i18n_rtl_col1");
+            const uint32_t hdr0_id = id_index(col0_id, 0x7601u);
+            const TableColumnDesc cols[] = {
+                {.id = col0_id, .title = str_lit("Name"), .sizing = TableColumnSizing::Fixed, .width = 160.0f, .min_width = 120.0f, .sortable = true},
+                {.id = col1_id, .title = str_lit("Value"), .sizing = TableColumnSizing::Fixed, .width = 240.0f, .min_width = 120.0f},
+            };
+            table_set_frozen_columns(tbl_id, 1u);
+            TableResult tres = {};
+            const auto run_rtl_table = [&](Vec2 ptr, bool down, Vec2 scroll = {}) noexcept {
+                begin_frame(ctx, {
+                    .viewport_w = 400u,
+                    .viewport_h = 220u,
+                    .dt_seconds = 1.0f / 60.0f,
+                    .pointer_pos = ptr,
+                    .pointer_down = down,
+                    .scroll_delta = scroll,
+                });
+                tres = begin_table({
+                    .id = tbl_id,
+                    .columns = cols,
+                    .item_count = 60u,
+                    .header_height_px = 28.0f,
+                    .row_height_px = 24.0f,
+                    .width = Sizing::fixed(260.0f),
+                    .height = Sizing::fixed(160.0f),
+                    .show_scrollbar = true,
+                    .horizontal_scroll = true,
+                });
+                while (table_next_row()) {
+                    if (table_next_column()) text(str_lit("Col0"));
+                    if (table_next_column()) text(str_lit("Col1"));
+                }
+                end_table();
+                end_frame(ctx);
+            };
+            run_rtl_table({-10.0f, -10.0f}, false);
+            run_rtl_table({-10.0f, -10.0f}, false);
+            const Rect outer_r = element_bounds(id_index(tbl_id, 0x7400u));
+            const Rect hdr0_r = element_bounds(hdr0_id);
+            const uint32_t row0_id = table_row_result(tbl_id, 0u).id;
+            const Rect cell0_r = element_bounds(id_index(row0_id, 0u));
+            if (hdr0_r.x < outer_r.x + 15.5f || cell0_r.x < outer_r.x + 15.5f) {
+                fail("rtl_table_col0_gutter_clearance", static_cast<uint32_t>(hdr0_r.x - outer_r.x));
+            }
+            // Clicking column 0 header near its left edge must sort column 0, not get stolen by scrollbar hit_track.
+            const bool prev_desc = tres.sort_descending;
+            run_rtl_table({hdr0_r.x + 4.0f, hdr0_r.y + 14.0f}, true);
+            run_rtl_table({hdr0_r.x + 4.0f, hdr0_r.y + 14.0f}, false);
+            run_rtl_table({-10.0f, -10.0f}, false);
+            if (tres.sort_column != 0u || tres.sort_descending == prev_desc) {
+                fail("rtl_table_col0_header_click_stolen");
+            }
+            // Clicking inside the left scrollbar gutter [outer.x + 4] must scroll vertically.
+            set_virtual_list_scroll_offset(tbl_id, 0.0);
+            run_rtl_table({-10.0f, -10.0f}, false);
+            run_rtl_table({outer_r.x + 4.0f, outer_r.y + 110.0f}, true);
+            run_rtl_table({outer_r.x + 4.0f, outer_r.y + 110.0f}, false);
+            if (virtual_list_scroll_offset(tbl_id) <= 10.0) {
+                fail("rtl_table_left_scrollbar_click");
+            }
+        }
+
         reset_layout_direction(ctx);
     }
 

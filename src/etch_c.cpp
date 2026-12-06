@@ -1229,10 +1229,13 @@ ETCH_API EtchStr etch_active_locale(const EtchContext* ctx) {
     return from_cpp(etch::active_locale(to_ctx(ctx)));
 }
 ETCH_API void etch_set_ui_strings(EtchContext* ctx, const EtchUiStringsDesc* desc) {
-    EtchUiStringsDesc scratch = {};
-    const EtchUiStringsDesc* d = desc ? resolve_c_desc(desc, &scratch, etch_ui_strings_desc_default) : nullptr;
-    if (!d) {
+    if (!desc) {
         etch::set_ui_strings(to_ctx(ctx), {});
+        return;
+    }
+    EtchUiStringsDesc scratch = {};
+    const EtchUiStringsDesc* d = resolve_c_desc(desc, &scratch, etch_ui_strings_desc_default);
+    if (!d) {
         return;
     }
     etch::set_ui_strings(to_ctx(ctx), etch::UiStringsDesc{
