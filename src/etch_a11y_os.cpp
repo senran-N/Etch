@@ -273,6 +273,9 @@ void apply_platform_window_chrome(Context* ctx, ClaimedWindowSlot* slot) noexcep
         reinterpret_cast<SetLongFn>(objc_msgSend)(ns_obj, sel_set_vis, 0L);
         slot->macos_chrome_applied = false;
     }
+    const Color bg = ctx->base_theme.bg_canvas;
+    const bool dark_bool = (int(bg.r) + int(bg.g) + int(bg.b)) < 384;
+    macos_apply_window_backdrop(slot, slot->ui.chrome_desc.backdrop, dark_bool);
 #elif defined(_WIN32)
     apply_win32_chrome(ctx,slot);
 #else

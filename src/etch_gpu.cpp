@@ -1064,7 +1064,6 @@ void destroy_window_ui_state(Context*, WindowUiState* ui) noexcept {
     }
     for(uint32_t i=0;i<ui->undo_cap;++i) {std::free(ui->undo_pool[i].entries);std::free(ui->undo_pool[i].bytes);}
     std::free(ui->undo_pool);
-    std::free(ui->drag_heap);
     std::free(ui->pending_drop_records);std::free(ui->pending_text_drop_records);std::free(ui->pending_drop_buf);
     std::free(ui->pending_text_ops); std::free(ui->frame_text_ops);
     std::free(ui->pending_text_utf8); std::free(ui->frame_text_utf8);
@@ -3862,6 +3861,9 @@ void destroy_context(Context* ctx) noexcept {
     ctx->multi_clip_chunk_lens = nullptr;
     ctx->multi_clip_chunk_count = 0u;
     ctx->multi_clip_chunk_cap = 0u;
+    std::free(ctx->drag.heap_buf);
+    ctx->drag = {};
+    free_mime_drag_storage(ctx);
     std::free(ctx->clip_shapes);
     std::free(ctx->clip_mask_textures);
     std::free(ctx->grad_stops);
@@ -4393,6 +4395,14 @@ void release_window_impl(Context* ctx, SDL_Window* window, bool destroying) noex
 #endif
         os_a11y_detach_window(ctx, &slot);
         detach_win32_chrome(&slot);
+        detach_macos_chrome(&slot);
+        if (ctx->drag.source_window == window || ctx->drag.drop_owner_ui == &slot.ui) {
+            ctx->drag.active = false;
+            ctx->drag.drop_pending = false;
+            ctx->drag.accepted_this_frame = false;
+            ctx->drag.source_window = nullptr;
+            ctx->drag.drop_owner_ui = nullptr;
+        }
         WindowUiState* saved = ctx->active_ui;
         const bool was_active_ui = (saved == &slot.ui);
         ctx->active_ui = &slot.ui;

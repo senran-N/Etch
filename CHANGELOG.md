@@ -11,6 +11,24 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+### Added
+
+- Add HarfBuzz `locl` script/language shaping, OS font fallback probing (DirectWrite, CoreText, Fontconfig), runtime locale/RTL overrides (`set_locale`, `set_layout_direction`, `reset_layout_direction`), full RTL layout and control mirroring, and localized UI strings (`set_ui_strings`).
+- Add complete multi-cursor code editor support (atomic multi-edit/undo/redo, per-cursor multiline clipboard copy/paste, comment toggle, line move, indent/unindent, and vertical/word navigation), UTF-8 codepoint-safe regex search and capture replacement (`$0`..`$9`, `$&`, `$$`), and accessible keyboard navigation for tooltips (WCAG 1.4.13 focusable/hoverable/dismissible), tab bars, and cascading submenus (`begin_sub_menu`/`end_sub_menu`).
+- Add single-contour self-intersecting and multi-contour intersecting `FillRule::EvenOdd` planar decomposition for filled vector paths.
+- Add PNG clipboard image write (`set_clipboard_image` / `etch_set_clipboard_image`) with round-trip `get_clipboard_image` support across headless and windowed modes, and promote drag/MIME drag payloads to `Context` for cross-window drag-and-drop.
+- Add macOS native vibrancy (`NSVisualEffectView` for `SystemMica`/`SystemAcrylic`) and native menu bar (`NSMenu`/`NSMenuItem`) integration, plus macOS VoiceOver announcement dispatch (`NSAccessibilityPostNotificationWithUserInfo`).
+
+### Fixed
+
+- Fix `FontSlot` scalar snapshots across dynamic fallback font reallocation, BCP-47 singleton extension/private-use RTL detection (`en-x-arab`), mid-frame locale/RTL layout text-cache invalidation, `Ctrl+X` clipboard failure guards, merged redo cursor snapshots, flat regex group repetition depth (`(é){16}`, `(ab){32}`), shallow 2-curve EvenOdd lens flattening, disabled open submenu eviction, and WCAG 1.4.13 tooltip hover bridge corridors.
+- Fix concurrent SVG rasterization and font registration thread safety, POSIX `C.UTF-8` locale normalization, and `AsciiFastFont` neutral RTL bypass.
+- Fix Linux `notify_desktop()` zombie process leaks via double-fork + `waitpid` with UTF-8 boundary clamping, Linux AT-SPI2 idle D-Bus event dispatching and UTF-8 codepoint offsets in `org.a11y.atspi.Text`, and O(1) persistent `NSAccessibilityElement` wrapper reuse on macOS.
+
+### Removed
+
+- Remove incomplete frame input recorder scaffolding (`start_input_recording` / `stop_input_recording` / `replay_input_recording`) and keep core focused on production desktop/mobile primitives.
+
 ## [0.1.2] - 2026-12-06
 
 Patch release (`ETCH_ABI_VERSION = 1`, binary-compatible with `0.1.0` and `0.1.1`).

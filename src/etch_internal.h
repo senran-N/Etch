@@ -897,7 +897,7 @@ struct MimeDragStorage;
 struct FrameTraceRing;
 struct CommandRegistry;
 void free_editor_ext_entries(struct WindowUiState* ui) noexcept;
-void free_mime_drag_storage(struct WindowUiState* ui) noexcept;
+void free_mime_drag_storage(struct Context* ctx) noexcept;
 void free_trace_ring(struct Context* ctx) noexcept;
 void free_command_registry(struct Context* ctx) noexcept;
 
@@ -2280,19 +2280,8 @@ struct WindowUiState {
     PodBuf<uint32_t> pending_chrome_drag_ids = {};
     PodBuf<Rect>     pending_chrome_client_rects = {};
 
-    // Zero-heap in-app Drag-and-Drop
-    bool             drag_active = false;
-    bool             drag_drop_pending = false;
-    bool             drag_accepted_this_frame = false;
-    uint32_t         drag_source_id = 0;
-    uint32_t         drag_kind_hash = 0;
-    uint64_t         drag_u64 = 0;
-    uint32_t         drag_u32 = 0;
-    uint32_t         drag_size = 0;
-    uint8_t drag_inline[64] = {};
-    uint8_t* drag_heap = nullptr; uint32_t drag_heap_cap = 0;
-    uint32_t         drag_label_len = 0;
-    char             drag_label[kMaxDragLabelBytes] = {};
+    // Per-window tracking for Context-level cross-window drag drop delivery
+    uint64_t         seen_drag_drop_epoch = 0u;
 
     // Transient Early-Z depth target for main render pass.
     SDL_GPUTexture*      depth_tex = nullptr;
@@ -2346,11 +2335,10 @@ struct WindowUiState {
     char                 dock_tear_off_title[128] = {};
     bool                 has_dock_tear_off = false;
 
-    // Lazy side tables for editor extensions & multi-MIME drag
+    // Lazy side table for editor extensions
     EditorExtEntry*      editor_exts = nullptr;
     uint32_t             editor_ext_count = 0u;
     uint32_t             editor_ext_cap = 0u;
-    MimeDragStorage*     mime_drag = nullptr;
 
     // Cross-block text selection groups (begin_selection_group / end_selection_group)
     static constexpr uint32_t kMaxSelectionGroupDepth = 16u;
@@ -2377,6 +2365,7 @@ struct ClaimedWindowSlot {
 #endif
     bool hit_test_attached = false;
     bool macos_chrome_applied = false;
+    void* macos_visual_effect_view = nullptr;
     bool chrome_subclass_attached = false;
     uintptr_t native_chrome_style = 0; bool native_frame_applied = false;
     Context* chrome_context = nullptr;
@@ -2653,10 +2642,33 @@ struct Context {
     void*         win32_notify_hwnd = nullptr;
     void*         native_menu_handle = nullptr;
     void*         native_menu_hwnd = nullptr;
+    void*         native_menu_target = nullptr;
     uint32_t      native_menu_item_count = 0u;
     uint32_t      native_menu_ring[32] = {};
     uint32_t      native_menu_head = 0u;
     uint32_t      native_menu_count = 0u;
+
+    // Context-level cross-window in-app Drag-and-Drop state
+    struct DragPayloadState {
+        bool             active = false;
+        bool             drop_pending = false;
+        bool             accepted_this_frame = false;
+        uint32_t         source_id = 0u;
+        SDL_Window*      source_window = nullptr;
+        WindowUiState*   drop_owner_ui = nullptr;
+        uint64_t         drop_epoch = 0u;
+        uint32_t         kind_hash = 0u;
+        uint64_t         u64 = 0u;
+        uint32_t         u32 = 0u;
+        uint32_t         size = 0u;
+        uint8_t          inline_buf[64] = {};
+        uint8_t*         heap_buf = nullptr;
+        uint32_t         heap_cap = 0u;
+        uint32_t         label_len = 0u;
+        char             label[kMaxDragLabelBytes] = {};
+    };
+    DragPayloadState drag = {};
+    MimeDragStorage* mime_drag = nullptr;
 
     uint64_t   layout_start_ticks = 0;
     SlugCurveGpu* dyn_slug_curves = nullptr;
@@ -3239,6 +3251,7 @@ void linux_atspi_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void linux_atspi_detach_window(ClaimedWindowSlot* slot) noexcept;
 void linux_atspi_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 #endif
+bool linux_atspi_pump_events(Context* ctx) noexcept;
 
 
 // Cross-TU internals (etch_a11y.cpp)
@@ -3456,6 +3469,8 @@ inline void for_each_prim_list(Context* ctx, Fn&& fn) noexcept {
 // Cross-TU internals (etch_window_chrome.cpp)
 void apply_win32_chrome(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void detach_win32_chrome(ClaimedWindowSlot* slot) noexcept;
+void macos_apply_window_backdrop(ClaimedWindowSlot* slot, WindowBackdrop backdrop, bool dark) noexcept;
+void detach_macos_chrome(ClaimedWindowSlot* slot) noexcept;
 bool win32_find_system_font_path(Str family_name, FontWeight weight, char* out_path, size_t out_cap) noexcept;
 
 } // namespace etch

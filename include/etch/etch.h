@@ -3263,6 +3263,7 @@ struct ClipboardImageData {
 };
 bool set_clipboard_text(const char* utf8_text) noexcept;
 Str get_clipboard_text(Arena* arena = nullptr) noexcept;
+bool set_clipboard_image(const uint8_t* rgba_pixels, uint32_t width, uint32_t height, uint32_t row_pitch_bytes = 0) noexcept;
 ClipboardImageData get_clipboard_image(Arena* arena = nullptr) noexcept;
 struct ClipboardMimeData {
     const uint8_t* bytes = nullptr;

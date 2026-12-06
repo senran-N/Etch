@@ -2886,6 +2886,25 @@ int main(void) {
             etch_end_frame(ctx);
         }
         ok_i18n_c99 = ok_i18n_c99 && leaf_hit && !etch_is_popup_open(c_pop) && !etch_is_popup_open(c_sub);
+
+        /* Tier 3A C99 ABI: etch_set_clipboard_image PNG round-trip + invalid rejection. */
+        const uint8_t c_px[16] = {
+            255u, 0u, 0u, 255u,   0u, 255u, 0u, 255u,
+            0u, 0u, 255u, 255u,  255u, 255u, 255u, 128u
+        };
+        ok_i18n_c99 = ok_i18n_c99 &&
+            !etch_set_clipboard_image(NULL, 2u, 2u, 0u) &&
+            !etch_set_clipboard_image(c_px, 0u, 2u, 0u) &&
+            !etch_set_clipboard_image(c_px, 2u, 2u, 4u) &&
+            etch_set_clipboard_image(c_px, 2u, 2u, 0u) &&
+            etch_has_clipboard_mime(ETCH_STR_LIT("image/png"));
+        etch_begin_frame(ctx, &mfd);
+        const EtchClipboardImageData c_img = etch_get_clipboard_image(NULL);
+        ok_i18n_c99 = ok_i18n_c99 &&
+            c_img.bytes != NULL && c_img.size_bytes > 8u &&
+            c_img.mime_type.length == 9u && memcmp(c_img.mime_type.chars, "image/png", 9u) == 0 &&
+            c_img.bytes[0] == 0x89u && c_img.bytes[1] == 'P' && c_img.bytes[2] == 'N' && c_img.bytes[3] == 'G';
+        etch_end_frame(ctx);
     }
 
     etch_destroy_context(ctx);

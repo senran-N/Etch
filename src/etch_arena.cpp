@@ -199,7 +199,6 @@ void free_window_ui_cold_arrays(WindowUiState* ui) noexcept {
     ui->frame_selectables.destroy();
     for (uint32_t i = 0u; i < ui->table_count; ++i) free_table_metadata(&ui->tables[i]);
     free_editor_ext_entries(ui);
-    free_mime_drag_storage(ui);
 }
 
 SDL_GPUTexture* resolve_clip_mask_texture(const Context* ctx, uint32_t clip_index) noexcept {

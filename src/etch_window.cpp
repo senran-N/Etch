@@ -1,6 +1,17 @@
 // Desktop logical-size windows. SDL properties follow the window lifetime.
 #include "etch_internal.h"
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <cerrno>
+#include <sys/wait.h>
+#elif defined(__APPLE__) && defined(__MACH__)
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
+#endif
+
 namespace etch {
 namespace {
 constexpr const char* kDesktopScale = "etch.desktop.coordinate_scale";
@@ -662,6 +673,48 @@ ClipboardMimeData get_clipboard_mime(Str mime_type, Arena* arena) noexcept {
     return out;
 }
 
+bool set_clipboard_image(const uint8_t* rgba_pixels, uint32_t width, uint32_t height, uint32_t row_pitch_bytes) noexcept {
+    if (!rgba_pixels || width == 0u || height == 0u || width > 8192u || height > 8192u) {
+        return false;
+    }
+    const uint32_t min_pitch = width * 4u;
+    const uint32_t stride = (row_pitch_bytes == 0u) ? min_pitch : row_pitch_bytes;
+    if (stride < min_pitch || stride > static_cast<uint32_t>(INT_MAX)) {
+        return false;
+    }
+    struct PngMemWriter {
+        PodBuf<uint8_t> bytes = {};
+        bool oom = false;
+    };
+    PngMemWriter writer = {};
+    const auto write_cb = [](void* ud, void* data, int size) noexcept {
+        auto* w = static_cast<PngMemWriter*>(ud);
+        if (!w || w->oom || !data || size <= 0) return;
+        const uint32_t n = static_cast<uint32_t>(size);
+        if (!w->bytes.reserve(w->bytes.count + n)) {
+            w->oom = true;
+            return;
+        }
+        std::memcpy(w->bytes.data + w->bytes.count, data, n);
+        w->bytes.count += n;
+    };
+    const int encoded = stbi_write_png_to_func(
+        write_cb, &writer,
+        static_cast<int>(width), static_cast<int>(height), 4,
+        rgba_pixels, static_cast<int>(stride));
+    bool ok = false;
+    if (encoded != 0 && !writer.oom && writer.bytes.count > 0u) {
+        const MimeDragEntry entry = {
+            .mime_type = str_lit("image/png"),
+            .bytes = writer.bytes.data,
+            .size = writer.bytes.count,
+        };
+        ok = set_clipboard_mime(std::span<const MimeDragEntry>(&entry, 1u));
+    }
+    writer.bytes.destroy();
+    return ok;
+}
+
 // ============================================================================
 // Desktop OS Integration: External URLs, Window Attention/Progress,
 // Notifications & System Tray
@@ -819,6 +872,220 @@ HMENU build_win32_menu_recursive(std::span<const MenuBarItemDesc> items, bool to
     return menu;
 }
 } // namespace
+#elif defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE
+namespace {
+const char kMacOsNativeMenuCtxKey = 0;
+
+void macos_native_menu_action(::id self, SEL, ::id sender) noexcept {
+    Context* ctx = reinterpret_cast<Context*>(objc_getAssociatedObject(self, &kMacOsNativeMenuCtxKey));
+    if (!ctx || !sender) return;
+    using GetTagFn = long (*)(::id, SEL);
+    const long tag = reinterpret_cast<GetTagFn>(objc_msgSend)(sender, sel_registerName("tag"));
+    if (tag <= 0L) return;
+    const uint32_t cmd_id = static_cast<uint32_t>(tag);
+    if (ctx->native_menu_count < 32u) {
+        ctx->native_menu_ring[(ctx->native_menu_head + ctx->native_menu_count) % 32u] = cmd_id;
+        ++ctx->native_menu_count;
+    } else {
+        ctx->native_menu_ring[ctx->native_menu_head] = cmd_id;
+        ctx->native_menu_head = (ctx->native_menu_head + 1u) % 32u;
+    }
+    wake_up(ctx);
+}
+
+Class ensure_macos_menu_target_class() noexcept {
+    Class cls = objc_getClass("EtchNativeMenuTarget");
+    if (!cls) {
+        Class super_cls = objc_getClass("NSObject");
+        if (!super_cls) return nullptr;
+        cls = objc_allocateClassPair(super_cls, "EtchNativeMenuTarget", 0u);
+        if (!cls) return nullptr;
+        class_addMethod(cls, sel_registerName("etchMenuAction:"), reinterpret_cast<IMP>(macos_native_menu_action), "v@:@");
+        objc_registerClassPair(cls);
+    }
+    return cls;
+}
+
+::id macos_menu_nsstring(Str s) noexcept {
+    Class ns_str = objc_getClass("NSString");
+    if (!ns_str) return nullptr;
+    if (!s.chars || s.length == 0u) {
+        using EmptyFn = ::id (*)(Class, SEL);
+        return reinterpret_cast<EmptyFn>(objc_msgSend)(ns_str, sel_registerName("string"));
+    }
+    using AllocFn = ::id (*)(Class, SEL);
+    using InitBytesFn = ::id (*)(::id, SEL, const void*, unsigned long, unsigned long);
+    using AutoreleaseFn = ::id (*)(::id, SEL);
+    ::id obj = reinterpret_cast<AllocFn>(objc_msgSend)(ns_str, sel_registerName("alloc"));
+    if (!obj) return nullptr;
+    constexpr unsigned long kNSUTF8StringEncoding = 4UL;
+    obj = reinterpret_cast<InitBytesFn>(objc_msgSend)(
+        obj, sel_registerName("initWithBytes:length:encoding:"), s.chars, static_cast<unsigned long>(s.length), kNSUTF8StringEncoding);
+    return obj ? reinterpret_cast<AutoreleaseFn>(objc_msgSend)(obj, sel_registerName("autorelease")) : nullptr;
+}
+
+void parse_macos_menu_shortcut(Str shortcut, char (&out_key)[8], unsigned long* out_mods) noexcept {
+    out_key[0] = '\0';
+    *out_mods = 0UL;
+    if (!shortcut.chars || shortcut.length == 0u) return;
+    auto tok_ieq = [](const char* p, uint32_t n, const char* lit) noexcept -> bool {
+        uint32_t i = 0u;
+        for (; i < n && lit[i] != '\0'; ++i) {
+            char c = p[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+            if (c != lit[i]) return false;
+        }
+        return i == n && lit[i] == '\0';
+    };
+    uint32_t pos = 0u;
+    const char* key_ptr = nullptr;
+    uint32_t key_len = 0u;
+    while (pos < shortcut.length) {
+        uint32_t end = pos;
+        while (end < shortcut.length && shortcut.chars[end] != '+') ++end;
+        if (end == pos && pos + 1u == shortcut.length && shortcut.chars[pos] == '+') {
+            key_ptr = shortcut.chars + pos;
+            key_len = 1u;
+            break;
+        }
+        const char* tok = shortcut.chars + pos;
+        const uint32_t tlen = end - pos;
+        if (end < shortcut.length) {
+            if (tok_ieq(tok, tlen, "cmd") || tok_ieq(tok, tlen, "command") ||
+                tok_ieq(tok, tlen, "super") || tok_ieq(tok, tlen, "meta") || tok_ieq(tok, tlen, "primary"))
+            {
+                *out_mods |= (1UL << 20); // NSEventModifierFlagCommand
+            } else if (tok_ieq(tok, tlen, "ctrl") || tok_ieq(tok, tlen, "control")) {
+                *out_mods |= (1UL << 18); // NSEventModifierFlagControl
+            } else if (tok_ieq(tok, tlen, "alt") || tok_ieq(tok, tlen, "opt") || tok_ieq(tok, tlen, "option")) {
+                *out_mods |= (1UL << 19); // NSEventModifierFlagOption
+            } else if (tok_ieq(tok, tlen, "shift")) {
+                *out_mods |= (1UL << 17); // NSEventModifierFlagShift
+            }
+            pos = end + 1u;
+        } else {
+            key_ptr = tok;
+            key_len = tlen;
+            break;
+        }
+    }
+    if (!key_ptr || key_len == 0u) return;
+    if (key_len == 1u) {
+        char c = key_ptr[0];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+        out_key[0] = c;
+        out_key[1] = '\0';
+    } else if (tok_ieq(key_ptr, key_len, "esc") || tok_ieq(key_ptr, key_len, "escape")) {
+        out_key[0] = '\x1B'; out_key[1] = '\0';
+    } else if (tok_ieq(key_ptr, key_len, "tab")) {
+        out_key[0] = '\t'; out_key[1] = '\0';
+    } else if (tok_ieq(key_ptr, key_len, "enter") || tok_ieq(key_ptr, key_len, "return")) {
+        out_key[0] = '\r'; out_key[1] = '\0';
+    } else if (tok_ieq(key_ptr, key_len, "backspace")) {
+        out_key[0] = '\x08'; out_key[1] = '\0';
+    } else if (tok_ieq(key_ptr, key_len, "space")) {
+        out_key[0] = ' '; out_key[1] = '\0';
+    }
+}
+
+::id build_macos_menu_recursive(
+    std::span<const MenuBarItemDesc> items, Str title, ::id target_obj, uint32_t depth) noexcept
+{
+    if (depth > 4u) return nullptr;
+    Class menu_cls = objc_getClass("NSMenu");
+    Class item_cls = objc_getClass("NSMenuItem");
+    if (!menu_cls || !item_cls) return nullptr;
+    using AllocFn = ::id (*)(Class, SEL);
+    using InitTitleFn = ::id (*)(::id, SEL, ::id);
+    using InitItemFn = ::id (*)(::id, SEL, ::id, SEL, ::id);
+    using SetBoolFn = void (*)(::id, SEL, signed char);
+    using SetIdFn = void (*)(::id, SEL, ::id);
+    using SetLongFn = void (*)(::id, SEL, long);
+    using SetULongFn = void (*)(::id, SEL, unsigned long);
+    using VoidFn = void (*)(::id, SEL);
+
+    ::id menu = reinterpret_cast<AllocFn>(objc_msgSend)(menu_cls, sel_registerName("alloc"));
+    if (!menu) return nullptr;
+    menu = reinterpret_cast<InitTitleFn>(objc_msgSend)(menu, sel_registerName("initWithTitle:"), macos_menu_nsstring(title));
+    if (!menu) return nullptr;
+    reinterpret_cast<SetBoolFn>(objc_msgSend)(menu, sel_registerName("setAutoenablesItems:"), static_cast<signed char>(0));
+
+    const SEL sel_add_item = sel_registerName("addItem:");
+    const SEL sel_rel = sel_registerName("release");
+    const SEL sel_action = sel_registerName("etchMenuAction:");
+    const SEL sel_set_enabled = sel_registerName("setEnabled:");
+    const SEL sel_set_state = sel_registerName("setState:");
+    const SEL sel_set_tag = sel_registerName("setTag:");
+    const SEL sel_set_target = sel_registerName("setTarget:");
+    const SEL sel_set_submenu = sel_registerName("setSubmenu:");
+    const SEL sel_set_mod = sel_registerName("setKeyEquivalentModifierMask:");
+
+    for (const MenuBarItemDesc& it : items) {
+        if (it.separator) {
+            if (::id sep = reinterpret_cast<AllocFn>(objc_msgSend)(item_cls, sel_registerName("separatorItem"))) {
+                reinterpret_cast<SetIdFn>(objc_msgSend)(menu, sel_add_item, sep);
+            }
+            continue;
+        }
+        char key_eq[8] = {};
+        unsigned long mod_mask = 0UL;
+        if (it.children.empty()) {
+            parse_macos_menu_shortcut(it.shortcut, key_eq, &mod_mask);
+        }
+        ::id item = reinterpret_cast<AllocFn>(objc_msgSend)(item_cls, sel_registerName("alloc"));
+        if (!item) continue;
+        ::id ns_lbl = macos_menu_nsstring(it.label);
+        ::id ns_key = macos_menu_nsstring(str_cstr(key_eq));
+        item = reinterpret_cast<InitItemFn>(objc_msgSend)(
+            item, sel_registerName("initWithTitle:action:keyEquivalent:"),
+            ns_lbl, it.children.empty() ? sel_action : nullptr, ns_key);
+        if (!item) continue;
+        reinterpret_cast<SetBoolFn>(objc_msgSend)(item, sel_set_enabled, it.disabled ? static_cast<signed char>(0) : static_cast<signed char>(1));
+        if (!it.children.empty()) {
+            if (::id sub = build_macos_menu_recursive(it.children, it.label, target_obj, depth + 1u)) {
+                reinterpret_cast<SetIdFn>(objc_msgSend)(item, sel_set_submenu, sub);
+                reinterpret_cast<VoidFn>(objc_msgSend)(sub, sel_rel);
+            }
+        } else {
+            reinterpret_cast<SetIdFn>(objc_msgSend)(item, sel_set_target, target_obj);
+            reinterpret_cast<SetLongFn>(objc_msgSend)(item, sel_set_tag, static_cast<long>(it.id));
+            reinterpret_cast<SetLongFn>(objc_msgSend)(item, sel_set_state, it.checked ? 1L : 0L);
+            if (key_eq[0] != '\0' && mod_mask != 0UL) {
+                reinterpret_cast<SetULongFn>(objc_msgSend)(item, sel_set_mod, mod_mask);
+            }
+        }
+        reinterpret_cast<SetIdFn>(objc_msgSend)(menu, sel_add_item, item);
+        reinterpret_cast<VoidFn>(objc_msgSend)(item, sel_rel);
+    }
+    return menu;
+}
+
+void macos_cleanup_native_menu(Context* ctx) noexcept {
+    if (!ctx) return;
+    using GetClsFn = ::id (*)(Class, SEL);
+    using GetIdFn = ::id (*)(::id, SEL);
+    using SetIdFn = void (*)(::id, SEL, ::id);
+    using VoidFn = void (*)(::id, SEL);
+    if (ctx->native_menu_handle) {
+        if (Class app_cls = objc_getClass("NSApplication")) {
+            if (::id app = reinterpret_cast<GetClsFn>(objc_msgSend)(app_cls, sel_registerName("sharedApplication"))) {
+                ::id cur = reinterpret_cast<GetIdFn>(objc_msgSend)(app, sel_registerName("mainMenu"));
+                if (cur == reinterpret_cast<::id>(ctx->native_menu_handle)) {
+                    reinterpret_cast<SetIdFn>(objc_msgSend)(app, sel_registerName("setMainMenu:"), nullptr);
+                }
+            }
+        }
+        reinterpret_cast<VoidFn>(objc_msgSend)(reinterpret_cast<::id>(ctx->native_menu_handle), sel_registerName("release"));
+        ctx->native_menu_handle = nullptr;
+    }
+    if (ctx->native_menu_target) {
+        ::id tgt = reinterpret_cast<::id>(ctx->native_menu_target);
+        objc_setAssociatedObject(tgt, &kMacOsNativeMenuCtxKey, nullptr, OBJC_ASSOCIATION_ASSIGN);
+        reinterpret_cast<VoidFn>(objc_msgSend)(tgt, sel_registerName("release"));
+        ctx->native_menu_target = nullptr;
+    }
+}
+} // namespace
 #endif
 
 bool notify_desktop(Context* ctx, const DesktopNotificationDesc& desc) noexcept {
@@ -854,23 +1121,32 @@ bool notify_desktop(Context* ctx, const DesktopNotificationDesc& desc) noexcept 
             }
         }
 #elif defined(__linux__) && !defined(__ANDROID__)
-        // Linux: non-blocking execvp("notify-send", ...) without shell interpolation.
+        // Linux: double-fork + waitpid(pid1) avoids zombie processes without touching SIGCHLD.
         char title_z[256] = {};
         char body_z[512] = {};
-        const uint32_t tn = (desc.title.chars && desc.title.length > 0u) ? (desc.title.length < 255u ? desc.title.length : 255u) : 0u;
-        const uint32_t bn = (desc.body.chars && desc.body.length > 0u) ? (desc.body.length < 511u ? desc.body.length : 511u) : 0u;
+        const uint32_t raw_tn = (desc.title.chars && desc.title.length > 0u) ? (desc.title.length < 255u ? desc.title.length : 255u) : 0u;
+        const uint32_t raw_bn = (desc.body.chars && desc.body.length > 0u) ? (desc.body.length < 511u ? desc.body.length : 511u) : 0u;
+        const uint32_t tn = raw_tn > 0u ? utf8_clamp_boundary(desc.title.chars, desc.title.length, raw_tn) : 0u;
+        const uint32_t bn = raw_bn > 0u ? utf8_clamp_boundary(desc.body.chars, desc.body.length, raw_bn) : 0u;
         if (tn > 0u) std::memcpy(title_z, desc.title.chars, tn);
         if (bn > 0u) std::memcpy(body_z, desc.body.chars, bn);
-        const pid_t pid = fork();
-        if (pid == 0) {
-            char* const argv[] = {
-                const_cast<char*>("notify-send"),
-                tn > 0u ? title_z : const_cast<char*>("Notification"),
-                bn > 0u ? body_z : const_cast<char*>(""),
-                nullptr
-            };
-            execvp("notify-send", argv);
-            _exit(127);
+        const pid_t pid1 = fork();
+        if (pid1 == 0) {
+            const pid_t pid2 = fork();
+            if (pid2 == 0) {
+                char* const argv[] = {
+                    const_cast<char*>("notify-send"),
+                    tn > 0u ? title_z : const_cast<char*>("Notification"),
+                    bn > 0u ? body_z : const_cast<char*>(""),
+                    nullptr
+                };
+                execvp("notify-send", argv);
+                _exit(127);
+            }
+            _exit(pid2 < 0 ? 127 : 0);
+        } else if (pid1 > 0) {
+            int status = 0;
+            while (waitpid(pid1, &status, 0) < 0 && errno == EINTR) {}
         }
 #endif
         if (target->window) {
@@ -909,6 +1185,8 @@ void shutdown_native_os_integration(Context* ctx) noexcept {
         ctx->native_menu_handle = nullptr;
         ctx->native_menu_hwnd = nullptr;
     }
+#elif defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE
+    macos_cleanup_native_menu(ctx);
 #endif
     ctx->native_menu_item_count = 0u;
     ctx->native_menu_head = 0u;
@@ -1143,6 +1421,37 @@ bool set_native_menu_bar(Context* ctx, SDL_Window* window, std::span<const MenuB
             target->native_menu_handle = hmenu;
             target->native_menu_hwnd = hwnd;
             SDL_SetWindowsMessageHook(win32_native_menu_msg_hook, target);
+        }
+    }
+#elif defined(__APPLE__) && defined(__MACH__) && !TARGET_OS_IPHONE
+    (void)window;
+    macos_cleanup_native_menu(target);
+    if (!target->headless && !menus.empty() && SDL_WasInit(SDL_INIT_VIDEO) != 0u) {
+        Class app_cls = objc_getClass("NSApplication");
+        Class tgt_cls = ensure_macos_menu_target_class();
+        if (app_cls && tgt_cls) {
+            using GetClsFn = ::id (*)(Class, SEL);
+            using AllocFn = ::id (*)(Class, SEL);
+            using InitFn = ::id (*)(::id, SEL);
+            using SetIdFn = void (*)(::id, SEL, ::id);
+            using VoidFn = void (*)(::id, SEL);
+            ::id app = reinterpret_cast<GetClsFn>(objc_msgSend)(app_cls, sel_registerName("sharedApplication"));
+            ::id tgt = reinterpret_cast<AllocFn>(objc_msgSend)(tgt_cls, sel_registerName("alloc"));
+            if (tgt) tgt = reinterpret_cast<InitFn>(objc_msgSend)(tgt, sel_registerName("init"));
+            if (app && tgt) {
+                objc_setAssociatedObject(tgt, &kMacOsNativeMenuCtxKey, reinterpret_cast<::id>(target), OBJC_ASSOCIATION_ASSIGN);
+                if (::id main_menu = build_macos_menu_recursive(menus, str_lit("MainMenu"), tgt, 0u)) {
+                    reinterpret_cast<SetIdFn>(objc_msgSend)(app, sel_registerName("setMainMenu:"), main_menu);
+                    target->native_menu_handle = main_menu;
+                    target->native_menu_target = tgt;
+                } else {
+                    objc_setAssociatedObject(tgt, &kMacOsNativeMenuCtxKey, nullptr, OBJC_ASSOCIATION_ASSIGN);
+                    reinterpret_cast<VoidFn>(objc_msgSend)(tgt, sel_registerName("release"));
+                    return false;
+                }
+            } else if (tgt) {
+                reinterpret_cast<VoidFn>(objc_msgSend)(tgt, sel_registerName("release"));
+            }
         }
     }
 #else

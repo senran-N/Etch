@@ -9,6 +9,12 @@
 #include <shellapi.h>
 #elif defined(__APPLE__)
 #include <CoreText/CoreText.h>
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
+#include <CoreGraphics/CGGeometry.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 #endif
 
 namespace etch {
@@ -290,6 +296,114 @@ void detach_win32_chrome(ClaimedWindowSlot* slot) noexcept {
     slot->in_win32_sizemove = false;
     slot->in_win32_sizing = false;
     slot->dwm_attrs_initialized = false;
+#else
+    (void)slot;
+#endif
+}
+
+void macos_apply_window_backdrop(ClaimedWindowSlot* slot, WindowBackdrop backdrop, bool dark) noexcept {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    if (!slot || !slot->window) return;
+    void* nswin = SDL_GetPointerProperty(SDL_GetWindowProperties(slot->window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+    if (!nswin) return;
+    ::id win_obj = reinterpret_cast<::id>(nswin);
+    using VoidFn = void (*)(::id, SEL);
+    using GetIdFn = ::id (*)(::id, SEL);
+    using AllocFn = ::id (*)(Class, SEL);
+    using InitFrameFn = ::id (*)(::id, SEL, CGRect);
+    using SetMaskFn = void (*)(::id, SEL, unsigned long);
+    using SetBoolFn = void (*)(::id, SEL, signed char);
+    using SetLongFn = void (*)(::id, SEL, long);
+    using SetIdFn = void (*)(::id, SEL, ::id);
+    using AddSubFn = void (*)(::id, SEL, ::id, long, ::id);
+    using StrUtf8Fn = ::id (*)(Class, SEL, const char*);
+    using AppNamedFn = ::id (*)(Class, SEL, ::id);
+
+    const bool want_effect = (backdrop == WindowBackdrop::SystemMica || backdrop == WindowBackdrop::SystemAcrylic);
+    if (!want_effect) {
+        if (slot->macos_visual_effect_view) {
+            ::id vev = reinterpret_cast<::id>(slot->macos_visual_effect_view);
+            reinterpret_cast<VoidFn>(objc_msgSend)(vev, sel_registerName("removeFromSuperview"));
+            reinterpret_cast<VoidFn>(objc_msgSend)(vev, sel_registerName("release"));
+            slot->macos_visual_effect_view = nullptr;
+        }
+        slot->applied_backdrop = backdrop;
+        slot->applied_dark = dark;
+        return;
+    }
+
+    ::id content_view = reinterpret_cast<GetIdFn>(objc_msgSend)(win_obj, sel_registerName("contentView"));
+    if (!content_view) return;
+
+    ::id vev = reinterpret_cast<::id>(slot->macos_visual_effect_view);
+    if (!vev) {
+        Class vev_cls = objc_getClass("NSVisualEffectView");
+        if (!vev_cls) return;
+        CGRect bounds = {{0.0, 0.0}, {0.0, 0.0}};
+#if defined(__aarch64__)
+        using BoundsFn = CGRect (*)(::id, SEL);
+        bounds = reinterpret_cast<BoundsFn>(objc_msgSend)(content_view, sel_registerName("bounds"));
+#else
+        using BoundsStretFn = void (*)(CGRect*, ::id, SEL);
+        reinterpret_cast<BoundsStretFn>(objc_msgSend_stret)(&bounds, content_view, sel_registerName("bounds"));
+#endif
+        vev = reinterpret_cast<AllocFn>(objc_msgSend)(vev_cls, sel_registerName("alloc"));
+        if (!vev) return;
+        vev = reinterpret_cast<InitFrameFn>(objc_msgSend)(vev, sel_registerName("initWithFrame:"), bounds);
+        if (!vev) return;
+        // NSViewWidthSizable (2) | NSViewHeightSizable (16) = 18
+        reinterpret_cast<SetMaskFn>(objc_msgSend)(vev, sel_registerName("setAutoresizingMask:"), 18UL);
+        reinterpret_cast<SetBoolFn>(objc_msgSend)(vev, sel_registerName("setWantsLayer:"), static_cast<signed char>(1));
+        // NSVisualEffectBlendingModeBehindWindow = 0, NSVisualEffectStateFollowsWindowActiveState = 0
+        reinterpret_cast<SetLongFn>(objc_msgSend)(vev, sel_registerName("setBlendingMode:"), 0L);
+        reinterpret_cast<SetLongFn>(objc_msgSend)(vev, sel_registerName("setState:"), 0L);
+        // NSWindowBelow = -1
+        reinterpret_cast<AddSubFn>(objc_msgSend)(content_view, sel_registerName("addSubview:positioned:relativeTo:"), vev, -1L, nullptr);
+        reinterpret_cast<SetBoolFn>(objc_msgSend)(win_obj, sel_registerName("setOpaque:"), static_cast<signed char>(0));
+        if (Class ns_color = objc_getClass("NSColor")) {
+            ::id clear_col = reinterpret_cast<AllocFn>(objc_msgSend)(ns_color, sel_registerName("clearColor"));
+            if (clear_col) {
+                reinterpret_cast<SetIdFn>(objc_msgSend)(win_obj, sel_registerName("setBackgroundColor:"), clear_col);
+            }
+        }
+        slot->macos_visual_effect_view = vev;
+    }
+
+    // NSVisualEffectMaterialUnderWindowBackground = 21 (Mica), NSVisualEffectMaterialHUDWindow = 13 (Acrylic)
+    const long material = (backdrop == WindowBackdrop::SystemMica) ? 21L : 13L;
+    reinterpret_cast<SetLongFn>(objc_msgSend)(vev, sel_registerName("setMaterial:"), material);
+    Class ns_app_cls = objc_getClass("NSAppearance");
+    Class ns_str = objc_getClass("NSString");
+    if (ns_app_cls && ns_str) {
+        const char* app_name = dark ? "NSAppearanceNameVibrantDark" : "NSAppearanceNameVibrantLight";
+        ::id name_s = reinterpret_cast<StrUtf8Fn>(objc_msgSend)(ns_str, sel_registerName("stringWithUTF8String:"), app_name);
+        if (name_s) {
+            ::id appearance = reinterpret_cast<AppNamedFn>(objc_msgSend)(ns_app_cls, sel_registerName("appearanceNamed:"), name_s);
+            if (appearance) {
+                reinterpret_cast<SetIdFn>(objc_msgSend)(vev, sel_registerName("setAppearance:"), appearance);
+            }
+        }
+    }
+    slot->applied_backdrop = backdrop;
+    slot->applied_dark = dark;
+#else
+    (void)slot;
+    (void)backdrop;
+    (void)dark;
+#endif
+}
+
+void detach_macos_chrome(ClaimedWindowSlot* slot) noexcept {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+    if (!slot) return;
+    if (slot->macos_visual_effect_view) {
+        using VoidFn = void (*)(::id, SEL);
+        ::id vev = reinterpret_cast<::id>(slot->macos_visual_effect_view);
+        reinterpret_cast<VoidFn>(objc_msgSend)(vev, sel_registerName("removeFromSuperview"));
+        reinterpret_cast<VoidFn>(objc_msgSend)(vev, sel_registerName("release"));
+        slot->macos_visual_effect_view = nullptr;
+    }
+    slot->macos_chrome_applied = false;
 #else
     (void)slot;
 #endif

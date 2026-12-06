@@ -65,7 +65,8 @@ struct LinuxDBusApi {
     int (*conn_send)(DBusConnection*, DBusMessage*, uint32_t*);
     DBusMessage* (*conn_send_block)(DBusConnection*, DBusMessage*, int, DBusError*);
     void (*conn_flush)(DBusConnection*);
-    int (*conn_dispatch)(DBusConnection*, int);
+    int (*conn_read_write)(DBusConnection*, int);
+    int (*conn_dispatch_msg)(DBusConnection*);
     int (*conn_add_filter)(DBusConnection*, DBusHandleMessageFn, void*, void (*)(void*));
     void (*conn_remove_filter)(DBusConnection*, DBusHandleMessageFn, void*);
     DBusMessage* (*msg_new_call)(const char*, const char*, const char*, const char*);
@@ -119,7 +120,8 @@ bool ensure_linux_dbus_api() noexcept {
     g_linux_dbus.conn_send = linux_load_sym<decltype(g_linux_dbus.conn_send)>(g_linux_dbus.so, "dbus_connection_send");
     g_linux_dbus.conn_send_block = linux_load_sym<decltype(g_linux_dbus.conn_send_block)>(g_linux_dbus.so, "dbus_connection_send_with_reply_and_block");
     g_linux_dbus.conn_flush = linux_load_sym<decltype(g_linux_dbus.conn_flush)>(g_linux_dbus.so, "dbus_connection_flush");
-    g_linux_dbus.conn_dispatch = linux_load_sym<decltype(g_linux_dbus.conn_dispatch)>(g_linux_dbus.so, "dbus_connection_read_write_dispatch");
+    g_linux_dbus.conn_read_write = linux_load_sym<decltype(g_linux_dbus.conn_read_write)>(g_linux_dbus.so, "dbus_connection_read_write");
+    g_linux_dbus.conn_dispatch_msg = linux_load_sym<decltype(g_linux_dbus.conn_dispatch_msg)>(g_linux_dbus.so, "dbus_connection_dispatch");
     g_linux_dbus.conn_add_filter = linux_load_sym<decltype(g_linux_dbus.conn_add_filter)>(g_linux_dbus.so, "dbus_connection_add_filter");
     g_linux_dbus.conn_remove_filter = linux_load_sym<decltype(g_linux_dbus.conn_remove_filter)>(g_linux_dbus.so, "dbus_connection_remove_filter");
     g_linux_dbus.msg_new_call = linux_load_sym<decltype(g_linux_dbus.msg_new_call)>(g_linux_dbus.so, "dbus_message_new_method_call");
@@ -140,7 +142,8 @@ bool ensure_linux_dbus_api() noexcept {
     g_linux_dbus.ok = (g_linux_dbus.error_init && g_linux_dbus.error_is_set && g_linux_dbus.error_free &&
                        g_linux_dbus.bus_get && g_linux_dbus.conn_open && g_linux_dbus.bus_register &&
                        g_linux_dbus.bus_get_unique_name && g_linux_dbus.conn_unref && g_linux_dbus.conn_send &&
-                       g_linux_dbus.conn_send_block && g_linux_dbus.conn_flush && g_linux_dbus.conn_dispatch &&
+                       g_linux_dbus.conn_send_block && g_linux_dbus.conn_flush &&
+                       g_linux_dbus.conn_read_write && g_linux_dbus.conn_dispatch_msg &&
                        g_linux_dbus.conn_add_filter && g_linux_dbus.conn_remove_filter && g_linux_dbus.msg_new_call &&
                        g_linux_dbus.msg_new_return && g_linux_dbus.msg_new_signal && g_linux_dbus.msg_unref &&
                        g_linux_dbus.msg_iter_init && g_linux_dbus.msg_iter_next && g_linux_dbus.msg_iter_recurse &&
@@ -292,9 +295,44 @@ void linux_atspi_fill_cstr(Str s, char* buf, size_t cap) noexcept {
         buf[0] = '\0';
         return;
     }
-    const size_t n = (s.length < cap - 1u) ? s.length : (cap - 1u);
-    std::memcpy(buf, s.chars, n);
+    const uint32_t raw_n = (s.length < cap - 1u) ? s.length : static_cast<uint32_t>(cap - 1u);
+    const uint32_t n = utf8_clamp_boundary(s.chars, s.length, raw_n);
+    if (n > 0u) std::memcpy(buf, s.chars, n);
     buf[n] = '\0';
+}
+
+int32_t utf8_codepoint_count(Str s) noexcept {
+    if (!s.chars || s.length == 0u) return 0;
+    const char* p = s.chars;
+    const char* const end = s.chars + s.length;
+    int32_t count = 0;
+    while (p < end) {
+        (void)next_utf8_codepoint(p, end);
+        ++count;
+    }
+    return count;
+}
+
+uint32_t utf8_cp_offset_to_byte(Str s, int32_t cp_idx) noexcept {
+    if (!s.chars || s.length == 0u || cp_idx <= 0) return 0u;
+    const char* p = s.chars;
+    const char* const end = s.chars + s.length;
+    int32_t idx = 0;
+    while (p < end && idx < cp_idx) {
+        (void)next_utf8_codepoint(p, end);
+        ++idx;
+    }
+    return static_cast<uint32_t>(p - s.chars);
+}
+
+void linux_atspi_drain_conn(DBusConnection* conn) noexcept {
+    if (!conn || !g_linux_dbus.ok) return;
+    (void)g_linux_dbus.conn_read_write(conn, 0);
+    // DBUS_DISPATCH_DATA_REMAINS == 0, DBUS_DISPATCH_COMPLETE == 1
+    for (int iter = 0; iter < 32; ++iter) {
+        if (g_linux_dbus.conn_dispatch_msg(conn) != 0) break;
+    }
+    g_linux_dbus.conn_flush(conn);
 }
 
 void linux_atspi_node_extents(SDL_Window* win, const A11yNode& an, int32_t* x, int32_t* y, int32_t* w, int32_t* h, uint32_t coord_type) noexcept {
@@ -404,7 +442,8 @@ DBusHandlerResult linux_atspi_filter(DBusConnection* conn, DBusMessage* msg, voi
                     }
                     return send_reply(rep);
                 } else if (std::strcmp(iface, "org.a11y.atspi.Text") == 0) {
-                    int32_t v = (std::strcmp(prop, "CharacterCount") == 0 && an) ? static_cast<int32_t>(an->value_text.length) : 0;
+                    const Str txt_src = an ? ((an->value_text.length > 0u) ? an->value_text : an->label) : Str{};
+                    int32_t v = (std::strcmp(prop, "CharacterCount") == 0 && an) ? utf8_codepoint_count(txt_src) : 0;
                     if (g_linux_dbus.msg_iter_open_container(&it, 'v', "i", &var)) {
                         g_linux_dbus.msg_iter_append_basic(&var, 'i', &v);
                         g_linux_dbus.msg_iter_close_container(&it, &var);
@@ -742,11 +781,13 @@ DBusHandlerResult linux_atspi_filter(DBusConnection* conn, DBusMessage* msg, voi
         char tbuf[1024] = {};
         const Str src = an ? ((an->value_text.length > 0u) ? an->value_text : an->label) : Str{};
         if (src.chars && src.length > 0u) {
-            const uint32_t s0 = (start_off > 0) ? (uint32_t(start_off) < src.length ? uint32_t(start_off) : src.length) : 0u;
-            const uint32_t e0 = (end_off < 0 || uint32_t(end_off) > src.length) ? src.length : uint32_t(end_off);
+            const uint32_t s0 = utf8_cp_offset_to_byte(src, start_off);
+            const uint32_t e0 = (end_off < 0) ? src.length : utf8_cp_offset_to_byte(src, end_off);
             if (e0 > s0) {
-                const uint32_t len = (e0 - s0 < sizeof(tbuf) - 1u) ? (e0 - s0) : static_cast<uint32_t>(sizeof(tbuf) - 1u);
-                std::memcpy(tbuf, src.chars + s0, len);
+                const uint32_t avail = e0 - s0;
+                const uint32_t raw_len = (avail < sizeof(tbuf) - 1u) ? avail : static_cast<uint32_t>(sizeof(tbuf) - 1u);
+                const uint32_t len = utf8_clamp_boundary(src.chars + s0, avail, raw_len);
+                if (len > 0u) std::memcpy(tbuf, src.chars + s0, len);
                 tbuf[len] = '\0';
             }
         }
@@ -883,8 +924,26 @@ void linux_atspi_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
         slot->ui.a11y_announce_dirty = false;
     }
     g_linux_dbus.conn_flush(ats->a11y_conn);
-    g_linux_dbus.conn_dispatch(ats->a11y_conn, 0);
+    linux_atspi_drain_conn(ats->a11y_conn);
 }
 
+bool linux_atspi_pump_events(Context* ctx) noexcept {
+    if (!ctx || ctx->headless || !ctx->enable_os_a11y || !g_linux_dbus.ok) return false;
+    bool any_attached = false;
+    for (uint32_t i = 0u; i < ctx->claimed_window_cap; ++i) {
+        ClaimedWindowSlot* slot = ctx->claimed_windows[i];
+        if (!slot || !slot->os_a11y) continue;
+        auto* ats = static_cast<LinuxAtSpiSlot*>(slot->os_a11y);
+        if (!ats->a11y_conn) continue;
+        any_attached = true;
+        linux_atspi_drain_conn(ats->a11y_conn);
+    }
+    return any_attached;
+}
+
+} // namespace etch
+#else
+namespace etch {
+bool linux_atspi_pump_events(Context*) noexcept { return false; }
 } // namespace etch
 #endif

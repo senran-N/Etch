@@ -2943,13 +2943,14 @@ void end_dock_space() noexcept {
     if (pane && target && reorder) dock_reorder_pane(id,pane,target,after);
     else if (pane && target) dock_dock_pane(id, pane, target, zone);
     else if (pane) { auto* t = dock_tab(s, pane); if (t) dock_collapse(s, t->leaf); request_redraw(ctx); }
-    else if (ui.drag_drop_pending && !ui.drag_accepted_this_frame &&
-             ui.drag_kind_hash == kInternalDockDragKind && ui.drag_u32 != 0u) {
+    else if (ctx->drag.drop_pending && !ctx->drag.accepted_this_frame &&
+             ctx->drag.kind_hash == kInternalDockDragKind && ctx->drag.u32 != 0u &&
+             ctx->drag.source_window == ctx->active_window) {
         const Rect dock_bounds = element_bounds(id);
         const bool inside_dock = hovered(id) ||
             (dock_bounds.w > 0.0f && dock_bounds.h > 0.0f && dock_bounds.contains(ui.pointer_pos));
         if (!inside_dock) {
-            if (DockTabSlot* t = dock_tab(s, ui.drag_u32)) {
+            if (DockTabSlot* t = dock_tab(s, ctx->drag.u32)) {
                 const Str title = dock_tab_title(*t);
                 const uint32_t raw_cap = (title.length < static_cast<uint32_t>(sizeof(ui.dock_tear_off_title) - 1u))
                     ? title.length
@@ -2959,13 +2960,14 @@ void end_dock_space() noexcept {
                 ui.dock_tear_off_title[copy_len] = '\0';
                 ui.pending_dock_tear_off = DockTearOffEvent{
                     .dock_id = id,
-                    .pane_id = ui.drag_u32,
+                    .pane_id = ctx->drag.u32,
                     .screen_pos = ui.pointer_pos,
                     .title = copy_len > 0u ? Str{ui.dock_tear_off_title, copy_len, false} : Str{},
                 };
                 ui.has_dock_tear_off = true;
-                ui.drag_accepted_this_frame = true;
-                dock_detach_from_slot(s, ui.drag_u32);
+                ctx->drag.accepted_this_frame = true;
+                ctx->drag.drop_pending = false;
+                dock_detach_from_slot(s, ctx->drag.u32);
                 request_redraw(ctx);
             }
         }
@@ -3995,11 +3997,11 @@ bool mime_types_equal(Str a, const char* b, uint32_t b_len) noexcept {
 
 } // namespace
 
-void free_mime_drag_storage(WindowUiState* ui) noexcept {
-    if (!ui || !ui->mime_drag) return;
-    clear_mime_drag_entries(ui->mime_drag);
-    std::free(ui->mime_drag);
-    ui->mime_drag = nullptr;
+void free_mime_drag_storage(Context* ctx) noexcept {
+    if (!ctx || !ctx->mime_drag) return;
+    clear_mime_drag_entries(ctx->mime_drag);
+    std::free(ctx->mime_drag);
+    ctx->mime_drag = nullptr;
 }
 
 bool begin_mime_drag_payload(uint32_t source_id, Str label, std::span<const MimeDragEntry> entries) noexcept {
@@ -4015,15 +4017,14 @@ bool begin_mime_drag_payload(uint32_t source_id, Str label, std::span<const Mime
     if (valid_count == 0u) return false;
     if (!begin_drag_payload(source_id, kInternalMimeDragKind, label, nullptr, 0u, 0u, 0u)) return false;
 
-    auto& ui = *ctx->active_ui;
-    if (!ui.mime_drag) {
-        ui.mime_drag = static_cast<MimeDragStorage*>(std::calloc(1u, sizeof(MimeDragStorage)));
-        if (!ui.mime_drag) {
-            ui.drag_active = false;
+    if (!ctx->mime_drag) {
+        ctx->mime_drag = static_cast<MimeDragStorage*>(std::calloc(1u, sizeof(MimeDragStorage)));
+        if (!ctx->mime_drag) {
+            ctx->drag.active = false;
             return false;
         }
     }
-    MimeDragStorage* st = ui.mime_drag;
+    MimeDragStorage* st = ctx->mime_drag;
     clear_mime_drag_entries(st);
 
     for (const MimeDragEntry& e : entries) {
@@ -4032,7 +4033,7 @@ bool begin_mime_drag_payload(uint32_t source_id, Str label, std::span<const Mime
         char* mime_copy = static_cast<char*>(std::malloc(size_t(e.mime_type.length) + 1u));
         if (!mime_copy) {
             clear_mime_drag_entries(st);
-            ui.drag_active = false;
+            ctx->drag.active = false;
             return false;
         }
         std::memcpy(mime_copy, e.mime_type.chars, e.mime_type.length);
@@ -4044,7 +4045,7 @@ bool begin_mime_drag_payload(uint32_t source_id, Str label, std::span<const Mime
             if (!bytes_copy) {
                 std::free(mime_copy);
                 clear_mime_drag_entries(st);
-                ui.drag_active = false;
+                ctx->drag.active = false;
                 return false;
             }
             std::memcpy(bytes_copy, e.bytes, e.size);
@@ -4061,20 +4062,19 @@ bool begin_mime_drag_payload(uint32_t source_id, Str label, std::span<const Mime
 
 uint32_t mime_drag_format_count() noexcept {
     const Context* ctx = current_context();
-    if (!ctx || !ctx->active_ui || !ctx->active_ui->mime_drag) return 0u;
-    const auto& ui = *ctx->active_ui;
-    const bool live = ui.drag_active || (ui.drag_drop_pending && !ui.drag_accepted_this_frame);
-    if (!live || ui.drag_kind_hash != kInternalMimeDragKind) return 0u;
-    return ui.mime_drag->count;
+    if (!ctx || !ctx->mime_drag) return 0u;
+    const bool live = ctx->drag.active || (ctx->drag.drop_pending && !ctx->drag.accepted_this_frame);
+    if (!live || ctx->drag.kind_hash != kInternalMimeDragKind) return 0u;
+    return ctx->mime_drag->count;
 }
 
 bool peek_mime_drag_entry(Str mime_type, MimeDragEntry* out_entry) noexcept {
     const Context* ctx = current_context();
-    if (!ctx || !ctx->active_ui || !ctx->active_ui->mime_drag || !mime_type.chars || mime_type.length == 0u) {
+    if (!ctx || !ctx->mime_drag || !mime_type.chars || mime_type.length == 0u) {
         return false;
     }
     if (!peek_drag_payload(nullptr, kInternalMimeDragKind)) return false;
-    const MimeDragStorage* st = ctx->active_ui->mime_drag;
+    const MimeDragStorage* st = ctx->mime_drag;
     for (uint32_t i = 0u; i < st->count; ++i) {
         const auto& e = st->entries[i];
         if (mime_types_equal(mime_type, e.mime, e.mime_len)) {
@@ -4093,10 +4093,10 @@ bool peek_mime_drag_entry(Str mime_type, MimeDragEntry* out_entry) noexcept {
 
 bool accept_mime_drag_payload(uint32_t target_id, Str mime_type, MimeDragEntry* out_entry) noexcept {
     Context* ctx = current_context();
-    if (!ctx || !ctx->active_ui || !ctx->active_ui->mime_drag || !mime_type.chars || mime_type.length == 0u) {
+    if (!ctx || !ctx->mime_drag || !mime_type.chars || mime_type.length == 0u) {
         return false;
     }
-    const MimeDragStorage* st = ctx->active_ui->mime_drag;
+    const MimeDragStorage* st = ctx->mime_drag;
     const MimeDragEntryOwned* matched = nullptr;
     for (uint32_t i = 0u; i < st->count; ++i) {
         if (mime_types_equal(mime_type, st->entries[i].mime, st->entries[i].mime_len)) {

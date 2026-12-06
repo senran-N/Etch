@@ -935,7 +935,7 @@ static float rubber_band_scroll(double pos, double limit, float dim, float drag,
     return dim > 0.0f ? resisted * dim / (dim + std::fabs(resisted)) : 0.0f;
 }
 
-static void cancel_touch_press(WindowUiState& ui) noexcept {
+static void cancel_touch_press(Context* ctx, WindowUiState& ui) noexcept {
     if (WidgetState* ws = state_map_find(&ui.states, ui.active_id)) ws->pressed_this_frame = false;
     clear_pressed_widget(ui);
     ui.active_id = 0u;
@@ -944,7 +944,7 @@ static void cancel_touch_press(WindowUiState& ui) noexcept {
         ws->cold->canvas_marquee_active = false;
     }
     ui.marquee_canvas_id = 0u;
-    ui.drag_active = false;
+    if (ctx) ctx->drag.active = false;
     ui.left_pressed_this_frame = false;
 }
 
@@ -1006,7 +1006,7 @@ static bool update_touch_scroll(Context* ctx, bool pressed_now) noexcept {
 
     const bool suppress = ui.touch_scroll_active || ui.touch_used_multiple_fingers ||
         ui.touch_long_press_fired || (ui.touch_release_pending && ui.touch_release_canceled);
-    if (suppress) cancel_touch_press(ui);
+    if (suppress) cancel_touch_press(ctx, ui);
     if (ui.touch_scroll_active) {
         WidgetState* ws = state_map_find(&ui.states, ui.touch_scroll_active_id);
         const bool finishing = ui.touch_release_pending || ui.touch_used_multiple_fingers || !ws;
@@ -1360,8 +1360,17 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->id_stack_depth = 0u;
     ctx->active_ui->id_stack_overflow = 0u;
     ctx->active_ui->sheet_depth = 0u;
-    ctx->active_ui->drag_drop_pending = false;
-    ctx->active_ui->drag_accepted_this_frame = false;
+    if (ctx->drag.drop_pending) {
+        if (ctx->drag.accepted_this_frame || ctx->active_ui->seen_drag_drop_epoch == ctx->drag.drop_epoch) {
+            ctx->drag.drop_pending = false;
+            ctx->drag.accepted_this_frame = false;
+            ctx->drag.drop_owner_ui = nullptr;
+        } else {
+            ctx->active_ui->seen_drag_drop_epoch = ctx->drag.drop_epoch;
+        }
+    } else {
+        ctx->drag.accepted_this_frame = false;
+    }
     if (ctx->active_ui->marquee_finished_canvas_id != 0u) {
         if (WidgetState* mws = state_map_find(&ctx->active_ui->states, ctx->active_ui->marquee_finished_canvas_id)) {
             if (mws->cold) {
@@ -1480,7 +1489,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
             input_ui.long_press_triggered_id = input_ui.active_id ? input_ui.active_id : input_ui.touch_hold_id;
             input_ui.touch_long_press_fired = true;
             if (input_ui.long_press_triggered_id) trigger_haptic(HapticStyle::Medium);
-            cancel_touch_press(input_ui);
+            cancel_touch_press(ctx, input_ui);
             pressed_this_frame = false;
         }
     }
@@ -1756,14 +1765,23 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
             }
             ctx->active_ui->marquee_canvas_id = 0u;
         }
-        if (ctx->active_ui->drag_active) {
-            ctx->active_ui->drag_active = false;
-            ctx->active_ui->drag_drop_pending = true;
-            ctx->active_ui->drag_accepted_this_frame = false;
+        if (ctx->drag.active) {
+            ctx->drag.active = false;
+            ctx->drag.drop_pending = true;
+            ctx->drag.accepted_this_frame = false;
+            ctx->drag.drop_owner_ui = ctx->active_ui;
+            ++ctx->drag.drop_epoch;
+            ctx->active_ui->seen_drag_drop_epoch = ctx->drag.drop_epoch;
+            for (uint32_t wi = 0u; wi < ctx->claimed_window_cap; ++wi) {
+                if (ClaimedWindowSlot* wslot = ctx->claimed_windows[wi]) {
+                    if (wslot->ui.redraw_budget < 2u) wslot->ui.redraw_budget = 2u;
+                }
+            }
         }
         if (ctx->active_ui->active_id != 0u) {
             const bool suppress_click =
-                (ctx->active_ui->drag_drop_pending && ctx->active_ui->active_id == ctx->active_ui->drag_source_id) ||
+                (ctx->drag.drop_pending && ctx->active_ui->active_id == ctx->drag.source_id &&
+                 ctx->drag.source_window == ctx->active_window) ||
                 (ctx->active_ui->marquee_finished_canvas_id != 0u && ctx->active_ui->active_id == ctx->active_ui->marquee_finished_canvas_id);
             if (!suppress_click) {
                 if (WidgetState* ws = state_map_find(&ctx->active_ui->states, ctx->active_ui->active_id)) {
@@ -1781,6 +1799,19 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         ctx->active_ui->last_released_drag_dist_sq = ctx->active_ui->left_max_drag_dist_sq;
         ctx->active_ui->active_id = 0u;
         ctx->active_ui->left_max_drag_dist_sq = 0.0f;
+    } else if (ctx->drag.active && had_left_release && !pointer_down) {
+        // Cross-window drop: mouse button released directly over a window that never received the initial press.
+        ctx->drag.active = false;
+        ctx->drag.drop_pending = true;
+        ctx->drag.accepted_this_frame = false;
+        ctx->drag.drop_owner_ui = ctx->active_ui;
+        ++ctx->drag.drop_epoch;
+        ctx->active_ui->seen_drag_drop_epoch = ctx->drag.drop_epoch;
+        for (uint32_t wi = 0u; wi < ctx->claimed_window_cap; ++wi) {
+            if (ClaimedWindowSlot* wslot = ctx->claimed_windows[wi]) {
+                if (wslot->ui.redraw_budget < 2u) wslot->ui.redraw_budget = 2u;
+            }
+        }
     }
 
     const bool pan_held = pointer_down || middle_down || (right_down && ctx->active_ui->right_drag_exceeded);

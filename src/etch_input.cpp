@@ -47,6 +47,10 @@ bool wait_events(Context* ctx, SDL_Event* first_event_out, int32_t timeout_ms) n
         return false;
     }
     const uint64_t now = SDL_GetTicks();
+    const bool has_linux_atspi = ctx && linux_atspi_pump_events(ctx);
+    if (has_linux_atspi && (timeout_ms < 0 || timeout_ms > 50)) {
+        timeout_ms = 50;
+    }
     if (ctx) timeout_ms = idle_gpu_timeout(ctx, now, timeout_ms);
     WindowUiState* caret_ui = ctx ? window_ui(ctx, ctx->ime_active_window) : nullptr;
     if (caret_ui && caret_ui->ime_focused_id != 0u && caret_ui->caret_blink_cycles < 20u) {
@@ -101,6 +105,7 @@ bool wait_events(Context* ctx, SDL_Event* first_event_out, int32_t timeout_ms) n
     }
     const bool received = SDL_WaitEventTimeout(first_event_out, timeout_ms);
     if (ctx) {
+        if (has_linux_atspi) (void)linux_atspi_pump_events(ctx);
         const uint64_t after = SDL_GetTicks();
         idle_gpu_timeout(ctx, after, 0);
         if (!received) check_window_deadlines(after);
@@ -221,6 +226,32 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
         return;
     }
 
+    const auto forward_drag_pointer_to_other_windows = [&](SDL_Window* src_win, float local_x, float local_y, bool is_release) noexcept {
+        if (!ctx->drag.active || !src_win || ctx->claimed_window_count <= 1u) return;
+        int sx = 0, sy = 0;
+        if (!SDL_GetWindowPosition(src_win, &sx, &sy)) return;
+        const float screen_x = static_cast<float>(sx) + local_x;
+        const float screen_y = static_cast<float>(sy) + local_y;
+        for (uint32_t i = 0u; i < ctx->claimed_window_cap; ++i) {
+            ClaimedWindowSlot* slot = ctx->claimed_windows[i];
+            if (!slot || !slot->window || slot->window == src_win) continue;
+            if ((SDL_GetWindowFlags(slot->window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0u) continue;
+            int wx = 0, wy = 0, ww = 0, wh = 0;
+            if (!SDL_GetWindowPosition(slot->window, &wx, &wy) || !SDL_GetWindowSize(slot->window, &ww, &wh)) continue;
+            const float lx = screen_x - static_cast<float>(wx);
+            const float ly = screen_y - static_cast<float>(wy);
+            if (lx >= 0.0f && ly >= 0.0f && lx < static_cast<float>(ww) && ly < static_cast<float>(wh)) {
+                slot->ui.event_pointer_pos = window_to_logical_pos_for(ctx, slot->window, lx, ly);
+                slot->ui.has_event_pointer = true;
+                if (is_release) {
+                    slot->ui.event_pointer_down = false;
+                    slot->ui.event_left_released_edge = true;
+                }
+                if (slot->ui.redraw_budget < 2u) slot->ui.redraw_budget = 2u;
+            }
+        }
+    };
+
     switch (event.type) {
         case SDL_EVENT_MOUSE_MOTION:
             ctx->active_ui->clear_touch_pointer_next_frame = false;
@@ -238,6 +269,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                 ps.tilt_y = 0.0f;
                 ps.pen_eraser = false;
             }
+            forward_drag_pointer_to_other_windows(SDL_GetWindowFromID(event.motion.windowID), event.motion.x, event.motion.y, false);
             request_redraw(ctx);
             break;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
@@ -253,8 +285,9 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                 ps.pen_eraser = false;
             }
             if (event.button.button == SDL_BUTTON_LEFT) {
+                SDL_Window* btn_win = SDL_GetWindowFromID(event.button.windowID);
                 ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
-                    ctx, SDL_GetWindowFromID(event.button.windowID), event.button.x, event.button.y);
+                    ctx, btn_win, event.button.x, event.button.y);
                 const bool down = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
                 ctx->active_ui->event_pointer_down = down;
                 if (down) ctx->active_ui->event_left_pressed_edge = true;
@@ -270,6 +303,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                 } else {
                     pointer_vel_push(ctx->active_ui, ctx->active_ui->event_pointer_pos,
                                      sdl_event_time_sec(event.common.timestamp), true);
+                    forward_drag_pointer_to_other_windows(btn_win, event.button.x, event.button.y, true);
                 }
                 request_redraw(ctx);
             } else if (event.button.button == SDL_BUTTON_MIDDLE) {
@@ -569,10 +603,11 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                 ctx->active_ui->space_down = true;
             }
             if (event.key.key == SDLK_ESCAPE && !event.key.repeat) {
-                if (ctx->active_ui->drag_active) {
-                    ctx->active_ui->drag_active = false;
-                    ctx->active_ui->drag_drop_pending = false;
-                    ctx->active_ui->drag_accepted_this_frame = false;
+                if (ctx->drag.active || ctx->drag.drop_pending) {
+                    ctx->drag.active = false;
+                    ctx->drag.drop_pending = false;
+                    ctx->drag.accepted_this_frame = false;
+                    ctx->drag.drop_owner_ui = nullptr;
                 }
                 if (ctx->active_ui->marquee_canvas_id != 0u) {
                     if (WidgetState* mws = state_map_find(&ctx->active_ui->states, ctx->active_ui->marquee_canvas_id)) {
@@ -672,9 +707,17 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                 }
                 ctx->active_ui->marquee_canvas_id = 0u;
             }
-            ctx->active_ui->drag_active = false;
-            ctx->active_ui->drag_drop_pending = false;
-            ctx->active_ui->drag_accepted_this_frame = false;
+            {
+                SDL_Window* kbd_focus = (!ctx->headless && SDL_WasInit(SDL_INIT_VIDEO) != 0u) ? SDL_GetKeyboardFocus() : nullptr;
+                const bool focus_in_ctx = (kbd_focus != nullptr && kbd_focus != ctx->active_window &&
+                                           find_claimed_slot(ctx, kbd_focus) != nullptr);
+                if (!focus_in_ctx) {
+                    ctx->drag.active = false;
+                    ctx->drag.drop_pending = false;
+                    ctx->drag.accepted_this_frame = false;
+                    ctx->drag.drop_owner_ui = nullptr;
+                }
+            }
             ctx->active_ui->space_down = false;
             ctx->active_ui->active_id = 0u;
             if (ctx->active_ui->active_touch_count > 0u ||
@@ -764,19 +807,21 @@ bool begin_drag_payload(
         return false;
     }
 
-    auto& ui = *ctx->active_ui;
-    if (size > 64u && size > ui.drag_heap_cap) {
-        uint32_t cap = ui.drag_heap_cap ? ui.drag_heap_cap : 128u; while(cap < size) cap *= 2u;
-        void* p = std::realloc(ui.drag_heap, cap); if(!p)return false;
-        ui.drag_heap=static_cast<uint8_t*>(p);ui.drag_heap_cap=cap;
+    auto& drag = ctx->drag;
+    if (size > 64u && size > drag.heap_cap) {
+        uint32_t cap = drag.heap_cap ? drag.heap_cap : 128u; while (cap < size) cap *= 2u;
+        void* p = std::realloc(drag.heap_buf, cap); if (!p) return false;
+        drag.heap_buf = static_cast<uint8_t*>(p); drag.heap_cap = cap;
     }
-    ctx->active_ui->drag_source_id = source_id;
-    ctx->active_ui->drag_kind_hash = kind_hash;
-    ctx->active_ui->drag_u64 = u64;
-    ctx->active_ui->drag_u32 = u32;
-    ctx->active_ui->drag_size = size;
+    drag.source_id = source_id;
+    drag.source_window = ctx->active_window;
+    drag.drop_owner_ui = nullptr;
+    drag.kind_hash = kind_hash;
+    drag.u64 = u64;
+    drag.u32 = u32;
+    drag.size = size;
     if (size > 0u) {
-        std::memcpy((ctx->active_ui->drag_size > 64u ? ctx->active_ui->drag_heap : ctx->active_ui->drag_inline), data, size);
+        std::memcpy((drag.size > 64u ? drag.heap_buf : drag.inline_buf), data, size);
     }
 
     uint32_t copy_len = 0u;
@@ -786,40 +831,40 @@ bool begin_drag_payload(
             : (kMaxDragLabelBytes - 1u);
         copy_len = utf8_clamp_boundary(label.chars, label.length, raw_cap);
         if (copy_len > 0u) {
-            std::memcpy(ctx->active_ui->drag_label, label.chars, copy_len);
+            std::memcpy(drag.label, label.chars, copy_len);
         }
     }
-    ctx->active_ui->drag_label[copy_len] = '\0';
-    ctx->active_ui->drag_label_len = copy_len;
+    drag.label[copy_len] = '\0';
+    drag.label_len = copy_len;
 
-    ctx->active_ui->drag_active = true;
-    ctx->active_ui->drag_drop_pending = false;
-    ctx->active_ui->drag_accepted_this_frame = false;
+    drag.active = true;
+    drag.drop_pending = false;
+    drag.accepted_this_frame = false;
     request_redraw(ctx);
     return true;
 }
 
 bool is_dragging_payload(uint32_t kind_hash) noexcept {
     const Context* ctx = current_context();
-    return ctx != nullptr && ctx->active_ui->drag_active && (kind_hash == 0u || ctx->active_ui->drag_kind_hash == kind_hash);
+    return ctx != nullptr && ctx->drag.active && (kind_hash == 0u || ctx->drag.kind_hash == kind_hash);
 }
 
 bool peek_drag_payload(DragPayloadView* out_view, uint32_t kind_hash) noexcept {
     const Context* ctx = current_context();
-    if (!ctx || (!ctx->active_ui->drag_active && !(ctx->active_ui->drag_drop_pending && !ctx->active_ui->drag_accepted_this_frame))) {
+    if (!ctx || (!ctx->drag.active && !(ctx->drag.drop_pending && !ctx->drag.accepted_this_frame))) {
         return false;
     }
-    if (kind_hash != 0u && ctx->active_ui->drag_kind_hash != kind_hash) {
+    if (kind_hash != 0u && ctx->drag.kind_hash != kind_hash) {
         return false;
     }
     if (out_view) {
         *out_view = DragPayloadView{
-            .kind_hash = ctx->active_ui->drag_kind_hash,
-            .label = (ctx->active_ui->drag_label_len > 0u) ? Str{ ctx->active_ui->drag_label, ctx->active_ui->drag_label_len, false } : Str{},
-            .u64 = ctx->active_ui->drag_u64,
-            .u32 = ctx->active_ui->drag_u32,
-            .data = (ctx->active_ui->drag_size > 0u) ? (ctx->active_ui->drag_size > 64u ? ctx->active_ui->drag_heap : ctx->active_ui->drag_inline) : nullptr,
-            .size = ctx->active_ui->drag_size,
+            .kind_hash = ctx->drag.kind_hash,
+            .label = (ctx->drag.label_len > 0u) ? Str{ ctx->drag.label, ctx->drag.label_len, false } : Str{},
+            .u64 = ctx->drag.u64,
+            .u32 = ctx->drag.u32,
+            .data = (ctx->drag.size > 0u) ? (ctx->drag.size > 64u ? ctx->drag.heap_buf : ctx->drag.inline_buf) : nullptr,
+            .size = ctx->drag.size,
         };
     }
     return true;
@@ -827,10 +872,10 @@ bool peek_drag_payload(DragPayloadView* out_view, uint32_t kind_hash) noexcept {
 
 bool accept_drag_payload(uint32_t target_id, uint32_t kind_hash, DragPayloadView* out_view) noexcept {
     Context* ctx = current_context();
-    if (!ctx || !ctx->active_ui->drag_drop_pending || ctx->active_ui->drag_accepted_this_frame || kind_hash == 0u) {
+    if (!ctx || !ctx->active_ui || !ctx->drag.drop_pending || ctx->drag.accepted_this_frame || kind_hash == 0u) {
         return false;
     }
-    if (ctx->active_ui->drag_kind_hash != kind_hash) {
+    if (ctx->drag.kind_hash != kind_hash) {
         return false;
     }
     if (target_id != 0u) {
@@ -841,15 +886,17 @@ bool accept_drag_payload(uint32_t target_id, uint32_t kind_hash, DragPayloadView
     }
     if (out_view) {
         *out_view = DragPayloadView{
-            .kind_hash = ctx->active_ui->drag_kind_hash,
-            .label = (ctx->active_ui->drag_label_len > 0u) ? Str{ ctx->active_ui->drag_label, ctx->active_ui->drag_label_len, false } : Str{},
-            .u64 = ctx->active_ui->drag_u64,
-            .u32 = ctx->active_ui->drag_u32,
-            .data = (ctx->active_ui->drag_size > 0u) ? (ctx->active_ui->drag_size > 64u ? ctx->active_ui->drag_heap : ctx->active_ui->drag_inline) : nullptr,
-            .size = ctx->active_ui->drag_size,
+            .kind_hash = ctx->drag.kind_hash,
+            .label = (ctx->drag.label_len > 0u) ? Str{ ctx->drag.label, ctx->drag.label_len, false } : Str{},
+            .u64 = ctx->drag.u64,
+            .u32 = ctx->drag.u32,
+            .data = (ctx->drag.size > 0u) ? (ctx->drag.size > 64u ? ctx->drag.heap_buf : ctx->drag.inline_buf) : nullptr,
+            .size = ctx->drag.size,
         };
     }
-    ctx->active_ui->drag_accepted_this_frame = true;
+    ctx->drag.accepted_this_frame = true;
+    ctx->drag.drop_pending = false;
+    ctx->drag.drop_owner_ui = nullptr;
     return true;
 }
 
@@ -914,32 +961,22 @@ Str get_clipboard_text(Arena* arena) noexcept {
 ClipboardImageData get_clipboard_image(Arena* arena) noexcept {
     Context* ctx = current_context();
     Arena* dst_arena = arena ? arena : (ctx ? &ctx->frame_arena : nullptr);
-    if (!dst_arena || (ctx && ctx->headless)) {
+    if (!dst_arena) {
         return ClipboardImageData{};
     }
     static constexpr const char* kMimes[] = { "image/png", "image/jpeg", "image/webp", "image/bmp" };
     for (const char* mime : kMimes) {
-        if (!SDL_HasClipboardData(mime)) {
+        const Str mime_str = str_cstr(mime);
+        if (!has_clipboard_mime(mime_str)) {
             continue;
         }
-        size_t sz = 0;
-        void* raw = SDL_GetClipboardData(mime, &sz);
-        if (!raw) {
-            continue;
-        }
-        ClipboardImageData out = {};
-        if (sz > 0u && sz <= static_cast<size_t>(UINT32_MAX) && reserve_arena_space(*dst_arena, sz)) {
-            uint8_t* copy = dst_arena->alloc_uninit<uint8_t>(sz);
-            if (copy) {
-                std::memcpy(copy, raw, sz);
-                out.bytes = copy;
-                out.size_bytes = static_cast<uint32_t>(sz);
-                out.mime_type = str_cstr(mime);
-            }
-        }
-        SDL_free(raw);
-        if (out.bytes) {
-            return out;
+        const ClipboardMimeData data = get_clipboard_mime(mime_str, dst_arena);
+        if (data.bytes && data.size_bytes > 0u) {
+            return ClipboardImageData{
+                .bytes = data.bytes,
+                .size_bytes = data.size_bytes,
+                .mime_type = mime_str,
+            };
         }
     }
     return ClipboardImageData{};

@@ -394,6 +394,164 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
         check(!is_popup_open(m_file) && !is_popup_open(m_export), __LINE__);
         export_disabled = false;
         request_focus(0);
+
+        // D. Tier 3A: Clipboard image PNG write/read round-trip (custom stride + invalid rejection)
+        {
+            uint8_t bad_px[16] = {};
+            check(!set_clipboard_image(nullptr, 2u, 2u), __LINE__);
+            check(!set_clipboard_image(bad_px, 0u, 2u), __LINE__);
+            check(!set_clipboard_image(bad_px, 2u, 0u), __LINE__);
+            check(!set_clipboard_image(bad_px, 8193u, 2u), __LINE__);
+            check(!set_clipboard_image(bad_px, 2u, 2u, 4u), __LINE__); // pitch < width*4
+
+            // 3x2 RGBA image packed into 20-byte rows (12 active bytes + 8 garbage padding bytes per row).
+            constexpr uint32_t kW = 3u, kH = 2u, kPitch = 20u;
+            uint8_t padded[kH * kPitch] = {};
+            std::memset(padded, 0xCC, sizeof(padded));
+            const uint8_t expected[kW * kH * 4u] = {
+                255u,   0u,   0u, 255u,    0u, 255u,   0u, 200u,    0u,   0u, 255u, 128u,
+                 12u,  34u,  56u, 255u,  250u, 240u,  10u,  64u,   99u, 111u, 222u, 255u,
+            };
+            std::memcpy(padded + 0u * kPitch, expected + 0u * kW * 4u, kW * 4u);
+            std::memcpy(padded + 1u * kPitch, expected + 1u * kW * 4u, kW * 4u);
+
+            check(set_clipboard_image(padded, kW, kH, kPitch), __LINE__);
+            check(has_clipboard_mime(str_lit("image/png")), __LINE__);
+            begin_frame(test, {.viewport_w = 200, .viewport_h = 100});
+            const ClipboardImageData img = get_clipboard_image();
+            check(img.bytes != nullptr && img.size_bytes > 8u &&
+                  img.mime_type.length == 9u && std::memcmp(img.mime_type.chars, "image/png", 9u) == 0 &&
+                  img.bytes[0] == 0x89u && img.bytes[1] == 'P' && img.bytes[2] == 'N' && img.bytes[3] == 'G', __LINE__);
+            DecodedImage dec = {};
+            const bool dec_ok = img.bytes && decode_image_memory(img.bytes, img.size_bytes, &dec);
+            check(dec_ok && dec.rgba != nullptr && dec.width == kW && dec.height == kH &&
+                  std::memcmp(dec.rgba, expected, sizeof(expected)) == 0, __LINE__);
+            free_decoded_image(&dec);
+            end_frame(test);
+
+            // Tightly-packed default pitch (row_pitch_bytes = 0) round-trip.
+            check(set_clipboard_image(expected, kW, kH, 0u), __LINE__);
+            begin_frame(test, {.viewport_w = 200, .viewport_h = 100});
+            const ClipboardImageData img2 = get_clipboard_image();
+            DecodedImage dec2 = {};
+            check(img2.bytes != nullptr && decode_image_memory(img2.bytes, img2.size_bytes, &dec2) &&
+                  dec2.width == kW && dec2.height == kH &&
+                  std::memcmp(dec2.rgba, expected, sizeof(expected)) == 0, __LINE__);
+            free_decoded_image(&dec2);
+            end_frame(test);
+        }
+
+        // E. Tier 3A: Cross-window drag payload & MIME drag transfer across two distinct SDL_Window views on one Context
+        {
+            const bool video_ready = (SDL_WasInit(SDL_INIT_VIDEO) != 0u) || SDL_InitSubSystem(SDL_INIT_VIDEO);
+            SDL_Window* win_a = video_ready ? SDL_CreateWindow("Etch Drag A", 320, 200, SDL_WINDOW_HIDDEN) : nullptr;
+            SDL_Window* win_b = video_ready ? SDL_CreateWindow("Etch Drag B", 320, 200, SDL_WINDOW_HIDDEN) : nullptr;
+            if (win_a && win_b) {
+                const uint32_t src_a = id("t3a_xwin_src_a");
+                const uint32_t dst_b = id("t3a_xwin_dst_b");
+                constexpr uint32_t kCrossKind = id("t3a_xwin_kind");
+                const SDL_WindowID id_a = SDL_GetWindowID(win_a);
+                const SDL_WindowID id_b = SDL_GetWindowID(win_b);
+                auto send_mouse = [&](SDL_WindowID wid, uint32_t type, float x, float y) noexcept {
+                    SDL_Event ev = {};
+                    ev.type = type;
+                    if (type == SDL_EVENT_MOUSE_MOTION) {
+                        ev.motion.windowID = wid;
+                        ev.motion.x = x;
+                        ev.motion.y = y;
+                    } else {
+                        ev.button.windowID = wid;
+                        ev.button.button = SDL_BUTTON_LEFT;
+                        ev.button.down = (type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                        ev.button.clicks = 1u;
+                        ev.button.x = x;
+                        ev.button.y = y;
+                    }
+                    process_event(test, ev);
+                };
+                // Prime layout bounds in both windows.
+                begin_window_frame(test, win_a, 0.0f);
+                box({.id = src_a, .width = Sizing::fixed(120), .height = Sizing::fixed(60)});
+                end_window_frame(test);
+                begin_window_frame(test, win_b, 0.0f);
+                box({.id = dst_b, .width = Sizing::fixed(140), .height = Sizing::fixed(60)});
+                end_window_frame(test);
+
+                // 1. Standard DragPayload: begin in Window A, peek in Window B, release in Window A (capture), accept in Window B!
+                static constexpr uint8_t kCrossBytes[6] = {'X', 'W', 'I', 'N', 'D', '!'};
+                send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_DOWN, 30.0f, 20.0f);
+                begin_window_frame(test, win_a, 0.0f);
+                check(begin_drag_payload(src_a, kCrossKind, str_lit("CrossCard"), kCrossBytes, 6u, 0xCAFEBABEull, 77u), __LINE__);
+                check(is_dragging_payload(kCrossKind), __LINE__);
+                box({.id = src_a, .width = Sizing::fixed(120), .height = Sizing::fixed(60)});
+                end_window_frame(test);
+
+                send_mouse(id_b, SDL_EVENT_MOUSE_MOTION, 40.0f, 25.0f);
+                begin_window_frame(test, win_b, 0.0f);
+                DragPayloadView pv = {};
+                check(is_dragging_payload(kCrossKind) && peek_drag_payload(&pv, kCrossKind) &&
+                      pv.u64 == 0xCAFEBABEull && pv.u32 == 77u && pv.size == 6u &&
+                      pv.data != nullptr && std::memcmp(pv.data, kCrossBytes, 6u) == 0, __LINE__);
+                box({.id = dst_b, .width = Sizing::fixed(140), .height = Sizing::fixed(60)});
+                end_window_frame(test);
+
+                // Release on Window A (renders first, does NOT accept), then Window B MUST accept on its frame!
+                send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_UP, 30.0f, 20.0f);
+                begin_window_frame(test, win_a, 0.0f);
+                box({.id = src_a, .width = Sizing::fixed(120), .height = Sizing::fixed(60)});
+                end_window_frame(test);
+
+                begin_window_frame(test, win_b, 0.0f);
+                DragPayloadView av = {};
+                check(accept_drag_payload(dst_b, kCrossKind, &av) &&
+                      av.u64 == 0xCAFEBABEull && av.u32 == 77u && av.size == 6u &&
+                      std::memcmp(av.data, kCrossBytes, 6u) == 0, __LINE__);
+                check(!accept_drag_payload(dst_b, kCrossKind, &av), __LINE__);
+                box({.id = dst_b, .width = Sizing::fixed(140), .height = Sizing::fixed(60)});
+                end_window_frame(test);
+
+                // 2. MIME drag payload: begin in Window A, release directly on Window B (no prior press on B!), accept in Window B!
+                static constexpr uint8_t kMimeDat[4] = {'T', '3', 'A', '!'};
+                const MimeDragEntry m_ent = {.mime_type = str_lit("application/x-etch"), .bytes = kMimeDat, .size = 4u};
+                send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_DOWN, 30.0f, 20.0f);
+                begin_window_frame(test, win_a, 0.0f);
+                check(begin_mime_drag_payload(src_a, str_lit("MimeXWin"), std::span<const MimeDragEntry>(&m_ent, 1u)), __LINE__);
+                box({.id = src_a, .width = Sizing::fixed(120), .height = Sizing::fixed(60)});
+                end_window_frame(test);
+
+                send_mouse(id_b, SDL_EVENT_MOUSE_BUTTON_UP, 40.0f, 25.0f);
+                begin_window_frame(test, win_b, 0.0f);
+                MimeDragEntry m_peek = {}, m_acc = {};
+                check(mime_drag_format_count() == 1u &&
+                      peek_mime_drag_entry(str_lit("APPLICATION/X-ETCH"), &m_peek) &&
+                      m_peek.size == 4u && std::memcmp(m_peek.bytes, kMimeDat, 4u) == 0, __LINE__);
+                check(accept_mime_drag_payload(dst_b, str_lit("application/x-etch"), &m_acc) &&
+                      m_acc.size == 4u && std::memcmp(m_acc.bytes, kMimeDat, 4u) == 0, __LINE__);
+                check(!accept_mime_drag_payload(dst_b, str_lit("application/x-etch"), &m_acc), __LINE__);
+                box({.id = dst_b, .width = Sizing::fixed(140), .height = Sizing::fixed(60)});
+                end_window_frame(test);
+
+                // 3. Escape cancels active cross-window drag cleanly.
+                send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_DOWN, 30.0f, 20.0f);
+                begin_window_frame(test, win_a, 0.0f);
+                check(begin_drag_payload(src_a, kCrossKind, str_lit("CancelMe"), nullptr, 0u, 1u, 2u), __LINE__);
+                end_window_frame(test);
+                SDL_Event esc = {};
+                esc.type = SDL_EVENT_KEY_DOWN;
+                esc.key.windowID = id_b;
+                esc.key.key = SDLK_ESCAPE;
+                process_event(test, esc);
+                check(!is_dragging_payload(kCrossKind), __LINE__);
+                send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_UP, 30.0f, 20.0f);
+
+                release_window(test, win_b);
+                release_window(test, win_a);
+            } else {
+                check(false, __LINE__);
+            }
+            if (win_b) SDL_DestroyWindow(win_b);
+            if (win_a) SDL_DestroyWindow(win_a);
+        }
     }
     for(int i=0;i<80;++i) step();
     check(render_headless_png(test,800,800,"etch_desktop_check.png"),__LINE__);

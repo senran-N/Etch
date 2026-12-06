@@ -1599,11 +1599,11 @@ void end_frame(Context* ctx_arg) noexcept {
         }
     }
 
-    if (ctx->active_ui->drag_active && ctx->active_ui->has_pointer) {
+    if (ctx->drag.active && ctx->active_ui->has_pointer) {
         const float vp_w = static_cast<float>(ctx->active_ui->viewport_w) / dpi;
         const float vp_h = static_cast<float>(ctx->active_ui->viewport_h) / dpi;
-        const Str lbl = (ctx->active_ui->drag_label_len > 0u)
-            ? Str{ ctx->active_ui->drag_label, ctx->active_ui->drag_label_len, false }
+        const Str lbl = (ctx->drag.label_len > 0u)
+            ? Str{ ctx->drag.label, ctx->drag.label_len, false }
             : str_lit("Item");
         const Vec2 tsz = measure_multiline_text_metrics(ctx, lbl, kFontSans, 12.0f, 0.0f, nullptr, nullptr);
         const float pill_w = clamp_range(tsz.x + 26.0f, 76.0f, 240.0f);

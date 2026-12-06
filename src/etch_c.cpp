@@ -2010,6 +2010,9 @@ ETCH_API EtchStr etch_get_clipboard_text(EtchArena* arena) {
     sync_c_arena(arena, a);
     return from_cpp(out);
 }
+ETCH_API bool etch_set_clipboard_image(const uint8_t* rgba_pixels, uint32_t width, uint32_t height, uint32_t row_pitch_bytes) {
+    return etch::set_clipboard_image(rgba_pixels, width, height, row_pitch_bytes);
+}
 ETCH_API EtchClipboardImageData etch_get_clipboard_image(EtchArena* arena) {
     if (!arena) {
         const etch::ClipboardImageData d = etch::get_clipboard_image(nullptr);
