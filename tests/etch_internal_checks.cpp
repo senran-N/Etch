@@ -660,4 +660,563 @@ bool verify_mobile_text_properties(const Context* ctx, TextInputKind kind, TextC
     return ui.ime_focused_id != 0u && ui.ime_properties == TextInputProperties{kind, capitalization, autocorrect, multiline};
 }
 
+namespace {
+struct PropRng {
+    uint64_t state;
+    uint64_t next() noexcept {
+        uint64_t x = state;
+        x ^= x >> 12u;
+        x ^= x << 25u;
+        x ^= x >> 27u;
+        state = x;
+        return x * 0x2545F4914F6CDD1DULL;
+    }
+    uint32_t u32(uint32_t bound) noexcept {
+        return bound ? static_cast<uint32_t>(next() % bound) : 0u;
+    }
+};
+} // namespace
+
+bool verify_vlist_splice_and_fenwick_property() noexcept {
+    Context* restore = current_context();
+    Context* ctx = create_context({.headless = true, .gpu_driver = "nonexistent_driver_xyz"});
+    if (!ctx) return false;
+    WindowUiState* ui = ensure_headless_ui(ctx);
+    if (!ui) {
+        destroy_context(ctx);
+        set_current_context(restore);
+        return false;
+    }
+
+    bool ok = true;
+    const auto fail = [&](const char* msg, uint32_t a = 0u, uint32_t b = 0u) noexcept {
+        std::fprintf(stderr, "vlist_splice_property FAILED: %s (a=%u b=%u)\n", msg, a, b);
+        ok = false;
+    };
+
+    // 1. Minimal formal counterexample: chunk 0 materialized (row 1 = 101px), chunk 1 unmaterialized,
+    //    splice line 0 (old_span=1 -> new_span=256) shifts old row 1 into new chunk 1 (row 256).
+    {
+        constexpr uint32_t kListId = id("prop_vlist_minimal_cex");
+        constexpr float kDefH = 20.0f;
+        VarVirtualListCache* vc = editor_vlist_prepare(ui, kListId, 300u, kDefH, nullptr, nullptr);
+        if (!vc) {
+            fail("prepare minimal cex failed");
+        } else {
+            vlist_set_row_height_direct(vc, 1u, 101.0f);
+            if (!editor_vlist_splice(vc, 0u, 1u, 256u)) {
+                fail("minimal splice returned false");
+            } else {
+                const float got = editor_vlist_current_height(vc, 256u);
+                if (std::fabs(got - 101.0f) > 0.01f) {
+                    std::fprintf(stderr, "vlist_splice_property minimal CEX caught: row 256 expected 101.0 got %.2f\n",
+                                 static_cast<double>(got));
+                    ok = false;
+                }
+            }
+        }
+    }
+
+    // 2. Randomized differential test against flat reference array across sparse chunks and splices.
+    if (ok) {
+        constexpr uint32_t kListId = id("prop_vlist_diff");
+        constexpr float kDefH = 18.0f;
+        constexpr uint32_t kMaxRows = 4096u;
+        auto* ref = static_cast<float*>(std::malloc(kMaxRows * sizeof(float)));
+        auto* tmp = static_cast<float*>(std::malloc(kMaxRows * sizeof(float)));
+        if (!ref || !tmp) {
+            std::free(ref);
+            std::free(tmp);
+            destroy_context(ctx);
+            set_current_context(restore);
+            return false;
+        }
+        uint32_t ref_count = 600u;
+        for (uint32_t i = 0u; i < ref_count; ++i) ref[i] = kDefH;
+        VarVirtualListCache* vc = editor_vlist_prepare(ui, kListId, ref_count, kDefH, nullptr, nullptr);
+        PropRng rng{0x9E3779B97F4A7C15ULL};
+        for (uint32_t step = 0u; step < 80u && ok && vc; ++step) {
+            const uint32_t op = rng.u32(10u);
+            if (op < 6u) {
+                // Direct height update on sparse chunks (leaves some chunks intentionally unmaterialized).
+                const uint32_t row = rng.u32(ref_count);
+                const float h = 12.0f + static_cast<float>(rng.u32(180u));
+                vlist_set_row_height_direct(vc, row, h);
+                ref[row] = h;
+            } else {
+                const uint32_t edit_line = rng.u32(ref_count);
+                const uint32_t max_old = std::min<uint32_t>(ref_count - edit_line, 320u);
+                const uint32_t old_span = 1u + rng.u32(max_old);
+                uint32_t new_span = 1u + rng.u32(320u);
+                if (ref_count - old_span + new_span > kMaxRows) {
+                    new_span = 1u;
+                }
+                if (!editor_vlist_splice(vc, edit_line, old_span, new_span)) {
+                    fail("random splice failed", step, edit_line);
+                    break;
+                }
+                const uint32_t new_count = ref_count - old_span + new_span;
+                for (uint32_t i = 0u; i < edit_line; ++i) tmp[i] = ref[i];
+                for (uint32_t i = 0u; i < new_span; ++i) tmp[edit_line + i] = kDefH;
+                for (uint32_t i = edit_line + old_span; i < ref_count; ++i) {
+                    tmp[i - old_span + new_span] = ref[i];
+                }
+                std::memcpy(ref, tmp, size_t(new_count) * sizeof(float));
+                ref_count = new_count;
+            }
+
+            if (vc->item_count != ref_count) {
+                fail("item_count mismatch", vc->item_count, ref_count);
+                break;
+            }
+            double prefix = 0.0;
+            for (uint32_t r = 0u; r < ref_count && ok; ++r) {
+                const float got_h = editor_vlist_current_height(vc, r);
+                if (std::fabs(got_h - ref[r]) > 0.02f) {
+                    std::fprintf(stderr, "vlist_splice_property height mismatch step=%u row=%u got=%.2f want=%.2f\n",
+                                 step, r, static_cast<double>(got_h), static_cast<double>(ref[r]));
+                    ok = false;
+                    break;
+                }
+                if ((r % 37u) == 0u || r + 1u == ref_count) {
+                    const double got_top = editor_vlist_current_row_top(vc, r);
+                    if (std::fabs(got_top - prefix) > 0.25) {
+                        std::fprintf(stderr, "vlist_splice_property top mismatch step=%u row=%u got=%.2f want=%.2f\n",
+                                     step, r, got_top, prefix);
+                        ok = false;
+                        break;
+                    }
+                    const uint32_t found = editor_vlist_find_first_at_y(vc, prefix + 0.5);
+                    if (found != r) {
+                        std::fprintf(stderr, "vlist_splice_property find_first mismatch step=%u row=%u got=%u\n",
+                                     step, r, found);
+                        ok = false;
+                        break;
+                    }
+                }
+                prefix += static_cast<double>(ref[r]);
+            }
+            if (ok && std::fabs(vc->total_stride_sum - prefix) > 0.5) {
+                fail("total_stride_sum drift", step, ref_count);
+            }
+        }
+        std::free(ref);
+        std::free(tmp);
+    }
+
+    destroy_context(ctx);
+    set_current_context(restore);
+    return ok;
+}
+
+bool verify_text_chunks_avl_rope_property() noexcept {
+    TextChunkStore* store = text_chunks_create();
+    if (!store) return false;
+    constexpr uint32_t kRefCap = 256u * 1024u;
+    auto* ref = static_cast<char*>(std::malloc(kRefCap));
+    auto* copy_buf = static_cast<char*>(std::malloc(kRefCap));
+    auto* ins_buf = static_cast<char*>(std::malloc(16u * 1024u));
+    if (!ref || !copy_buf || !ins_buf) {
+        std::free(ref);
+        std::free(copy_buf);
+        std::free(ins_buf);
+        text_chunks_destroy(store);
+        return false;
+    }
+
+    uint32_t ref_len = 0u;
+    PropRng rng{0xD1B54A32D192ED03ULL};
+    bool ok = true;
+    TextChunkNode* saved_snap = nullptr;
+    uint32_t saved_snap_len = 0u;
+    uint64_t saved_snap_hash = 0u;
+
+    const auto hash_bytes = [](const char* p, uint32_t n) noexcept -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (uint32_t i = 0u; i < n; ++i) {
+            h ^= static_cast<uint8_t>(p[i]);
+            h *= 1099511628211ULL;
+        }
+        return h;
+    };
+
+    // Seed multi-chunk initial content (>12KB with mixed ASCII, UTF-8, and newlines).
+    {
+        uint32_t pos = 0u;
+        for (uint32_t i = 0u; i < 420u; ++i) {
+            const int n = std::snprintf(ref + pos, kRefCap - pos, "line_%04u_\xE4\xB8\xAD\xE6\x96\x87_abc\n", i);
+            if (n > 0) pos += static_cast<uint32_t>(n);
+        }
+        ref_len = pos;
+        TextChunkNode* owned = text_chunks_acquire(store);
+        ok &= text_chunks_replace(store, owned, 0u, 0u, Str{ref, ref_len});
+        text_chunks_commit(store, owned);
+    }
+
+    for (uint32_t step = 0u; step < 300u && ok; ++step) {
+        const uint32_t a = ref_len ? rng.u32(ref_len + 1u) : 0u;
+        const uint32_t b = ref_len ? rng.u32(ref_len + 1u) : 0u;
+        const uint32_t first = a < b ? a : b;
+        uint32_t end = a < b ? b : a;
+        if (end - first > 4096u) end = first + rng.u32(4096u);
+
+        uint32_t ins_len = 0u;
+        const uint32_t mode = rng.u32(6u);
+        if (mode == 0u) {
+            ins_len = 0u; // pure delete
+        } else if (mode == 1u) {
+            ins_len = end - first; // equal-length replace
+        } else if (mode == 2u) {
+            ins_len = 5000u + rng.u32(4500u); // multi-chunk insert (> kTextChunkBytes)
+        } else {
+            ins_len = 1u + rng.u32(128u);
+        }
+        if (ref_len - (end - first) + ins_len >= kRefCap) ins_len = 0u;
+
+        static constexpr char kAlphabet[] = "abcdef012345\n\nXYZ ";
+        for (uint32_t i = 0u; i < ins_len; ++i) {
+            ins_buf[i] = kAlphabet[rng.u32(sizeof(kAlphabet) - 1u)];
+        }
+
+        if (step == 50u) {
+            saved_snap = text_chunks_acquire(store);
+            saved_snap_len = ref_len;
+            saved_snap_hash = hash_bytes(ref, ref_len);
+        }
+
+        TextChunkNode* owned = text_chunks_acquire(store);
+        if (!text_chunks_replace(store, owned, first, end, Str{ins_buf, ins_len})) {
+            text_chunks_release(store, owned);
+            std::fprintf(stderr, "text_chunks_avl_rope_property replace failed step=%u\n", step);
+            ok = false;
+            break;
+        }
+        text_chunks_commit(store, owned);
+
+        const uint32_t tail_len = ref_len - end;
+        std::memmove(ref + first + ins_len, ref + end, tail_len);
+        if (ins_len) std::memcpy(ref + first, ins_buf, ins_len);
+        ref_len = first + ins_len + tail_len;
+
+        if (text_chunks_size(store) != ref_len) {
+            std::fprintf(stderr, "text_chunks size mismatch step=%u got=%u want=%u\n",
+                         step, text_chunks_size(store), ref_len);
+            ok = false;
+            break;
+        }
+
+        uint32_t want_breaks = 0u;
+        for (uint32_t i = 0u; i < ref_len; ++i) want_breaks += (ref[i] == '\n');
+        if (text_chunks_breaks(store) != want_breaks) {
+            std::fprintf(stderr, "text_chunks breaks mismatch step=%u got=%u want=%u\n",
+                         step, text_chunks_breaks(store), want_breaks);
+            ok = false;
+            break;
+        }
+
+        if ((step % 10u) == 0u || step + 1u == 300u) {
+            if (ref_len) text_chunks_copy(store, 0u, ref_len, copy_buf);
+            if (ref_len && std::memcmp(copy_buf, ref, ref_len) != 0) {
+                std::fprintf(stderr, "text_chunks byte divergence at step=%u\n", step);
+                ok = false;
+                break;
+            }
+            // Exercise line_start across distant jumps to trigger lazy flat line index build too.
+            uint32_t line_idx = 0u;
+            uint32_t expected_start = 0u;
+            for (uint32_t pos = 0u; pos <= ref_len && ok; ++pos) {
+                if (pos == 0u || ref[pos - 1u] == '\n') {
+                    expected_start = pos;
+                    if (line_idx <= want_breaks && ((line_idx % 17u) == 0u || line_idx == want_breaks)) {
+                        const uint32_t got_start = text_chunks_line_start(store, line_idx);
+                        if (got_start != expected_start) {
+                            std::fprintf(stderr, "text_chunks line_start mismatch step=%u line=%u got=%u want=%u\n",
+                                         step, line_idx, got_start, expected_start);
+                            ok = false;
+                            break;
+                        }
+                        const uint32_t got_line = text_chunks_line_at(store, expected_start);
+                        if (got_line != line_idx) {
+                            std::fprintf(stderr, "text_chunks line_at mismatch step=%u pos=%u got=%u want=%u\n",
+                                         step, expected_start, got_line, line_idx);
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ++line_idx;
+                }
+            }
+        }
+    }
+
+    // Verify retained snapshot was never mutated by subsequent edits (persistent rope immutability).
+    if (saved_snap) {
+        if (ok) {
+            text_chunks_commit(store, saved_snap);
+            saved_snap = nullptr;
+            if (text_chunks_size(store) != saved_snap_len) {
+                std::fprintf(stderr, "text_chunks snapshot length mutated\n");
+                ok = false;
+            } else {
+                if (saved_snap_len) text_chunks_copy(store, 0u, saved_snap_len, copy_buf);
+                if (hash_bytes(copy_buf, saved_snap_len) != saved_snap_hash) {
+                    std::fprintf(stderr, "text_chunks snapshot bytes mutated\n");
+                    ok = false;
+                }
+            }
+        }
+        if (saved_snap) text_chunks_release(store, saved_snap);
+    }
+
+    std::free(ref);
+    std::free(copy_buf);
+    std::free(ins_buf);
+    text_chunks_destroy(store);
+    return ok;
+}
+
+bool verify_statemap_lifecycle_property() noexcept {
+    Context* restore = current_context();
+    Context* ctx = create_context({.headless = true, .gpu_driver = "nonexistent_driver_xyz"});
+    if (!ctx) return false;
+    WindowUiState* ui = ensure_headless_ui(ctx);
+    if (!ui) {
+        destroy_context(ctx);
+        set_current_context(restore);
+        return false;
+    }
+
+    bool ok = true;
+    const auto verify_invariants = [&](const char* tag) noexcept {
+        const StateMap& m = ui->states;
+        if (!m.entries || m.capacity == 0u || (m.capacity & (m.capacity - 1u)) != 0u) {
+            std::fprintf(stderr, "statemap invariant (%s): invalid table cap=%u\n", tag, m.capacity);
+            ok = false;
+            return;
+        }
+        const uint64_t* seen = StateMap::seen_storage(m.entries, m.capacity);
+        uint32_t live = 0u;
+        for (uint32_t i = 0u; i < m.capacity; ++i) {
+            const WidgetState& ws = m.entries[i];
+            const bool bit = (seen[i / 64u] & (uint64_t{1} << (i % 64u))) != 0u;
+            const bool want = (ws.key != 0u && ws.last_seen_frame == ui->frame_index);
+            if (bit != want) {
+                std::fprintf(stderr, "statemap invariant (%s): seen_storage mismatch idx=%u key=%u last=%u frame=%u bit=%d\n",
+                             tag, i, ws.key, ws.last_seen_frame, ui->frame_index, int(bit));
+                ok = false;
+                return;
+            }
+            if (ws.key != 0u) {
+                ++live;
+                if (state_map_find(&ui->states, ws.key) != &ws) {
+                    std::fprintf(stderr, "statemap invariant (%s): key=%u unreachable via linear probe\n", tag, ws.key);
+                    ok = false;
+                    return;
+                }
+            }
+        }
+        if (live != m.count || live >= m.capacity) {
+            std::fprintf(stderr, "statemap invariant (%s): count mismatch live=%u count=%u cap=%u\n",
+                         tag, live, m.count, m.capacity);
+            ok = false;
+        }
+    };
+
+    // Frame 1: insert 200 persistent widgets + 500 transient widgets, check seen bitmap + rehash survival.
+    ui->frame_index = 1u;
+    constexpr uint32_t kPersistCount = 200u;
+    constexpr uint32_t kTransientCount = 500u;
+    for (uint32_t i = 0u; i < kPersistCount; ++i) {
+        WidgetState* ws = state_map_get_or_insert(*ui, id_index(id("sm_persist"), i));
+        if (!ws) { ok = false; break; }
+        ws->scroll_pos.y = static_cast<float>(i + 1u);
+    }
+    for (uint32_t i = 0u; i < kTransientCount && ok; ++i) {
+        if (!state_map_get_or_insert(*ui, id_index(id("sm_transient"), i))) ok = false;
+    }
+    verify_invariants("after_frame1_rehash");
+
+    // Advance past kStateTransientUnseenFrames (600) and prune: all 200 persistent survive, transients evicted.
+    ui->frame_index = 700u;
+    std::memset(StateMap::seen_storage(ui->states.entries, ui->states.capacity), 0,
+                size_t(StateMap::seen_word_count(ui->states.capacity)) * sizeof(uint64_t));
+    // Touch 10 persistent widgets on frame 700 before pruning.
+    for (uint32_t i = 0u; i < 10u && ok; ++i) {
+        state_map_get_or_insert(*ui, id_index(id("sm_persist"), i));
+    }
+    state_map_prune(*ui, true);
+    verify_invariants("after_transient_prune");
+    for (uint32_t i = 0u; i < kPersistCount && ok; ++i) {
+        const WidgetState* ws = state_map_find(&ui->states, id_index(id("sm_persist"), i));
+        if (!ws || ws->scroll_pos.y != static_cast<float>(i + 1u)) {
+            std::fprintf(stderr, "statemap persistent widget %u lost after prune\n", i);
+            ok = false;
+            break;
+        }
+    }
+    for (uint32_t i = 0u; i < kTransientCount && ok; ++i) {
+        if (state_map_find(&ui->states, id_index(id("sm_transient"), i)) != nullptr) {
+            std::fprintf(stderr, "statemap transient widget %u leaked past prune\n", i);
+            ok = false;
+            break;
+        }
+    }
+
+    // Burst past kStatePersistentHighWater (16384) and verify LRU keeps pinned + newest entries and bounds total.
+    if (ok) {
+        const uint32_t pinned_id = id("sm_pinned_focus");
+        ui->frame_index = 701u;
+        std::memset(StateMap::seen_storage(ui->states.entries, ui->states.capacity), 0,
+                    size_t(StateMap::seen_word_count(ui->states.capacity)) * sizeof(uint64_t));
+        WidgetState* pws = state_map_get_or_insert(*ui, pinned_id);
+        if (pws) pws->scroll_pos.y = 42.0f;
+        ui->focus_id = pinned_id;
+
+        for (uint32_t i = 0u; i < 17000u && ok; ++i) {
+            ui->frame_index = 702u + (i / 1000u);
+            if ((i % 1000u) == 0u) {
+                std::memset(StateMap::seen_storage(ui->states.entries, ui->states.capacity), 0,
+                            size_t(StateMap::seen_word_count(ui->states.capacity)) * sizeof(uint64_t));
+            }
+            WidgetState* ws = state_map_get_or_insert(*ui, id_index(id("sm_lru"), i));
+            if (!ws) { ok = false; break; }
+            ws->scroll_pos.y = static_cast<float>(i + 1u);
+        }
+        ui->frame_index = 900u;
+        std::memset(StateMap::seen_storage(ui->states.entries, ui->states.capacity), 0,
+                    size_t(StateMap::seen_word_count(ui->states.capacity)) * sizeof(uint64_t));
+        state_map_prune(*ui, true);
+        verify_invariants("after_lru_eviction");
+        if (ok && ui->states.count > 12500u) {
+            std::fprintf(stderr, "statemap LRU failed to evict to target: count=%u\n", ui->states.count);
+            ok = false;
+        }
+        if (ok && state_map_find(&ui->states, pinned_id) == nullptr) {
+            std::fprintf(stderr, "statemap LRU evicted pinned focus_id\n");
+            ok = false;
+        }
+    }
+
+    destroy_context(ctx);
+    set_current_context(restore);
+    return ok;
+}
+
+bool verify_hinted_reprobe_table_property() noexcept {
+    FontAtlas atlas = {};
+    constexpr uint32_t kCap = 8u;
+    constexpr uint32_t kMask = kCap - 1u;
+    atlas.hinted_glyphs = static_cast<EmojiBitmapEntry*>(std::calloc(kCap, sizeof(EmojiBitmapEntry)));
+    if (!atlas.hinted_glyphs) return false;
+    atlas.hinted_cap = kCap;
+
+    auto find_key_for_bucket = [](uint16_t slot_idx, uint32_t want_bucket, uint32_t nth) noexcept -> uint64_t {
+        const uint64_t base = uint64_t(slot_idx + 1u) << 36u;
+        uint32_t seen = 0u;
+        for (uint64_t lo = 1u; lo < 100000u; ++lo) {
+            const uint64_t k = base | lo;
+            if ((uint32_t(hash_u64(k)) & kMask) == want_bucket) {
+                if (seen == nth) return k;
+                ++seen;
+            }
+        }
+        return 0u;
+    };
+    auto insert_key = [&](uint64_t k) noexcept {
+        uint32_t idx = uint32_t(hash_u64(k)) & kMask;
+        while (atlas.hinted_glyphs[idx].key) idx = (idx + 1u) & kMask;
+        atlas.hinted_glyphs[idx].key = k;
+        ++atlas.hinted_count;
+    };
+    auto probe_find = [&](uint64_t k) noexcept -> bool {
+        uint32_t idx = uint32_t(hash_u64(k)) & kMask;
+        for (uint32_t step = 0u; step < kCap; ++step) {
+            const uint64_t cur = atlas.hinted_glyphs[idx].key;
+            if (!cur) return false;
+            if (cur == k) return true;
+            idx = (idx + 1u) & kMask;
+        }
+        return false;
+    };
+
+    bool ok = true;
+    // 1. Minimal 8-slot wrap-around reprobe counterexample:
+    //    E(h=0, slot 0 -> evict), D(h=6, slot 0 -> evict), C(h=6, slot 1 -> keep), A(h=7, slot 1 -> keep).
+    {
+        const uint64_t key_e = find_key_for_bucket(0u, 0u, 0u);
+        const uint64_t key_d = find_key_for_bucket(0u, 6u, 0u);
+        const uint64_t key_c = find_key_for_bucket(1u, 6u, 0u);
+        const uint64_t key_a = find_key_for_bucket(1u, 7u, 0u);
+        insert_key(key_e);
+        insert_key(key_d);
+        insert_key(key_c);
+        insert_key(key_a);
+        evict_font_slot_hinted_glyphs(&atlas, 0u);
+        if (!probe_find(key_c) || !probe_find(key_a) || atlas.hinted_count != 2u) {
+            std::fprintf(stderr, "hinted_reprobe_table minimal CEX caught: find(C)=%d find(A)=%d count=%u\n",
+                         int(probe_find(key_c)), int(probe_find(key_a)), atlas.hinted_count);
+            ok = false;
+        }
+    }
+
+    // 2. Randomized eviction + reprobe property test (200 trials).
+    PropRng rng{0x6C62272E07BB0142ULL};
+    for (uint32_t trial = 0u; trial < 200u && ok; ++trial) {
+        std::memset(atlas.hinted_glyphs, 0, kCap * sizeof(EmojiBitmapEntry));
+        atlas.hinted_count = 0u;
+        uint64_t kept[kCap] = {};
+        uint32_t kept_count = 0u;
+        const uint32_t n = 2u + rng.u32(kCap - 2u);
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint16_t slot_idx = static_cast<uint16_t>(rng.u32(2u));
+            const uint64_t k = (uint64_t(slot_idx + 1u) << 36u) | (uint64_t(trial) * 64u + i + 1u);
+            insert_key(k);
+            if (slot_idx == 1u) kept[kept_count++] = k;
+        }
+        evict_font_slot_hinted_glyphs(&atlas, 0u);
+        if (atlas.hinted_count != kept_count) {
+            std::fprintf(stderr, "hinted_reprobe_table count mismatch trial=%u got=%u want=%u\n",
+                         trial, atlas.hinted_count, kept_count);
+            ok = false;
+            break;
+        }
+        for (uint32_t i = 0u; i < kept_count; ++i) {
+            if (!probe_find(kept[i])) {
+                std::fprintf(stderr, "hinted_reprobe_table orphaned key at trial=%u item=%u\n", trial, i);
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    std::free(atlas.hinted_glyphs);
+    return ok;
+}
+
+bool verify_sprite_update_uv_epoch_property() noexcept {
+    Context* restore = current_context();
+    Context* ctx = create_context({.headless = true, .gpu_driver = "nonexistent_driver_xyz"});
+    if (!ctx) return false;
+    uint8_t px16[16u * 16u * 4u];
+    uint8_t px32[32u * 32u * 4u];
+    std::memset(px16, 0xCC, sizeof(px16));
+    std::memset(px32, 0xEE, sizeof(px32));
+    const uint32_t sp = create_sprite_rgba(ctx, {.rgba_pixels = px16, .width = 16u, .height = 16u, .row_pitch_bytes = 16u * 4u});
+    bool ok = (sp != kInvalidSprite);
+    if (ok) {
+        // Call update_sprite_rgba when ctx->prim_count == 0 (between frames / during declaration)
+        // with resized dimensions that relocate the sprite in the atlas.
+        const uint32_t before_epoch = ctx->atlas.uv_epoch;
+        ok = update_sprite_rgba(ctx, sp, 32u, 32u, px32, 32u * 4u);
+        if (ok && ctx->atlas.uv_epoch == before_epoch) {
+            std::fprintf(stderr, "sprite_update_uv_epoch CEX caught: uv_epoch stayed %u after relocation with prim_count==0\n",
+                         before_epoch);
+            ok = false;
+        }
+    }
+    destroy_context(ctx);
+    set_current_context(restore);
+    return ok;
+}
+
 } // namespace etch

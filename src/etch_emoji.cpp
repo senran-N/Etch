@@ -589,14 +589,19 @@ void hinted_reprobe_table(FontAtlas* a) noexcept {
         if (!a->hinted_glyphs[i].key) { orig_empty = i; break; }
     }
     if (orig_empty >= cap) return;
-    for (uint32_t step = 1u; step < cap; ++step) {
-        const uint32_t k = (orig_empty + step) & mask;
-        const EmojiBitmapEntry e = a->hinted_glyphs[k];
-        if (!e.key) continue;
-        a->hinted_glyphs[k] = {};
-        uint32_t j = uint32_t(hash_u64(e.key)) & mask;
-        while (a->hinted_glyphs[j].key) j = (j + 1u) & mask;
-        a->hinted_glyphs[j] = e;
+    bool moved = true;
+    while (moved) {
+        moved = false;
+        for (uint32_t step = 0u; step < cap; ++step) {
+            const uint32_t k = (orig_empty + step) & mask;
+            const EmojiBitmapEntry e = a->hinted_glyphs[k];
+            if (!e.key) continue;
+            a->hinted_glyphs[k] = {};
+            uint32_t j = uint32_t(hash_u64(e.key)) & mask;
+            while (a->hinted_glyphs[j].key) j = (j + 1u) & mask;
+            a->hinted_glyphs[j] = e;
+            if (j != k) moved = true;
+        }
     }
 }
 

@@ -17,5 +17,10 @@ void inject_os_drop_complete(Context* ctx, Vec2 logical_pos, SDL_Window* window 
 void inject_file_dialog_result(Context* ctx, uint32_t request_tag, std::span<const Str> paths, bool cancelled = false, int32_t selected_filter = -1) noexcept;
 void rebuild_gpu_batches_for_test(Context* ctx) noexcept;
 bool verify_opaque_backdrop_depth() noexcept;
+bool verify_vlist_splice_and_fenwick_property() noexcept;
+bool verify_text_chunks_avl_rope_property() noexcept;
+bool verify_statemap_lifecycle_property() noexcept;
+bool verify_hinted_reprobe_table_property() noexcept;
+bool verify_sprite_update_uv_epoch_property() noexcept;
 
 } // namespace etch

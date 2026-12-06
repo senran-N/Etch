@@ -32,6 +32,7 @@
 #include "checks_elastic_restraint.h"
 #include "checks_mobile_core.h"
 #include "checks_mobile_interactions.h"
+#include "checks_property_invariants.h"
 #include "etch_quad_vs_msl.h"
 #include "etch_quad_ps_msl.h"
 #include "etch_subpixel_vs_msl.h"
@@ -903,6 +904,7 @@ int main(int argc,char** argv) {
     if(argc==2 && std::strcmp(argv[1],"--suite=expressive_fx")==0) { ensure_test_video(); return finish_tests(verify_expressive_fx() ? 0 : 1); }
     if(argc==2 && std::strcmp(argv[1],"--suite=hybrid_text")==0) { ensure_test_video(); return finish_tests(verify_hybrid_text() ? 0 : 1); }
     if(argc==2 && std::strcmp(argv[1],"--suite=elastic_restraint")==0) { ensure_test_video(); return finish_tests((verify_elastic_restraint_cpu() && verify_elastic_restraint_gpu()) ? 0 : 1); }
+    if(argc==2 && std::strcmp(argv[1],"--suite=property_invariants")==0) return finish_tests(verify_property_invariants() ? 0 : 1);
     const char* names[]={"arena_and_elasticity","unicode_bidi_grapheme","layout_clay_flex_grid","fenwick_virtual_list_1m","widgets_and_dockspace","text_buffer_and_code_editor","a11y_semantic_tree","headless_gpu_invariants"};
     const char* selected=argc==2 && std::strncmp(argv[1],"--suite=",8)==0?argv[1]+8:nullptr;
     if(argc>1 && !selected) { return 2; } bool found=false,ok=true;

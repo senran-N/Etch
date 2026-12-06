@@ -1862,7 +1862,8 @@ inline void layout_size_axis_tree(LayoutEngine* le, uint32_t root_idx, bool x_ax
             if (along_axis) {
                 inner_content += ch_dim + margin_ax;
                 const bool resizable = !ch.is_text
-                    ? (cs.kind != SizingKind::Percent && cs.kind != SizingKind::Fixed)
+                    ? (cs.kind != SizingKind::Percent &&
+                       (cs.kind != SizingKind::Fixed || layout_flex_grow(le, ch) > 0.0f))
                     : (x_axis && (le->text_data.data[ch.text_idx].cfg.wrap || le->text_data.data[ch.text_idx].cfg.ellipsis || le->text_data.data[ch.text_idx].cfg.max_lines > 0u));
                 if (resizable) le->scratch_children.push(ci);
             } else {
@@ -1893,10 +1894,14 @@ inline void layout_size_axis_tree(LayoutEngine* le, uint32_t root_idx, bool x_ax
                 for (uint32_t i = 0; i < le->scratch_children.count; ++i) {
                     const uint32_t ci = le->scratch_children.data[i];
                     const LayoutNode& ch = le->nodes.data[ci];
-                    if (!ch.is_text && ch.cold_idx != kLayoutInvalidNode) {
-                        const float fs = le->cold_nodes.data[ch.cold_idx].flex_shrink;
-                        if (fs <= 0.0f) continue;
-                        if (std::fabs(fs - 1.0f) > 1e-4f) weighted_shrink = true;
+                    if (!ch.is_text) {
+                        const Sizing& cs = x_axis ? ch.cfg.width : ch.cfg.height;
+                        if (cs.kind == SizingKind::Fixed) continue;
+                        if (ch.cold_idx != kLayoutInvalidNode) {
+                            const float fs = le->cold_nodes.data[ch.cold_idx].flex_shrink;
+                            if (fs <= 0.0f) continue;
+                            if (std::fabs(fs - 1.0f) > 1e-4f) weighted_shrink = true;
+                        }
                     }
                     le->scratch_children.data[kept_s++] = ci;
                 }

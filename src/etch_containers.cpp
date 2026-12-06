@@ -487,7 +487,9 @@ VarVirtualListCache* prepare_vlist_raw(
                 float height = h;
                 if (row >= old_count) {
                     height = measure_fn ? measure_fn(row, user_data) : (c_measure_fn ? c_measure_fn(row, user_data) : h);
-                    height = std::isfinite(height) ? clamp_range(height, 1, 16384) : h;
+                    height = std::isfinite(height)
+                        ? (c->uncapped_heights ? std::fmax(height, 1.0f) : clamp_range(height, 1.0f, 16384.0f))
+                        : h;
                     chunks[chunk][row % 256] = height;
                 } else height = chunks[chunk][row % 256];
                 sum += double(height) + gap;
@@ -553,6 +555,7 @@ double vlist_row_top(VarVirtualListCache* c, uint32_t row) noexcept {
     return y;
 }
 uint32_t vlist_find_first_at_y(VarVirtualListCache* c, double y) noexcept {
+    if (!c || c->item_count == 0u || c->chunk_count == 0u) return 0u;
     uint32_t chunk = 0;
     double prefix = 0;
     for (;;) {
@@ -651,7 +654,7 @@ void apply_vlist_scroll_to_row(
     if (target_y < 0.0) {
         target_y = 0.0;
     }
-    if (vc->vscroll_max_y > 0.0 && target_y > vc->vscroll_max_y) {
+    if ((cache || vc->vscroll_total_h > 0.0) && target_y > vc->vscroll_max_y) {
         target_y = vc->vscroll_max_y;
     }
     vc->vscroll_pos_y = target_y;
@@ -720,7 +723,18 @@ bool editor_vlist_splice(VarVirtualListCache* c, uint32_t edit_line, uint32_t ol
         const uint32_t row_start = ch * kVarListChunkSize;
         const uint32_t row_end = row_start + std::min(new_count - row_start, kVarListChunkSize);
         const bool overlaps_edit = (row_start < edit_end_new) && (row_end > edit_line);
-        const bool had_chunk = (ch < old_chunk_count) && (c->chunks[ch] != nullptr);
+        bool had_chunk = (row_start < edit_line) && (ch < old_chunk_count) && (c->chunks[ch] != nullptr);
+        if (!had_chunk && row_end > edit_end_new) {
+            const uint32_t tail_first = std::max(row_start, edit_end_new);
+            const uint32_t old_first_ch = static_cast<uint32_t>(static_cast<int64_t>(tail_first) - delta) / kVarListChunkSize;
+            const uint32_t old_last_ch = static_cast<uint32_t>(static_cast<int64_t>(row_end - 1u) - delta) / kVarListChunkSize;
+            for (uint32_t oc = old_first_ch; oc <= old_last_ch && oc < old_chunk_count; ++oc) {
+                if (c->chunks[oc] != nullptr) {
+                    had_chunk = true;
+                    break;
+                }
+            }
+        }
         if (!overlaps_edit && !had_chunk) {
             continue;
         }
@@ -1013,6 +1027,9 @@ VirtualListSlice begin_virtual_list_with_c_measure(const VirtualListDesc& desc, 
     decl.clip_x = true;
     decl.clip_y = true;
     decl.scroll_y = true;
+    decl.nonrect_clip = eff_radius.tl > 0.0f || eff_radius.tr > 0.0f ||
+                        eff_radius.br > 0.0f || eff_radius.bl > 0.0f ||
+                        (std::isfinite(desc.scroll_fade_px) && desc.scroll_fade_px > 0.0f);
     decl.child_offset = { 0.0f, child_offset_y };
     if (has_border || desc.show_scrollbar) {
         decl.emit_border = true;
@@ -1073,8 +1090,8 @@ void set_virtual_list_scroll_offset(uint32_t list_id, double offset_y, bool stop
         ws->is_virtual_list = true;
         if (WidgetCold* vc = ensure_widget_cold(ws)) {
             vc->vlist_pending_scroll = false;
-            double clamped = (offset_y > 0.0) ? offset_y : 0.0;
-            if (vc->vscroll_max_y > 0.0) {
+            double clamped = (std::isfinite(offset_y) && offset_y > 0.0) ? offset_y : 0.0;
+            if (vc->vscroll_total_h > 0.0) {
                 clamped = clamp_double(clamped, 0.0, vc->vscroll_max_y);
             }
             vc->vscroll_pos_y = clamped;

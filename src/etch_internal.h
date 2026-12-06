@@ -808,6 +808,7 @@ struct SubtreeCacheEntry {
     uint32_t viewport_w = 0;
     uint32_t viewport_h = 0;
     Rect logical_bounds = {};
+    Rect last_replayed_bounds = {};
     Vec2 origin_px = {};
     PodBuf<LayoutBoundsEntry> layout_bounds = {};
     CachedLayoutBounds* retained_bounds = nullptr;

@@ -456,43 +456,46 @@ bool update_sprite_rgba(Context* ctx, uint32_t id, uint32_t w, uint32_t h, const
     next.height = h;
     *s = next;
     write_sprite(&ctx->atlas, next, pixels, pitch ? pitch : w * 4);
-    if (ctx->prim_count && old.width && old.height &&
-        (next.x != old.x || next.y != old.y || w != old.width || h != old.height)) {
-        const auto& a = ctx->atlas;
-        const float aw = float(a.width), ah = float(a.height);
-        const float ox = float(old.x + 1), oy = float(old.y + 1);
-        const float nx = float(next.x + 1), ny = float(next.y + 1);
-        const float ow = float(old.width), oh = float(old.height);
-        const float nw = float(w), nh = float(h);
-        const auto remap = [](float u, float o, float old_dim, float n, float new_dim, float dim) noexcept {
-            float t = (u * dim - o) / old_dim;
-            if (t < 0.0f) t = 0.0f;
-            if (t > 1.0f) t = 1.0f;
-            return (n + t * new_dim) / dim;
-        };
-        const auto remap_list = [&](Prim* list, uint32_t count) noexcept {
-            for (uint32_t i = 0; i < count; ++i) {
-                auto& p = list[i];
-                if ((p.style.x & 0xFu) != uint32_t(PrimKind::Texture) || ((p.style.x >> 10) & 0xFu) != 0)
-                    continue;
-                const float u0 = float(p.payload.x & 65535u) / 65535.0f;
-                const float v0 = float(p.payload.x >> 16) / 65535.0f;
-                const float u1 = float(p.payload.y & 65535u) / 65535.0f;
-                const float v1 = float(p.payload.y >> 16) / 65535.0f;
-                const float mx = 0.5f * (u0 + u1) * aw, my = 0.5f * (v0 + v1) * ah;
-                if (mx < float(old.x) || mx >= float(old.x + old.alloc_w) ||
-                    my < float(old.y) || my >= float(old.y + old.alloc_h))
-                    continue;
-                p.payload.x = pack_unorm16x2(remap(u0, ox, ow, nx, nw, aw),
-                                             remap(v0, oy, oh, ny, nh, ah));
-                p.payload.y = pack_unorm16x2(remap(u1, ox, ow, nx, nw, aw),
-                                             remap(v1, oy, oh, ny, nh, ah));
-            }
-        };
-        remap_list(ctx->prims, ctx->prim_count);
-        if (!ctx->in_frame && ctx->gpu_batch_count != 0u)
-            remap_list(ctx->gpu_prims, ctx->prim_count);
-        remap_list(ctx->filter_prims, ctx->filter_prim_count);
+    const bool uv_changed = old.width && old.height &&
+        (next.x != old.x || next.y != old.y || w != old.width || h != old.height);
+    if (uv_changed) {
+        if (ctx->prim_count) {
+            const auto& a = ctx->atlas;
+            const float aw = float(a.width), ah = float(a.height);
+            const float ox = float(old.x + 1), oy = float(old.y + 1);
+            const float nx = float(next.x + 1), ny = float(next.y + 1);
+            const float ow = float(old.width), oh = float(old.height);
+            const float nw = float(w), nh = float(h);
+            const auto remap = [](float u, float o, float old_dim, float n, float new_dim, float dim) noexcept {
+                float t = (u * dim - o) / old_dim;
+                if (t < 0.0f) t = 0.0f;
+                if (t > 1.0f) t = 1.0f;
+                return (n + t * new_dim) / dim;
+            };
+            const auto remap_list = [&](Prim* list, uint32_t count) noexcept {
+                for (uint32_t i = 0; i < count; ++i) {
+                    auto& p = list[i];
+                    if ((p.style.x & 0xFu) != uint32_t(PrimKind::Texture) || ((p.style.x >> 10) & 0xFu) != 0)
+                        continue;
+                    const float u0 = float(p.payload.x & 65535u) / 65535.0f;
+                    const float v0 = float(p.payload.x >> 16) / 65535.0f;
+                    const float u1 = float(p.payload.y & 65535u) / 65535.0f;
+                    const float v1 = float(p.payload.y >> 16) / 65535.0f;
+                    const float mx = 0.5f * (u0 + u1) * aw, my = 0.5f * (v0 + v1) * ah;
+                    if (mx < float(old.x) || mx >= float(old.x + old.alloc_w) ||
+                        my < float(old.y) || my >= float(old.y + old.alloc_h))
+                        continue;
+                    p.payload.x = pack_unorm16x2(remap(u0, ox, ow, nx, nw, aw),
+                                                 remap(v0, oy, oh, ny, nh, ah));
+                    p.payload.y = pack_unorm16x2(remap(u1, ox, ow, nx, nw, aw),
+                                                 remap(v1, oy, oh, ny, nh, ah));
+                }
+            };
+            remap_list(ctx->prims, ctx->prim_count);
+            if (!ctx->in_frame && ctx->gpu_batch_count != 0u)
+                remap_list(ctx->gpu_prims, ctx->prim_count);
+            remap_list(ctx->filter_prims, ctx->filter_prim_count);
+        }
         ++ctx->atlas.uv_epoch;
     }
     return true;

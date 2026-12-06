@@ -3487,18 +3487,20 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
             entry->font_revision == ctx->atlas.font_revision &&
             (retain_layout ? (entry->text_scale == (ctx->auto_sys_text_scale ? ctx->effective_text_scale : 1.0f) &&
                               entry->layout_direction == ctx->effective_layout_direction)
-                           : entry->atlas_uv_epoch == ctx->atlas.uv_epoch) &&
+                           : (entry->atlas_uv_epoch == ctx->atlas.uv_epoch &&
+                              entry->pixel_snap == ui.pixel_snap)) &&
             entry->dpi_scale == ui.dpi_scale &&
             entry->viewport_w == ui.viewport_w &&
             entry->viewport_h == ui.viewport_h)
         {
             bool interactive_hot = false;
             if (entry->has_interactive && !retain_layout) {
+                const Rect cur_bounds = entry->last_replayed_bounds;
                 const Rect expanded = {
-                    entry->logical_bounds.x - 2.0f,
-                    entry->logical_bounds.y - 2.0f,
-                    entry->logical_bounds.w + 4.0f,
-                    entry->logical_bounds.h + 4.0f,
+                    cur_bounds.x - 2.0f,
+                    cur_bounds.y - 2.0f,
+                    cur_bounds.w + 4.0f,
+                    cur_bounds.h + 4.0f,
                 };
                 const bool has_wheel = (ui.frame_scroll_delta.x != 0.0f || ui.frame_scroll_delta.y != 0.0f);
                 if ((ui.has_pointer && expanded.contains(ui.pointer_pos)) ||
@@ -3510,7 +3512,8 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
                     for (uint32_t i = 0; i < entry->hitbox_count; ++i) {
                         const uint32_t hid = entry->hitboxes[i].id;
                         if (hid == 0u) continue;
-                        if (hid == ui.active_id || hid == ui.focus_id || hid == ui.right_active_id) {
+                        if (hid == ui.active_id || hid == ui.focus_id || hid == ui.right_active_id ||
+                            hid == ui.hovered_span_id) {
                             interactive_hot = true;
                             break;
                         }

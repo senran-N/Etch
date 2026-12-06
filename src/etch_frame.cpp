@@ -796,6 +796,7 @@ void end_frame(Context* ctx_arg) noexcept {
                 entry->viewport_w = ctx->active_ui->viewport_w;
                 entry->viewport_h = ctx->active_ui->viewport_h;
                 entry->logical_bounds = cmd->bounds;
+                entry->last_replayed_bounds = cmd->bounds;
                 entry->origin_px = {cmd->bounds.x * dpi, cmd->bounds.y * dpi};
                 entry->has_interactive = meta->has_interactive;
                 entry->viewport_clip_only = retain_layout || cap.viewport_clip_only;
@@ -819,6 +820,7 @@ void end_frame(Context* ctx_arg) noexcept {
                 }
                 const float dx_logical = cmd->bounds.x - entry->logical_bounds.x;
                 const float dy_logical = cmd->bounds.y - entry->logical_bounds.y;
+                entry->last_replayed_bounds = cmd->bounds;
                 const float dx_px = cmd->bounds.x * dpi - entry->origin_px.x;
                 const float dy_px = cmd->bounds.y * dpi - entry->origin_px.y;
                 const float c_x0 = cur_clip.rect.x;
