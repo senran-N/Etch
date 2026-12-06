@@ -1474,7 +1474,8 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
             fail("posix_c_utf8_normalization");
         }
 
-        // BCP-47 script subtags override language defaults (az-Arab -> RTL, ar-Latn -> LTR, ku/ug/dv -> RTL).
+        // BCP-47 script subtags override language defaults (az-Arab -> RTL, ar-Latn -> LTR, ku/ug/dv -> RTL),
+        // while 1-char extension/private-use singletons (x, u, t) stop script scanning (en-x-arab -> LTR).
         reset_layout_direction(ctx);
         apply_system_preferences(ctx, false, false, true);
         set_locale(ctx, str_lit("az-Arab"));
@@ -1483,6 +1484,14 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
         if (active_layout_direction(ctx) != LayoutDirection::Ltr) fail("locale_ar_latn_ltr");
         set_locale(ctx, str_lit("az-Latn"));
         if (active_layout_direction(ctx) != LayoutDirection::Ltr) fail("locale_az_latn_ltr");
+        set_locale(ctx, str_lit("en-x-arab"));
+        if (active_layout_direction(ctx) != LayoutDirection::Ltr) fail("locale_en_x_arab_ltr");
+        set_locale(ctx, str_lit("en-u-arab"));
+        if (active_layout_direction(ctx) != LayoutDirection::Ltr) fail("locale_en_u_arab_ltr");
+        set_locale(ctx, str_lit("ar-x-latn"));
+        if (active_layout_direction(ctx) != LayoutDirection::Rtl) fail("locale_ar_x_latn_rtl");
+        set_locale(ctx, str_lit("sr-Latn-RS-x-arab"));
+        if (active_layout_direction(ctx) != LayoutDirection::Ltr) fail("locale_sr_latn_x_arab_ltr");
         set_locale(ctx, str_lit("ug-CN"));
         if (active_layout_direction(ctx) != LayoutDirection::Rtl) fail("locale_ug_rtl");
         set_locale(ctx, str_lit("ku-IQ"));
@@ -1492,26 +1501,54 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
         apply_system_preferences(ctx, false, false, false);
         reset_layout_direction(ctx);
 
-        // Locale switch clears fallback_miss_count and triggers LayoutEngine text_cache reset.
+        // Locale switch clears fallback_miss_count and triggers LayoutEngine text_cache reset
+        // both across frames AND immediately mid-frame (without clobbering earlier wrapped words).
         ctx->atlas.fallback_miss_cps[0] = 0x10FFFDu;
         ctx->atlas.fallback_miss_count = 1u;
         set_locale(ctx, str_lit("zh-Hans"));
         if (ctx->atlas.fallback_miss_count != 0u || ctx->atlas.fallback_miss_cps[0] != 0u) {
             fail("locale_switch_clears_fallback_misses");
         }
+        const uint32_t mid_wrap_a = id("mid_frame_wrap_a");
+        const uint32_t mid_wrap_b = id("mid_frame_wrap_b");
         begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 200u});
-        text(str_lit("Cache invalidation probe"));
-        end_frame(ctx);
+        begin_box({.axis = Axis::Col, .width = Sizing::fixed(160.0f), .height = Sizing::fixed(160.0f)});
+        begin_box({.id = mid_wrap_a, .width = Sizing::grow()});
+        text(str_lit("alpha beta gamma delta epsilon"), {.wrap = true});
+        end_box();
+        if (!ctx->active_ui->layout || ctx->active_ui->layout->text_cache_count == 0u) {
+            fail("mid_frame_cache_primed");
+        }
         const uint32_t loc_hash_before = ctx->active_ui->applied_locale_hash;
         set_locale(ctx, str_lit("ja-JP"));
-        begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 200u});
-        text(str_lit("Cache invalidation probe"));
-        end_frame(ctx);
-        if (ctx->active_ui->applied_locale_hash == loc_hash_before ||
+        if (ctx->active_ui->layout->text_cache_count != 0u ||
+            !ctx->active_ui->layout->text_cache_full ||
+            ctx->active_ui->applied_locale_hash == loc_hash_before ||
             ctx->active_ui->applied_locale_hash != ctx->active_locale_hash)
         {
-            fail("layout_text_cache_locale_invalidation");
+            fail("mid_frame_locale_immediate_cache_reset");
         }
+        set_layout_direction(ctx, LayoutDirection::Rtl);
+        if (ctx->active_ui->applied_layout_direction != LayoutDirection::Rtl) {
+            fail("mid_frame_rtl_immediate_sync");
+        }
+        begin_box({.id = mid_wrap_b, .width = Sizing::grow()});
+        text(str_lit("alpha beta gamma delta epsilon"), {.wrap = true});
+        end_box();
+        end_box();
+        end_frame(ctx);
+        const Rect mwa = element_bounds(mid_wrap_a);
+        const Rect mwb = element_bounds(mid_wrap_b);
+        if (mwa.w <= 0.0f || mwa.h <= 0.0f || mwb.w <= 0.0f || mwb.h <= 0.0f) {
+            fail("mid_frame_wrapped_text_preserved");
+        }
+        // Next frame layout_begin() reclaims text_cache_full cleanly.
+        begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 200u});
+        if (ctx->active_ui->layout->text_cache_full) {
+            fail("mid_frame_next_begin_reclaims");
+        }
+        end_frame(ctx);
+        reset_layout_direction(ctx);
 
         // AsciiFastFont must NOT accept neutral-only ASCII in RTL mode.
         set_locale(ctx, str_lit("en-US"));

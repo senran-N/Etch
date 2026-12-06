@@ -824,13 +824,13 @@ uint32_t hit_line_segment_x(
         return seg_len;
     }
 
-    const FontSlot& primary = ctx->atlas.slots[slot_idx];
+    const float primary_space_adv_em = ctx->atlas.slots[slot_idx].space_advance_em;
     bool last_run_rtl = false;
     uint32_t last_run_start = 0u;
     uint32_t pos = 0u;
     while (pos < seg_len) {
         if (seg[pos] == '\t') {
-            const float adv = static_cast<float>(tab_width) * primary.space_advance_em * base_px + letter_spacing;
+            const float adv = static_cast<float>(tab_width) * primary_space_adv_em * base_px + letter_spacing;
             if (local_x < pen_x + 0.5f * adv) {
                 return pos;
             }
@@ -1503,7 +1503,9 @@ void emit_utf8_glyph_run(
     if (primary_slot == kInvalidFont) {
         return;
     }
-    const FontSlot& primary = ctx->atlas.slots[primary_slot];
+    const float primary_space_adv_em = ctx->atlas.slots[primary_slot].space_advance_em;
+    const float primary_bullet_adv_em = ctx->atlas.slots[primary_slot].bullet_advance_em;
+    const uint32_t primary_bullet_glyph_id = ctx->atlas.slots[primary_slot].bullet_glyph_id;
     const float base_px = (font_size_px > 0.0f) ? font_size_px : 13.0f;
     const float phys_px = base_px * dpi;
 
@@ -1515,7 +1517,7 @@ void emit_utf8_glyph_run(
         return color;
     };
     if (mask_bullets) {
-        const float bullet_adv_logical = primary.bullet_advance_em * base_px + letter_spacing;
+        const float bullet_adv_logical = primary_bullet_adv_em * base_px + letter_spacing;
         const char* p = s;
         const char* end = s + len;
         while (p < end) {
@@ -1531,7 +1533,7 @@ void emit_utf8_glyph_run(
             const float pen_x_px = (origin_x + *io_pen_x - scroll_x) * dpi;
             const float base_y_px = (origin_y + *io_pen_y - scroll_y) * dpi + ascender_px;
             emit_slug_glyph_quad(
-                ctx, primary_slot, primary.bullet_glyph_id, phys_px, pen_x_px, base_y_px, 0.0f, 0.0f, clip_px,
+                ctx, primary_slot, primary_bullet_glyph_id, phys_px, pen_x_px, base_y_px, 0.0f, 0.0f, clip_px,
                 cluster_color(byte_base + static_cast<uint32_t>(start - s), byte_base + static_cast<uint32_t>(p - s)));
             *io_pen_x += bullet_adv_logical;
         }
@@ -1550,7 +1552,7 @@ void emit_utf8_glyph_run(
             continue;
         }
         if (ch == '\t') {
-            *io_pen_x += static_cast<float>(tab_width) * primary.space_advance_em * base_px + letter_spacing;
+            *io_pen_x += static_cast<float>(tab_width) * primary_space_adv_em * base_px + letter_spacing;
             ++pos;
             continue;
         }
@@ -3180,14 +3182,13 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     continue;
                 }
                 if (op.key == SDLK_C || op.key == SDLK_X) {
+                    bool clip_ok = desc.password;
                     if (!desc.password && has_sel && buf) {
                         const uint32_t s_len = sel_max - sel_min;
                         const Str slice = ctx->frame_arena.push_str(buf + sel_min, s_len);
-                        if (slice.chars) {
-                            (void)set_clipboard_text(slice.chars);
-                        }
+                        clip_ok = slice.chars && set_clipboard_text(slice.chars);
                     }
-                    if (op.key == SDLK_X && writable && has_sel) {
+                    if (op.key == SDLK_X && writable && has_sel && clip_ok) {
                         cursor = erase_text_range(buf, &len, anchor, cursor);
                         anchor = cursor;
                         record_edit(0u);

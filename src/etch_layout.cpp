@@ -246,7 +246,8 @@ void emit_text_cmd_pass(
     const uint32_t* terminal_columns,
     float terminal_cell_width,
     uint16_t primary_slot,
-    const FontSlot& primary,
+    float primary_ascent_em,
+    float primary_space_adv_em,
     float start_y_logical,
     float line_h_logical,
     Vec2 pass_offset_logical,
@@ -254,7 +255,7 @@ void emit_text_cmd_pass(
     bool use_wipe) noexcept
 {
     const float phys_px = tc.size * scale;
-    const float asc_px = primary.ascent_em * phys_px;
+    const float asc_px = primary_ascent_em * phys_px;
     const float ls_px = tc.letter_spacing * scale;
 
     uint32_t line_idx = 0u;
@@ -325,7 +326,7 @@ void emit_text_cmd_pass(
         uint32_t run_pos = elided && tc.ellipsis ? trim_end : pos;
         while (run_pos < trim_end) {
             if (tc.text.chars[run_pos] == '\t') {
-                pen_x += 4.0f * primary.space_advance_em * phys_px + ls_px;
+                pen_x += 4.0f * primary_space_adv_em * phys_px + ls_px;
                 ++run_pos;
                 continue;
             }
@@ -395,7 +396,8 @@ void emit_draw_text_cmd(
     if (primary_slot == kInvalidFont) {
         return;
     }
-    const FontSlot& primary = ctx->atlas.slots[primary_slot];
+    const float primary_ascent_em = ctx->atlas.slots[primary_slot].ascent_em;
+    const float primary_space_adv_em = ctx->atlas.slots[primary_slot].space_advance_em;
 
     uint32_t line_count = 0u;
     float line_h_logical = 0.0f;
@@ -417,7 +419,7 @@ void emit_draw_text_cmd(
     } else if (tc.align_y == AlignY::Bottom) {
         start_y_logical -= total_sz.y;
     } else if (tc.align_y == AlignY::Baseline) {
-        start_y_logical -= primary.ascent_em * tc.size;
+        start_y_logical -= primary_ascent_em * tc.size;
     }
 
     if (shadow_col.a > 0u) {
@@ -428,7 +430,7 @@ void emit_draw_text_cmd(
         const float blur = (std::isfinite(tc.shadow_blur) && tc.shadow_blur > 0.0f) ? tc.shadow_blur : 0.0f;
         if (blur <= 0.5f) {
             emit_text_cmd_pass(ctx, tc, origin, scale, clip, terminal_columns, terminal_cell_width,
-                primary_slot, primary, start_y_logical, line_h_logical, base_off, shadow_col, false);
+                primary_slot, primary_ascent_em, primary_space_adv_em, start_y_logical, line_h_logical, base_off, shadow_col, false);
         } else {
             static constexpr float kCos8[8] = {1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f, 0.0f, 0.70710678f};
             static constexpr float kSin8[8] = {0.0f, 0.70710678f, 1.0f, 0.70710678f, 0.0f, -0.70710678f, -1.0f, -0.70710678f};
@@ -442,7 +444,7 @@ void emit_draw_text_cmd(
                 const Color tap_col = {shadow_col.r, shadow_col.g, shadow_col.b, inner_a};
                 for (uint32_t k = 0u; k < 8u; ++k) {
                     emit_text_cmd_pass(ctx, tc, origin, scale, clip, terminal_columns, terminal_cell_width,
-                        primary_slot, primary, start_y_logical, line_h_logical,
+                        primary_slot, primary_ascent_em, primary_space_adv_em, start_y_logical, line_h_logical,
                         {base_off.x + kCos8[k] * r, base_off.y + kSin8[k] * r}, tap_col, false);
                 }
             }
@@ -453,7 +455,7 @@ void emit_draw_text_cmd(
                     const Color tap_col = {shadow_col.r, shadow_col.g, shadow_col.b, outer_a};
                     for (uint32_t k = 0u; k < 4u; ++k) {
                         emit_text_cmd_pass(ctx, tc, origin, scale, clip, terminal_columns, terminal_cell_width,
-                            primary_slot, primary, start_y_logical, line_h_logical,
+                            primary_slot, primary_ascent_em, primary_space_adv_em, start_y_logical, line_h_logical,
                             {base_off.x + kCos4[k] * r_out, base_off.y + kSin4[k] * r_out}, tap_col, false);
                     }
                 }
@@ -463,7 +465,7 @@ void emit_draw_text_cmd(
 
     if (has_main) {
         emit_text_cmd_pass(ctx, tc, origin, scale, clip, terminal_columns, terminal_cell_width,
-            primary_slot, primary, start_y_logical, line_h_logical, {0.0f, 0.0f}, tc.color, tc.has_wipe);
+            primary_slot, primary_ascent_em, primary_space_adv_em, start_y_logical, line_h_logical, {0.0f, 0.0f}, tc.color, tc.has_wipe);
     }
 }
 

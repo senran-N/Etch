@@ -864,6 +864,60 @@ inline bool verify_elastic_restraint_gpu() noexcept {
             .user_data = &sc,
         });
         check(star_ok && sc.center_white && sc.tips_red && sc.lens_white && sc.crescents_blue, __LINE__);
+
+        // Shallow 2-curve quadratic lens whose control deviation (8px) is below overall tol (span 20000 -> tol=10px):
+        // must NOT flatten into a zero-area two-segment chord, both standalone AND intersecting a vertical bar!
+        begin_frame(ctx, {.viewport_w = 340, .viewport_h = 160, .dpi_scale = 1.0f});
+        begin_box({.width = Sizing::fixed(340), .height = Sizing::fixed(160)});
+        // Top: standalone shallow 2-curve lens (y=36..44, midpoint y=40) + distant contour to set tol=10px.
+        draw_filled_path({
+            .svg_path_d = str_lit("M20 40 Q170 32 320 40 Q170 48 20 40 Z M20000 40 H20020 V50 H20000 Z"),
+            .fill = Color::rgba8(220, 30, 30, 255),
+            .fill_rule = FillRule::EvenOdd,
+        });
+        // Bottom: shallow 2-curve lens (y=116..124) intersecting vertical bar (x=150..190, y=95..145) + distant contour.
+        draw_filled_path({
+            .svg_path_d = str_lit("M20 120 Q170 112 320 120 Q170 128 20 120 Z "
+                                  "M150 95 H190 V145 H150 Z M20000 120 H20020 V130 H20000 Z"),
+            .fill = Color::rgba8(25, 90, 230, 255),
+            .fill_rule = FillRule::EvenOdd,
+        });
+        end_box();
+        end_frame(ctx);
+        struct LensCheck {
+            bool top_center_red = false;
+            bool bot_wing_blue = false;
+            bool bot_overlap_white = false;
+            bool bot_bar_blue = false;
+        } lc = {};
+        const bool lens_ok = render_headless_pixels(ctx, {
+            .frame_width = 340,
+            .frame_height = 160,
+            .clear_color = Color::white(),
+            .receive = [](const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void* ud) noexcept -> bool {
+                if (!rgba || w < 340u || h < 160u) return false;
+                auto* out = static_cast<LensCheck*>(ud);
+                const auto at = [&](uint32_t x, uint32_t y) noexcept -> const uint8_t* {
+                    return rgba + size_t(y) * pitch + size_t(x) * 4u;
+                };
+                const auto is_white = [](const uint8_t* p) noexcept {
+                    return p[0] > 240u && p[1] > 240u && p[2] > 240u;
+                };
+                const auto is_red = [](const uint8_t* p) noexcept {
+                    return p[0] > 190u && p[1] < 70u && p[2] < 70u;
+                };
+                const auto is_blue = [](const uint8_t* p) noexcept {
+                    return p[2] > 190u && p[0] < 70u;
+                };
+                out->top_center_red = is_red(at(170u, 40u));
+                out->bot_wing_blue = is_blue(at(100u, 120u)) && is_blue(at(240u, 120u));
+                out->bot_overlap_white = is_white(at(170u, 120u));
+                out->bot_bar_blue = is_blue(at(170u, 102u)) && is_blue(at(170u, 138u));
+                return true;
+            },
+            .user_data = &lc,
+        });
+        check(lens_ok && lc.top_center_red && lc.bot_wing_blue && lc.bot_overlap_white && lc.bot_bar_blue, __LINE__);
     }
 
     // 5. Tier 2A: Concurrent SVG rasterization + font registration thread-safety stress test.

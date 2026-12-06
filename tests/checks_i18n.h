@@ -406,6 +406,47 @@ inline bool verify_i18n_checks() noexcept {
         close_popup();
     }
 
+    // 6. FontSlot snapshot safety across dynamic fallback font growth + '\t' in text_input, code_editor, and draw_text.
+    {
+        Context* fresh = create_context({.headless = true, .gpu_driver = "nonexistent_driver_xyz"});
+        if (!fresh) {
+            fail("font_slot_snapshot_ctx_create");
+        } else {
+            set_current_context(fresh);
+            char ti_buf[64] = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\tA";
+            const uint32_t ti_id = id("t2a_slot_snap_ti");
+            const uint32_t ce_id = id("t2a_slot_snap_ce");
+            TextBuffer ce_tb = {};
+            if (!init_text_buffer(&ce_tb, str_lit("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\tA"))) {
+                fail("font_slot_snapshot_tb_init");
+            } else {
+                const auto run_snap = [&](Vec2 ptr, bool down) noexcept -> TextInputResult {
+                    begin_frame(fresh, {.viewport_w = 500u, .viewport_h = 260u, .pointer_pos = ptr, .pointer_down = down});
+                    begin_box({.axis = Axis::Col, .width = Sizing::fixed(460.0f), .height = Sizing::fixed(240.0f), .gap = 8.0f});
+                    const TextInputResult r = text_input({.id = ti_id, .buffer = ti_buf, .capacity = sizeof(ti_buf), .width = Sizing::fixed(320.0f)});
+                    (void)code_editor({.id = ce_id, .buffer = &ce_tb, .width = Sizing::fixed(320.0f), .height = Sizing::fixed(80.0f)});
+                    begin_box({.width = Sizing::fixed(320.0f), .height = Sizing::fixed(32.0f)});
+                    draw_text({.text = str_lit("\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\tA"), .pos = {4.0f, 4.0f}, .size = 14.0f,
+                               .shadow_color = Color::rgba8(0, 0, 0, 128), .shadow_offset = {1.0f, 1.0f}});
+                    end_box();
+                    end_box();
+                    end_frame(fresh);
+                    return r;
+                };
+                (void)run_snap({-10.0f, -10.0f}, false);
+                const Rect tir = element_bounds(ti_id);
+                const TextInputResult clicked_end = run_snap({tir.x + tir.w - 8.0f, tir.y + tir.h * 0.5f}, true);
+                (void)run_snap({tir.x + tir.w - 8.0f, tir.y + tir.h * 0.5f}, false);
+                if (clicked_end.cursor_byte != static_cast<uint32_t>(std::strlen(ti_buf))) {
+                    fail("font_slot_snapshot_hit_test_past_tab", clicked_end.cursor_byte);
+                }
+                free_text_buffer(&ce_tb);
+            }
+            destroy_context(fresh);
+            set_current_context(ctx);
+        }
+    }
+
     destroy_context(ctx);
     set_current_context(restore);
     return ok;

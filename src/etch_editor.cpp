@@ -1085,49 +1085,239 @@ struct TbReCont {
     uint32_t max_rep = 0u;
     uint32_t count = 0u;
     uint32_t prev_pos = 0u;
+    uint32_t outer_group_depth = 0u;
     bool lazy = false;
     const TbReCont* next = nullptr;
 };
 
-bool tb_re_match_seq(TbRegexCtx& r, const char* pat, uint32_t p, uint32_t pend, uint32_t pos, uint32_t* out_end, uint32_t depth, const TbReCont* cont) noexcept;
-bool tb_re_match_alt(TbRegexCtx& r, const char* pat, uint32_t p0, uint32_t p1, uint32_t pos, uint32_t* out_end, uint32_t depth, const TbReCont* cont) noexcept;
+constexpr uint32_t kTbReMaxGroupDepth = 32u;
+constexpr uint32_t kTbReMaxCallDepth = 256u;
+
+bool tb_re_is_flat_group(const char* pat, uint32_t a, uint32_t b) noexcept {
+    uint32_t i = a;
+    while (i < b) {
+        const char ch = pat[i];
+        if (ch == '\\' && i + 1u < b) {
+            i = tb_re_pat_decode(pat, i + 1u, b).next_pos;
+            continue;
+        }
+        if (ch == '[') {
+            uint32_t cl = i + 1u;
+            if (cl < b && pat[cl] == '^') ++cl;
+            if (cl < b && pat[cl] == ']') ++cl;
+            while (cl < b && pat[cl] != ']') {
+                if (pat[cl] == '\\' && cl + 1u < b) cl = tb_re_pat_decode(pat, cl + 1u, b).next_pos;
+                else cl = tb_re_pat_decode(pat, cl, b).next_pos;
+            }
+            if (cl < b && pat[cl] == ']') {
+                i = cl + 1u;
+            } else {
+                ++i;
+            }
+            continue;
+        }
+        if (ch == '(' || ch == '|' || ch == '*' || ch == '+' || ch == '?' || ch == '{') {
+            return false;
+        }
+        i = tb_re_pat_decode(pat, i, b).next_pos;
+    }
+    return true;
+}
+
+bool tb_re_match_flat_group_once(
+    TbRegexCtx& r, const char* pat, uint32_t a, uint32_t b, uint32_t pos, uint32_t* out_next) noexcept
+{
+    uint32_t p = a;
+    uint32_t cur = pos;
+    while (p < b) {
+        if (++r.steps > TbRegexCtx::kMaxSteps) return false;
+        if (pat[p] == '^') {
+            if (cur != 0u && tb_re_byte(r, cur - 1u) != '\n') return false;
+            ++p;
+            continue;
+        }
+        if (pat[p] == '$') {
+            if (cur != r.total && tb_re_byte(r, cur) != '\n') return false;
+            ++p;
+            continue;
+        }
+        if (pat[p] == '\\' && p + 1u < b && (pat[p + 1u] == 'b' || pat[p + 1u] == 'B')) {
+            if (tb_re_at_word_boundary(r, cur) != (pat[p + 1u] == 'b')) return false;
+            p += 2u;
+            continue;
+        }
+        if (cur >= r.total) return false;
+        const TbReCp c = tb_re_decode_at(r, cur);
+        if (pat[p] == '\\' && p + 1u < b) {
+            const TbReCp esc = tb_re_pat_decode(pat, p + 1u, b);
+            if (!tb_re_match_escape(esc.cp, c.cp, r.case_sensitive)) return false;
+            p = esc.next_pos;
+        } else if (pat[p] == '[') {
+            uint32_t cl = p + 1u;
+            if (cl < b && pat[cl] == '^') ++cl;
+            if (cl < b && pat[cl] == ']') ++cl;
+            while (cl < b && pat[cl] != ']') {
+                if (pat[cl] == '\\' && cl + 1u < b) cl = tb_re_pat_decode(pat, cl + 1u, b).next_pos;
+                else cl = tb_re_pat_decode(pat, cl, b).next_pos;
+            }
+            if (cl < b && pat[cl] == ']') {
+                if (!tb_re_match_class(pat, p + 1u, cl, c.cp, r.case_sensitive)) return false;
+                p = cl + 1u;
+            } else {
+                if (!tb_re_cp_eq('[', c.cp, r.case_sensitive)) return false;
+                p += 1u;
+            }
+        } else if (pat[p] == '.') {
+            if (c.cp == '\n') return false;
+            p += 1u;
+        } else {
+            const TbReCp lit = tb_re_pat_decode(pat, p, b);
+            if (!tb_re_cp_eq(lit.cp, c.cp, r.case_sensitive)) return false;
+            p = lit.next_pos;
+        }
+        cur = c.next_pos;
+    }
+    *out_next = cur;
+    return true;
+}
+
+bool tb_re_match_seq(TbRegexCtx& r, const char* pat, uint32_t p, uint32_t pend, uint32_t pos, uint32_t* out_end, uint32_t group_depth, uint32_t call_depth, const TbReCont* cont) noexcept;
+bool tb_re_match_alt(TbRegexCtx& r, const char* pat, uint32_t p0, uint32_t p1, uint32_t pos, uint32_t* out_end, uint32_t group_depth, uint32_t call_depth, const TbReCont* cont) noexcept;
 bool tb_re_match_group_rep(
     TbRegexCtx& r, const char* pat, uint32_t inner_a, uint32_t inner_b, int8_t cap_idx,
     uint32_t min_rep, uint32_t max_rep, uint32_t count, bool lazy,
-    uint32_t next_p, uint32_t pend, uint32_t pos, uint32_t* out_end, uint32_t depth, const TbReCont* cont) noexcept;
+    uint32_t next_p, uint32_t pend, uint32_t pos, uint32_t* out_end,
+    uint32_t group_depth, uint32_t outer_group_depth, uint32_t call_depth, const TbReCont* cont) noexcept;
 
-bool tb_re_finish(TbRegexCtx& r, const char* pat, uint32_t pos, uint32_t* out_end, uint32_t depth, const TbReCont* cont) noexcept {
+bool tb_re_finish(TbRegexCtx& r, const char* pat, uint32_t pos, uint32_t* out_end, uint32_t group_depth, uint32_t call_depth, const TbReCont* cont) noexcept {
     if (!cont) { *out_end = pos; return true; }
-    if (depth > 64u || ++r.steps > TbRegexCtx::kMaxSteps) return false;
+    if (group_depth > kTbReMaxGroupDepth || call_depth > kTbReMaxCallDepth || ++r.steps > TbRegexCtx::kMaxSteps) return false;
     if (cont->kind == TbReCont::Kind::Seq) {
-        return tb_re_match_seq(r, pat, cont->p, cont->pend, pos, out_end, depth + 1u, cont->next);
+        return tb_re_match_seq(r, pat, cont->p, cont->pend, pos, out_end, group_depth, call_depth + 1u, cont->next);
     }
     if (cont->kind == TbReCont::Kind::CloseCap) {
         const TbRegexCtx::Capture saved = r.captures[cont->cap_idx];
+        const uint32_t saved_cap_count = r.capture_count;
         r.captures[cont->cap_idx] = {cont->cap_start, pos};
         if (static_cast<uint32_t>(cont->cap_idx) + 1u > r.capture_count) {
             r.capture_count = static_cast<uint32_t>(cont->cap_idx) + 1u;
         }
-        if (tb_re_finish(r, pat, pos, out_end, depth + 1u, cont->next)) return true;
+        if (tb_re_finish(r, pat, pos, out_end, group_depth, call_depth, cont->next)) return true;
         r.captures[cont->cap_idx] = saved;
+        r.capture_count = saved_cap_count;
         return false;
     }
     // GroupRep continuation: prevent zero-width infinite loop once min_rep is met.
     if (cont->count >= cont->min_rep && pos == cont->prev_pos) {
-        return tb_re_match_seq(r, pat, cont->p, cont->pend, pos, out_end, depth + 1u, cont->next);
+        return tb_re_match_seq(r, pat, cont->p, cont->pend, pos, out_end, cont->outer_group_depth, call_depth + 1u, cont->next);
     }
     return tb_re_match_group_rep(
         r, pat, cont->inner_a, cont->inner_b, cont->cap_idx,
         cont->min_rep, cont->max_rep, cont->count + 1u, cont->lazy,
-        cont->p, cont->pend, pos, out_end, depth + 1u, cont->next);
+        cont->p, cont->pend, pos, out_end, group_depth, cont->outer_group_depth, call_depth, cont->next);
 }
 
 bool tb_re_match_group_rep(
     TbRegexCtx& r, const char* pat, uint32_t inner_a, uint32_t inner_b, int8_t cap_idx,
     uint32_t min_rep, uint32_t max_rep, uint32_t count, bool lazy,
-    uint32_t next_p, uint32_t pend, uint32_t pos, uint32_t* out_end, uint32_t depth, const TbReCont* cont) noexcept
+    uint32_t next_p, uint32_t pend, uint32_t pos, uint32_t* out_end,
+    uint32_t group_depth, uint32_t outer_group_depth, uint32_t call_depth, const TbReCont* cont) noexcept
 {
-    if (depth > 64u || ++r.steps > TbRegexCtx::kMaxSteps) return false;
+    if (group_depth > kTbReMaxGroupDepth || call_depth > kTbReMaxCallDepth || ++r.steps > TbRegexCtx::kMaxSteps) return false;
+
+    if (count == 0u && tb_re_is_flat_group(pat, inner_a, inner_b)) {
+        const TbRegexCtx::Capture saved_cap = (cap_idx >= 0) ? r.captures[cap_idx] : TbRegexCtx::Capture{};
+        const uint32_t saved_cap_count = r.capture_count;
+        auto restore_cap = [&]() noexcept {
+            if (cap_idx >= 0) {
+                r.captures[cap_idx] = saved_cap;
+                r.capture_count = saved_cap_count;
+            }
+        };
+        auto apply_cap = [&](uint32_t rep_k, uint32_t cap_s, uint32_t cap_e) noexcept {
+            if (cap_idx < 0) return;
+            if (rep_k == 0u) {
+                r.captures[cap_idx] = saved_cap;
+                r.capture_count = saved_cap_count;
+            } else {
+                r.captures[cap_idx] = {cap_s, cap_e};
+                if (static_cast<uint32_t>(cap_idx) + 1u > r.capture_count) {
+                    r.capture_count = static_cast<uint32_t>(cap_idx) + 1u;
+                }
+            }
+        };
+
+        if (lazy) {
+            uint32_t cur = pos;
+            uint32_t last_start = pos;
+            for (uint32_t k = 0u; k < min_rep; ++k) {
+                uint32_t nxt = cur;
+                if (!tb_re_match_flat_group_once(r, pat, inner_a, inner_b, cur, &nxt)) {
+                    restore_cap();
+                    return false;
+                }
+                last_start = cur;
+                cur = nxt;
+            }
+            for (uint32_t k = min_rep;; ++k) {
+                apply_cap(k, last_start, cur);
+                if (tb_re_match_seq(r, pat, next_p, pend, cur, out_end, outer_group_depth, call_depth + 1u, cont)) {
+                    return true;
+                }
+                if (k >= max_rep || r.steps > TbRegexCtx::kMaxSteps) {
+                    restore_cap();
+                    return false;
+                }
+                uint32_t nxt = cur;
+                if (!tb_re_match_flat_group_once(r, pat, inner_a, inner_b, cur, &nxt) || nxt == cur) {
+                    restore_cap();
+                    return false;
+                }
+                last_start = cur;
+                cur = nxt;
+            }
+        }
+
+        constexpr uint32_t kStackStops = 256u;
+        uint32_t stack_stops[kStackStops + 1u];
+        uint32_t* stops = stack_stops;
+        uint32_t* heap_stops = nullptr;
+        uint32_t stops_cap = kStackStops;
+        stops[0] = pos;
+        uint32_t matched = 0u;
+        while (matched < max_rep) {
+            uint32_t nxt = stops[matched];
+            if (!tb_re_match_flat_group_once(r, pat, inner_a, inner_b, stops[matched], &nxt)) break;
+            if (matched >= min_rep && nxt == stops[matched]) break;
+            if (matched >= stops_cap) {
+                const uint32_t next_cap = std::min(TbRegexCtx::kMaxRepeat, stops_cap * 2u);
+                if (next_cap <= stops_cap) break;
+                auto* grown = static_cast<uint32_t*>(std::malloc(size_t(next_cap + 1u) * sizeof(uint32_t)));
+                if (!grown) break;
+                std::memcpy(grown, stops, size_t(matched + 1u) * sizeof(uint32_t));
+                std::free(heap_stops);
+                heap_stops = grown;
+                stops = heap_stops;
+                stops_cap = next_cap;
+            }
+            stops[++matched] = nxt;
+        }
+        bool ok = false;
+        if (matched >= min_rep) {
+            for (uint32_t k = matched;; --k) {
+                apply_cap(k, k > 0u ? stops[k - 1u] : pos, stops[k]);
+                if (tb_re_match_seq(r, pat, next_p, pend, stops[k], out_end, outer_group_depth, call_depth + 1u, cont)) {
+                    ok = true;
+                    break;
+                }
+                if (k == min_rep || r.steps > TbRegexCtx::kMaxSteps) break;
+            }
+        }
+        std::free(heap_stops);
+        if (!ok) restore_cap();
+        return ok;
+    }
+
     const auto try_one_more = [&]() noexcept -> bool {
         if (count >= max_rep) return false;
         TbReCont rep_cont = {};
@@ -1141,6 +1331,7 @@ bool tb_re_match_group_rep(
         rep_cont.max_rep = max_rep;
         rep_cont.count = count;
         rep_cont.prev_pos = pos;
+        rep_cont.outer_group_depth = outer_group_depth;
         rep_cont.lazy = lazy;
         rep_cont.next = cont;
         TbReCont cap_cont = {};
@@ -1152,19 +1343,19 @@ bool tb_re_match_group_rep(
             cap_cont.next = &rep_cont;
             inner_cont = &cap_cont;
         }
-        return tb_re_match_alt(r, pat, inner_a, inner_b, pos, out_end, depth + 1u, inner_cont);
+        return tb_re_match_alt(r, pat, inner_a, inner_b, pos, out_end, group_depth, call_depth + 1u, inner_cont);
     };
     if (lazy) {
-        if (count >= min_rep && tb_re_match_seq(r, pat, next_p, pend, pos, out_end, depth + 1u, cont)) return true;
+        if (count >= min_rep && tb_re_match_seq(r, pat, next_p, pend, pos, out_end, outer_group_depth, call_depth + 1u, cont)) return true;
         return try_one_more();
     }
     if (try_one_more()) return true;
-    if (count >= min_rep) return tb_re_match_seq(r, pat, next_p, pend, pos, out_end, depth + 1u, cont);
+    if (count >= min_rep) return tb_re_match_seq(r, pat, next_p, pend, pos, out_end, outer_group_depth, call_depth + 1u, cont);
     return false;
 }
 
-bool tb_re_match_alt(TbRegexCtx& r, const char* pat, uint32_t p0, uint32_t p1, uint32_t pos, uint32_t* out_end, uint32_t depth, const TbReCont* cont) noexcept {
-    if (depth > 64u || ++r.steps > TbRegexCtx::kMaxSteps) return false;
+bool tb_re_match_alt(TbRegexCtx& r, const char* pat, uint32_t p0, uint32_t p1, uint32_t pos, uint32_t* out_end, uint32_t group_depth, uint32_t call_depth, const TbReCont* cont) noexcept {
+    if (group_depth > kTbReMaxGroupDepth || call_depth > kTbReMaxCallDepth || ++r.steps > TbRegexCtx::kMaxSteps) return false;
     uint32_t seg = p0;
     uint32_t paren = 0u;
     bool in_cls = false;
@@ -1180,141 +1371,144 @@ bool tb_re_match_alt(TbRegexCtx& r, const char* pat, uint32_t p0, uint32_t p1, u
         if (i < p1 && pat[i] == '(') { ++paren; continue; }
         if (i < p1 && pat[i] == ')' && paren > 0u) { --paren; continue; }
         if (i == p1 || (paren == 0u && pat[i] == '|')) {
-            if (tb_re_match_seq(r, pat, seg, i, pos, out_end, depth + 1u, cont)) return true;
+            if (tb_re_match_seq(r, pat, seg, i, pos, out_end, group_depth, call_depth + 1u, cont)) return true;
             seg = i + 1u;
         }
     }
     return false;
 }
 
-bool tb_re_match_seq(TbRegexCtx& r, const char* pat, uint32_t p, uint32_t pend, uint32_t pos, uint32_t* out_end, uint32_t depth, const TbReCont* cont) noexcept {
-    if (depth > 64u || ++r.steps > TbRegexCtx::kMaxSteps) return false;
-    if (p >= pend) return tb_re_finish(r, pat, pos, out_end, depth + 1u, cont);
-    // Zero-width assertions
-    if (pat[p] == '^') {
-        if (pos == 0u || tb_re_byte(r, pos - 1u) == '\n') {
-            return tb_re_match_seq(r, pat, p + 1u, pend, pos, out_end, depth + 1u, cont);
+bool tb_re_match_seq(TbRegexCtx& r, const char* pat, uint32_t p, uint32_t pend, uint32_t pos, uint32_t* out_end, uint32_t group_depth, uint32_t call_depth, const TbReCont* cont) noexcept {
+    if (group_depth > kTbReMaxGroupDepth || call_depth > kTbReMaxCallDepth) return false;
+    while (p < pend) {
+        if (++r.steps > TbRegexCtx::kMaxSteps) return false;
+        // Zero-width assertions
+        if (pat[p] == '^') {
+            if (pos != 0u && tb_re_byte(r, pos - 1u) != '\n') return false;
+            ++p;
+            continue;
         }
-        return false;
-    }
-    if (pat[p] == '$') {
-        if (pos == r.total || tb_re_byte(r, pos) == '\n') {
-            return tb_re_match_seq(r, pat, p + 1u, pend, pos, out_end, depth + 1u, cont);
+        if (pat[p] == '$') {
+            if (pos != r.total && tb_re_byte(r, pos) != '\n') return false;
+            ++p;
+            continue;
         }
-        return false;
-    }
-    if (pat[p] == '\\' && p + 1u < pend && (pat[p + 1u] == 'b' || pat[p + 1u] == 'B')) {
-        const bool is_b = (pat[p + 1u] == 'b');
-        if (tb_re_at_word_boundary(r, pos) == is_b) {
-            return tb_re_match_seq(r, pat, p + 2u, pend, pos, out_end, depth + 1u, cont);
+        if (pat[p] == '\\' && p + 1u < pend && (pat[p + 1u] == 'b' || pat[p + 1u] == 'B')) {
+            const bool is_b = (pat[p + 1u] == 'b');
+            if (tb_re_at_word_boundary(r, pos) != is_b) return false;
+            p += 2u;
+            continue;
         }
-        return false;
-    }
-    // Parse one UTF-8 atom [p .. atom_end)
-    uint32_t atom_end = p + 1u;
-    uint32_t atom_cp = 0u;
-    bool is_group = false;
-    bool is_class = false;
-    bool is_escape = false;
-    if (pat[p] == '\\' && p + 1u < pend) {
-        is_escape = true;
-        const TbReCp esc = tb_re_pat_decode(pat, p + 1u, pend);
-        atom_cp = esc.cp;
-        atom_end = esc.next_pos;
-    } else if (pat[p] == '[') {
-        uint32_t cl = p + 1u;
-        if (cl < pend && pat[cl] == '^') ++cl;
-        if (cl < pend && pat[cl] == ']') ++cl;
-        while (cl < pend && pat[cl] != ']') {
-            if (pat[cl] == '\\' && cl + 1u < pend) cl = tb_re_pat_decode(pat, cl + 1u, pend).next_pos;
-            else cl = tb_re_pat_decode(pat, cl, pend).next_pos;
-        }
-        if (cl < pend && pat[cl] == ']') {
-            is_class = true;
-            atom_end = cl + 1u;
+        // Parse one UTF-8 atom [p .. atom_end)
+        uint32_t atom_end = p + 1u;
+        uint32_t atom_cp = 0u;
+        bool is_group = false;
+        bool is_class = false;
+        bool is_escape = false;
+        if (pat[p] == '\\' && p + 1u < pend) {
+            is_escape = true;
+            const TbReCp esc = tb_re_pat_decode(pat, p + 1u, pend);
+            atom_cp = esc.cp;
+            atom_end = esc.next_pos;
+        } else if (pat[p] == '[') {
+            uint32_t cl = p + 1u;
+            if (cl < pend && pat[cl] == '^') ++cl;
+            if (cl < pend && pat[cl] == ']') ++cl;
+            while (cl < pend && pat[cl] != ']') {
+                if (pat[cl] == '\\' && cl + 1u < pend) cl = tb_re_pat_decode(pat, cl + 1u, pend).next_pos;
+                else cl = tb_re_pat_decode(pat, cl, pend).next_pos;
+            }
+            if (cl < pend && pat[cl] == ']') {
+                is_class = true;
+                atom_end = cl + 1u;
+            } else {
+                atom_cp = '[';
+                atom_end = p + 1u;
+            }
+        } else if (pat[p] == '(') {
+            const uint32_t close = tb_re_find_group_end(pat, p + 1u, pend);
+            if (close < pend) {
+                is_group = true;
+                atom_end = close + 1u;
+            } else {
+                atom_cp = '(';
+                atom_end = p + 1u;
+            }
         } else {
-            atom_cp = '[';
-            atom_end = p + 1u;
+            const TbReCp lit = tb_re_pat_decode(pat, p, pend);
+            atom_cp = lit.cp;
+            atom_end = lit.next_pos;
         }
-    } else if (pat[p] == '(') {
-        const uint32_t close = tb_re_find_group_end(pat, p + 1u, pend);
-        if (close < pend) {
-            is_group = true;
-            atom_end = close + 1u;
-        } else {
-            atom_cp = '(';
-            atom_end = p + 1u;
+
+        uint32_t min_rep = 1u, max_rep = 1u, next_p = atom_end;
+        bool lazy = false;
+        const bool has_quant = tb_re_parse_quant(pat, atom_end, pend, &min_rep, &max_rep, &lazy, &next_p);
+        if (min_rep > max_rep) return false;
+
+        if (is_group) {
+            if (group_depth >= kTbReMaxGroupDepth) return false;
+            const bool non_cap = (p + 2u < atom_end - 1u && pat[p + 1u] == '?' && pat[p + 2u] == ':');
+            const uint32_t inner_a = non_cap ? (p + 3u) : (p + 1u);
+            const uint32_t inner_b = atom_end - 1u;
+            const int8_t cap_idx = non_cap ? int8_t(-1) : tb_re_capture_index(pat, p);
+            return tb_re_match_group_rep(
+                r, pat, inner_a, inner_b, cap_idx, min_rep, max_rep, 0u, lazy,
+                next_p, pend, pos, out_end, group_depth + 1u, group_depth, call_depth + 1u, cont);
         }
-    } else {
-        const TbReCp lit = tb_re_pat_decode(pat, p, pend);
-        atom_cp = lit.cp;
-        atom_end = lit.next_pos;
-    }
 
-    uint32_t min_rep = 1u, max_rep = 1u, next_p = atom_end;
-    bool lazy = false;
-    const bool has_quant = tb_re_parse_quant(pat, atom_end, pend, &min_rep, &max_rep, &lazy, &next_p);
-    if (min_rep > max_rep) return false;
+        auto match_one_cp = [&](uint32_t idx, uint32_t* out_next) noexcept -> bool {
+            if (idx >= r.total) return false;
+            const TbReCp c = tb_re_decode_at(r, idx);
+            bool ok = false;
+            if (is_escape) ok = tb_re_match_escape(atom_cp, c.cp, r.case_sensitive);
+            else if (is_class) ok = tb_re_match_class(pat, p + 1u, atom_end - 1u, c.cp, r.case_sensitive);
+            else if (pat[p] == '.') ok = (c.cp != '\n');
+            else ok = tb_re_cp_eq(atom_cp, c.cp, r.case_sensitive);
+            if (ok && out_next) *out_next = c.next_pos;
+            return ok;
+        };
 
-    if (is_group) {
-        const bool non_cap = (p + 2u < atom_end - 1u && pat[p + 1u] == '?' && pat[p + 2u] == ':');
-        const uint32_t inner_a = non_cap ? (p + 3u) : (p + 1u);
-        const uint32_t inner_b = atom_end - 1u;
-        const int8_t cap_idx = non_cap ? int8_t(-1) : tb_re_capture_index(pat, p);
-        return tb_re_match_group_rep(
-            r, pat, inner_a, inner_b, cap_idx, min_rep, max_rep, 0u, lazy,
-            next_p, pend, pos, out_end, depth + 1u, cont);
-    }
+        if (!has_quant) {
+            uint32_t nxt = pos;
+            if (!match_one_cp(pos, &nxt)) return false;
+            p = next_p;
+            pos = nxt;
+            continue;
+        }
 
-    auto match_one_cp = [&](uint32_t idx, uint32_t* out_next) noexcept -> bool {
-        if (idx >= r.total) return false;
-        const TbReCp c = tb_re_decode_at(r, idx);
-        bool ok = false;
-        if (is_escape) ok = tb_re_match_escape(atom_cp, c.cp, r.case_sensitive);
-        else if (is_class) ok = tb_re_match_class(pat, p + 1u, atom_end - 1u, c.cp, r.case_sensitive);
-        else if (pat[p] == '.') ok = (c.cp != '\n');
-        else ok = tb_re_cp_eq(atom_cp, c.cp, r.case_sensitive);
-        if (ok && out_next) *out_next = c.next_pos;
-        return ok;
-    };
+        if (lazy) {
+            uint32_t cur = pos;
+            for (uint32_t k = 0u; k < min_rep; ++k) {
+                uint32_t nxt = cur;
+                if (!match_one_cp(cur, &nxt)) return false;
+                cur = nxt;
+            }
+            for (uint32_t k = min_rep;; ++k) {
+                if (tb_re_match_seq(r, pat, next_p, pend, cur, out_end, group_depth, call_depth + 1u, cont)) return true;
+                if (k >= max_rep || r.steps > TbRegexCtx::kMaxSteps) return false;
+                uint32_t nxt = cur;
+                if (!match_one_cp(cur, &nxt)) return false;
+                cur = nxt;
+            }
+        }
 
-    if (!has_quant) {
-        uint32_t nxt = pos;
-        if (!match_one_cp(pos, &nxt)) return false;
-        return tb_re_match_seq(r, pat, next_p, pend, nxt, out_end, depth + 1u, cont);
-    }
-
-    if (lazy) {
+        // Greedy single-codepoint quantifier: match forward up to max_rep, backtrack 1 UTF-8 codepoint at a time.
         uint32_t cur = pos;
-        for (uint32_t k = 0u; k < min_rep; ++k) {
+        uint32_t matched = 0u;
+        while (matched < max_rep && cur < r.total) {
             uint32_t nxt = cur;
-            if (!match_one_cp(cur, &nxt)) return false;
+            if (!match_one_cp(cur, &nxt)) break;
             cur = nxt;
+            ++matched;
         }
-        for (uint32_t k = min_rep;; ++k) {
-            if (tb_re_match_seq(r, pat, next_p, pend, cur, out_end, depth + 1u, cont)) return true;
-            if (k >= max_rep || r.steps > TbRegexCtx::kMaxSteps) return false;
-            uint32_t nxt = cur;
-            if (!match_one_cp(cur, &nxt)) return false;
-            cur = nxt;
+        if (matched < min_rep) return false;
+        for (uint32_t k = matched;; --k) {
+            if (tb_re_match_seq(r, pat, next_p, pend, cur, out_end, group_depth, call_depth + 1u, cont)) return true;
+            if (k == min_rep || r.steps > TbRegexCtx::kMaxSteps) return false;
+            cur = tb_re_prev_cp_start(r, cur);
         }
     }
-
-    // Greedy single-codepoint quantifier: match forward up to max_rep, backtrack 1 UTF-8 codepoint at a time.
-    uint32_t cur = pos;
-    uint32_t matched = 0u;
-    while (matched < max_rep && cur < r.total) {
-        uint32_t nxt = cur;
-        if (!match_one_cp(cur, &nxt)) break;
-        cur = nxt;
-        ++matched;
-    }
-    if (matched < min_rep) return false;
-    for (uint32_t k = matched;; --k) {
-        if (tb_re_match_seq(r, pat, next_p, pend, cur, out_end, depth + 1u, cont)) return true;
-        if (k == min_rep || r.steps > TbRegexCtx::kMaxSteps) return false;
-        cur = tb_re_prev_cp_start(r, cur);
-    }
+    return tb_re_finish(r, pat, pos, out_end, group_depth, call_depth, cont);
 }
 
 bool tb_find_regex_with_captures(
@@ -1341,7 +1535,7 @@ bool tb_find_regex_with_captures(
         r.capture_count = 0u;
         for (uint32_t ci = 0u; ci < TbRegexCtx::kMaxCaptures; ++ci) r.captures[ci] = {};
         uint32_t match_end = pos;
-        if (tb_re_match_alt(r, pattern.chars, 0u, pattern.length, pos, &match_end, 0u, nullptr)) {
+        if (tb_re_match_alt(r, pattern.chars, 0u, pattern.length, pos, &match_end, 0u, 0u, nullptr)) {
             if (match_end > pos) {
                 bool word_ok = true;
                 if (opts.whole_word) {
@@ -3528,6 +3722,81 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         }
     };
 
+    struct EdCursorRec { uint32_t byte, anchor; bool is_primary; };
+    struct EdLineBlock { uint32_t first, end; };
+
+    const auto merge_cursor_list = [&](EditorCursor* io_primary, EditorCursor* io_extras, uint32_t* io_extra_count, bool clamp_to_buf) noexcept {
+        if (!io_primary || !io_extra_count) return;
+        const uint32_t ex_n = *io_extra_count;
+        if (clamp_to_buf) {
+            io_primary->byte = tb_clamp(b, io_primary->byte);
+            io_primary->anchor = tb_clamp(b, io_primary->anchor);
+        }
+        if (ex_n == 0u || !io_extras) return;
+        Arena& arena = ctx->frame_arena;
+        const size_t mark = arena.mark();
+        const uint32_t total_n = 1u + ex_n;
+        auto* arr = arena.alloc_uninit<EdCursorRec>(total_n);
+        if (!arr) { arena.rewind(mark); return; }
+        arr[0] = { io_primary->byte, io_primary->anchor, true };
+        for (uint32_t ek = 0u; ek < ex_n; ++ek) {
+            const uint32_t eb = clamp_to_buf ? tb_clamp(b, io_extras[ek].byte) : io_extras[ek].byte;
+            const uint32_t ea = clamp_to_buf ? tb_clamp(b, io_extras[ek].anchor) : io_extras[ek].anchor;
+            arr[ek + 1u] = { eb, ea, false };
+        }
+        std::sort(arr, arr + total_n, [](const EdCursorRec& lhs, const EdCursorRec& rhs) noexcept {
+            const uint32_t llo = std::min(lhs.byte, lhs.anchor), lhi = std::max(lhs.byte, lhs.anchor);
+            const uint32_t rlo = std::min(rhs.byte, rhs.anchor), rhi = std::max(rhs.byte, rhs.anchor);
+            if (llo != rlo) return llo < rlo;
+            if (lhi != rhi) return lhi < rhi;
+            return lhs.is_primary && !rhs.is_primary;
+        });
+        uint32_t merged = 0u;
+        for (uint32_t k = 0u; k < total_n; ++k) {
+            const EdCursorRec cur = arr[k];
+            const uint32_t clo = std::min(cur.byte, cur.anchor), chi = std::max(cur.byte, cur.anchor);
+            if (merged == 0u) {
+                arr[merged++] = cur;
+                continue;
+            }
+            EdCursorRec& prev = arr[merged - 1u];
+            const uint32_t plo = std::min(prev.byte, prev.anchor), phi = std::max(prev.byte, prev.anchor);
+            const bool overlaps =
+                (clo < phi) ||
+                (clo == plo && chi == phi) ||
+                (clo == chi && clo >= plo && clo <= phi) ||
+                (plo == phi && plo >= clo && plo <= chi);
+            if (overlaps) {
+                const uint32_t ulo = std::min(plo, clo);
+                const uint32_t uhi = std::max(phi, chi);
+                const bool forward = (prev.byte >= prev.anchor);
+                prev.anchor = forward ? ulo : uhi;
+                prev.byte = forward ? uhi : ulo;
+                prev.is_primary = prev.is_primary || cur.is_primary;
+            } else {
+                arr[merged++] = cur;
+            }
+        }
+        uint32_t keep = 0u;
+        for (uint32_t k = 0u; k < merged; ++k) {
+            if (arr[k].is_primary) {
+                *io_primary = { arr[k].byte, arr[k].anchor };
+            } else {
+                io_extras[keep++] = { arr[k].byte, arr[k].anchor };
+            }
+        }
+        *io_extra_count = keep;
+        arena.rewind(mark);
+    };
+
+    const auto merge_cursors = [&]() noexcept {
+        if (!ext || ext->extra_cursor_count == 0u) return;
+        EditorCursor prim = { c, a };
+        merge_cursor_list(&prim, ext->extra_cursors, &ext->extra_cursor_count, true);
+        c = prim.byte;
+        a = prim.anchor;
+    };
+
     const auto apply_multi_edit = [&](uint32_t lo, uint32_t hi, Str ins,
                                       bool deleting = false, bool left = false, bool word = false) noexcept {
         struct Edit { TextEdit text; bool primary; };
@@ -3609,6 +3878,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
             added += inserted;
             removed += bytes;
         }
+        merge_cursor_list(&primary_after, after, &after_count, false);
         const MultiUndoSnap snapshot = {
             d.id, {c, a}, primary_after, {ext->extra_cursors, extra_count}, {after, after_count}
         };
@@ -3617,7 +3887,9 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
             }, &snapshot)) {
             c = primary_after.byte;
             a = primary_after.anchor;
-            std::memcpy(ext->extra_cursors, after, size_t(after_count) * sizeof(EditorCursor));
+            if (after_count > 0u) {
+                std::memcpy(ext->extra_cursors, after, size_t(after_count) * sizeof(EditorCursor));
+            }
             ext->extra_cursor_count = after_count;
             changed = true;
             cold->editor_reveal = true;
@@ -3625,66 +3897,6 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
             cold->edit_wrap_affinity = false;
             force_wrap_reset = true;
         }
-        arena.rewind(mark);
-    };
-
-    struct EdCursorRec { uint32_t byte, anchor; bool is_primary; };
-    struct EdLineBlock { uint32_t first, end; };
-
-    const auto merge_cursors = [&]() noexcept {
-        if (!ext || ext->extra_cursor_count == 0u) return;
-        Arena& arena = ctx->frame_arena;
-        const size_t mark = arena.mark();
-        const uint32_t total_n = 1u + ext->extra_cursor_count;
-        auto* arr = arena.alloc_uninit<EdCursorRec>(total_n);
-        if (!arr) { arena.rewind(mark); return; }
-        arr[0] = { tb_clamp(b, c), tb_clamp(b, a), true };
-        for (uint32_t ek = 0u; ek < ext->extra_cursor_count; ++ek) {
-            arr[ek + 1u] = { tb_clamp(b, ext->extra_cursors[ek].byte), tb_clamp(b, ext->extra_cursors[ek].anchor), false };
-        }
-        std::sort(arr, arr + total_n, [](const EdCursorRec& lhs, const EdCursorRec& rhs) noexcept {
-            const uint32_t llo = std::min(lhs.byte, lhs.anchor), lhi = std::max(lhs.byte, lhs.anchor);
-            const uint32_t rlo = std::min(rhs.byte, rhs.anchor), rhi = std::max(rhs.byte, rhs.anchor);
-            if (llo != rlo) return llo < rlo;
-            if (lhi != rhi) return lhi < rhi;
-            return lhs.is_primary && !rhs.is_primary;
-        });
-        uint32_t merged = 0u;
-        for (uint32_t k = 0u; k < total_n; ++k) {
-            const EdCursorRec cur = arr[k];
-            const uint32_t clo = std::min(cur.byte, cur.anchor), chi = std::max(cur.byte, cur.anchor);
-            if (merged == 0u) {
-                arr[merged++] = cur;
-                continue;
-            }
-            EdCursorRec& prev = arr[merged - 1u];
-            const uint32_t plo = std::min(prev.byte, prev.anchor), phi = std::max(prev.byte, prev.anchor);
-            const bool overlaps =
-                (clo < phi) ||
-                (clo == plo && chi == phi) ||
-                (clo == chi && clo >= plo && clo <= phi) ||
-                (plo == phi && plo >= clo && plo <= chi);
-            if (overlaps) {
-                const uint32_t ulo = std::min(plo, clo);
-                const uint32_t uhi = std::max(phi, chi);
-                const bool forward = (prev.byte >= prev.anchor);
-                prev.anchor = forward ? ulo : uhi;
-                prev.byte = forward ? uhi : ulo;
-                prev.is_primary = prev.is_primary || cur.is_primary;
-            } else {
-                arr[merged++] = cur;
-            }
-        }
-        uint32_t keep = 0u;
-        for (uint32_t k = 0u; k < merged; ++k) {
-            if (arr[k].is_primary) {
-                c = arr[k].byte;
-                a = arr[k].anchor;
-            } else {
-                ext->extra_cursors[keep++] = { arr[k].byte, arr[k].anchor };
-            }
-        }
-        ext->extra_cursor_count = keep;
         arena.rewind(mark);
     };
 
@@ -3699,31 +3911,51 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                 return changed;
             }
         }
-        if (next_extra_count > 0u && (!ext || !ed_reserve_cursors(ext, next_extra_count))) return false;
+        Arena& arena = ctx->frame_arena;
+        const size_t merge_mark = arena.mark();
+        EditorCursor merged_primary = next_primary;
+        uint32_t merged_extra_count = next_extra_count;
+        EditorCursor* merged_extras = nullptr;
+        if (next_extra_count > 0u) {
+            merged_extras = arena.alloc_uninit<EditorCursor>(next_extra_count);
+            if (!merged_extras) {
+                arena.rewind(merge_mark);
+                return false;
+            }
+            std::memcpy(merged_extras, next_extras, size_t(next_extra_count) * sizeof(EditorCursor));
+            merge_cursor_list(&merged_primary, merged_extras, &merged_extra_count, false);
+        }
+        if (merged_extra_count > 0u && (!ext || !ed_reserve_cursors(ext, merged_extra_count))) {
+            arena.rewind(merge_mark);
+            return false;
+        }
         const MultiUndoSnap snapshot = {
             d.id,
             {c, a},
-            next_primary,
+            merged_primary,
             before_extra_count ? std::span<const EditorCursor>(ext->extra_cursors, before_extra_count) : std::span<const EditorCursor>{},
-            next_extra_count ? std::span<const EditorCursor>(next_extras, next_extra_count) : std::span<const EditorCursor>{},
+            merged_extra_count ? std::span<const EditorCursor>(merged_extras, merged_extra_count) : std::span<const EditorCursor>{},
         };
-        if (tb_apply_edits(b, b->version, edits, edit_count, tb_read_edit, ext ? &snapshot : nullptr)) {
-            c = next_primary.byte;
-            a = next_primary.anchor;
+        const bool ok = tb_apply_edits(b, b->version, edits, edit_count, tb_read_edit, ext ? &snapshot : nullptr);
+        if (ok) {
+            c = merged_primary.byte;
+            a = merged_primary.anchor;
             if (ext) {
-                if (next_extra_count > 0u) {
-                    std::memcpy(ext->extra_cursors, next_extras, size_t(next_extra_count) * sizeof(EditorCursor));
+                if (merged_extra_count > 0u) {
+                    std::memcpy(ext->extra_cursors, merged_extras, size_t(merged_extra_count) * sizeof(EditorCursor));
                 }
-                ext->extra_cursor_count = next_extra_count;
+                ext->extra_cursor_count = merged_extra_count;
             }
             changed = true;
             cold->editor_reveal = true;
             cold->edit_preferred_x = -1.0f;
             cold->edit_wrap_affinity = false;
             force_wrap_reset = true;
+            arena.rewind(merge_mark);
             merge_cursors();
             return true;
         }
+        arena.rewind(merge_mark);
         return false;
     };
 
@@ -3878,6 +4110,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                                 }
                             }
                             if (any_sel) {
+                                bool clip_ok = false;
                                 if (char* clip = arena.alloc<char>(size_t(clip_bytes) + 1u)) {
                                     uint32_t used = 0u;
                                     for (uint32_t k = 0u; k < total_n; ++k) {
@@ -3890,10 +4123,35 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                                         }
                                     }
                                     clip[used] = '\0';
-                                    set_clipboard_text(clip);
+                                    clip_ok = set_clipboard_text(clip);
+                                    if (clip_ok) {
+                                        if (total_n > ctx->multi_clip_chunk_cap) {
+                                            uint32_t ncap = ctx->multi_clip_chunk_cap ? ctx->multi_clip_chunk_cap : 16u;
+                                            while (ncap < total_n) ncap *= 2u;
+                                            auto* nb = static_cast<uint32_t*>(std::realloc(ctx->multi_clip_chunk_lens, size_t(ncap) * sizeof(uint32_t)));
+                                            if (nb) {
+                                                ctx->multi_clip_chunk_lens = nb;
+                                                ctx->multi_clip_chunk_cap = ncap;
+                                            }
+                                        }
+                                        if (ctx->multi_clip_chunk_lens && ctx->multi_clip_chunk_cap >= total_n) {
+                                            for (uint32_t k = 0u; k < total_n; ++k) {
+                                                const uint32_t rlo = std::min(recs[k].byte, recs[k].anchor);
+                                                const uint32_t rhi = std::max(recs[k].byte, recs[k].anchor);
+                                                ctx->multi_clip_chunk_lens[k] = rhi - rlo;
+                                            }
+                                            uint64_t h = fnv1a_64(clip, used);
+                                            if (h == 0u) h = 1u;
+                                            ctx->multi_clip_hash = h;
+                                            ctx->multi_clip_chunk_count = total_n;
+                                        } else {
+                                            ctx->multi_clip_hash = 0u;
+                                            ctx->multi_clip_chunk_count = 0u;
+                                        }
+                                    }
                                 }
                                 arena.rewind(mark);
-                                if (op.key == SDLK_X && !d.read_only) {
+                                if (op.key == SDLK_X && !d.read_only && clip_ok) {
                                     apply_multi_edit(lo, hi, {});
                                 }
                             } else {
@@ -3904,8 +4162,12 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                         }
                     } else if (hi > lo) {
                         const Str s = editor_slice(ctx, b, lo, hi);
-                        if (s.chars) set_clipboard_text(s.chars);
-                        if (op.key == SDLK_X && !d.read_only) replace(lo, hi, {}, lo, lo);
+                        const bool clip_ok = s.chars && set_clipboard_text(s.chars);
+                        if (clip_ok) {
+                            ctx->multi_clip_hash = 0u;
+                            ctx->multi_clip_chunk_count = 0u;
+                        }
+                        if (op.key == SDLK_X && !d.read_only && clip_ok) replace(lo, hi, {}, lo, lo);
                     }
                     continue;
                 }
@@ -3917,11 +4179,34 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                             lo = std::min(c, a);
                             hi = std::max(c, a);
                             const uint32_t total_n = 1u + ext->extra_cursor_count;
-                            uint32_t line_count = (ins.chars && ins.length > 0u) ? 1u : 0u;
-                            for (uint32_t ci = 0u; ci < ins.length; ++ci) {
-                                if (ins.chars[ci] == '\n') ++line_count;
+                            bool exact_multi_match = false;
+                            if (total_n > 1u && ctx->multi_clip_chunk_count == total_n &&
+                                ctx->multi_clip_hash != 0u && ctx->multi_clip_chunk_lens &&
+                                ins.chars && ins.length > 0u)
+                            {
+                                uint64_t ins_h = fnv1a_64(ins.chars, ins.length);
+                                if (ins_h == 0u) ins_h = 1u;
+                                if (ins_h == ctx->multi_clip_hash) {
+                                    uint64_t exp_len = uint64_t(total_n - 1u);
+                                    for (uint32_t k = 0u; k < total_n; ++k) exp_len += ctx->multi_clip_chunk_lens[k];
+                                    if (exp_len == ins.length) {
+                                        exact_multi_match = true;
+                                        uint32_t off = 0u;
+                                        for (uint32_t k = 0u; k + 1u < total_n; ++k) {
+                                            off += ctx->multi_clip_chunk_lens[k];
+                                            if (ins.chars[off] != '\n') { exact_multi_match = false; break; }
+                                            ++off;
+                                        }
+                                    }
+                                }
                             }
-                            if (line_count == total_n && total_n > 1u) {
+                            uint32_t line_count = (ins.chars && ins.length > 0u) ? 1u : 0u;
+                            if (!exact_multi_match) {
+                                for (uint32_t ci = 0u; ci < ins.length; ++ci) {
+                                    if (ins.chars[ci] == '\n') ++line_count;
+                                }
+                            }
+                            if (exact_multi_match || (line_count == total_n && total_n > 1u)) {
                                 Arena& arena = ctx->frame_arena;
                                 const size_t mark = arena.mark();
                                 auto* recs = arena.alloc_uninit<EdCursorRec>(total_n);
@@ -3938,22 +4223,33 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                                     uint32_t seg_pos = 0u, edit_cnt = 0u, after_cnt = 0u, removed = 0u, added = 0u;
                                     EditorCursor next_primary = { c, a };
                                     for (uint32_t k = 0u; k < total_n; ++k) {
-                                        uint32_t seg_end = seg_pos;
-                                        while (seg_end < ins.length && ins.chars[seg_end] != '\n') ++seg_end;
-                                        uint32_t clean_end = seg_end;
-                                        if (clean_end > seg_pos && ins.chars[clean_end - 1u] == '\r') --clean_end;
-                                        const Str piece = { ins.chars + seg_pos, clean_end - seg_pos };
-                                        seg_pos = (seg_end < ins.length) ? (seg_end + 1u) : ins.length;
+                                        Str piece = {};
+                                        if (exact_multi_match) {
+                                            const uint32_t plen = ctx->multi_clip_chunk_lens[k];
+                                            piece = { ins.chars + seg_pos, plen };
+                                            seg_pos += plen + (k + 1u < total_n ? 1u : 0u);
+                                        } else {
+                                            uint32_t seg_end = seg_pos;
+                                            while (seg_end < ins.length && ins.chars[seg_end] != '\n') ++seg_end;
+                                            uint32_t clean_end = seg_end;
+                                            if (clean_end > seg_pos && ins.chars[clean_end - 1u] == '\r') --clean_end;
+                                            piece = { ins.chars + seg_pos, clean_end - seg_pos };
+                                            seg_pos = (seg_end < ins.length) ? (seg_end + 1u) : ins.length;
+                                        }
+                                        uint32_t piece_added = piece.length;
+                                        for (uint32_t j = 0u; j + 1u < piece.length; ++j) {
+                                            if (piece.chars[j] == '\r' && piece.chars[j + 1u] == '\n') --piece_added;
+                                        }
                                         const uint32_t rlo = std::min(recs[k].byte, recs[k].anchor);
                                         const uint32_t rhi = std::max(recs[k].byte, recs[k].anchor);
-                                        const uint32_t pos = rlo - removed + added + piece.length;
+                                        const uint32_t pos = rlo - removed + added + piece_added;
                                         if (recs[k].is_primary) next_primary = { pos, pos };
                                         else after_ex[after_cnt++] = { pos, pos };
                                         if (rhi > rlo || piece.length > 0u) {
                                             edits[edit_cnt++] = { rlo, rhi, piece };
                                         }
                                         removed += (rhi - rlo);
-                                        added += piece.length;
+                                        added += piece_added;
                                     }
                                     apply_cursor_batch_edits(edits, edit_cnt, next_primary, after_ex, after_cnt);
                                 }
@@ -5147,7 +5443,7 @@ void emit_editor_colored_run(
         }
     }
     if (same_font) {
-        const FontSlot& primary = ctx->atlas.slots[primary_slot];
+        const float primary_space_adv_em = ctx->atlas.slots[primary_slot].space_advance_em;
         const float base_px = d.font_size_px;
         const float phys_px = base_px * dpi;
         const float base_y_px = sy * dpi + asc;
@@ -5175,7 +5471,7 @@ void emit_editor_colored_run(
         uint32_t pos = 0u;
         while (pos < len) {
             if (s[pos] == '\t') {
-                *io_pen_x += static_cast<float>(d.tab_width) * primary.space_advance_em * base_px;
+                *io_pen_x += static_cast<float>(d.tab_width) * primary_space_adv_em * base_px;
                 ++pos;
                 continue;
             }

@@ -2643,6 +2643,10 @@ struct Context {
 
     char*         clipboard_fallback = nullptr;
     uint32_t      clipboard_fallback_cap = 0;
+    uint64_t      multi_clip_hash = 0u;
+    uint32_t*     multi_clip_chunk_lens = nullptr;
+    uint32_t      multi_clip_chunk_count = 0u;
+    uint32_t      multi_clip_chunk_cap = 0u;
     struct DialogSharedQueue* dialog_queue = nullptr;
     uint32_t      desktop_notification_count = 0u;
     bool          win32_notify_icon_added = false;

@@ -342,6 +342,10 @@ bool locale_is_rtl(const char* locale) noexcept {
             ++pos;
         }
         const uint32_t raw_len = pos - start;
+        if (raw_len <= 1u) {
+            // BCP-47 extension or private-use singleton (e.g. 'x', 'u', 't'): no script subtags follow.
+            break;
+        }
         if (raw_len == 4u && all_alpha) {
             if (eq4(sub, "arab") || eq4(sub, "hebr") || eq4(sub, "syrc") || eq4(sub, "thaa") ||
                 eq4(sub, "nkoo") || eq4(sub, "adlm") || eq4(sub, "mend") || eq4(sub, "rohg"))
@@ -2064,6 +2068,18 @@ void sync_system_preferences(Context* c) noexcept {
     c->effective_text_scale = next_scale;
     c->effective_layout_direction = next_dir;
     if (layout_changed) {
+        auto reset_ui_text_cache = [&](WindowUiState* ui) noexcept {
+            if (!ui) return;
+            if (ui->layout) layout_engine_reset_text_cache(ui->layout);
+            ui->applied_locale_hash = c->active_locale_hash;
+            ui->applied_layout_direction = c->effective_layout_direction;
+        };
+        reset_ui_text_cache(c->headless_ui);
+        for (uint32_t i = 0u; i < c->claimed_window_cap; ++i) {
+            if (ClaimedWindowSlot* slot = c->claimed_windows[i]) {
+                reset_ui_text_cache(&slot->ui);
+            }
+        }
         invalidate_cached_subtree(0u, c);
         request_redraw(c);
     }

@@ -4274,14 +4274,20 @@ struct EoSeg {
 
 void eo_flatten_quad(
     double x0, double y0, double x1, double y1, double x2, double y2,
-    double tol_sq, uint32_t depth, uint32_t contour_id, PodBuf<EoSeg>& out) noexcept
+    double tol_sq, uint32_t depth, uint32_t min_depth, uint32_t contour_id, PodBuf<EoSeg>& out) noexcept
 {
     const double mx = 0.5 * (x0 + x2);
     const double my = 0.5 * (y0 + y2);
     const double dx = x1 - mx;
     const double dy = y1 - my;
-    if (depth >= 6u || dx * dx + dy * dy <= tol_sq) {
-        if ((x2 - x0) * (x2 - x0) + (y2 - y0) * (y2 - y0) > 1e-16) {
+    const double dev_sq = dx * dx + dy * dy;
+    const double cx = x2 - x0;
+    const double cy = y2 - y0;
+    const double chord_sq = cx * cx + cy * cy;
+    const double cross = (x1 - x0) * cy - (y1 - y0) * cx;
+    const bool must_split = (depth < min_depth) && (cross * cross > 1e-20 * chord_sq);
+    if (!must_split && (depth >= 6u || dev_sq <= tol_sq)) {
+        if (chord_sq > 1e-16) {
             out.push(EoSeg{x0, y0, x2, y2, contour_id, 0u, 0u});
         }
         return;
@@ -4289,8 +4295,8 @@ void eo_flatten_quad(
     const double x01 = 0.5 * (x0 + x1), y01 = 0.5 * (y0 + y1);
     const double x12 = 0.5 * (x1 + x2), y12 = 0.5 * (y1 + y2);
     const double x012 = 0.5 * (x01 + x12), y012 = 0.5 * (y01 + y12);
-    eo_flatten_quad(x0, y0, x01, y01, x012, y012, tol_sq, depth + 1u, contour_id, out);
-    eo_flatten_quad(x012, y012, x12, y12, x2, y2, tol_sq, depth + 1u, contour_id, out);
+    eo_flatten_quad(x0, y0, x01, y01, x012, y012, tol_sq, depth + 1u, min_depth, contour_id, out);
+    eo_flatten_quad(x012, y012, x12, y12, x2, y2, tol_sq, depth + 1u, min_depth, contour_id, out);
 }
 
 double eo_point_seg_dist_sq(double px, double py, double ax, double ay, double bx, double by) noexcept {
@@ -4713,9 +4719,10 @@ const SlugRawCurve* normalize_evenodd_contours(SlugRawCurve* raw, uint32_t* io_c
     if (count <= 2048u) {
         for (uint32_t si = 0u; si < span_cnt; ++si) {
             const uint32_t seg_begin = flat_segs.count;
+            const uint32_t min_depth = (spans[si].end - spans[si].begin < 3u) ? 1u : 0u;
             for (uint32_t ci = spans[si].begin; ci < spans[si].end; ++ci) {
                 const SlugRawCurve& c = raw[ci];
-                eo_flatten_quad(c.p1x, c.p1y, c.p2x, c.p2y, c.p3x, c.p3y, tol_sq, 0u, si, flat_segs);
+                eo_flatten_quad(c.p1x, c.p1y, c.p2x, c.p2y, c.p3x, c.p3y, tol_sq, 0u, min_depth, si, flat_segs);
             }
             const uint32_t seg_n = flat_segs.count - seg_begin;
             for (uint32_t k = 0u; k < seg_n; ++k) {

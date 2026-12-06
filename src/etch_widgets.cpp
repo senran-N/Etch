@@ -792,6 +792,9 @@ bool begin_sub_menu(const SubMenuDesc& d) noexcept {
     const uint32_t item_id = id_index(d.id, 0x230Bu);
     const bool rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
     const uint32_t open_sub_key = rtl ? SDLK_LEFT : SDLK_RIGHT;
+    if (d.disabled && is_popup_open(d.id)) {
+        close_popup(d.id);
+    }
     DesktopPopup* parent_pop = ui.popup_depth ? find_popup(ui, ui.popup_build_ids[ui.popup_depth - 1u]) : nullptr;
     const bool track_menu = (!d.disabled && parent_pop && !parent_pop->is_combo);
     if (track_menu) {
@@ -979,13 +982,53 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
     a11y_semantic(d.id,A11yRole::ComboBox,d.label,is_popup_open(pop)?A11yState_Expanded:0u,51u);
     return changed;
 }
+static bool point_in_tooltip_bridge(Vec2 p, Rect target_b, Rect tip_b) noexcept {
+    if (target_b.w <= 0.0f || target_b.h <= 0.0f || tip_b.w <= 0.0f || tip_b.h <= 0.0f) {
+        return false;
+    }
+    const float tx0 = target_b.x, tx1 = target_b.x + target_b.w;
+    const float ty0 = target_b.y, ty1 = target_b.y + target_b.h;
+    const float px0 = tip_b.x, px1 = tip_b.x + tip_b.w;
+    const float py0 = tip_b.y, py1 = tip_b.y + tip_b.h;
+    if (py0 >= ty1 - 1.0f || ty0 >= py1 - 1.0f) {
+        const bool tip_below = (py0 >= ty1 - 1.0f);
+        const float y_from = tip_below ? ty1 : py1;
+        const float y_to = tip_below ? py0 : ty0;
+        const float gap = y_to - y_from;
+        if (gap > -2.0f && gap <= 32.0f && p.y >= y_from - 1.0f && p.y <= y_to + 1.0f) {
+            const float t = (gap > 1e-4f) ? clamp_range((p.y - y_from) / gap, 0.0f, 1.0f) : 0.5f;
+            const float lo_x = tip_below ? (tx0 + t * (px0 - tx0)) : (px0 + t * (tx0 - px0));
+            const float hi_x = tip_below ? (tx1 + t * (px1 - tx1)) : (px1 + t * (tx1 - px1));
+            if (p.x >= lo_x - 1.0f && p.x <= hi_x + 1.0f) return true;
+        }
+    }
+    if (px0 >= tx1 - 1.0f || tx0 >= px1 - 1.0f) {
+        const bool tip_right = (px0 >= tx1 - 1.0f);
+        const float x_from = tip_right ? tx1 : px1;
+        const float x_to = tip_right ? px0 : tx0;
+        const float gap = x_to - x_from;
+        if (gap > -2.0f && gap <= 32.0f && p.x >= x_from - 1.0f && p.x <= x_to + 1.0f) {
+            const float t = (gap > 1e-4f) ? clamp_range((p.x - x_from) / gap, 0.0f, 1.0f) : 0.5f;
+            const float lo_y = tip_right ? (ty0 + t * (py0 - ty0)) : (py0 + t * (ty0 - py0));
+            const float hi_y = tip_right ? (ty1 + t * (py1 - ty1)) : (py1 + t * (ty1 - py1));
+            if (p.y >= lo_y - 1.0f && p.y <= hi_y + 1.0f) return true;
+        }
+    }
+    return false;
+}
 void set_tooltip(uint32_t target, const TooltipDesc& d) noexcept {
     if (!desktop_frame(target) || !d.text.chars || !std::isfinite(d.delay_seconds) || !std::isfinite(d.max_width_px) || d.max_width_px <= 0.0f) return;
     Context* ctx = current_context();
     auto& ui = *ctx->active_ui;
     const uint32_t tip_id = id_index(target, 0x2305u);
     const bool by_hover = hovered(target);
-    const bool by_tip_hover = (ui.tooltip_target == target) && hovered(tip_id);
+    bool by_tip_hover = (ui.tooltip_target == target) && hovered(tip_id);
+    if (!by_tip_hover && ui.tooltip_target == target && ui.has_pointer) {
+        const Rect tip_b = element_bounds(tip_id);
+        if (tip_b.w > 0.0f && tip_b.h > 0.0f) {
+            by_tip_hover = point_in_tooltip_bridge(ui.pointer_pos, element_bounds(target), tip_b);
+        }
+    }
     const bool by_focus = keyboard_focus_visible(target);
     const bool active = by_hover || by_tip_hover || by_focus;
     if (!active) {

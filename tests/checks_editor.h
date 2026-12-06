@@ -1943,10 +1943,42 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                     const Str lit_out = text_buffer_line(&litb, 0u);
                     check(lit_out.length == 5u && std::memcmp(lit_out.chars, "$1 $1", 5u) == 0, __LINE__);
                     end_frame(test);
-                    // ReDoS bounded termination
+                    // ReDoS bounded termination + deep group repetition + deep nesting guard
                     TextBuffer redos_b = {};
                     check(init_text_buffer(&redos_b, str_lit("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")), __LINE__);
                     check(!text_buffer_find_ex(&redos_b, str_lit("(a+)+b"), 0u, re_cs, &re_m), __LINE__);
+                    {
+                        // (é){16} (32 bytes UTF-8) and (ab){32} (64 bytes) and (a|b){20} must NOT trip depth guard!
+                        char e16[33] = {};
+                        for (int k = 0; k < 16; ++k) { e16[k * 2] = '\xC3'; e16[k * 2 + 1] = '\xA9'; }
+                        TextBuffer e16_b = {};
+                        check(init_text_buffer(&e16_b, {e16, 32u}), __LINE__);
+                        check(text_buffer_find_ex(&e16_b, str_lit("(\xC3\xA9){16}"), 0u, re_cs, &re_m) &&
+                              re_m.byte_start == 0u && re_m.byte_end == 32u, __LINE__);
+                        free_text_buffer(&e16_b);
+
+                        char ab32[65] = {};
+                        for (int k = 0; k < 32; ++k) { ab32[k * 2] = 'a'; ab32[k * 2 + 1] = 'b'; }
+                        TextBuffer ab32_b = {};
+                        check(init_text_buffer(&ab32_b, {ab32, 64u}), __LINE__);
+                        check(text_buffer_find_ex(&ab32_b, str_lit("(ab){32}"), 0u, re_cs, &re_m) &&
+                              re_m.byte_start == 0u && re_m.byte_end == 64u, __LINE__);
+                        check(text_buffer_find_ex(&ab32_b, str_lit("(a|b){20}"), 0u, re_cs, &re_m) &&
+                              re_m.byte_start == 0u && re_m.byte_end == 20u, __LINE__);
+                        // Backtracking inside repeated non-flat group: (a|ab)+c must match "aabc".
+                        TextBuffer bt_b = {};
+                        check(init_text_buffer(&bt_b, str_lit("aabc")), __LINE__);
+                        check(text_buffer_find_ex(&bt_b, str_lit("(a|ab)+c"), 0u, re_cs, &re_m) &&
+                              re_m.byte_start == 0u && re_m.byte_end == 4u, __LINE__);
+                        // Deeply nested (((...a...))) stays depth-limited and returns false safely.
+                        char deep_pat[90] = {};
+                        for (int k = 0; k < 40; ++k) deep_pat[k] = '(';
+                        deep_pat[40] = 'a';
+                        for (int k = 0; k < 40; ++k) deep_pat[41 + k] = ')';
+                        check(!text_buffer_find_ex(&bt_b, {deep_pat, 81u}, 0u, re_cs, &re_m), __LINE__);
+                        free_text_buffer(&bt_b);
+                        free_text_buffer(&ab32_b);
+                    }
                     free_text_buffer(&re_buf);
                     free_text_buffer(&repb);
                     free_text_buffer(&litb);
@@ -2036,6 +2068,88 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                     mc_all_text(txt, sizeof(txt));
                     check(std::strcmp(txt, ">bar alpha\nbar beta!\nbar gamma!\nlast line!") == 0, __LINE__);
                     free_text_buffer(&mcb);
+
+                    // Multiline multi-cursor copy/paste preserves exact per-cursor multiline ranges!
+                    {
+                        TextBuffer mlb = {};
+                        check(init_text_buffer(&mlb, str_lit("A1\nA2\n---\nB1\nB2\n===\nX\nY")), __LINE__);
+                        const uint32_t mle_id = id("tier2a_multiline_mc_ed");
+                        auto ml_step = [&](uint32_t key = 0u, uint16_t mods = 0u) noexcept {
+                            begin_frame(test, {.viewport_w = 500, .viewport_h = 300, .dt_seconds = 1.f/60.f,
+                                               .key_mods = mods, .key_pressed_code = key});
+                            (void)code_editor({.id = mle_id, .buffer = &mlb, .width = Sizing::fixed(400.0f),
+                                               .height = Sizing::fixed(200.0f)});
+                            end_frame(test);
+                        };
+                        auto ml_text = [&](char* dst, size_t cap) noexcept {
+                            const uint32_t n = text_buffer_copy_range(&mlb, 0u, UINT32_MAX, dst, static_cast<uint32_t>(cap - 1u));
+                            dst[n] = '\0';
+                        };
+                        ml_step();
+                        request_focus(mle_id);
+                        // Place 2 cursors at byte 0 ("A1\nA2") and byte 10 ("B1\nB2"), extend both selections 5 bytes via Shift+Right!
+                        code_editor_set_cursor(mle_id, 0u, 0u, false);
+                        check(code_editor_add_cursor(mle_id, 10u), __LINE__);
+                        for (int k = 0; k < 5; ++k) ml_step(SDLK_RIGHT, Mod_Shift);
+                        ml_step(SDLK_C, Mod_Primary);
+                        // Move 2 cursors onto 'X' (byte 20) and 'Y' (byte 22), select 1 char each via Shift+Right, and Ctrl+V!
+                        code_editor_clear_extra_cursors(mle_id);
+                        code_editor_set_cursor(mle_id, 20u, 20u, false);
+                        check(code_editor_add_cursor(mle_id, 22u), __LINE__);
+                        ml_step(SDLK_RIGHT, Mod_Shift);
+                        ml_step(SDLK_V, Mod_Primary);
+                        ml_text(txt, sizeof(txt));
+                        check(std::strcmp(txt, "A1\nA2\n---\nB1\nB2\n===\nA1\nA2\nB1\nB2") == 0, __LINE__);
+                        // External clipboard with mismatched line count falls back to full paste at each cursor.
+                        code_editor_clear_extra_cursors(mle_id);
+                        code_editor_set_cursor(mle_id, 20u, 20u, false);
+                        check(code_editor_add_cursor(mle_id, 26u), __LINE__);
+                        set_clipboard_text("p\nq\nr");
+                        ml_step(SDLK_V, Mod_Primary);
+                        ml_text(txt, sizeof(txt));
+                        check(std::strcmp(txt, "A1\nA2\n---\nB1\nB2\n===\np\nq\nrA1\nA2\np\nq\nrB1\nB2") == 0, __LINE__);
+                        free_text_buffer(&mlb);
+                    }
+
+                    // Redo cursor snapshot must store merged/deduplicated post-edit cursors!
+                    {
+                        TextBuffer rdb = {};
+                        check(init_text_buffer(&rdb, str_lit("abcdef")), __LINE__);
+                        const uint32_t rde_id = id("tier2a_redo_merge_ed");
+                        auto rd_step = [&](uint32_t key = 0u, uint16_t mods = 0u, const char* ins_txt = nullptr) noexcept {
+                            if (ins_txt) {
+                                SDL_Event ev = {};
+                                ev.type = SDL_EVENT_TEXT_INPUT;
+                                ev.text.text = ins_txt;
+                                process_event(test, ev);
+                            }
+                            begin_frame(test, {.viewport_w = 500, .viewport_h = 220, .dt_seconds = 1.f/60.f,
+                                               .key_mods = mods, .key_pressed_code = key});
+                            (void)code_editor({.id = rde_id, .buffer = &rdb, .width = Sizing::fixed(400.0f),
+                                               .height = Sizing::fixed(160.0f)});
+                            end_frame(test);
+                        };
+                        rd_step();
+                        request_focus(rde_id);
+                        // Adjacent selections [0,3) and [3,6) via Shift+Right x3; distributed 2-line empty paste "\n" collapses both to 0!
+                        code_editor_set_cursor(rde_id, 0u, 0u, false);
+                        check(code_editor_add_cursor(rde_id, 3u), __LINE__);
+                        for (int k = 0; k < 3; ++k) rd_step(SDLK_RIGHT, Mod_Shift);
+                        set_clipboard_text("\n");
+                        rd_step(SDLK_V, Mod_Primary);
+                        check(text_buffer_byte_length(&rdb) == 0u && code_editor_cursor_count(rde_id) == 1u, __LINE__);
+                        // Undo restores "abcdef" and 2 cursors; Redo MUST keep 1 merged cursor (not 2 duplicates)!
+                        rd_step(SDLK_Z, Mod_Primary);
+                        check(text_buffer_byte_length(&rdb) == 6u && code_editor_cursor_count(rde_id) == 2u, __LINE__);
+                        rd_step(SDLK_Y, Mod_Primary);
+                        check(text_buffer_byte_length(&rdb) == 0u && code_editor_cursor_count(rde_id) == 1u, __LINE__);
+                        rd_step(0u, 0u, "Z");
+                        char rd_out[16] = {};
+                        const uint32_t rn = text_buffer_copy_range(&rdb, 0u, UINT32_MAX, rd_out, sizeof(rd_out) - 1u);
+                        rd_out[rn] = '\0';
+                        check(std::strcmp(rd_out, "Z") == 0, __LINE__);
+                        free_text_buffer(&rdb);
+                    }
                 }
             }
         }

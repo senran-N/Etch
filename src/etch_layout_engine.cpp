@@ -209,8 +209,14 @@ void layout_engine_reset_text_cache(LayoutEngine* le) noexcept {
         std::fill_n(le->text_cache, le->text_cache_cap, LayoutTextCacheEntry{});
     }
     le->text_cache_count = 0;
-    le->text_cache_full = false;
-    le->cached_words.clear();
+    if (le->open_stack.count > 0u) {
+        // Mid-frame reset: preserve cached_words referenced by already-emitted text_data
+        // until the next layout_begin() reclaims them.
+        le->text_cache_full = true;
+    } else {
+        le->text_cache_full = false;
+        le->cached_words.clear();
+    }
 }
 
 LayoutEngine* layout_engine_create(LayoutMeasureTextFn measure_fn, void* user_data) noexcept {

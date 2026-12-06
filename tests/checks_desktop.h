@@ -272,10 +272,19 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
         for (int f = 0; f < 5; ++f) step_tt(btn_mid);
         const Rect hov_tip_r = element_bounds(tt_box);
         check(hov_tip_r.w > 20.0f, __LINE__);
+        // Moving pointer across the 6px bridge corridor between trigger and tooltip MUST keep tooltip open (WCAG 1.4.13)!
+        const Vec2 bridge_mid = {btn_r.x + btn_r.w * 0.5f, (btn_r.y + btn_r.h + hov_tip_r.y) * 0.5f};
+        step_tt(bridge_mid);
+        step_tt(bridge_mid);
+        check(element_bounds(tt_box).w > 20.0f, __LINE__);
         const Vec2 tip_mid = {hov_tip_r.x + hov_tip_r.w * 0.5f, hov_tip_r.y + hov_tip_r.h * 0.5f};
         step_tt(tip_mid);
         step_tt(tip_mid);
         check(element_bounds(tt_box).w > 20.0f, __LINE__);
+        // Moving pointer outside the bridge corridor horizontally dismisses tooltip cleanly.
+        step_tt({btn_r.x - 40.0f, bridge_mid.y});
+        step_tt({btn_r.x - 40.0f, bridge_mid.y});
+        check(element_bounds(tt_box).w <= 0.0f, __LINE__);
         step_tt({-10.0f, -10.0f});
         step_tt({-10.0f, -10.0f});
 
@@ -316,6 +325,7 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
         const uint32_t mi_new = id("t2a_mi_new"), mi_dis = id("t2a_mi_dis"), m_export = id("t2a_sub_export");
         const uint32_t mi_pdf = id("t2a_mi_pdf"), mi_png = id("t2a_mi_png"), mi_quit = id("t2a_mi_quit");
         bool hit_new = false, hit_pdf = false, hit_png = false, hit_quit = false;
+        bool export_disabled = false;
         auto step_menu = [&](Vec2 pt = {-10.0f, -10.0f}, bool down = false, uint32_t key = 0u) noexcept {
             begin_frame(test, {.viewport_w = 600, .viewport_h = 400, .dt_seconds = 1.f/60.f,
                                .pointer_pos = pt, .pointer_down = down, .key_pressed_code = key});
@@ -323,7 +333,7 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
                 if (begin_menu({.id = m_file, .label = str_lit("File")})) {
                     hit_new |= menu_item({.id = mi_new, .label = str_lit("New")});
                     (void)menu_item({.id = mi_dis, .label = str_lit("Disabled"), .disabled = true});
-                    if (begin_sub_menu({.id = m_export, .label = str_lit("Export")})) {
+                    if (begin_sub_menu({.id = m_export, .label = str_lit("Export"), .disabled = export_disabled})) {
                         hit_pdf |= menu_item({.id = mi_pdf, .label = str_lit("PDF")});
                         hit_png |= menu_item({.id = mi_png, .label = str_lit("PNG")});
                         end_sub_menu();
@@ -369,6 +379,20 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
         step_menu({-10.0f, -10.0f}, false, SDLK_END);
         step_menu({-10.0f, -10.0f}, false, SDLK_RETURN);
         check(hit_quit && !is_popup_open(m_file), __LINE__);
+        // Disabling a previously open submenu MUST close its popup immediately so parent menu handles Escape cleanly!
+        open_popup(m_file, {20.0f, 32.0f});
+        step_menu();
+        step_menu({-10.0f, -10.0f}, false, SDLK_DOWN);
+        step_menu({-10.0f, -10.0f}, false, SDLK_DOWN);
+        step_menu({-10.0f, -10.0f}, false, SDLK_RIGHT);
+        step_menu();
+        check(is_popup_open(m_file) && is_popup_open(m_export), __LINE__);
+        export_disabled = true;
+        step_menu();
+        check(is_popup_open(m_file) && !is_popup_open(m_export), __LINE__);
+        step_menu({-10.0f, -10.0f}, false, SDLK_ESCAPE);
+        check(!is_popup_open(m_file) && !is_popup_open(m_export), __LINE__);
+        export_disabled = false;
         request_focus(0);
     }
     for(int i=0;i<80;++i) step();
