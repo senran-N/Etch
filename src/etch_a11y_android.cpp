@@ -18,6 +18,8 @@ struct AndroidA11ySnapshot {
     uint32_t count;
     uint64_t generation;
     uint64_t signature;
+    char increase_label[64];
+    char decrease_label[64];
     A11yNode* nodes() noexcept { return reinterpret_cast<A11yNode*>(this + 1); }
 };
 
@@ -155,13 +157,27 @@ void android_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept 
         signature = android_a11y_hash(signature, n.value_text.chars, n.value_text.length);
         text_bytes += static_cast<size_t>(n.label.length) + n.value_text.length;
     }
+    const Str inc_label = resolve_ui_string(ctx->ui_strings.increase, str_lit("Increase"));
+    const Str dec_label = resolve_ui_string(ctx->ui_strings.decrease, str_lit("Decrease"));
+    signature = android_a11y_hash(signature, inc_label.chars, inc_label.length);
+    signature = android_a11y_hash(signature, dec_label.chars, dec_label.length);
     const bool changed = android_a11y_window != window || !android_a11y_snapshot ||
         android_a11y_snapshot->signature != signature;
     if (changed) {
         auto* snapshot = static_cast<AndroidA11ySnapshot*>(std::malloc(
             sizeof(AndroidA11ySnapshot) + children.size_bytes() + text_bytes));
         if (!snapshot) return;
-        *snapshot = {{1}, static_cast<uint32_t>(children.size()), window->generation, signature};
+        *snapshot = {{1}, static_cast<uint32_t>(children.size()), window->generation, signature, {}, {}};
+        if (inc_label.length > 0u) {
+            const uint32_t n = inc_label.length < 63u ? inc_label.length : 63u;
+            std::memcpy(snapshot->increase_label, inc_label.chars, n);
+            snapshot->increase_label[n] = '\0';
+        }
+        if (dec_label.length > 0u) {
+            const uint32_t n = dec_label.length < 63u ? dec_label.length : 63u;
+            std::memcpy(snapshot->decrease_label, dec_label.chars, n);
+            snapshot->decrease_label[n] = '\0';
+        }
         A11yNode* output = snapshot->nodes();
         auto* text = reinterpret_cast<char*>(output + snapshot->count);
         for (const A11yNode& node : children) {
@@ -267,6 +283,20 @@ JNIEXPORT jstring JNICALL Java_org_etch_EtchBridge_nativeA11yNodeText(JNIEnv* en
     auto* snapshot = etch::android_a11y_acquire();
     const auto* node = etch::android_a11y_find(snapshot, static_cast<uint32_t>(node_id));
     const auto result = node ? etch::android_a11y_string(env, value ? node->value_text : node->label) : nullptr;
+    etch::android_a11y_release(snapshot);
+    return result;
+}
+
+JNIEXPORT jstring JNICALL Java_org_etch_EtchBridge_nativeA11yActionLabel(JNIEnv* env, jclass, jboolean increase) {
+    auto* snapshot = etch::android_a11y_acquire();
+    jstring result = nullptr;
+    if (snapshot) {
+        const char* text = increase ? snapshot->increase_label : snapshot->decrease_label;
+        const etch::Str label = text[0] != '\0'
+            ? etch::Str{text, static_cast<uint32_t>(std::strlen(text)), false}
+            : (increase ? etch::str_lit("Increase") : etch::str_lit("Decrease"));
+        result = etch::android_a11y_string(env, label);
+    }
     etch::android_a11y_release(snapshot);
     return result;
 }

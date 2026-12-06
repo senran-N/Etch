@@ -1132,8 +1132,6 @@ void release_platform_font_factory(FontAtlas* a) noexcept {
     }
 }
 
-namespace {
-
 IDWriteFactory* ensure_dwrite_factory(FontAtlas* a) noexcept {
     if (a->dwrite_factory) return static_cast<IDWriteFactory*>(a->dwrite_factory);
     if (a->dwrite_probed) return nullptr;
@@ -1176,6 +1174,8 @@ IDWriteFactory* ensure_dwrite_factory(FontAtlas* a) noexcept {
     a->dwrite_factory = unk;
     return factory;
 }
+
+namespace {
 
 IDWriteFontFile* create_dwrite_font_file(IDWriteFactory* factory, const FontSlot* slot) noexcept {
     IDWriteFontFile* file = nullptr;

@@ -1220,4 +1220,248 @@ bool verify_sprite_update_uv_epoch_property() noexcept {
     return ok;
 }
 
+bool verify_i18n_shaping_and_fallback_internal() noexcept {
+    Context* restore = current_context();
+    Context* ctx = create_context({.headless = true, .gpu_driver = "nonexistent_driver_xyz"});
+    if (!ctx) return false;
+    set_current_context(ctx);
+
+    bool ok = true;
+    const auto fail = [&](const char* what, uint32_t detail = 0u) noexcept {
+        std::fprintf(stderr, "verify_i18n_shaping_and_fallback_internal FAILED: %s (%u)\n", what, detail);
+        ok = false;
+    };
+
+    // 1. active_locale / set_locale + HarfBuzz language tag + ShapeCache key separation (zh-Hans vs ja).
+    {
+        const Str os_loc = active_locale(ctx);
+        if (!os_loc.chars || os_loc.length == 0u) {
+            fail("initial_active_locale_empty");
+        }
+        char saved_os_loc[32] = {};
+        const uint32_t os_len = os_loc.length < 31u ? os_loc.length : 31u;
+        std::memcpy(saved_os_loc, os_loc.chars, os_len);
+        saved_os_loc[os_len] = '\0';
+
+        begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 200u});
+        set_locale(ctx, str_lit("zh-Hans"));
+        const Str loc_zh = active_locale(ctx);
+        const uint32_t hash_zh = ctx->active_locale_hash;
+        const hb_language_t hb_zh = ctx->active_hb_lang;
+        if (loc_zh.length != 7u || std::memcmp(loc_zh.chars, "zh-Hans", 7u) != 0 ||
+            hb_zh == HB_LANGUAGE_INVALID || hash_zh == 0u) {
+            fail("set_locale_zh_hans");
+        }
+        const char han_sample[] = "\xE7\x9B\xB4\xE9\xAA\xA8"; // "直骨"
+        const uint32_t sample_len = static_cast<uint32_t>(sizeof(han_sample) - 1u);
+        const std::span<const ShapedGlyph> g_zh_first = shape_utf8_run(ctx, kFontSans, han_sample, sample_len);
+        // Second call primes ShapeCache in case fallback font loaded on first call and bumped font_revision.
+        const std::span<const ShapedGlyph> g_zh = shape_utf8_run(ctx, kFontSans, han_sample, sample_len);
+        const uint32_t entries_after_zh = ctx->shape_cache.banks[ctx->shape_cache.active_bank].entry_count;
+
+        set_locale(ctx, str_lit("ja"));
+        const Str loc_ja = active_locale(ctx);
+        const uint32_t hash_ja = ctx->active_locale_hash;
+        const hb_language_t hb_ja = ctx->active_hb_lang;
+        if (loc_ja.length != 2u || std::memcmp(loc_ja.chars, "ja", 2u) != 0 ||
+            hb_ja == HB_LANGUAGE_INVALID || hb_ja == hb_zh || hash_ja == hash_zh) {
+            fail("set_locale_ja");
+        }
+        const std::span<const ShapedGlyph> g_ja = shape_utf8_run(ctx, kFontSans, han_sample, sample_len);
+        const uint32_t entries_after_ja = ctx->shape_cache.banks[ctx->shape_cache.active_bank].entry_count;
+
+        if (g_zh_first.empty() || g_zh.empty() || g_ja.empty()) {
+            fail("shape_han_empty");
+        }
+        // Switching zh-Hans -> ja MUST miss the zh-Hans ShapeCache entry and create a distinct entry.
+        if (entries_after_ja <= entries_after_zh) {
+            fail("shape_cache_locale_collision", entries_after_ja);
+        }
+        // Verify both distinct locale_hash entries exist in the active ShapeCache bank.
+        bool saw_zh_entry = false, saw_ja_entry = false;
+        const auto& bank = ctx->shape_cache.banks[ctx->shape_cache.active_bank];
+        for (uint32_t i = 0u; i < bank.entry_cap; ++i) {
+            const auto& e = bank.entries[i];
+            if (!e.used || e.text_len != sample_len) continue;
+            if (std::memcmp(bank.text + e.text_off, han_sample, sample_len) != 0) continue;
+            if (e.locale_hash == hash_zh) saw_zh_entry = true;
+            if (e.locale_hash == hash_ja) saw_ja_entry = true;
+        }
+        if (!saw_zh_entry || !saw_ja_entry) {
+            fail("shape_cache_missing_distinct_locale_entries");
+        }
+
+        // Empty string reverts to OS locale.
+        set_locale(ctx, {});
+        const Str reverted = active_locale(ctx);
+        if (reverted.length != os_len || std::memcmp(reverted.chars, saved_os_loc, os_len) != 0) {
+            fail("set_locale_revert_os");
+        }
+        end_frame(ctx);
+    }
+
+    // 2. OS font fallback shaping for Korean Hangul, Devanagari, Thai, Arabic (zero .notdef tofu on Windows).
+    {
+        begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 200u});
+        struct ScriptSample {
+            const char* name;
+            const char* utf8;
+        };
+        const ScriptSample samples[] = {
+            {"hangul",     "\xEC\x95\x88\xEB\x85\x95\xED\x95\x98\xEC\x84\xB8\xEC\x9A\x94"}, // 안녕하세요
+            {"devanagari", "\xE0\xA4\xA8\xE0\xA4\xAE\xE0\xA4\xB8\xE0\xA5\x8D\xE0\xA4\xA4\xE0\xA5\x87"}, // नमस्ते
+            {"thai",       "\xE0\xB8\xAA\xE0\xB8\xA7\xE0\xB8\xB1\xE0\xB8\xAA\xE0\xB8\x94\xE0\xB8\xB5"}, // สวัสดี
+            {"arabic",     "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7"}, // مرحبا
+        };
+        for (const ScriptSample& sample : samples) {
+            const uint32_t len = static_cast<uint32_t>(std::strlen(sample.utf8));
+            const std::span<const ShapedGlyph> glyphs = shape_utf8_run(ctx, kFontSans, sample.utf8, len);
+            if (glyphs.empty()) {
+                fail(sample.name, 0u);
+                continue;
+            }
+#if defined(_WIN32)
+            for (size_t gi = 0u; gi < glyphs.size(); ++gi) {
+                if (glyphs[gi].glyph_id == 0u) {
+                    fail(sample.name, static_cast<uint32_t>(gi + 1u));
+                    break;
+                }
+            }
+#endif
+        }
+#if defined(_WIN32)
+        // Exercise DirectWrite dynamic MapCharacters on scripts not in baseline list (Ethiopic / Cherokee / Georgian)
+        // plus negative-miss cache on unassigned non-character U+10FFFD.
+        const char ethiopic[] = "\xE1\x88\xB0\xE1\x88\x8B\xE1\x88\x9D"; // ሰላም (Ebrima on Windows)
+        const std::span<const ShapedGlyph> g_eth = shape_utf8_run(ctx, kFontSans, ethiopic, static_cast<uint32_t>(sizeof(ethiopic) - 1u));
+        if (g_eth.empty()) {
+            fail("dwrite_dynamic_ethiopic_empty");
+        } else {
+            for (size_t gi = 0u; gi < g_eth.size(); ++gi) {
+                if (g_eth[gi].glyph_id == 0u) {
+                    fail("dwrite_dynamic_ethiopic_tofu", static_cast<uint32_t>(gi + 1u));
+                    break;
+                }
+            }
+        }
+        const char unmapped[] = "\xF4\x8F\xBF\xBD"; // U+10FFFD
+        const uint32_t miss_before = ctx->atlas.fallback_miss_count;
+        (void)shape_utf8_run(ctx, kFontSans, unmapped, static_cast<uint32_t>(sizeof(unmapped) - 1u));
+        const uint32_t miss_after1 = ctx->atlas.fallback_miss_count;
+        (void)shape_utf8_run(ctx, kFontSans, unmapped, static_cast<uint32_t>(sizeof(unmapped) - 1u));
+        const uint32_t miss_after2 = ctx->atlas.fallback_miss_count;
+        if (miss_after1 <= miss_before || miss_after2 != miss_after1) {
+            fail("dwrite_negative_miss_cache", miss_after1);
+        }
+#endif
+        end_frame(ctx);
+    }
+
+    // 3. Neutral-only BiDi fallback paragraph direction ("123 - 456" in LTR vs RTL) + ShapeCache separation.
+    {
+        const char neutral[] = "123 - 456";
+        const uint32_t nlen = static_cast<uint32_t>(sizeof(neutral) - 1u);
+        begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 200u});
+        set_layout_direction(ctx, LayoutDirection::Ltr);
+        const std::span<const ShapedGlyph> g_ltr = shape_utf8_run(ctx, kFontSans, neutral, nlen);
+        set_layout_direction(ctx, LayoutDirection::Rtl);
+        const std::span<const ShapedGlyph> g_rtl = shape_utf8_run(ctx, kFontSans, neutral, nlen);
+        if (g_ltr.size() < 9u || g_rtl.size() < 9u ||
+            g_ltr[0].cluster != 0u || g_rtl[0].cluster != 6u)
+        {
+            fail("bidi_neutral_fallback_direction", g_rtl.empty() ? 999u : g_rtl[0].cluster);
+        }
+        reset_layout_direction(ctx);
+        end_frame(ctx);
+    }
+
+    // 4. Word boundaries: "café", "naïve", NFD "cafe\u0301", Japanese Hiragana/Han/Katakana, Arabic punctuation.
+    {
+        const char cafe[] = "caf\xC3\xA9"; // 5 bytes
+        uint32_t ws = 0u, we = 0u;
+        utf8_word_bounds_at(cafe, 5u, 1u, &ws, &we);
+        if (utf8_word_right(cafe, 5u, 0u) != 5u || utf8_word_left(cafe, 5u, 5u) != 0u || ws != 0u || we != 5u) {
+            fail("word_bounds_cafe", we);
+        }
+        const char naive[] = "na\xC3\xAFve"; // 6 bytes
+        utf8_word_bounds_at(naive, 6u, 2u, &ws, &we);
+        if (utf8_word_right(naive, 6u, 0u) != 6u || utf8_word_left(naive, 6u, 6u) != 0u || ws != 0u || we != 6u) {
+            fail("word_bounds_naive", we);
+        }
+        const char cafe_nfd[] = "cafe\xCC\x81"; // 6 bytes
+        if (utf8_word_right(cafe_nfd, 6u, 0u) != 6u || utf8_word_left(cafe_nfd, 6u, 6u) != 0u) {
+            fail("word_bounds_cafe_nfd");
+        }
+        // "こんにちは世界カタカナ": Hiragana (15B) + Han (6B) + Katakana (12B) = 33B
+        const char jp[] = "\xE3\x81\x93\xE3\x82\x93\xE3\x81\xAB\xE3\x81\xA1\xE3\x81\xAF"
+                          "\xE4\xB8\x96\xE7\x95\x8C"
+                          "\xE3\x82\xAB\xE3\x82\xBF\xE3\x82\xAB\xE3\x83\x8A";
+        const uint32_t jp_len = static_cast<uint32_t>(sizeof(jp) - 1u);
+        const uint32_t s1 = utf8_word_right(jp, jp_len, 0u);
+        const uint32_t s2 = utf8_word_right(jp, jp_len, s1);
+        const uint32_t s3 = utf8_word_right(jp, jp_len, s2);
+        if (s1 != 15u || s2 != 21u || s3 != jp_len) {
+            fail("word_bounds_japanese_scripts", s1);
+        }
+        // "مرحبا، العالم": Arabic word (10B) + Arabic comma (2B) + space (1B) + Arabic word (12B)
+        const char ar[] = "\xD9\x85\xD8\xB1\xD8\xAD\xD8\xA8\xD8\xA7\xD8\x8C \xD8\xA7\xD9\x84\xD8\xB9\xD8\xA7\xD9\x84\xD9\x85";
+        const uint32_t ar_len = static_cast<uint32_t>(sizeof(ar) - 1u);
+        if (utf8_word_right(ar, ar_len, 0u) != 10u || utf8_word_right(ar, ar_len, 10u) != 12u) {
+            fail("word_bounds_arabic_punct");
+        }
+    }
+
+    // 5. Long >320-byte Arabic string wrapping without 256B mid-word break.
+    {
+        // Build a 360+ byte Arabic sentence of space-separated words so byte 256 lands mid-word.
+        char ar_long[512] = {};
+        const char word[] = "\xD8\xA7\xD9\x84\xD8\xB9\xD8\xB1\xD8\xA8\xD9\x8A\xD8\xA9 "; // "العربية " (15 bytes)
+        uint32_t pos = 0u;
+        for (uint32_t i = 0u; i < 25u; ++i) { // 375 bytes total
+            std::memcpy(ar_long + pos, word, sizeof(word) - 1u);
+            pos += static_cast<uint32_t>(sizeof(word) - 1u);
+        }
+        ar_long[pos] = '\0';
+
+        begin_frame(ctx, {.viewport_w = 800u, .viewport_h = 400u});
+        // Wide wrap width: must stay ONE intact subline (>320 bytes, never sliced at 256B).
+        uint32_t wide_count = 0u;
+        for_each_wrapped_subline(ctx, kFontSans, ar_long, pos, 14.0f, 0.0f, false, 4u, 10000.0f,
+            [&](const WrappedSubline& sub) noexcept {
+                ++wide_count;
+                if (sub.start != 0u || sub.end != pos) {
+                    fail("arabic_wide_wrap_split", sub.end);
+                }
+                return true;
+            });
+        if (wide_count != 1u) {
+            fail("arabic_wide_wrap_count", wide_count);
+        }
+
+        // Narrower wrap width: every line break must fall on whitespace (' ') or end, never mid-word.
+        uint32_t narrow_count = 0u;
+        uint32_t prev_end = 0u;
+        for_each_wrapped_subline(ctx, kFontSans, ar_long, pos, 14.0f, 0.0f, false, 4u, 240.0f,
+            [&](const WrappedSubline& sub) noexcept {
+                ++narrow_count;
+                if (sub.start != prev_end || sub.end <= sub.start) {
+                    fail("arabic_narrow_wrap_continuity", sub.start);
+                }
+                if (sub.end < pos && ar_long[sub.end - 1u] != ' ') {
+                    fail("arabic_narrow_wrap_mid_word", sub.end);
+                }
+                prev_end = sub.end;
+                return true;
+            });
+        if (narrow_count < 2u || prev_end != pos) {
+            fail("arabic_narrow_wrap_total", narrow_count);
+        }
+        end_frame(ctx);
+    }
+
+    destroy_context(ctx);
+    set_current_context(restore);
+    return ok;
+}
+
 } // namespace etch

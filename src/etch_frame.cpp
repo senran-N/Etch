@@ -2,6 +2,10 @@
 
 #include "etch_internal.h"
 
+#if defined(__APPLE__) && defined(__MACH__)
+#include <CoreFoundation/CoreFoundation.h>
+#endif
+
 namespace etch {
 
 namespace {
@@ -1128,7 +1132,9 @@ void end_frame(Context* ctx_arg) noexcept {
                     if (const WidgetState* ws = state_map_find(&ctx->active_ui->states, extra->id)) {
                         for (uint32_t axis = 0u; axis < 2u; ++axis) {
                             const bool horizontal = (axis != 0u);
-                            const ScrollbarGeom sb = horizontal ? compute_hscrollbar_geom(ws) : compute_vscrollbar_geom(ws);
+                            const ScrollbarGeom sb = horizontal
+                                ? compute_hscrollbar_geom(ws)
+                                : compute_vscrollbar_geom(ws, ctx->effective_layout_direction == LayoutDirection::Rtl);
                             emit_scrollbar_overlay(
                                 ctx, extra->id, sb, horizontal, scrollbar_clip,
                                 cold->scrollbar_track, cold->scrollbar_thumb,
@@ -1869,11 +1875,34 @@ SystemPreferences system_preferences(const Context* ctx) noexcept {
     if (!c || !c->headless) {
         prefs.text_scale = mobile_query_text_scale_android();
         prefs.reduced_motion = mobile_query_reduced_motion_android();
+        mobile_query_locale_android(prefs.locale, sizeof(prefs.locale));
     }
-#elif defined(__APPLE__) && TARGET_OS_IPHONE
+#elif defined(__APPLE__)
+#if TARGET_OS_IPHONE
     if (!c || !c->headless) {
         prefs.text_scale = mobile_query_text_scale_ios();
         prefs.reduced_motion = mobile_query_reduced_motion_ios();
+    }
+#else
+    prefs.reduced_motion = (c != nullptr) ? c->reduced_motion : false;
+#endif
+    if (CFArrayRef langs = CFLocaleCopyPreferredLanguages()) {
+        if (CFArrayGetCount(langs) > 0) {
+            const auto first = static_cast<CFStringRef>(CFArrayGetValueAtIndex(langs, 0));
+            if (first) {
+                char buf[64] = {};
+                if (CFStringGetCString(first, buf, static_cast<CFIndex>(sizeof(buf)), kCFStringEncodingUTF8) && buf[0] != '\0') {
+                    uint32_t j = 0u;
+                    while (buf[j] != '\0' && buf[j] != '.' && buf[j] != '@' &&
+                           j < static_cast<uint32_t>(sizeof(prefs.locale) - 1u)) {
+                        prefs.locale[j] = (buf[j] == '_') ? '-' : buf[j];
+                        ++j;
+                    }
+                    prefs.locale[j] = '\0';
+                }
+            }
+        }
+        CFRelease(langs);
     }
 #elif defined(_WIN32)
     HIGHCONTRASTW hc = {};
@@ -1899,6 +1928,7 @@ SystemPreferences system_preferences(const Context* ctx) noexcept {
 #else
     prefs.reduced_motion = (c != nullptr) ? c->reduced_motion : false;
     const char* env_loc = SDL_getenv("LC_ALL");
+    if (!env_loc || env_loc[0] == '\0') env_loc = SDL_getenv("LC_MESSAGES");
     if (!env_loc || env_loc[0] == '\0') env_loc = SDL_getenv("LANG");
     if (env_loc && env_loc[0] != '\0' && std::strcmp(env_loc, "C") != 0 && std::strcmp(env_loc, "POSIX") != 0) {
         uint32_t j = 0u;
@@ -1918,15 +1948,68 @@ SystemPreferences system_preferences(const Context* ctx) noexcept {
     return prefs;
 }
 namespace {
+bool copy_ui_string_slot(char (&dst)[64], Str src) noexcept {
+    char next[64] = {};
+    if (src.chars && src.length > 0u) {
+        const uint32_t raw_cap = (src.length < 63u) ? src.length : 63u;
+        const uint32_t copy_len = utf8_clamp_boundary(src.chars, src.length, raw_cap);
+        if (copy_len > 0u) {
+            std::memcpy(next, src.chars, copy_len);
+        }
+        next[copy_len] = '\0';
+    }
+    if (std::strcmp(dst, next) == 0) {
+        return false;
+    }
+    std::memcpy(dst, next, sizeof(dst));
+    return true;
+}
+
+bool update_effective_locale(Context* c, const char* next_locale) noexcept {
+    const char* resolved = (next_locale && next_locale[0] != '\0') ? next_locale : "en-US";
+    char normalized[32] = {};
+    uint32_t len = 0u;
+    while (resolved[len] != '\0' && resolved[len] != '.' && resolved[len] != '@' && len < 31u) {
+        normalized[len] = (resolved[len] == '_') ? '-' : resolved[len];
+        ++len;
+    }
+    normalized[len] = '\0';
+    if (len == 0u) {
+        std::memcpy(normalized, "en-US", 6u);
+        len = 5u;
+    }
+    const bool changed = (std::strcmp(c->effective_locale, normalized) != 0);
+    if (changed || c->active_locale_hash == 0u) {
+        std::memcpy(c->effective_locale, normalized, len + 1u);
+        c->active_hb_lang = hb_language_from_string(c->effective_locale, static_cast<int>(len));
+        uint32_t h = static_cast<uint32_t>(fnv1a_64(c->effective_locale, len));
+        if (h == 0u) h = 1u;
+        c->active_locale_hash = h;
+    }
+    return changed;
+}
+
 void sync_system_preferences(Context* c) noexcept {
     const SystemPreferences prefs = system_preferences(c);
 #if ETCH_MOBILE_PLATFORM
     if (c->respect_system_reduced_motion) c->reduced_motion = prefs.reduced_motion;
 #endif
+    const char* target_locale = (c->has_locale_override && c->locale_override[0] != '\0')
+        ? c->locale_override
+        : prefs.locale;
+    const bool locale_changed = update_effective_locale(c, target_locale);
+
     const float raw_scale = std::isfinite(prefs.text_scale) ? prefs.text_scale : 1.0f;
     const float next_scale = c->auto_sys_text_scale ? clamp_range(raw_scale, 0.75f, 2.5f) : 1.0f;
-    const LayoutDirection next_dir = c->auto_sys_rtl ? prefs.layout_direction : LayoutDirection::Ltr;
+    const LayoutDirection next_dir = c->has_layout_direction_override
+        ? c->layout_direction_override
+        : (c->auto_sys_rtl
+            ? (c->has_locale_override
+                ? (locale_is_rtl(c->effective_locale) ? LayoutDirection::Rtl : LayoutDirection::Ltr)
+                : prefs.layout_direction)
+            : LayoutDirection::Ltr);
     const bool layout_changed =
+        locale_changed ||
         (std::fabs(c->effective_text_scale - next_scale) > 1e-4f) ||
         (c->effective_layout_direction != next_dir);
     c->effective_text_scale = next_scale;
@@ -1946,6 +2029,16 @@ void sync_system_preferences(Context* c) noexcept {
     }
 }
 } // namespace
+
+void init_context_locale(Context* ctx) noexcept {
+    if (!ctx) return;
+    ctx->effective_text_scale = 1.0f;
+    ctx->effective_layout_direction = LayoutDirection::Ltr;
+    ctx->active_hb_lang = HB_LANGUAGE_INVALID;
+    ctx->active_locale_hash = 0u;
+    const SystemPreferences prefs = system_preferences(ctx);
+    (void)update_effective_locale(ctx, prefs.locale);
+}
 
 void apply_system_preferences(Context* ctx, bool auto_theme, bool auto_text_scale, bool auto_rtl) noexcept {
     Context* c = ctx ? ctx : current_context();
@@ -1982,6 +2075,71 @@ LayoutDirection active_layout_direction(const Context* ctx) noexcept {
     return c ? c->effective_layout_direction : LayoutDirection::Ltr;
 }
 
+void set_layout_direction(Context* ctx, LayoutDirection dir) noexcept {
+    Context* c = ctx ? ctx : current_context();
+    if (!c) return;
+    c->has_layout_direction_override = true;
+    c->layout_direction_override = (dir == LayoutDirection::Rtl) ? LayoutDirection::Rtl : LayoutDirection::Ltr;
+    sync_system_preferences(c);
+}
+
+void reset_layout_direction(Context* ctx) noexcept {
+    Context* c = ctx ? ctx : current_context();
+    if (!c) return;
+    c->has_layout_direction_override = false;
+    c->layout_direction_override = LayoutDirection::Ltr;
+    sync_system_preferences(c);
+}
+
+void set_locale(Context* ctx, Str bcp47_locale) noexcept {
+    Context* c = ctx ? ctx : current_context();
+    if (!c) return;
+    if (!bcp47_locale.chars || bcp47_locale.length == 0u) {
+        c->has_locale_override = false;
+        c->locale_override[0] = '\0';
+    } else {
+        uint32_t j = 0u;
+        const uint32_t max_len = (bcp47_locale.length < 31u) ? bcp47_locale.length : 31u;
+        while (j < max_len) {
+            const char ch = bcp47_locale.chars[j];
+            if (ch == '\0' || ch == '.' || ch == '@') break;
+            c->locale_override[j] = (ch == '_') ? '-' : ch;
+            ++j;
+        }
+        c->locale_override[j] = '\0';
+        c->has_locale_override = (j > 0u);
+    }
+    sync_system_preferences(c);
+}
+
+Str active_locale(const Context* ctx) noexcept {
+    const Context* c = ctx ? ctx : current_context();
+    if (!c || c->effective_locale[0] == '\0') {
+        return str_lit("en-US");
+    }
+    return Str{c->effective_locale, static_cast<uint32_t>(std::strlen(c->effective_locale)), false};
+}
+
+void set_ui_strings(Context* ctx, const UiStringsDesc& desc) noexcept {
+    Context* c = ctx ? ctx : current_context();
+    if (!c) return;
+    bool changed = false;
+    changed |= copy_ui_string_slot(c->ui_strings.cut, desc.cut);
+    changed |= copy_ui_string_slot(c->ui_strings.copy, desc.copy);
+    changed |= copy_ui_string_slot(c->ui_strings.paste, desc.paste);
+    changed |= copy_ui_string_slot(c->ui_strings.select_all, desc.select_all);
+    changed |= copy_ui_string_slot(c->ui_strings.undo, desc.undo);
+    changed |= copy_ui_string_slot(c->ui_strings.redo, desc.redo);
+    changed |= copy_ui_string_slot(c->ui_strings.on, desc.on);
+    changed |= copy_ui_string_slot(c->ui_strings.off, desc.off);
+    changed |= copy_ui_string_slot(c->ui_strings.increase, desc.increase);
+    changed |= copy_ui_string_slot(c->ui_strings.decrease, desc.decrease);
+    if (changed) {
+        invalidate_cached_subtree(0u, c);
+        request_redraw(c);
+    }
+}
+
 void set_system_preferences_override(Context* ctx, const SystemPreferences* override_prefs) noexcept {
     Context* c = ctx ? ctx : current_context();
     if (!c) return;
@@ -2000,9 +2158,7 @@ void set_system_preferences_override(Context* ctx, const SystemPreferences* over
         c->sys_prefs_override = p;
         c->has_sys_prefs_override = true;
     }
-    if (is_mobile_platform() || c->auto_sys_theme || c->auto_sys_text_scale || c->auto_sys_rtl) {
-        sync_system_preferences(c);
-    }
+    sync_system_preferences(c);
     request_redraw(c);
 }
 AppLifecycleState app_lifecycle_state(const Context* ctx_arg) noexcept {

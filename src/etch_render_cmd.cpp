@@ -28,7 +28,7 @@ WidgetState* resolve_canvas_owner(Context* ctx, std::span<const uint32_t> over) 
     return nullptr;
 }
 
-ScrollbarGeom compute_vscrollbar_geom(const WidgetState* ws) noexcept {
+ScrollbarGeom compute_vscrollbar_geom(const WidgetState* ws, bool rtl) noexcept {
     ScrollbarGeom g = {};
     if (!ws || !ws->show_scrollbar || (!ws->is_scroll_y && !ws->is_virtual_list && !ws->is_multiline_input)) {
         return g;
@@ -71,12 +71,27 @@ ScrollbarGeom compute_vscrollbar_geom(const WidgetState* ws) noexcept {
     if (r_d < 0.0) r_d = 0.0;
     if (r_d > 1.0) r_d = 1.0;
     const float ratio = static_cast<float>(r_d);
+    const float track_y = b.y + kSbMargin;
+
+    if (rtl) {
+        const float vleft = c ? c->vscrollbar_left_edge_x : 0.0f;
+        const float left_edge = (vleft > b.x && vleft < b.x + b.w - kSbHitWidth - 4.0f)
+            ? vleft
+            : b.x;
+        const float thumb_x = left_edge + kSbMargin;
+        g.visible = true;
+        g.hit_track = Rect{ left_edge, track_y, kSbHitWidth + kSbMargin, track_h };
+        g.track = Rect{ thumb_x, track_y, kSbThumbWidth, track_h };
+        g.thumb = Rect{ thumb_x, track_y + travel * ratio, kSbThumbWidth, thumb_h };
+        g.travel_h = travel;
+        return g;
+    }
+
     const float vright = c ? c->vscrollbar_right_edge_x : 0.0f;
     const float right_edge = (vright > b.x + kSbHitWidth + 4.0f && vright < b.x + b.w)
         ? vright
         : (b.x + b.w);
     const float thumb_x = right_edge - kSbMargin - kSbThumbWidth;
-    const float track_y = b.y + kSbMargin;
 
     g.visible = true;
     g.hit_track = Rect{ right_edge - kSbMargin - kSbHitWidth, track_y, kSbHitWidth + kSbMargin, track_h };

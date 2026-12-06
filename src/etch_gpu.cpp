@@ -3588,6 +3588,7 @@ Context* create_context(const ContextDesc& desc) noexcept {
     ctx->prefer_high_performance_gpu = desc.prefer_high_performance_gpu;
     ctx->time_scale=1;
     ctx->ui_zoom=1.0f;
+    init_context_locale(ctx);
     ctx->respect_system_reduced_motion = desc.respect_reduced_motion;
 #if ETCH_MOBILE_PLATFORM
     if (desc.respect_reduced_motion && !desc.headless) {

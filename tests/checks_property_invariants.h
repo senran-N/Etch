@@ -548,5 +548,6 @@ inline bool verify_property_invariants() noexcept {
 
     destroy_context(ctx);
     set_current_context(nullptr);
+    if (!verify_i18n_checks()) fail("verify_i18n_checks");
     return ok;
 }

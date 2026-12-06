@@ -2,7 +2,9 @@
 
 #include "etch_internal.h"
 
-#if defined(__APPLE__) && TARGET_OS_IPHONE
+#if defined(_WIN32)
+#include <dwrite_2.h>
+#elif defined(__APPLE__)
 #include <CoreText/CoreText.h>
 #endif
 
@@ -483,7 +485,16 @@ bool init_font_slot_from_owned_bytes(
 }
 
 uint64_t hash_font_path(const char* path, int32_t face_index) noexcept {
-    const uint64_t h = fnv1a_64(path, std::strlen(path));
+    uint64_t h = 14695981039346656037ULL;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(path); *p; ++p) {
+        unsigned char c = *p;
+#if defined(_WIN32)
+        if (c == '\\') c = '/';
+        else if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+#endif
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
     return h ^ (static_cast<uint64_t>(face_index) * 0x9E3779B97F4A7C15ULL);
 }
 
@@ -723,9 +734,9 @@ bool visit_android_system_fonts(Visit&& visit) noexcept {
     return found;
 }
 
-#elif defined(__APPLE__) && TARGET_OS_IPHONE
+#elif defined(__APPLE__)
 
-bool ios_font_descriptor_path(CTFontDescriptorRef descriptor, char* path, size_t capacity, int32_t* face) noexcept {
+bool apple_font_descriptor_path(CTFontDescriptorRef descriptor, char* path, size_t capacity, int32_t* face) noexcept {
     CFURLRef url = static_cast<CFURLRef>(CTFontDescriptorCopyAttribute(descriptor, kCTFontURLAttribute));
     if (!url) return false;
     const bool found = CFURLGetFileSystemRepresentation(url, true, reinterpret_cast<UInt8*>(path),
@@ -753,6 +764,7 @@ bool ios_font_descriptor_path(CTFontDescriptorRef descriptor, char* path, size_t
     return found;
 }
 
+#if TARGET_OS_IPHONE
 bool ios_query_system_ui_font(FontWeight weight, char* path, size_t capacity, int32_t* face) noexcept {
     const bool bold = weight == FontWeight::Bold || weight == FontWeight::SemiBold;
     CTFontRef font = CTFontCreateUIFontForLanguage(bold ? kCTFontUIFontEmphasizedSystem : kCTFontUIFontSystem, 0, nullptr);
@@ -765,13 +777,14 @@ bool ios_query_system_ui_font(FontWeight weight, char* path, size_t capacity, in
         font = styled;
     }
     const auto descriptor = CTFontCopyFontDescriptor(font);
-    const bool found = ios_font_descriptor_path(descriptor, path, capacity, face);
+    const bool found = apple_font_descriptor_path(descriptor, path, capacity, face);
     CFRelease(descriptor);
     CFRelease(font);
     return found;
 }
+#endif
 
-void ios_load_font_cascade(FontAtlas* atlas, bool emoji) noexcept {
+void apple_load_font_cascade(FontAtlas* atlas, bool emoji) noexcept {
     CTFontRef system = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, 0, nullptr);
     if (!system) return;
     CFArrayRef languages = CFLocaleCopyPreferredLanguages();
@@ -787,10 +800,10 @@ void ios_load_font_cascade(FontAtlas* atlas, bool emoji) noexcept {
             if (slot == kInvalidFont) break;
             char path[512];
             int32_t face = 0;
-            bool found = ios_font_descriptor_path(descriptor, path, sizeof(path), &face);
+            bool found = apple_font_descriptor_path(descriptor, path, sizeof(path), &face);
             if (!found) {
                 if (CTFontDescriptorRef matched = CTFontDescriptorCreateMatchingFontDescriptor(descriptor, nullptr)) {
-                    found = ios_font_descriptor_path(matched, path, sizeof(path), &face);
+                    found = apple_font_descriptor_path(matched, path, sizeof(path), &face);
                     CFRelease(matched);
                 }
             }
@@ -809,7 +822,10 @@ bool try_load_system_font(FontAtlas* atlas, uint16_t slot_idx, const char* filen
     const uint16_t target_w = slot_idx == kFontBold ? 700u
         : (slot_idx == kFontSemiBold ? 600u : (slot_idx == kFontMedium ? 500u : 400u));
     return probe_system_font_paths(filename, [&](const char* path) noexcept -> bool {
-        if (slot_idx >= 3u && slot_idx < kFontMedium && font_has_source_hash(atlas, hash_font_path(path, 0))) return true;
+        if (slot_idx >= 3u && slot_idx != kFontMedium && slot_idx != kFontSemiBold && slot_idx != kFontItalic &&
+            font_has_source_hash(atlas, hash_font_path(path, 0))) {
+            return true;
+        }
         return try_load_font_file_into_slot(atlas, slot_idx, path, 0, slot_idx == kFontItalic, target_w);
     });
 }
@@ -1030,12 +1046,18 @@ void ensure_mono_loaded(FontAtlas* atlas) noexcept {
 
 void ensure_system_fallbacks_loaded(FontAtlas* atlas) noexcept {
     atlas->fallbacks_probed = true;
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-    ios_load_font_cascade(atlas, false);
+#if defined(__APPLE__)
+    apple_load_font_cascade(atlas, false);
 #endif
     const char* system_fallbacks[] = {
 #if defined(_WIN32)
         "msyh.ttc",
+        "malgun.ttf",
+        "nirmala.ttf",
+        "leelawui.ttf",
+        "YuGothR.ttc",
+        "meiryo.ttc",
+        "arial.ttf",
         "seguisym.ttf",
 #elif defined(__ANDROID__)
         "NotoSansCJK-Regular.ttc",
@@ -1046,6 +1068,9 @@ void ensure_system_fallbacks_loaded(FontAtlas* atlas) noexcept {
         "Apple Symbols.ttf",
 #else
         "NotoSansCJK-Regular.ttc",
+        "NotoSansArabic-Regular.ttf",
+        "NotoSansDevanagari-Regular.ttf",
+        "NotoSansThai-Regular.ttf",
         "NotoSansSymbols-Regular.ttf",
 #endif
     };
@@ -1077,8 +1102,8 @@ namespace {
 void ensure_emoji_fallback_loaded(FontAtlas* atlas) noexcept {
     if (atlas->emoji_fallback_probed) return;
     atlas->emoji_fallback_probed = true;
-#if defined(__APPLE__) && TARGET_OS_IPHONE
-    ios_load_font_cascade(atlas, true);
+#if defined(__APPLE__)
+    apple_load_font_cascade(atlas, true);
 #endif
     bool found = false;
     const char* emoji_fallbacks[] = {
@@ -1876,11 +1901,328 @@ bool wants_emoji(const char* utf8, uint32_t len) noexcept {
     }
     return emoji;
 }
+#if defined(_WIN32) || (!defined(__APPLE__) && !defined(__ANDROID__))
+bool fallback_miss_contains(const FontAtlas* atlas, uint32_t cp) noexcept {
+    if (cp == 0u || atlas->fallback_miss_count == 0u) return false;
+    constexpr uint32_t mask = FontAtlas::kFallbackMissCap - 1u;
+    uint32_t idx = hash_u32(cp) & mask;
+    for (uint32_t probe = 0u; probe < FontAtlas::kFallbackMissCap; ++probe) {
+        const uint32_t cur = atlas->fallback_miss_cps[idx];
+        if (cur == 0u) return false;
+        if (cur == cp) return true;
+        idx = (idx + 1u) & mask;
+    }
+    return false;
+}
+
+void fallback_miss_insert(FontAtlas* atlas, uint32_t cp) noexcept {
+    if (cp == 0u) return;
+    if (atlas->fallback_miss_count >= (FontAtlas::kFallbackMissCap * 3u) / 4u) {
+        std::fill_n(atlas->fallback_miss_cps, FontAtlas::kFallbackMissCap, 0u);
+        atlas->fallback_miss_count = 0u;
+    }
+    constexpr uint32_t mask = FontAtlas::kFallbackMissCap - 1u;
+    uint32_t idx = hash_u32(cp) & mask;
+    for (uint32_t probe = 0u; probe < FontAtlas::kFallbackMissCap; ++probe) {
+        uint32_t& cur = atlas->fallback_miss_cps[idx];
+        if (cur == cp) return;
+        if (cur == 0u) {
+            cur = cp;
+            ++atlas->fallback_miss_count;
+            return;
+        }
+        idx = (idx + 1u) & mask;
+    }
+}
+
+#if defined(_WIN32)
+class EtchDWriteFallbackSource final : public IDWriteTextAnalysisSource {
+public:
+    EtchDWriteFallbackSource(const wchar_t* text, UINT32 len, const wchar_t* locale) noexcept
+        : text_(text), len_(len), locale_(locale) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (!out) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWriteTextAnalysisSource)) {
+            *out = static_cast<IDWriteTextAnalysisSource*>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1u; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1u; }
+
+    HRESULT STDMETHODCALLTYPE GetTextAtPosition(UINT32 pos, const WCHAR** out_text, UINT32* out_len) override {
+        if (pos >= len_) {
+            *out_text = nullptr;
+            *out_len = 0u;
+        } else {
+            *out_text = text_ + pos;
+            *out_len = len_ - pos;
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetTextBeforePosition(UINT32 pos, const WCHAR** out_text, UINT32* out_len) override {
+        if (pos == 0u || pos > len_) {
+            *out_text = nullptr;
+            *out_len = 0u;
+        } else {
+            *out_text = text_;
+            *out_len = pos;
+        }
+        return S_OK;
+    }
+    DWRITE_READING_DIRECTION STDMETHODCALLTYPE GetParagraphReadingDirection() override {
+        return DWRITE_READING_DIRECTION_LEFT_TO_RIGHT;
+    }
+    HRESULT STDMETHODCALLTYPE GetLocaleName(UINT32 pos, UINT32* out_len, const WCHAR** out_locale) override {
+        *out_len = (pos < len_) ? (len_ - pos) : 0u;
+        *out_locale = locale_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetNumberSubstitution(UINT32 pos, UINT32* out_len, IDWriteNumberSubstitution** out_sub) override {
+        *out_len = (pos < len_) ? (len_ - pos) : 0u;
+        *out_sub = nullptr;
+        return S_OK;
+    }
+
+private:
+    const wchar_t* text_;
+    UINT32 len_;
+    const wchar_t* locale_;
+};
+
+uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const char* locale) noexcept {
+    if (cp < 0x80u || fallback_miss_contains(atlas, cp)) return kInvalidFont;
+    IDWriteFactory* factory = ensure_dwrite_factory(atlas);
+    if (!factory) {
+        fallback_miss_insert(atlas, cp);
+        return kInvalidFont;
+    }
+    IDWriteFactory2* factory2 = nullptr;
+    if (FAILED(factory->QueryInterface(__uuidof(IDWriteFactory2), reinterpret_cast<void**>(&factory2))) || !factory2) {
+        fallback_miss_insert(atlas, cp);
+        return kInvalidFont;
+    }
+    IDWriteFontFallback* fallback = nullptr;
+    IDWriteFontCollection* collection = nullptr;
+    uint16_t result_slot = kInvalidFont;
+    if (SUCCEEDED(factory2->GetSystemFontFallback(&fallback)) && fallback &&
+        SUCCEEDED(factory->GetSystemFontCollection(&collection, FALSE)) && collection)
+    {
+        wchar_t utf16[2] = {};
+        UINT32 utf16_len = 0u;
+        if (cp <= 0xFFFFu) {
+            utf16[0] = static_cast<wchar_t>(cp);
+            utf16_len = 1u;
+        } else if (cp <= 0x10FFFFu) {
+            const uint32_t u = cp - 0x10000u;
+            utf16[0] = static_cast<wchar_t>(0xD800u + (u >> 10));
+            utf16[1] = static_cast<wchar_t>(0xDC00u + (u & 0x3FFu));
+            utf16_len = 2u;
+        }
+        wchar_t wloc[32] = L"en-US";
+        if (locale && locale[0] != '\0') {
+            const int n = MultiByteToWideChar(CP_UTF8, 0u, locale, -1, wloc, 32);
+            if (n <= 0) std::memcpy(wloc, L"en-US", sizeof(L"en-US"));
+        }
+        if (utf16_len > 0u) {
+            EtchDWriteFallbackSource src(utf16, utf16_len, wloc);
+            UINT32 mapped_len = 0u;
+            IDWriteFont* mapped_font = nullptr;
+            FLOAT scale = 1.0f;
+            if (SUCCEEDED(fallback->MapCharacters(
+                    &src, 0u, utf16_len, collection, nullptr,
+                    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                    &mapped_len, &mapped_font, &scale)) &&
+                mapped_font)
+            {
+                IDWriteFontFace* face = nullptr;
+                if (SUCCEEDED(mapped_font->CreateFontFace(&face)) && face) {
+                    const int32_t face_index = static_cast<int32_t>(face->GetIndex());
+                    UINT32 file_count = 0u;
+                    if (SUCCEEDED(face->GetFiles(&file_count, nullptr)) && file_count == 1u) {
+                        IDWriteFontFile* font_file = nullptr;
+                        if (SUCCEEDED(face->GetFiles(&file_count, &font_file)) && font_file) {
+                            IDWriteFontFileLoader* loader = nullptr;
+                            if (SUCCEEDED(font_file->GetLoader(&loader)) && loader) {
+                                IDWriteLocalFontFileLoader* local_loader = nullptr;
+                                if (SUCCEEDED(loader->QueryInterface(__uuidof(IDWriteLocalFontFileLoader),
+                                        reinterpret_cast<void**>(&local_loader))) && local_loader)
+                                {
+                                    const void* ref_key = nullptr;
+                                    UINT32 ref_key_size = 0u;
+                                    UINT32 path_len = 0u;
+                                    if (SUCCEEDED(font_file->GetReferenceKey(&ref_key, &ref_key_size)) &&
+                                        SUCCEEDED(local_loader->GetFilePathLengthFromKey(ref_key, ref_key_size, &path_len)) &&
+                                        path_len > 0u && path_len < 1020u)
+                                    {
+                                        wchar_t wpath[1024] = {};
+                                        if (SUCCEEDED(local_loader->GetFilePathFromKey(ref_key, ref_key_size, wpath, path_len + 1u))) {
+                                            char path[1024] = {};
+                                            const int utf8_len = WideCharToMultiByte(
+                                                CP_UTF8, 0u, wpath, -1, path, static_cast<int>(sizeof(path)), nullptr, nullptr);
+                                            if (utf8_len > 1) {
+                                                const uint64_t sh = hash_font_path(path, face_index);
+                                                hb_codepoint_t dummy = 0u;
+                                                bool already_loaded = false;
+                                                for (uint16_t i = 0u; i < atlas->slot_cap; ++i) {
+                                                    if (atlas->slots[i].loaded && atlas->slots[i].source_hash == sh) {
+                                                        already_loaded = true;
+                                                        if (hb_font_get_nominal_glyph(atlas->slots[i].hb_font, cp, &dummy)) {
+                                                            result_slot = i;
+                                                        }
+                                                        break;
+                                                    }
+                                                }
+                                                if (!already_loaded) {
+                                                    const uint16_t free_slot = resolve_target_font_slot(atlas, kInvalidFont);
+                                                    if (free_slot != kInvalidFont &&
+                                                        try_load_font_file_into_slot(atlas, free_slot, path, face_index))
+                                                    {
+                                                        rebuild_fallback_order(atlas);
+                                                        if (hb_font_get_nominal_glyph(atlas->slots[free_slot].hb_font, cp, &dummy)) {
+                                                            result_slot = free_slot;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    local_loader->Release();
+                                }
+                                loader->Release();
+                            }
+                            font_file->Release();
+                        }
+                    }
+                    face->Release();
+                }
+                mapped_font->Release();
+            }
+        }
+    }
+    if (collection) collection->Release();
+    if (fallback) fallback->Release();
+    factory2->Release();
+    if (result_slot == kInvalidFont) {
+        fallback_miss_insert(atlas, cp);
+    }
+    return result_slot;
+}
+#elif !defined(__APPLE__) && !defined(__ANDROID__)
+uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const char* locale) noexcept {
+    if (cp < 0x80u || fallback_miss_contains(atlas, cp)) return kInvalidFont;
+    struct FcFuncs {
+        bool probed = false;
+        void* lib = nullptr;
+        void* (*init_load)() = nullptr;
+        void* (*pat_create)() = nullptr;
+        void (*pat_destroy)(void*) = nullptr;
+        void* (*cs_create)() = nullptr;
+        void (*cs_destroy)(void*) = nullptr;
+        int (*cs_add)(void*, uint32_t) = nullptr;
+        int (*pat_add_cs)(void*, const char*, const void*) = nullptr;
+        int (*pat_add_str)(void*, const char*, const unsigned char*) = nullptr;
+        int (*cfg_subst)(void*, void*, int) = nullptr;
+        void (*def_subst)(void*) = nullptr;
+        void* (*font_match)(void*, void*, int*) = nullptr;
+        int (*pat_get_str)(const void*, const char*, int, unsigned char**) = nullptr;
+        int (*pat_get_int)(const void*, const char*, int, int*) = nullptr;
+        void* cfg = nullptr;
+    };
+    static FcFuncs fc = {};
+    if (!fc.probed) {
+        fc.probed = true;
+        fc.lib = dlopen("libfontconfig.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (fc.lib) {
+            fc.init_load   = reinterpret_cast<void* (*)()>(dlsym(fc.lib, "FcInitLoadConfigAndFonts"));
+            fc.pat_create  = reinterpret_cast<void* (*)()>(dlsym(fc.lib, "FcPatternCreate"));
+            fc.pat_destroy = reinterpret_cast<void (*)(void*)>(dlsym(fc.lib, "FcPatternDestroy"));
+            fc.cs_create   = reinterpret_cast<void* (*)()>(dlsym(fc.lib, "FcCharSetCreate"));
+            fc.cs_destroy  = reinterpret_cast<void (*)(void*)>(dlsym(fc.lib, "FcCharSetDestroy"));
+            fc.cs_add      = reinterpret_cast<int (*)(void*, uint32_t)>(dlsym(fc.lib, "FcCharSetAddChar"));
+            fc.pat_add_cs  = reinterpret_cast<int (*)(void*, const char*, const void*)>(dlsym(fc.lib, "FcPatternAddCharSet"));
+            fc.pat_add_str = reinterpret_cast<int (*)(void*, const char*, const unsigned char*)>(dlsym(fc.lib, "FcPatternAddString"));
+            fc.cfg_subst   = reinterpret_cast<int (*)(void*, void*, int)>(dlsym(fc.lib, "FcConfigSubstitute"));
+            fc.def_subst   = reinterpret_cast<void (*)(void*)>(dlsym(fc.lib, "FcDefaultSubstitute"));
+            fc.font_match  = reinterpret_cast<void* (*)(void*, void*, int*)>(dlsym(fc.lib, "FcFontMatch"));
+            fc.pat_get_str = reinterpret_cast<int (*)(const void*, const char*, int, unsigned char**)>(dlsym(fc.lib, "FcPatternGetString"));
+            fc.pat_get_int = reinterpret_cast<int (*)(const void*, const char*, int, int*)>(dlsym(fc.lib, "FcPatternGetInteger"));
+            if (fc.init_load && fc.pat_create && fc.pat_destroy && fc.cs_create && fc.cs_destroy &&
+                fc.cs_add && fc.pat_add_cs && fc.pat_add_str && fc.cfg_subst && fc.def_subst &&
+                fc.font_match && fc.pat_get_str && fc.pat_get_int)
+            {
+                fc.cfg = fc.init_load();
+            }
+        }
+    }
+    if (!fc.cfg) {
+        fallback_miss_insert(atlas, cp);
+        return kInvalidFont;
+    }
+    uint16_t result_slot = kInvalidFont;
+    void* pat = fc.pat_create();
+    void* cs = fc.cs_create();
+    if (pat && cs) {
+        fc.cs_add(cs, cp);
+        fc.pat_add_cs(pat, "charset", cs);
+        if (locale && locale[0] != '\0') {
+            fc.pat_add_str(pat, "lang", reinterpret_cast<const unsigned char*>(locale));
+        }
+        fc.cfg_subst(fc.cfg, pat, 0);
+        fc.def_subst(pat);
+        int match_res = 0;
+        if (void* matched = fc.font_match(fc.cfg, pat, &match_res)) {
+            unsigned char* file = nullptr;
+            int face_index = 0;
+            if (fc.pat_get_str(matched, "file", 0, &file) == 0 && file && file[0] != '\0') {
+                (void)fc.pat_get_int(matched, "index", 0, &face_index);
+                const char* path = reinterpret_cast<const char*>(file);
+                const uint64_t sh = hash_font_path(path, face_index);
+                hb_codepoint_t dummy = 0u;
+                bool already_loaded = false;
+                for (uint16_t i = 0u; i < atlas->slot_cap; ++i) {
+                    if (atlas->slots[i].loaded && atlas->slots[i].source_hash == sh) {
+                        already_loaded = true;
+                        if (hb_font_get_nominal_glyph(atlas->slots[i].hb_font, cp, &dummy)) {
+                            result_slot = i;
+                        }
+                        break;
+                    }
+                }
+                if (!already_loaded) {
+                    const uint16_t free_slot = resolve_target_font_slot(atlas, kInvalidFont);
+                    if (free_slot != kInvalidFont &&
+                        try_load_font_file_into_slot(atlas, free_slot, path, face_index))
+                    {
+                        rebuild_fallback_order(atlas);
+                        if (hb_font_get_nominal_glyph(atlas->slots[free_slot].hb_font, cp, &dummy)) {
+                            result_slot = free_slot;
+                        }
+                    }
+                }
+            }
+            fc.pat_destroy(matched);
+        }
+    }
+    if (cs) fc.cs_destroy(cs);
+    if (pat) fc.pat_destroy(pat);
+    if (result_slot == kInvalidFont) {
+        fallback_miss_insert(atlas, cp);
+    }
+    return result_slot;
+}
+#endif
+#endif
+
 uint16_t pick_fallback_slot_for_cluster(
     FontAtlas* atlas,
     uint16_t primary_slot,
     const char* utf8,
-    uint32_t len) noexcept
+    uint32_t len,
+    const char* locale) noexcept
 {
     if (len == 0u) return primary_slot;
     const char* p = utf8;
@@ -2002,6 +2344,20 @@ uint16_t pick_fallback_slot_for_cluster(
         const uint16_t found_emoji = search_loaded_fallbacks();
         if (found_emoji != kInvalidFont) return finish(found_emoji);
     }
+#if defined(_WIN32) || (!defined(__APPLE__) && !defined(__ANDROID__))
+    for (uint32_t ci = 0u; ci < cp_count; ++ci) {
+        const uint32_t cp = cps[ci];
+        if (cp < 0x80u) continue;
+        if (hb_font_get_nominal_glyph(atlas->slots[primary_slot].hb_font, cp, &dummy)) continue;
+        const uint16_t dyn_slot = try_load_os_fallback_for_codepoint(atlas, cp, locale);
+        if (dyn_slot != kInvalidFont) {
+            const uint16_t found_dyn = search_loaded_fallbacks();
+            return finish(found_dyn != kInvalidFont ? found_dyn : dyn_slot);
+        }
+    }
+#else
+    (void)locale;
+#endif
     return finish(primary_slot);
 }
 
@@ -2393,6 +2749,9 @@ std::span<const ShapedGlyph> shape_directional_run(
     hb_buffer_add_utf8(buf, utf8, static_cast<int>(byte_len), item_start, static_cast<int>(item_end - item_start));
     hb_buffer_set_direction(buf, direction);
     hb_buffer_set_script(buf, script);
+    if (ctx->active_hb_lang != HB_LANGUAGE_INVALID) {
+        hb_buffer_set_language(buf, ctx->active_hb_lang);
+    }
 
     hb_feature_t features[32];
     const uint32_t feat_count = build_hb_features(ctx, primary, features, 32u);
@@ -2427,7 +2786,12 @@ std::span<const ShapedGlyph> shape_directional_run(
     if (has_missing && ctx->atlas.fallback_count <= 1u && !ctx->atlas.emoji_fallback_probed) {
         ensure_emoji_fallback_loaded(&ctx->atlas);
     }
-    if (!has_missing || ctx->atlas.fallback_count <= 1u) {
+#if defined(_WIN32) || (!defined(__APPLE__) && !defined(__ANDROID__))
+    constexpr bool kHasDynamicOsFallback = true;
+#else
+    constexpr bool kHasDynamicOsFallback = false;
+#endif
+    if (!has_missing || (ctx->atlas.fallback_count <= 1u && !kHasDynamicOsFallback)) {
         ShapedGlyph* out = ctx->frame_arena.alloc_uninit<ShapedGlyph>(count);
         if (!out) {
             return {};
@@ -2490,7 +2854,7 @@ std::span<const ShapedGlyph> shape_directional_run(
             : item_end;
 
         const uint16_t chosen_slot = (cluster_missing || (!primary.has_color_emoji && wants_emoji(utf8 + c_start, c_end - c_start)))
-            ? pick_fallback_slot_for_cluster(&ctx->atlas, primary_slot, utf8 + c_start, c_end - c_start)
+            ? pick_fallback_slot_for_cluster(&ctx->atlas, primary_slot, utf8 + c_start, c_end - c_start, ctx->effective_locale)
             : primary_slot;
 
         if (sub_count > 0u && subs[sub_count - 1u].slot_idx == chosen_slot && subs[sub_count - 1u].byte_end == c_start) {

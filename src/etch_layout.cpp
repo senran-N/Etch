@@ -1601,7 +1601,9 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                 if (!ws || !ws->is_user_element) continue;
                 for(uint32_t axis=0;axis<2;++axis) {
                     const bool horizontal=axis==1;
-                    const ScrollbarGeom sb=horizontal ? compute_hscrollbar_geom(ws) : compute_vscrollbar_geom(ws);
+                    const ScrollbarGeom sb = horizontal
+                        ? compute_hscrollbar_geom(ws)
+                        : compute_vscrollbar_geom(ws, ctx->effective_layout_direction == LayoutDirection::Rtl);
                     if(!sb.visible || !sb.hit_track.contains(pointer_pos)) continue;
                     ctx->active_ui->active_id=id_index(ws->key,horizontal ? kScrollbarXTag : kScrollbarYTag);
                     ws->scroll_vel={};if (ws->cold) ws->cold->vscroll_vel_y=0;

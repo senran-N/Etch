@@ -22,5 +22,6 @@ bool verify_text_chunks_avl_rope_property() noexcept;
 bool verify_statemap_lifecycle_property() noexcept;
 bool verify_hinted_reprobe_table_property() noexcept;
 bool verify_sprite_update_uv_epoch_property() noexcept;
+bool verify_i18n_shaping_and_fallback_internal() noexcept;
 
 } // namespace etch

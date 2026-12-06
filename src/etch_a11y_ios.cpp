@@ -75,11 +75,15 @@ const A11yNode* ios_a11y_live_node(IosA11yElement item) noexcept {
 }
 
 ::id ios_a11y_value(::id self, SEL) noexcept {
-    const auto* node = ios_a11y_live_node(ios_a11y_element(self));
+    const IosA11yElement item = ios_a11y_element(self);
+    const auto* node = ios_a11y_live_node(item);
     if (!node) return nullptr;
     if (node->value_text.length) return ios_a11y_string(node->value_text);
     if (node->role == A11yRole::Checkbox || node->role == A11yRole::Switch) {
-        return ios_a11y_string(node->state_flags & A11yState_Checked ? str_lit("On") : str_lit("Off"));
+        const Context* ctx = item.window ? item.window->ctx : nullptr;
+        const Str on_lbl = ctx ? resolve_ui_string(ctx->ui_strings.on, str_lit("On")) : str_lit("On");
+        const Str off_lbl = ctx ? resolve_ui_string(ctx->ui_strings.off, str_lit("Off")) : str_lit("Off");
+        return ios_a11y_string(node->state_flags & A11yState_Checked ? on_lbl : off_lbl);
     }
     return nullptr;
 }

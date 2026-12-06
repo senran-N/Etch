@@ -135,6 +135,8 @@ bool shape_cache_find_in_bank(
     uint64_t hash,
     uint16_t slot,
     uint32_t font_rev,
+    uint32_t locale_hash,
+    uint8_t base_rtl,
     const char* utf8,
     uint32_t byte_len,
     std::span<const ShapedGlyph>* out_span,
@@ -147,6 +149,7 @@ bool shape_cache_find_in_bank(
         const auto& e = b.entries[idx];
         if (!e.used) return false;
         if (e.hash == hash && e.font_slot == slot && e.font_revision == font_rev &&
+            e.locale_hash == locale_hash && e.base_rtl == base_rtl &&
             e.text_len == byte_len && std::memcmp(b.text + e.text_off, utf8, byte_len) == 0)
         {
             *out_span = std::span<const ShapedGlyph>(b.glyphs + e.glyph_off, e.glyph_count);
@@ -163,6 +166,8 @@ std::span<const ShapedGlyph> shape_cache_insert(
     uint64_t hash,
     uint16_t slot,
     uint32_t font_rev,
+    uint32_t locale_hash,
+    uint8_t base_rtl,
     const char* utf8,
     uint32_t byte_len,
     std::span<const ShapedGlyph> glyphs,
@@ -199,8 +204,10 @@ std::span<const ShapedGlyph> shape_cache_insert(
                 .glyph_off = goff,
                 .glyph_count = gcount,
                 .font_revision = font_rev,
+                .locale_hash = locale_hash,
                 .font_slot = slot,
                 .is_rtl = static_cast<uint8_t>(is_rtl),
+                .base_rtl = base_rtl,
                 .used = 1u,
             };
             ++b.entry_count;
@@ -233,10 +240,10 @@ bool bidi_resolve_visual_runs(
         const uint8_t cls = bidi_class(cp);
         items[n++] = {off, cp, hb_unicode_script(hb_unicode_funcs_get_default(), cp), cls, cls, 0};
     }
-    uint8_t base = 0;
+    uint8_t base = (ctx->effective_layout_direction == LayoutDirection::Rtl) ? 1u : 0u;
     for (uint32_t i = 0; i < n; ++i) {
-        if (items[i].cls == BiL) break;
-        if (items[i].cls == BiR || items[i].cls == BiAL) { base = 1; break; }
+        if (items[i].cls == BiL) { base = 0u; break; }
+        if (items[i].cls == BiR || items[i].cls == BiAL) { base = 1u; break; }
     }
     struct Embedding { uint8_t level, override_cls; bool isolate; };
     Embedding stack[126] = {}; uint32_t depth = 1; stack[0] = {base, BiON, false};
@@ -412,8 +419,15 @@ bool bidi_resolve_visual_runs(
 
 std::span<const ShapedGlyph> shape_utf8_run_uncached(Context* ctx, uint16_t font_id, const char* utf8, uint32_t byte_len, bool* out_is_rtl) noexcept {
     bool ascii = true;
-    for (uint32_t i = 0; i < byte_len; ++i) if (static_cast<uint8_t>(utf8[i]) >= 128u) { ascii = false; break; }
-    if (ascii) return shape_directional_run(ctx, font_id, utf8, byte_len, out_is_rtl, HB_DIRECTION_LTR, HB_SCRIPT_LATIN);
+    bool has_ascii_ltr = false;
+    for (uint32_t i = 0; i < byte_len; ++i) {
+        const uint8_t ch = static_cast<uint8_t>(utf8[i]);
+        if (ch >= 128u) { ascii = false; break; }
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) has_ascii_ltr = true;
+    }
+    if (ascii && (ctx->effective_layout_direction != LayoutDirection::Rtl || has_ascii_ltr)) {
+        return shape_directional_run(ctx, font_id, utf8, byte_len, out_is_rtl, HB_DIRECTION_LTR, HB_SCRIPT_LATIN);
+    }
     BidiRun* runs = nullptr;
     uint32_t nr = 0u;
     uint8_t base = 0u;
@@ -460,12 +474,39 @@ std::span<const ShapedGlyph> shape_utf8_run(Context* ctx, uint16_t font_id, cons
     if (out_is_rtl) *out_is_rtl = false;
     if (!byte_len || !ctx->atlas.font_valid) return {};
     const uint16_t slot = resolve_font_slot_idx(&ctx->atlas, font_id);
+    const uint8_t base_rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl) ? 1u : 0u;
     if (slot != kInvalidFont && ctx->active_ot_flags == 0u && ctx->active_ot_feature_count == 0u) {
         if (AsciiFastFont* af = ensure_ascii_fast_font(ctx, slot); af && !af->disabled) {
-            bool ok = true;
+            if (af->checked_locale_hash != ctx->active_locale_hash) {
+                af->checked_locale_hash = ctx->active_locale_hash;
+                af->locale_unsafe = 0u;
+                hb_face_t* face = ctx->atlas.slots[slot].hb_face;
+                if (face && ctx->active_hb_lang != HB_LANGUAGE_INVALID) {
+                    hb_tag_t s_tags[4] = {};
+                    hb_tag_t l_tags[4] = {};
+                    unsigned int s_cnt = 4u;
+                    unsigned int l_cnt = 4u;
+                    hb_ot_tags_from_script_and_language(HB_SCRIPT_LATIN, ctx->active_hb_lang, &s_cnt, s_tags, &l_cnt, l_tags);
+                    unsigned int script_idx = 0u;
+                    if (s_cnt > 0u && l_cnt > 0u &&
+                        hb_ot_layout_table_select_script(face, HB_OT_TAG_GSUB, s_cnt, s_tags, &script_idx, nullptr))
+                    {
+                        unsigned int lang_idx = HB_OT_LAYOUT_DEFAULT_LANGUAGE_INDEX;
+                        if (hb_ot_layout_script_select_language(face, HB_OT_TAG_GSUB, script_idx, l_cnt, l_tags, &lang_idx) &&
+                            lang_idx != HB_OT_LAYOUT_DEFAULT_LANGUAGE_INDEX)
+                        {
+                            af->locale_unsafe = 1u;
+                        }
+                    }
+                }
+            }
+            bool ok = (af->locale_unsafe == 0u);
+            bool has_ascii_ltr = false;
             AsciiCharClass prev_cls = AsciiCharClass::Unsupported;
-            for (uint32_t i = 0u; i < byte_len; ++i) {
-                const uint32_t c = static_cast<uint8_t>(utf8[i]) - AsciiFastFont::kFirst;
+            for (uint32_t i = 0u; ok && i < byte_len; ++i) {
+                const uint8_t raw = static_cast<uint8_t>(utf8[i]);
+                if ((raw >= 'A' && raw <= 'Z') || (raw >= 'a' && raw <= 'z')) has_ascii_ltr = true;
+                const uint32_t c = raw - AsciiFastFont::kFirst;
                 if (c >= AsciiFastFont::kCount) { ok = false; break; }
                 const AsciiCharClass cls = af->char_class[c];
                 if (cls == AsciiCharClass::Unsupported ||
@@ -474,6 +515,9 @@ std::span<const ShapedGlyph> shape_utf8_run(Context* ctx, uint16_t font_id, cons
                     break;
                 }
                 prev_cls = cls;
+            }
+            if (base_rtl && !has_ascii_ltr) {
+                ok = false;
             }
             if (ok) {
                 const size_t mark = ctx->frame_arena.mark();
@@ -510,23 +554,26 @@ std::span<const ShapedGlyph> shape_utf8_run(Context* ctx, uint16_t font_id, cons
     }
     if (byte_len <= 1024u && shape_cache_ensure(ctx)) {
         const uint32_t font_rev = ctx->atlas.font_revision;
+        const uint32_t loc_hash = ctx->active_locale_hash;
         const uint64_t ot_feature_hash = compute_active_ot_feature_hash(ctx);
         const uint64_t h = hash_u64(
             fnv1a_64(utf8, byte_len) ^
             (uint64_t(slot) * 0x9E3779B97F4A7C15ULL) ^
             (uint64_t(font_rev) * 0xBF58476D1CE4E5B9ULL) ^
+            (uint64_t(loc_hash) * 0xD6E8FEB86659FD93ULL) ^
+            (uint64_t(base_rtl) * 0xA24BAED4963EE407ULL) ^
             (ot_feature_hash * 0x94D049BB133111EBULL));
         auto& cur = ctx->shape_cache.banks[ctx->shape_cache.active_bank];
         auto& prev = ctx->shape_cache.banks[ctx->shape_cache.active_bank ^ 1u];
         std::span<const ShapedGlyph> hit = {};
         bool hit_rtl = false;
-        if (shape_cache_find_in_bank(cur, h, slot, font_rev, utf8, byte_len, &hit, &hit_rtl)) {
+        if (shape_cache_find_in_bank(cur, h, slot, font_rev, loc_hash, base_rtl, utf8, byte_len, &hit, &hit_rtl)) {
             if (out_is_rtl) *out_is_rtl = hit_rtl;
             return hit;
         }
-        if (shape_cache_find_in_bank(prev, h, slot, font_rev, utf8, byte_len, &hit, &hit_rtl)) {
+        if (shape_cache_find_in_bank(prev, h, slot, font_rev, loc_hash, base_rtl, utf8, byte_len, &hit, &hit_rtl)) {
             if (out_is_rtl) *out_is_rtl = hit_rtl;
-            return shape_cache_insert(cur, h, slot, font_rev, utf8, byte_len, hit, hit_rtl);
+            return shape_cache_insert(cur, h, slot, font_rev, loc_hash, base_rtl, utf8, byte_len, hit, hit_rtl);
         }
         const size_t arena_mark = ctx->frame_arena.mark();
         bool shaped_rtl = false;
@@ -535,7 +582,7 @@ std::span<const ShapedGlyph> shape_utf8_run(Context* ctx, uint16_t font_id, cons
         // Re-check font_revision in case fallback fonts were lazily loaded during shaping.
         const uint32_t post_rev = ctx->atlas.font_revision;
         if (post_rev == font_rev && !shaped.empty()) {
-            const std::span<const ShapedGlyph> cached = shape_cache_insert(cur, h, slot, post_rev, utf8, byte_len, shaped, shaped_rtl);
+            const std::span<const ShapedGlyph> cached = shape_cache_insert(cur, h, slot, post_rev, loc_hash, base_rtl, utf8, byte_len, shaped, shaped_rtl);
             if (cached.data() != shaped.data()) {
                 ctx->frame_arena.rewind(arena_mark);
             }

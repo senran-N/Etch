@@ -74,16 +74,37 @@ uint8_t utf8_char_class(uint32_t cp) noexcept {
     if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x00A0u || cp == 0x3000u) {
         return 0u;
     }
-    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') || cp == '_') {
-        return 1u;
-    }
-    if ((cp >= 0x2000u && cp <= 0x206Fu) || (cp >= 0x3001u && cp <= 0x303Fu) ||
+    if (cp == 0x00D7u || cp == 0x00F7u ||
+        cp == 0x060Cu || cp == 0x061Bu || cp == 0x061Fu ||
+        cp == 0x0964u || cp == 0x0965u ||
+        (cp >= 0x2000u && cp <= 0x206Fu) || (cp >= 0x3001u && cp <= 0x303Fu) ||
         (cp >= 0xFF01u && cp <= 0xFF0Fu) || (cp >= 0xFF1Au && cp <= 0xFF20u) ||
         (cp >= 0xFF3Bu && cp <= 0xFF40u) || (cp >= 0xFF5Bu && cp <= 0xFF65u)) {
         return 3u;
     }
-    if ((cp >= 0x3040u && cp <= 0x30FFu) || (cp >= 0x3400u && cp <= 0x4DBFu) ||
-        (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0xAC00u && cp <= 0xD7AFu) ||
+    if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') || cp == '_' ||
+        (cp >= 0x00C0u && cp <= 0x024Fu) ||
+        (cp >= 0x0300u && cp <= 0x036Fu) ||
+        (cp >= 0x0370u && cp <= 0x052Fu) ||
+        (cp >= 0x0530u && cp <= 0x058Fu) ||
+        (cp >= 0x0590u && cp <= 0x06FFu) ||
+        (cp >= 0x0750u && cp <= 0x077Fu) ||
+        (cp >= 0x08A0u && cp <= 0x0EFFu) ||
+        (cp >= 0x1E00u && cp <= 0x1FFFu) ||
+        (cp >= 0xFB50u && cp <= 0xFDFFu) ||
+        (cp >= 0xFE70u && cp <= 0xFEFFu)) {
+        return 1u;
+    }
+    if (cp >= 0x3040u && cp <= 0x309Fu) {
+        return 5u;
+    }
+    if ((cp >= 0x30A0u && cp <= 0x30FFu) || (cp >= 0x31F0u && cp <= 0x31FFu) || (cp >= 0xFF66u && cp <= 0xFF9Fu)) {
+        return 6u;
+    }
+    if ((cp >= 0x1100u && cp <= 0x11FFu) || (cp >= 0x3130u && cp <= 0x318Fu) || (cp >= 0xAC00u && cp <= 0xD7AFu)) {
+        return 7u;
+    }
+    if ((cp >= 0x3400u && cp <= 0x4DBFu) || (cp >= 0x4E00u && cp <= 0x9FFFu) ||
         (cp >= 0xF900u && cp <= 0xFAFFu) || (cp >= 0x20000u && cp <= 0x3FFFFu)) {
         return 4u;
     }
@@ -558,22 +579,29 @@ void for_each_wrapped_subline_cb(
                 continue;
             }
 
+            constexpr uint32_t kRunSoftLimit = 2048u;
+            constexpr uint32_t kRunHardLimit = 16384u;
             uint32_t chunk_end = pos;
             uint32_t last_ws_end = 0u;
-            const uint32_t target_cap = (pos + 256u < len) ? (pos + 256u) : len;
-            while (chunk_end < target_cap && s[chunk_end] != '\t') {
+            while (chunk_end < len && s[chunk_end] != '\t') {
                 const uint32_t g_next = utf8_next_grapheme(s, len, chunk_end);
                 if (g_next <= chunk_end) {
                     ++chunk_end;
                     break;
                 }
                 chunk_end = g_next;
-                if (chunk_end - pos >= 128u && s[chunk_end - 1u] == ' ') {
+                const uint32_t run_bytes = chunk_end - pos;
+                if (s[chunk_end - 1u] == ' ') {
                     last_ws_end = chunk_end;
+                    if (run_bytes >= kRunSoftLimit) {
+                        break;
+                    }
+                } else if (run_bytes >= kRunSoftLimit && last_ws_end > pos) {
+                    chunk_end = last_ws_end;
+                    break;
+                } else if (run_bytes >= kRunHardLimit) {
+                    break;
                 }
-            }
-            if (chunk_end < len && s[chunk_end] != '\t' && last_ws_end > pos) {
-                chunk_end = last_ws_end;
             }
             if (chunk_end <= pos) {
                 chunk_end = utf8_next_grapheme(s, len, pos);
@@ -2144,7 +2172,7 @@ void emit_text_input_command(
     }
 
     if (desc.multiline && ws) {
-        const ScrollbarGeom sb = compute_vscrollbar_geom(ws);
+        const ScrollbarGeom sb = compute_vscrollbar_geom(ws, ctx->effective_layout_direction == LayoutDirection::Rtl);
         if (sb.visible) {
             const Theme& thm = active_theme(ctx);
             emit_scrollbar_overlay(
@@ -2657,14 +2685,30 @@ Str typed_text(uint32_t element_id) noexcept {
 
 uint32_t text_input_menu(const TextInputDesc& d, uint32_t length, bool selection) noexcept {
     if (!d.context_menu || !d.id) return 0;
+    const Context* ctx = current_context();
     const uint32_t popup=id_index(d.id,0xED1700u);
     if (right_clicked(d.id)) { request_focus(d.id);open_popup(popup); }
     uint32_t key=0;
     if (begin_popup({.id=popup,.trigger_id=d.id})) {
-        if (menu_item({.id=id_index(popup,1),.label=str_lit("Cut"),.shortcut_hint=str_lit("Ctrl+X"),.disabled=d.read_only || d.password || !selection})) key=SDLK_X;
-        if (menu_item({.id=id_index(popup,2),.label=str_lit("Copy"),.shortcut_hint=str_lit("Ctrl+C"),.disabled=d.password || !selection})) key=SDLK_C;
-        if (menu_item({.id=id_index(popup,3),.label=str_lit("Paste"),.shortcut_hint=str_lit("Ctrl+V"),.disabled=d.read_only})) key=SDLK_V;
-        if (menu_item({.id=id_index(popup,4),.label=str_lit("Select all"),.shortcut_hint=str_lit("Ctrl+A"),.disabled=length==0})) key=SDLK_A;
+#if defined(__APPLE__)
+        constexpr Str kCutKey = str_lit("\xE2\x8C\x98X");
+        constexpr Str kCopyKey = str_lit("\xE2\x8C\x98C");
+        constexpr Str kPasteKey = str_lit("\xE2\x8C\x98V");
+        constexpr Str kSelectAllKey = str_lit("\xE2\x8C\x98A");
+#else
+        constexpr Str kCutKey = str_lit("Ctrl+X");
+        constexpr Str kCopyKey = str_lit("Ctrl+C");
+        constexpr Str kPasteKey = str_lit("Ctrl+V");
+        constexpr Str kSelectAllKey = str_lit("Ctrl+A");
+#endif
+        const Str cut_lbl = ctx ? resolve_ui_string(ctx->ui_strings.cut, str_lit("Cut")) : str_lit("Cut");
+        const Str copy_lbl = ctx ? resolve_ui_string(ctx->ui_strings.copy, str_lit("Copy")) : str_lit("Copy");
+        const Str paste_lbl = ctx ? resolve_ui_string(ctx->ui_strings.paste, str_lit("Paste")) : str_lit("Paste");
+        const Str select_all_lbl = ctx ? resolve_ui_string(ctx->ui_strings.select_all, str_lit("Select all")) : str_lit("Select all");
+        if (menu_item({.id=id_index(popup,1),.label=cut_lbl,.shortcut_hint=kCutKey,.disabled=d.read_only || d.password || !selection})) key=SDLK_X;
+        if (menu_item({.id=id_index(popup,2),.label=copy_lbl,.shortcut_hint=kCopyKey,.disabled=d.password || !selection})) key=SDLK_C;
+        if (menu_item({.id=id_index(popup,3),.label=paste_lbl,.shortcut_hint=kPasteKey,.disabled=d.read_only})) key=SDLK_V;
+        if (menu_item({.id=id_index(popup,4),.label=select_all_lbl,.shortcut_hint=kSelectAllKey,.disabled=length==0})) key=SDLK_A;
         end_popup();
     }
     if (key) request_focus(d.id);
@@ -3602,7 +3646,12 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                 .radius = Corners::all(17.0f), .attach_to = AttachTo::Root, .anchor_parent = Anchor::TopLeft,
                 .floating_offset = {left, top},
                 .z_index = kTouchEditOverlayZ, .elevation = Elevation::Sm});
-            const Str labels[] = {str_lit("Cut"), str_lit("Copy"), str_lit("Paste"), str_lit("Select All")};
+            const Str labels[] = {
+                resolve_ui_string(ctx->ui_strings.cut, str_lit("Cut")),
+                resolve_ui_string(ctx->ui_strings.copy, str_lit("Copy")),
+                resolve_ui_string(ctx->ui_strings.paste, str_lit("Paste")),
+                resolve_ui_string(ctx->ui_strings.select_all, str_lit("Select All")),
+            };
             const bool disabled[] = {desc.read_only || desc.password, desc.password, desc.read_only, len == 0u};
             for (uint32_t slot = 0u; slot < ETCH_COUNTOF(labels); ++slot) {
                 button({.id = id_index(desc.id, kTouchEditOverlayTag + 2u + slot), .label = labels[slot],

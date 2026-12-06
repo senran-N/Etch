@@ -5082,7 +5082,7 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
         }
     }
     if (d.show_scrollbar) {
-        const ScrollbarGeom sb = compute_vscrollbar_geom(ws);
+        const ScrollbarGeom sb = compute_vscrollbar_geom(ws, ctx->effective_layout_direction == LayoutDirection::Rtl);
         emit_scrollbar_overlay(
             ctx, d.id, sb, false, outer,
             e->scoped_theme.scrollbar_track, e->scoped_theme.scrollbar_thumb,

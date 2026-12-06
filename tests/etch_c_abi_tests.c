@@ -2773,12 +2773,76 @@ int main(void) {
         ok_elastic_kernel_c99 = abi_def_ok && ic_loaded && ic_unloaded && fix_ok;
     }
 
+    bool ok_i18n_c99 = true;
+    {
+        const EtchStr orig_loc = etch_active_locale(ctx);
+        ok_i18n_c99 = ok_i18n_c99 && orig_loc.chars != NULL && orig_loc.length > 0u;
+        etch_set_locale(ctx, ETCH_STR_LIT("ja-JP"));
+        const EtchStr ja_loc = etch_active_locale(ctx);
+        ok_i18n_c99 = ok_i18n_c99 && ja_loc.length == 5u && memcmp(ja_loc.chars, "ja-JP", 5u) == 0;
+        etch_set_locale(ctx, etch_str_n(NULL, 0u, false));
+        const EtchStr rest_loc = etch_active_locale(ctx);
+        ok_i18n_c99 = ok_i18n_c99 && rest_loc.length == orig_loc.length &&
+                      memcmp(rest_loc.chars, orig_loc.chars, orig_loc.length) == 0;
+
+        etch_set_layout_direction(ctx, ETCH_LAYOUT_RTL);
+        ok_i18n_c99 = ok_i18n_c99 && etch_active_layout_direction(ctx) == ETCH_LAYOUT_RTL;
+        etch_reset_layout_direction(ctx);
+        ok_i18n_c99 = ok_i18n_c99 && etch_active_layout_direction(ctx) == ETCH_LAYOUT_LTR;
+
+        EtchUiStringsDesc ui_str = etch_ui_strings_desc_default();
+        ok_i18n_c99 = ok_i18n_c99 && ui_str.struct_size == (uint32_t)sizeof(EtchUiStringsDesc);
+        ui_str.cut = ETCH_STR_LIT("Ausschneiden");
+        ui_str.copy = ETCH_STR_LIT("Kopieren");
+        ui_str.paste = ETCH_STR_LIT("Einfuegen");
+        ui_str.select_all = ETCH_STR_LIT("Alles auswaehlen");
+        etch_set_ui_strings(ctx, &ui_str);
+
+        const uint32_t c_ti = etch_id("c_i18n_ti_menu");
+        char c_buf[64] = "Hallo";
+        EtchFrameDesc fd = etch_frame_desc_default();
+        fd.viewport_w = 400u;
+        fd.viewport_h = 200u;
+        EtchTextInputDesc tid = etch_text_input_desc_default();
+        tid.id = c_ti;
+        tid.buffer = c_buf;
+        tid.capacity = (uint32_t)sizeof(c_buf);
+        tid.width = etch_sizing_fixed(200.0f);
+
+        etch_begin_frame(ctx, &fd);
+        (void)etch_text_input(&tid);
+        etch_end_frame(ctx);
+        const EtchRect tr = etch_element_bounds(c_ti);
+
+        fd.pointer_pos = etch_vec2(tr.x + 20.0f, tr.y + 10.0f);
+        fd.right_pointer_down = true;
+        etch_begin_frame(ctx, &fd);
+        (void)etch_text_input(&tid);
+        etch_end_frame(ctx);
+        fd.right_pointer_down = false;
+        etch_begin_frame(ctx, &fd);
+        (void)etch_text_input(&tid);
+        etch_end_frame(ctx);
+        etch_begin_frame(ctx, &fd);
+        (void)etch_text_input(&tid);
+        etch_end_frame(ctx);
+
+        EtchAutomationQuery mq;
+        memset(&mq, 0, sizeof(mq));
+        mq.role = ETCH_A11Y_MENU_ITEM;
+        mq.label_contains = ETCH_STR_LIT("Ausschneiden");
+        ok_i18n_c99 = ok_i18n_c99 && etch_automation_assert_node(ctx, &mq, NULL, NULL);
+
+        etch_set_ui_strings(ctx, NULL);
+        etch_close_popup(0u);
+    }
+
     etch_destroy_context(ctx);
     etch_set_current_context(NULL);
 
-    if (!ok_layout || !ok_editor || !ok_containers || !ok_audit || !ok_ade_c99 || !ok_svg_webp || !ok_craft_c99 || !ok_consumer_c99 || !ok_gesture_motion_c99 || !ok_elastic_kernel_c99) {
-        fprintf(stderr, "c99_abi_smoke: failed (layout=%d editor=%d containers=%d audit=%d ade_c99=%d svg_webp=%d craft=%d consumer=%d gesture_motion=%d elastic_kernel=%d)\n",
-            (int)ok_layout, (int)ok_editor, (int)ok_containers, (int)ok_audit, (int)ok_ade_c99, (int)ok_svg_webp, (int)ok_craft_c99, (int)ok_consumer_c99, (int)ok_gesture_motion_c99, (int)ok_elastic_kernel_c99);
+    if (!ok_layout || !ok_editor || !ok_containers || !ok_audit || !ok_ade_c99 || !ok_svg_webp || !ok_craft_c99 || !ok_consumer_c99 || !ok_gesture_motion_c99 || !ok_elastic_kernel_c99 || !ok_i18n_c99) {
+        fprintf(stderr, "c99_abi_smoke: failed (layout=%d editor=%d containers=%d audit=%d ade_c99=%d svg_webp=%d craft=%d consumer=%d gesture_motion=%d elastic_kernel=%d i18n=%d)\n",
+            (int)ok_layout, (int)ok_editor, (int)ok_containers, (int)ok_audit, (int)ok_ade_c99, (int)ok_svg_webp, (int)ok_craft_c99, (int)ok_consumer_c99, (int)ok_gesture_motion_c99, (int)ok_elastic_kernel_c99, (int)ok_i18n_c99);
         return 1;
     }
     printf("c99_abi_smoke: PASS\n");

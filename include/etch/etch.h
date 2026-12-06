@@ -1089,6 +1089,18 @@ struct SystemPreferences {
     LayoutDirection layout_direction = LayoutDirection::Ltr;
     char locale[32] = {};
 };
+struct UiStringsDesc {
+    Str cut = {};
+    Str copy = {};
+    Str paste = {};
+    Str select_all = {};
+    Str undo = {};
+    Str redo = {};
+    Str on = {};
+    Str off = {};
+    Str increase = {};
+    Str decrease = {};
+};
 SystemTheme system_theme() noexcept;
 bool system_dark_mode(bool default_when_unknown = true) noexcept;
 SystemPreferences system_preferences(const Context* ctx = nullptr) noexcept;
@@ -1096,6 +1108,11 @@ void set_system_preferences_override(Context* ctx, const SystemPreferences* over
 void apply_system_preferences(Context* ctx, bool auto_theme = true, bool auto_text_scale = true, bool auto_rtl = true) noexcept;
 float active_text_scale(const Context* ctx = nullptr) noexcept;
 LayoutDirection active_layout_direction(const Context* ctx = nullptr) noexcept;
+void set_layout_direction(Context* ctx, LayoutDirection dir) noexcept;
+void reset_layout_direction(Context* ctx) noexcept;
+void set_locale(Context* ctx, Str bcp47_locale) noexcept;
+Str active_locale(const Context* ctx = nullptr) noexcept;
+void set_ui_strings(Context* ctx, const UiStringsDesc& desc) noexcept;
 enum class PointerKind : uint8_t { Mouse = 0, Pen = 1, Touch = 2 };
 enum class PointerGesturePhase : uint8_t { None = 0, Begin = 1, Update = 2, End = 3, Cancel = 4 };
 struct TouchPoint {

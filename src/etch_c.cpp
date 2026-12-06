@@ -1216,6 +1216,38 @@ ETCH_API float etch_active_text_scale(const EtchContext* ctx) {
 ETCH_API EtchLayoutDirection etch_active_layout_direction(const EtchContext* ctx) {
     return static_cast<EtchLayoutDirection>(etch::active_layout_direction(to_ctx(ctx)));
 }
+ETCH_API void etch_set_layout_direction(EtchContext* ctx, EtchLayoutDirection dir) {
+    etch::set_layout_direction(to_ctx(ctx), static_cast<etch::LayoutDirection>(dir));
+}
+ETCH_API void etch_reset_layout_direction(EtchContext* ctx) {
+    etch::reset_layout_direction(to_ctx(ctx));
+}
+ETCH_API void etch_set_locale(EtchContext* ctx, EtchStr bcp47_locale) {
+    etch::set_locale(to_ctx(ctx), to_cpp(bcp47_locale));
+}
+ETCH_API EtchStr etch_active_locale(const EtchContext* ctx) {
+    return from_cpp(etch::active_locale(to_ctx(ctx)));
+}
+ETCH_API void etch_set_ui_strings(EtchContext* ctx, const EtchUiStringsDesc* desc) {
+    EtchUiStringsDesc scratch = {};
+    const EtchUiStringsDesc* d = desc ? resolve_c_desc(desc, &scratch, etch_ui_strings_desc_default) : nullptr;
+    if (!d) {
+        etch::set_ui_strings(to_ctx(ctx), {});
+        return;
+    }
+    etch::set_ui_strings(to_ctx(ctx), etch::UiStringsDesc{
+        .cut = to_cpp(d->cut),
+        .copy = to_cpp(d->copy),
+        .paste = to_cpp(d->paste),
+        .select_all = to_cpp(d->select_all),
+        .undo = to_cpp(d->undo),
+        .redo = to_cpp(d->redo),
+        .on = to_cpp(d->on),
+        .off = to_cpp(d->off),
+        .increase = to_cpp(d->increase),
+        .decrease = to_cpp(d->decrease),
+    });
+}
 ETCH_API EtchVec2 etch_scroll_overscroll(uint32_t id) { return from_cpp(etch::scroll_overscroll(id)); }
 ETCH_API bool etch_long_press_triggered(uint32_t id) { return etch::long_press_triggered(id); }
 ETCH_API bool etch_back_button_pressed(const EtchContext* ctx) { return etch::back_button_pressed(to_ctx(ctx)); }

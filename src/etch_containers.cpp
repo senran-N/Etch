@@ -3230,8 +3230,10 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
         .clip_children = true, .scroll_x=desc.horizontal_scroll,.show_scrollbar=desc.show_scrollbar, .shrink_height = true });
     const float hscroll_x = table_hscroll_x(ctx, desc);
     const uint32_t frozen_count = table_effective_frozen(ctx, t);
+    const bool table_rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
     begin_box({ .id = id_index(desc.id, kTableHeaderTag), .width = Sizing::grow(content_min), .height = Sizing::fixed(desc.header_height_px),
-        .padding = {desc.padding.left, desc.padding.right + gutter, 0, 0}, .background = desc.header_background, .grid_tracks = {t.tracks,t.count}, .shrink_width = true });
+        .padding = {desc.padding.left + (table_rtl ? gutter : 0.0f), desc.padding.right + (table_rtl ? 0.0f : gutter), 0, 0},
+        .background = desc.header_background, .grid_tracks = {t.tracks,t.count}, .shrink_width = true });
     for (uint32_t vis = 0u; vis < t.count; ++vis) {
         const uint32_t orig = vis_order[vis];
         const auto& col = t.columns[vis]; const uint32_t cid = table_col_id(desc_in, orig), hid = id_index(cid, 0x7601u), rid = id_index(cid, 0x7600u);
@@ -3291,6 +3293,9 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
         tcold->vscrollbar_right_edge_x = (outer_ws && outer_ws->last_box_logical.w > 1.0f)
             ? (outer_ws->last_box_logical.x + outer_ws->last_box_logical.w)
             : 0.0f;
+        tcold->vscrollbar_left_edge_x = (outer_ws && outer_ws->last_box_logical.w > 1.0f)
+            ? outer_ws->last_box_logical.x
+            : 0.0f;
     }
     ws->is_focusable=desc.keyboard_navigation;
     if(desc.keyboard_navigation && reserve_focus(ctx->active_ui)) ctx->active_ui->focus_order[ctx->active_ui->focus_count++]=desc.id;
@@ -3319,8 +3324,10 @@ bool table_next_row(uint32_t* out, Color bg, Color border) noexcept {
         const Color under = row_color.a ? row_color : d.background;
         row_color = Color::blend_over(under,d.hover_row_color);
     }
+    const bool row_rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
+    const float row_gutter = d.show_scrollbar ? 10.0f : 0.0f;
     begin_box({ .id = rid, .width = Sizing::grow(), .height = Sizing::fixed(d.row_height_px),
-        .padding = {d.padding.left, d.padding.right + (d.show_scrollbar ? 10.0f : 0.0f), 0, 0},
+        .padding = {d.padding.left + (row_rtl ? row_gutter : 0.0f), d.padding.right + (row_rtl ? 0.0f : row_gutter), 0, 0},
         .background = row_color,
         .border_color = border, .border_width = border.a ? 1.0f : 0.0f, .grid_tracks = {t.tracks,t.count}, .shrink_width = true });
     t.col_cursor = 0; t.row_open = true; return true;
@@ -3487,24 +3494,50 @@ TreeNodeResult begin_tree_node(const TreeNodeDesc& d_in) noexcept {
         const bool next = (tree_act.action == A11yAction::Press) ? !open : (tree_act.action == A11yAction::Expand);
         if (next != open) { open = next; r.toggled = true; }
     }
+    const bool rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
     if (!d.leaf) {
         if (clicked(chev) || r.double_clicked) { open = !open; r.toggled = true; }
         if (focused(d.id)) {
-            if (key_pressed(SDLK_RIGHT) && !open) { open = true; r.toggled = true; }
-            if (key_pressed(SDLK_LEFT) && open) { open = false; r.toggled = true; }
+            const uint32_t expand_key = rtl ? SDLK_LEFT : SDLK_RIGHT;
+            const uint32_t collapse_key = rtl ? SDLK_RIGHT : SDLK_LEFT;
+            if (key_pressed(expand_key) && !open) { open = true; r.toggled = true; }
+            if (key_pressed(collapse_key) && open) { open = false; r.toggled = true; }
         }
     }
     ws->tree_open = open;
+    const float indent = static_cast<float>(ctx->active_ui->tree_depth) * d.indent_px;
+    const Padding row_pad = rtl ? Padding{0.0f, indent, 0.0f, 0.0f} : Padding{indent, 0.0f, 0.0f, 0.0f};
     begin_box({ .id = d.id, .width = Sizing::grow(), .height = Sizing::fixed(d.row_height_px),
-        .padding = {static_cast<float>(ctx->active_ui->tree_depth)*d.indent_px,0,0,0}, .gap = 4,
+        .padding = row_pad, .gap = 4,
         .align_y = AlignY::Center, .background = d.selected ? d.selected_bg : (r.hovered ? d.hover_bg : Color{}), .focusable = true });
     a11y_semantic(d.id,A11yRole::TreeItem,d.label,(!d.leaf && open?A11yState_Expanded:0u)|(d.selected?A11yState_Selected:0u),d.leaf?3u:51u);
-    if (d.selected) draw_line({ .from = {1,2}, .to = {1,d.row_height_px-2}, .color = d.selected_accent, .thickness = 2 });
+    if (d.selected) {
+        if (rtl) {
+            struct Accent { float h; Color color; };
+            if (auto* acc = ctx->frame_arena.alloc<Accent>()) {
+                *acc = {d.row_height_px, d.selected_accent};
+                draw_after_layout([](Rect rr, void* data) noexcept {
+                    const auto& a = *static_cast<const Accent*>(data);
+                    draw_line({ .from = {rr.w - 1.0f, 2.0f}, .to = {rr.w - 1.0f, a.h - 2.0f}, .color = a.color, .thickness = 2.0f });
+                }, acc);
+            }
+        } else {
+            draw_line({ .from = {1,2}, .to = {1,d.row_height_px-2}, .color = d.selected_accent, .thickness = 2 });
+        }
+    }
     begin_box({ .id = chev, .width = Sizing::fixed(16), .height = Sizing::fixed(d.row_height_px) });
     if (!d.leaf) {
         const float y = d.row_height_px*.5f;
-        draw_line({ .from = open ? Vec2{4,y-2} : Vec2{6,y-4}, .to = open ? Vec2{8,y+2} : Vec2{10,y}, .color = d.text_color });
-        draw_line({ .from = open ? Vec2{8,y+2} : Vec2{10,y}, .to = open ? Vec2{12,y-2} : Vec2{6,y+4}, .color = d.text_color });
+        if (open) {
+            draw_line({ .from = {4,y-2}, .to = {8,y+2}, .color = d.text_color });
+            draw_line({ .from = {8,y+2}, .to = {12,y-2}, .color = d.text_color });
+        } else if (rtl) {
+            draw_line({ .from = {10,y-4}, .to = {6,y}, .color = d.text_color });
+            draw_line({ .from = {6,y}, .to = {10,y+4}, .color = d.text_color });
+        } else {
+            draw_line({ .from = {6,y-4}, .to = {10,y}, .color = d.text_color });
+            draw_line({ .from = {10,y}, .to = {6,y+4}, .color = d.text_color });
+        }
     }
     end_box();
     if (d.icon_id != kInvalidIcon) icon({ .icon_id = d.icon_id, .size_px = 14, .color = d.icon_color });
@@ -3515,9 +3548,12 @@ TreeNodeResult begin_tree_node(const TreeNodeDesc& d_in) noexcept {
         begin_box({ .id = id_index(d.id,0x7EE1u), .axis = Axis::Col, .width = Sizing::grow(), .height = Sizing::fit() });
         if (d.show_indent_guide) {
             const float x = static_cast<float>(ctx->active_ui->tree_depth)*d.indent_px+8;
-            struct Guide {float x;Color color;};auto* guide=ctx->frame_arena.alloc<Guide>();
-            if(guide){*guide={x,thm.grid_minor};draw_after_layout([](Rect r,void* data) noexcept {
-                const auto& g=*static_cast<Guide*>(data);draw_line({.from={g.x,0},.to={g.x,r.h},.color=g.color});
+            struct Guide {float x; Color color; bool rtl;};
+            auto* guide=ctx->frame_arena.alloc<Guide>();
+            if(guide){*guide={x,thm.grid_minor,rtl};draw_after_layout([](Rect rr,void* data) noexcept {
+                const auto& g=*static_cast<Guide*>(data);
+                const float gx = g.rtl ? (rr.w - g.x) : g.x;
+                draw_line({.from={gx,0},.to={gx,rr.h},.color=g.color});
             },guide);}
         }
         ++ctx->active_ui->tree_depth;

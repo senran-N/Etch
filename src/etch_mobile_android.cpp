@@ -146,6 +146,54 @@ bool mobile_query_reduced_motion_android() noexcept {
     return reduced;
 }
 
+bool mobile_query_locale_android(char* out, size_t cap) noexcept {
+    if (!out || cap < 2u) return false;
+    out[0] = '\0';
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    if (!env) return false;
+    if (env->PushLocalFrame(12) < 0) {
+        android_jni_failed(env);
+        return false;
+    }
+    jstring tag = nullptr;
+    if (jclass bridge = env->FindClass("org/etch/EtchBridge")) {
+        if (jmethodID query = env->GetStaticMethodID(bridge, "queryLocale", "()Ljava/lang/String;")) {
+            tag = static_cast<jstring>(env->CallStaticObjectMethod(bridge, query));
+        }
+    }
+    if (android_jni_failed(env)) tag = nullptr;
+    if (!tag) {
+        if (jclass locale_cls = env->FindClass("java/util/Locale")) {
+            jmethodID get_def = env->GetStaticMethodID(locale_cls, "getDefault", "()Ljava/util/Locale;");
+            jmethodID to_tag = env->GetMethodID(locale_cls, "toLanguageTag", "()Ljava/lang/String;");
+            if (get_def && to_tag) {
+                if (jobject def_loc = env->CallStaticObjectMethod(locale_cls, get_def)) {
+                    if (!android_jni_failed(env)) {
+                        tag = static_cast<jstring>(env->CallObjectMethod(def_loc, to_tag));
+                    }
+                }
+            }
+        }
+        if (android_jni_failed(env)) tag = nullptr;
+    }
+    bool copied = false;
+    if (tag) {
+        if (const char* utf = env->GetStringUTFChars(tag, nullptr)) {
+            size_t j = 0u;
+            while (utf[j] != '\0' && utf[j] != '.' && utf[j] != '@' && j + 1u < cap) {
+                out[j] = (utf[j] == '_') ? '-' : utf[j];
+                ++j;
+            }
+            out[j] = '\0';
+            copied = (j > 0u);
+            env->ReleaseStringUTFChars(tag, utf);
+        }
+    }
+    android_jni_failed(env);
+    env->PopLocalFrame(nullptr);
+    return copied;
+}
+
 } // namespace etch
 
 extern "C" JNIEXPORT void JNICALL Java_org_etch_EtchBridge_nativeSetKeyboardInsets(

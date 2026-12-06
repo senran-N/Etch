@@ -107,12 +107,18 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
             return false;
         }
     }
+    Context* ctx = current_context();
+    const bool rtl = (ctx && ctx->effective_layout_direction == LayoutDirection::Rtl);
     if (!disabled) {
         if ((active(id) && ui.left_pressed_this_frame) || (active(id) && ui.scrub_id != id)) {ui.scrub_id=id;ui.scrub_value=*value;}
         if (active(id) && (ui.prev_pointer_down || ui.left_pressed_this_frame)) {
             if (is_slider) {
                 const Rect r = element_bounds(id);
-                if (r.w > 0) *value = desktop_snap(lo+(hi-lo)*clamp_range((pointer_pos().x-r.x)/r.w,0,1),lo,hi,step);
+                if (r.w > 0) {
+                    const float norm = clamp_range((pointer_pos().x - r.x) / r.w, 0.0f, 1.0f);
+                    const float t = rtl ? (1.0f - norm) : norm;
+                    *value = desktop_snap(lo + (hi - lo) * t, lo, hi, step);
+                }
             } else if (dragging(id)) {
                 float multiplier = (key_mods() & Mod_Shift) ? .1f : (key_mods() & Mod_Ctrl) ? 10.f : 1.f;
                 ui.scrub_value = clamp_range(ui.scrub_value+pointer_delta().x*speed*multiplier,lo,hi);
@@ -121,13 +127,13 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
         }
         if (focused(id)) {
             const float increment = step > 0 ? step : (is_slider ? (hi-lo)*.01f : speed);
-            if (key_pressed(SDLK_LEFT,true)) *value = desktop_snap(*value-increment,lo,hi,step);
-            if (key_pressed(SDLK_RIGHT,true)) *value = desktop_snap(*value+increment,lo,hi,step);
+            const float dir = (is_slider && rtl) ? -1.0f : 1.0f;
+            if (key_pressed(SDLK_LEFT,true)) *value = desktop_snap(*value - increment * dir, lo, hi, step);
+            if (key_pressed(SDLK_RIGHT,true)) *value = desktop_snap(*value + increment * dir, lo, hi, step);
             if (key_pressed(SDLK_HOME)) *value = lo;
             if (key_pressed(SDLK_END)) *value = hi;
         }
     }
-    Context* ctx = current_context();
     const Theme& thm = active_theme(ctx);
     bg = resolve_theme_color(bg, thm.surface_control);
     fill = resolve_theme_color(fill, thm.accent);
@@ -186,6 +192,7 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
             Color shadow_col;
             Color focus_col;
             bool show_focus;
+            bool rtl;
         };
         if (auto* paint = ctx->frame_arena.alloc<TrackPaint>()) {
             Color sh = thm.shadow;
@@ -204,6 +211,7 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
                 .shadow_col = sh,
                 .focus_col = fc,
                 .show_focus = !disabled && focused(id),
+                .rtl = rtl,
             };
             draw_after_layout([](Rect tr, void* data) noexcept {
                 const auto& p = *static_cast<const TrackPaint*>(data);
@@ -211,10 +219,18 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
                 const float cy = tr.h * 0.5f;
                 const float eff_thumb = p.thumb_sz * p.thumb_scale;
                 const float half_base = p.thumb_sz * 0.5f;
-                const float cx = half_base + p.fraction * std::fmax(0.0f, tr.w - p.thumb_sz);
+                const float travel = std::fmax(0.0f, tr.w - p.thumb_sz);
+                const float cx = p.rtl
+                    ? (tr.w - half_base - p.fraction * travel)
+                    : (half_base + p.fraction * travel);
                 const Corners tr_rad = Corners::all(p.track_h * 0.5f);
                 draw_rect({.rect={0.0f, cy - p.track_h * 0.5f, tr.w, p.track_h}, .fill=p.track_col, .radius=tr_rad});
-                if (cx > 0.5f) {
+                if (p.rtl) {
+                    const float fill_w = tr.w - cx;
+                    if (fill_w > 0.5f) {
+                        draw_rect({.rect={cx, cy - p.track_h * 0.5f, fill_w, p.track_h}, .fill=p.fill_col, .radius=tr_rad});
+                    }
+                } else if (cx > 0.5f) {
                     draw_rect({.rect={0.0f, cy - p.track_h * 0.5f, cx, p.track_h}, .fill=p.fill_col, .radius=tr_rad});
                 }
                 if (p.show_focus) {
@@ -245,12 +261,14 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
     begin_box({.id=id,.width=width,.height=Sizing::fixed(height),.padding=Padding::xy(8,0),.gap=8,.align_y=AlignY::Center,
         .background=desktop_bg(id,bg,disabled),.radius=Corners::all(thm.radius_small_px),.focusable=!disabled});
     if (is_slider) {
-        struct Paint { float fraction; Color color; };
+        struct Paint { float fraction; Color color; bool rtl; };
         auto* paint=ctx->frame_arena.alloc<Paint>();
-        if(paint) { *paint={clamp_range((*value-lo)/(hi-lo),0,1),fill};
+        if(paint) { *paint={clamp_range((*value-lo)/(hi-lo),0,1),fill,rtl};
             draw_after_layout([](Rect r,void* data) noexcept {
                 const auto& p=*static_cast<Paint*>(data);
-                draw_rect({.rect={0,r.h-4,r.w*p.fraction,4},.fill=p.color,.radius=Corners::all(2)});
+                const float w = r.w * p.fraction;
+                const float x = p.rtl ? (r.w - w) : 0.0f;
+                draw_rect({.rect={x,r.h-4,w,4},.fill=p.color,.radius=Corners::all(2)});
             },paint);
         }
     }
@@ -336,9 +354,11 @@ bool toggle_switch(const ToggleSwitchDesc& d) noexcept {
     const float thumb_d = std::fmax(2.0f, d.track_height_px - 2.0f * pad);
     const float max_stretch = std::fmin(2.5f, (d.track_width_px - d.track_height_px) * 0.25f);
     const float stretch = press_t * max_stretch;
+    const bool rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
     const float thumb_w = thumb_d + stretch;
     const float travel = std::fmax(0.0f, (d.track_width_px - 2.0f * pad) - thumb_w);
-    const Rect thumb_rect = { pad + t * travel, pad, thumb_w, thumb_d };
+    const float thumb_x = rtl ? (pad + (1.0f - t) * travel) : (pad + t * travel);
+    const Rect thumb_rect = { thumb_x, pad, thumb_w, thumb_d };
     Color sh_col = thm.shadow;
     sh_col.a = d.disabled ? static_cast<uint8_t>(sh_col.a / 3u) : static_cast<uint8_t>(std::min<uint32_t>(95u, sh_col.a));
 

@@ -2575,11 +2575,46 @@ typedef struct EtchTracePercentiles {
 } EtchTracePercentiles;
 ETCH_API bool etch_trace_compute_percentiles(const EtchContext* ctx, EtchTracePercentiles* out_summary);
 
+typedef struct EtchUiStringsDesc {
+    uint32_t struct_size;
+    EtchStr cut;
+    EtchStr copy;
+    EtchStr paste;
+    EtchStr select_all;
+    EtchStr undo;
+    EtchStr redo;
+    EtchStr on;
+    EtchStr off;
+    EtchStr increase;
+    EtchStr decrease;
+} EtchUiStringsDesc;
+
+static ETCH_C_INLINE EtchUiStringsDesc etch_ui_strings_desc_default(void) {
+    EtchUiStringsDesc d;
+    d.struct_size = (uint32_t)sizeof(EtchUiStringsDesc);
+    d.cut = etch_str_n(NULL, 0u, false);
+    d.copy = etch_str_n(NULL, 0u, false);
+    d.paste = etch_str_n(NULL, 0u, false);
+    d.select_all = etch_str_n(NULL, 0u, false);
+    d.undo = etch_str_n(NULL, 0u, false);
+    d.redo = etch_str_n(NULL, 0u, false);
+    d.on = etch_str_n(NULL, 0u, false);
+    d.off = etch_str_n(NULL, 0u, false);
+    d.increase = etch_str_n(NULL, 0u, false);
+    d.decrease = etch_str_n(NULL, 0u, false);
+    return d;
+}
+
 ETCH_API EtchSystemPreferences etch_system_preferences(const EtchContext* ctx);
 ETCH_API void etch_set_system_preferences_override(EtchContext* ctx, const EtchSystemPreferences* override_prefs);
 ETCH_API void etch_apply_system_preferences(EtchContext* ctx, bool auto_theme, bool auto_text_scale, bool auto_rtl);
 ETCH_API float etch_active_text_scale(const EtchContext* ctx);
 ETCH_API EtchLayoutDirection etch_active_layout_direction(const EtchContext* ctx);
+ETCH_API void etch_set_layout_direction(EtchContext* ctx, EtchLayoutDirection dir);
+ETCH_API void etch_reset_layout_direction(EtchContext* ctx);
+ETCH_API void etch_set_locale(EtchContext* ctx, EtchStr bcp47_locale);
+ETCH_API EtchStr etch_active_locale(const EtchContext* ctx);
+ETCH_API void etch_set_ui_strings(EtchContext* ctx, const EtchUiStringsDesc* desc);
 ETCH_API bool etch_long_press_triggered(uint32_t id);
 ETCH_API bool etch_back_button_pressed(const EtchContext* ctx);
 ETCH_API bool etch_consume_back_button(EtchContext* ctx);

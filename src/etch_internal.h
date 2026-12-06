@@ -1037,6 +1037,7 @@ struct WidgetCold {
     float    vlist_pending_scroll_item_h = 0.0f;
     float    vlist_stride = 28.0f;
     float    vscrollbar_right_edge_x = 0.0f;
+    float    vscrollbar_left_edge_x = 0.0f;
     AlignY   vlist_pending_scroll_align = AlignY::Top;
     bool     vlist_pending_scroll = false;
     bool     vlist_stick_initialized = false;
@@ -1201,6 +1202,9 @@ struct AsciiFastFont {
     AsciiCharClass char_class[kCount];
     uint8_t        has_kern_table;
     uint8_t        disabled;
+    uint8_t        locale_unsafe;
+    uint8_t        pad0;
+    uint32_t       checked_locale_hash;
     int16_t        pair_kern_fu[kCount][kCount];
 };
 
@@ -1361,6 +1365,9 @@ struct FontAtlas {
     uint8_t weighted_probed = 0;
     bool              fallbacks_probed = false;
     bool              emoji_fallback_probed = false;
+    static constexpr uint32_t kFallbackMissCap = 256u;
+    uint32_t          fallback_miss_cps[kFallbackMissCap] = {};
+    uint32_t          fallback_miss_count = 0u;
 
     static constexpr uint32_t kMaxBuiltinIcons = 96u;
     VectorIconEntry*  icons = nullptr;
@@ -1758,7 +1765,7 @@ void emit_utf8_glyph_run(Context*, uint16_t, const char*, uint32_t, float, float
     std::span<const TextInputHighlight> = {}, uint32_t = 0u) noexcept;
 void clear_ime_composition(Context*) noexcept;
 struct ScrollbarGeom;
-ScrollbarGeom compute_vscrollbar_geom(const WidgetState*) noexcept;
+ScrollbarGeom compute_vscrollbar_geom(const WidgetState*, bool rtl = false) noexcept;
 void emit_scrollbar_overlay(Context* ctx, uint32_t widget_id, const ScrollbarGeom& sb, bool horizontal, const ClipEntry& clip, Color track_col, Color thumb_col, Color hover_col, Color drag_col, float dpi) noexcept;
 void emit_code_editor_command(Context*, const CodeEditorExtra*, Rect, const ClipEntry&, float) noexcept;
 void optimize_render_batches(Context*) noexcept;
@@ -2469,8 +2476,10 @@ struct Context {
         uint32_t glyph_off = 0;
         uint32_t glyph_count = 0;
         uint32_t font_revision = 0;
+        uint32_t locale_hash = 0;
         uint16_t font_slot = 0;
         uint8_t  is_rtl = 0;
+        uint8_t  base_rtl = 0;
         uint8_t  used = 0;
     };
     struct ShapeCacheBank {
@@ -2656,6 +2665,19 @@ struct Context {
     bool in_refresh_callback = false;
     bool enable_os_a11y = true;
 
+    struct UiStringsStorage {
+        char cut[64] = {};
+        char copy[64] = {};
+        char paste[64] = {};
+        char select_all[64] = {};
+        char undo[64] = {};
+        char redo[64] = {};
+        char on[64] = {};
+        char off[64] = {};
+        char increase[64] = {};
+        char decrease[64] = {};
+    };
+
     // System appearance & i18n preferences override
     bool has_sys_prefs_override = false;
     SystemPreferences sys_prefs_override = {};
@@ -2664,6 +2686,14 @@ struct Context {
     bool auto_sys_rtl = false;
     float effective_text_scale = 1.0f;
     LayoutDirection effective_layout_direction = LayoutDirection::Ltr;
+    bool has_layout_direction_override = false;
+    LayoutDirection layout_direction_override = LayoutDirection::Ltr;
+    bool has_locale_override = false;
+    char locale_override[32] = {};
+    char effective_locale[32] = {};
+    hb_language_t active_hb_lang = HB_LANGUAGE_INVALID;
+    uint32_t active_locale_hash = 0u;
+    UiStringsStorage ui_strings = {};
 
     // GPU device recovery contract & async readback
     bool gpu_device_lost = false;
@@ -3138,6 +3168,7 @@ void suspend_android_swapchains(Context* ctx) noexcept;
 void mobile_trigger_haptic_android(HapticStyle style) noexcept;
 float mobile_query_text_scale_android() noexcept;
 bool mobile_query_reduced_motion_android() noexcept;
+bool mobile_query_locale_android(char* out, size_t cap) noexcept;
 void mobile_android_attach_window(Context* ctx, SDL_Window* window) noexcept;
 void mobile_android_detach_window(SDL_Window* window) noexcept;
 #elif defined(__APPLE__) && TARGET_OS_IPHONE
@@ -3156,7 +3187,15 @@ void os_a11y_notify_commit(Context* ctx) noexcept;
 bool os_a11y_provider_active(const Context* ctx) noexcept;
 #if defined(_WIN32)
 bool win32_a11y_provider_active(const Context* ctx) noexcept;
+IDWriteFactory* ensure_dwrite_factory(FontAtlas* a) noexcept;
 #endif
+void init_context_locale(Context* ctx) noexcept;
+inline Str resolve_ui_string(const char (&buf)[64], Str fallback) noexcept {
+    if (buf[0] != '\0') {
+        return Str{buf, static_cast<uint32_t>(std::strlen(buf)), false};
+    }
+    return fallback;
+}
 #if defined(_WIN32)
 void win32_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void win32_a11y_detach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;

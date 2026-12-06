@@ -37,7 +37,12 @@ public final class EtchBridge {
     public static native int[] nativeA11yNodeIds(int parentId);
     public static native int[] nativeA11yNodeMeta(int nodeId);
     public static native String nativeA11yNodeText(int nodeId, boolean valueText);
+    public static native String nativeA11yActionLabel(boolean increase);
     public static native boolean nativeA11yPerformAction(int nodeId, int etchAction);
+
+    public static String queryLocale() {
+        return java.util.Locale.getDefault().toLanguageTag();
+    }
 
     /** Observe keyboard insets on the UI thread. Call once per activity. */
     @SuppressWarnings("deprecation") // API 24–29 insets and visible-frame fallback
@@ -225,8 +230,18 @@ public final class EtchBridge {
                 if (available(actions, EXPAND)) node.addAction(AccessibilityNodeInfo.ACTION_EXPAND);
                 if (available(actions, COLLAPSE)) node.addAction(AccessibilityNodeInfo.ACTION_COLLAPSE);
                 if (available(actions, DISMISS)) node.addAction(AccessibilityNodeInfo.ACTION_DISMISS);
-                if (available(actions, INCREMENT)) node.addAction(INCREASE);
-                if (available(actions, DECREMENT)) node.addAction(DECREASE);
+                if (available(actions, INCREMENT)) {
+                    final String incLabel = nativeA11yActionLabel(true);
+                    node.addAction((incLabel != null && !incLabel.isEmpty())
+                        ? new AccessibilityNodeInfo.AccessibilityAction(INCREASE.getId(), incLabel)
+                        : INCREASE);
+                }
+                if (available(actions, DECREMENT)) {
+                    final String decLabel = nativeA11yActionLabel(false);
+                    node.addAction((decLabel != null && !decLabel.isEmpty())
+                        ? new AccessibilityNodeInfo.AccessibilityAction(DECREASE.getId(), decLabel)
+                        : DECREASE);
+                }
             }
 
             final Rect bounds = new Rect(meta[3], meta[4], meta[5], meta[6]);
