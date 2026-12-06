@@ -195,6 +195,7 @@ void free_window_ui_cold_arrays(WindowUiState* ui) noexcept {
     ui->pending_chrome_client_rects.destroy();
     std::free(ui->filter_slices); ui->filter_slices = nullptr; ui->filter_slice_cap = 0;
     ui->sel_group_members.destroy();
+    ui->frame_selectables.destroy();
     for (uint32_t i = 0u; i < ui->table_count; ++i) free_table_metadata(&ui->tables[i]);
     free_editor_ext_entries(ui);
     free_mime_drag_storage(ui);

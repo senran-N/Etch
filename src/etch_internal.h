@@ -268,63 +268,62 @@ struct LayoutTextConfig {
 };
 
 struct LayoutNodeConfig {
+    void* user_data = nullptr;
+    void* custom_data = nullptr;
+    void* image_data = nullptr;
+    const LayoutGridTrack* grid_col_tracks = nullptr;
+    const LayoutGridTrack* grid_row_tracks = nullptr;
     Sizing width = Sizing::fit();
     Sizing height = Sizing::fit();
     Padding padding = {};
     Padding margin = {};
+    Insets insets = {};
+    Vec2 child_offset = {};
+    Vec2 floating_offset = {};
     float child_gap = 0.0f;
     float cross_gap = 0.0f;
+    float flex_grow = 0.0f;
+    float flex_shrink = 1.0f;
+    float aspect_ratio = 0.0f;
+    float percent_min_first = 0.0f;
+    float percent_min_second = 0.0f;
+    float intrinsic_baseline_px = -1.0f;
+    uint32_t attach_element_id = 0;
+    uint32_t cached_subtree_id = 0;
+    uint16_t grid_columns = 0;
+    uint16_t grid_col_track_count = 0;
+    uint16_t grid_row_track_count = 0;
+    uint16_t grid_col_span = 1;
+    uint16_t grid_row_span = 1;
+    int16_t z_index = 0;
     Axis axis = Axis::Row;
     AlignX align_x = AlignX::Left;
     AlignY align_y = AlignY::Top;
     Justify justify = Justify::Start;
     AlignSelf align_self = AlignSelf::Auto;
-    float flex_grow = 0.0f;
-    float flex_shrink = 1.0f;
-    float aspect_ratio = 0.0f;
-    bool wrap = false;
-    bool rtl = false;
-    bool shrink_width = false;
-    bool shrink_height = false;
-    bool percent_after_fixed = false;
-    float percent_min_first = 0.0f;
-    float percent_min_second = 0.0f;
-    uint16_t grid_columns = 0;
-    const LayoutGridTrack* grid_col_tracks = nullptr;
-    uint16_t grid_col_track_count = 0;
-    const LayoutGridTrack* grid_row_tracks = nullptr;
-    uint16_t grid_row_track_count = 0;
-    uint16_t grid_col_span = 1;
-    uint16_t grid_row_span = 1;
-    bool clip_x = false;
-    bool clip_y = false;
-    bool scroll_x = false;
-    bool scroll_y = false;
-    Vec2 child_offset = {};
     AttachTo attach_to = AttachTo::None;
-    uint32_t attach_element_id = 0;
     Anchor anchor_element = Anchor::TopLeft;
     Anchor anchor_parent = Anchor::BottomLeft;
-    Vec2 floating_offset = {};
     PositionMode position_mode = PositionMode::Flow;
-    Insets insets = {};
-    float intrinsic_baseline_px = -1.0f;
-    int16_t z_index = 0;
-    bool clip_to_parent = false;
-    bool absolute_scrolls_with_parent = false;
-    bool clamp_to_viewport = false;
-    bool flip_on_overflow = false;
     HitboxBehavior hitbox_behavior = HitboxBehavior::Normal;
-    Corners corner_radius = {};
-    bool emit_custom = false;
-    bool emit_border = false;
-    bool emit_image = false;
-    void* user_data = nullptr;
-    void* custom_data = nullptr;
-    void* image_data = nullptr;
-    uint32_t cached_subtree_id = 0;
-    bool cached_subtree_hit = false;
-    bool nonrect_clip = false;
+    bool wrap : 1 = false;
+    bool rtl : 1 = false;
+    bool shrink_width : 1 = false;
+    bool shrink_height : 1 = false;
+    bool percent_after_fixed : 1 = false;
+    bool clip_x : 1 = false;
+    bool clip_y : 1 = false;
+    bool scroll_x : 1 = false;
+    bool scroll_y : 1 = false;
+    bool clip_to_parent : 1 = false;
+    bool absolute_scrolls_with_parent : 1 = false;
+    bool clamp_to_viewport : 1 = false;
+    bool flip_on_overflow : 1 = false;
+    bool emit_custom : 1 = false;
+    bool emit_border : 1 = false;
+    bool emit_image : 1 = false;
+    bool cached_subtree_hit : 1 = false;
+    bool nonrect_clip : 1 = false;
 };
 
 struct LayoutWrappedLine {
@@ -335,30 +334,58 @@ struct LayoutWrappedLine {
     bool truncated = false;
 };
 
+struct LayoutTextData {
+    Str text = {};
+    Vec2 preferred = {};
+    uint32_t word_start = 0;
+    uint32_t word_count = 0;
+    uint32_t wrapped_start = 0;
+    uint32_t wrapped_count = 0;
+    uint32_t explicit_a11y_id = 0;
+    bool contains_newlines = false;
+    bool uses_frame_words = false;
+    LayoutTextConfig cfg = {};
+};
+
 inline bool layout_rects_overlap(Rect a, Rect b) noexcept {
     return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
 }
 
-struct LayoutNode {
-    uint32_t id = 0;
-    uint32_t parent_idx = kLayoutInvalidNode;
-    uint32_t first_child = kLayoutInvalidNode;
-    uint32_t last_child = kLayoutInvalidNode;
-    uint32_t next_sibling = kLayoutInvalidNode;
-    uint32_t child_count = 0;
+struct LayoutNodeHotCfg {
+    void* user_data = nullptr;
+    Sizing width = Sizing::fit();
+    Sizing height = Sizing::fit();
+    Padding padding = {};
+    float child_gap = 0.0f;
+    Axis axis = Axis::Row;
+    AlignX align_x = AlignX::Left;
+    AlignY align_y = AlignY::Top;
+    Justify justify = Justify::Start;
+};
+static_assert(sizeof(LayoutNodeHotCfg) == 64u);
+
+struct LayoutNodeCold {
+    const LayoutGridTrack* grid_col_tracks = nullptr;
+    const LayoutGridTrack* grid_row_tracks = nullptr;
+    Padding margin = {};
+    Insets insets = {};
+    Vec2 child_offset = {};
+    Vec2 floating_offset = {};
+    Vec2 content_size = {};
+    float cross_gap = 0.0f;
+    float flex_grow = 0.0f;
+    float flex_shrink = 1.0f;
+    float aspect_ratio = 0.0f;
+    float percent_min_first = 0.0f;
+    float percent_min_second = 0.0f;
+    float intrinsic_baseline_px = -1.0f;
+    float first_baseline_px = -1.0f;
+    uint32_t attach_element_id = 0;
+    uint32_t cached_subtree_id = 0;
     uint32_t first_abs_child = kLayoutInvalidNode;
     uint32_t last_abs_child = kLayoutInvalidNode;
     uint32_t abs_child_count = 0;
     uint32_t sticky_child_count = 0;
-    uint32_t decl_order = 0;
-    uint32_t auto_child_seq = 0;
-    float width = 0.0f;
-    float height = 0.0f;
-    float min_w = 0.0f;
-    float min_h = 0.0f;
-    float first_baseline_px = -1.0f;
-    Rect bounds = {};
-    Vec2 content_size = {};
     int32_t cell_row = 0;
     int32_t cell_col = 0;
     int32_t cell_col_span = 1;
@@ -367,27 +394,93 @@ struct LayoutNode {
     float cell_y = 0.0f;
     float cell_w = 0.0f;
     float cell_h = 0.0f;
-    bool is_text = false;
-    bool is_floating = false;
-    bool is_absolute = false;
-    bool positioned = false;
-    bool text_contains_newlines = false;
-    bool text_uses_frame_words = false;
-    uint32_t text_word_start = 0;
-    uint32_t text_word_count = 0;
-    uint32_t wrapped_start = 0;
-    uint32_t wrapped_count = 0;
-    Str text = {};
-    Vec2 text_preferred = {};
-    LayoutTextConfig text_cfg = {};
-    LayoutNodeConfig cfg = {};
+    uint16_t grid_columns = 0;
+    uint16_t grid_col_track_count = 0;
+    uint16_t grid_row_track_count = 0;
+    uint16_t grid_col_span = 1;
+    uint16_t grid_row_span = 1;
+    int16_t z_index = 0;
+    AlignSelf align_self = AlignSelf::Auto;
+    AttachTo attach_to = AttachTo::None;
+    Anchor anchor_element = Anchor::TopLeft;
+    Anchor anchor_parent = Anchor::BottomLeft;
+    PositionMode position_mode = PositionMode::Flow;
+    HitboxBehavior hitbox_behavior = HitboxBehavior::Normal;
+    bool percent_after_fixed : 1 = false;
+    bool clip_to_parent : 1 = false;
+    bool absolute_scrolls_with_parent : 1 = false;
+    bool clamp_to_viewport : 1 = false;
+    bool flip_on_overflow : 1 = false;
+    bool has_custom_cross_gap : 1 = false;
+    bool has_content_size : 1 = false;
 };
 
-inline Rect layout_wrapped_line_bounds(const LayoutNode& node, const LayoutWrappedLine& line,
+enum class LayoutA11yKind : uint32_t {
+    None = 0u,
+    Box  = 1u,
+    List = 2u,
+    Text = 3u,
+};
+
+struct LayoutNode {
+    LayoutNodeHotCfg cfg = {};
+    uint32_t id = 0;
+    uint32_t parent_idx = kLayoutInvalidNode;
+    uint32_t first_child = kLayoutInvalidNode;
+    uint32_t last_child = kLayoutInvalidNode;
+    uint32_t next_sibling = kLayoutInvalidNode;
+    uint32_t child_count = 0;
+    uint32_t decl_order = 0;
+    uint32_t auto_child_seq = 0;
+    uint32_t text_idx = kLayoutInvalidNode;
+    uint32_t cold_idx = kLayoutInvalidNode;
+    float width = 0.0f;
+    float height = 0.0f;
+    float min_w = 0.0f;
+    float min_h = 0.0f;
+    float natural_w = 0.0f;
+    float natural_h = 0.0f;
+    Rect bounds = {};
+    float subtree_overflow_px = 0.0f;
+    LayoutA11yKind a11y_kind : 2 = LayoutA11yKind::None;
+    uint32_t a11y_focusable : 1 = 0u;
+    uint32_t is_text : 1 = 0u;
+    uint32_t is_floating : 1 = 0u;
+    uint32_t is_absolute : 1 = 0u;
+    uint32_t positioned : 1 = 0u;
+    uint32_t has_explicit_id : 1 = 0u;
+    uint32_t has_layer : 1 = 0u;
+    uint32_t has_overflow_visual : 1 = 0u;
+    uint32_t subtree_uncullable : 1 = 0u;
+    uint32_t subtree_has_flex_x : 1 = 0u;
+    uint32_t subtree_has_flex_y : 1 = 0u;
+    uint32_t subtree_child_has_explicit_id : 1 = 0u;
+    uint32_t in_text_nodes : 1 = 0u;
+    uint32_t has_abs_children : 1 = 0u;
+    uint32_t has_sticky_children : 1 = 0u;
+    uint32_t is_rows_node : 1 = 0u;
+    uint32_t has_cached_subtree : 1 = 0u;
+    uint32_t wrap : 1 = 0u;
+    uint32_t rtl : 1 = 0u;
+    uint32_t shrink_width : 1 = 0u;
+    uint32_t shrink_height : 1 = 0u;
+    uint32_t clip_x : 1 = 0u;
+    uint32_t clip_y : 1 = 0u;
+    uint32_t scroll_x : 1 = 0u;
+    uint32_t scroll_y : 1 = 0u;
+    uint32_t emit_custom : 1 = 0u;
+    uint32_t emit_border : 1 = 0u;
+    uint32_t emit_image : 1 = 0u;
+    uint32_t cached_subtree_hit : 1 = 0u;
+    uint32_t nonrect_clip : 1 = 0u;
+};
+static_assert(sizeof(LayoutNode) <= 152u);
+
+inline Rect layout_wrapped_line_bounds(const LayoutNode& node, AlignX align_x, const LayoutWrappedLine& line,
                                       uint32_t line_index) noexcept {
     const float extra = std::max(0.0f, node.bounds.w - line.width);
-    const float dx = node.text_cfg.align_x == AlignX::Center ? 0.5f * extra :
-        (node.text_cfg.align_x == AlignX::Right ? extra : 0.0f);
+    const float dx = align_x == AlignX::Center ? 0.5f * extra :
+        (align_x == AlignX::Right ? extra : 0.0f);
     return {node.bounds.x + dx, node.bounds.y + float(line_index) * line.height, line.width, line.height};
 }
 
@@ -459,11 +552,6 @@ struct LayoutBoundsReplayIndex {
     uint32_t remaining_scan = kLayoutBoundsIndexScanBudget;
 };
 
-inline bool layout_node_is_passive_container(const LayoutNode& node) noexcept {
-    return node.child_count > 0u && !node.is_floating && !node.is_absolute &&
-        node.cfg.z_index == 0 && node.cfg.hitbox_behavior != HitboxBehavior::BlockMouse;
-}
-
 struct LayoutScrollData {
     bool found = false;
     Vec2 viewport_dim = {};
@@ -488,14 +576,18 @@ struct LayoutTextCacheEntry {
 };
 
 using LayoutMeasureTextFn = Vec2 (*)(Str slice, const LayoutTextConfig& cfg, void* user_data) noexcept;
+using LayoutFastAsciiMeasureFn = bool (*)(Str text, const LayoutTextConfig& cfg, void* user_data, Vec2* out_unwrapped, float* out_min_w) noexcept;
 
 struct LayoutEngine {
     Vec2 viewport = {1280.0f, 720.0f};
     bool culling_enabled = true;
     LayoutMeasureTextFn measure_text_fn = nullptr;
+    LayoutFastAsciiMeasureFn measure_ascii_fn = nullptr;
     void* measure_text_user = nullptr;
 
     PodBuf<LayoutNode> nodes = {};
+    PodBuf<LayoutNodeCold> cold_nodes = {};
+    PodBuf<LayoutTextData> text_data = {};
     PodBuf<uint32_t> open_stack = {};
     PodBuf<LayoutRoot> roots = {};
     PodBuf<LayoutRoot> root_scratch = {};
@@ -503,6 +595,7 @@ struct LayoutEngine {
     PodBuf<LayoutCmd> cmds = {};
     PodBuf<uint32_t> text_nodes = {};
     PodBuf<uint32_t> aspect_nodes = {};
+    PodBuf<uint32_t> deferred_position_nodes = {};
     PodBuf<uint32_t> bfs_queue = {};
     PodBuf<uint32_t> scratch_children = {};
     PodBuf<float> scratch_f = {};
@@ -533,7 +626,87 @@ struct LayoutEngine {
     PodBuf<LayoutMeasuredWord> cached_words = {};
     PodBuf<LayoutMeasuredWord> frame_words = {};
     bool text_cache_full = false;
+    bool has_baseline_usage = false;
+    bool has_rows_container = false;
+    bool has_active_subtree_capture = false;
 };
+
+inline const LayoutNodeCold* layout_cold(const LayoutEngine* le, const LayoutNode& n) noexcept {
+    return n.cold_idx != kLayoutInvalidNode ? &le->cold_nodes.data[n.cold_idx] : nullptr;
+}
+
+inline LayoutNodeCold* layout_cold_mut(LayoutEngine* le, const LayoutNode& n) noexcept {
+    return n.cold_idx != kLayoutInvalidNode ? &le->cold_nodes.data[n.cold_idx] : nullptr;
+}
+
+inline LayoutNodeCold* layout_ensure_cold(LayoutEngine* le, LayoutNode& n) noexcept {
+    if (n.cold_idx != kLayoutInvalidNode) return &le->cold_nodes.data[n.cold_idx];
+    const uint32_t ci = le->cold_nodes.count;
+    LayoutNodeCold* c = le->cold_nodes.push_uninit();
+    if (!c) return nullptr;
+    *c = LayoutNodeCold{};
+    n.cold_idx = ci;
+    return c;
+}
+
+inline Padding layout_margin(const LayoutEngine* le, const LayoutNode& n) noexcept {
+    return n.cold_idx != kLayoutInvalidNode ? le->cold_nodes.data[n.cold_idx].margin : Padding{};
+}
+
+inline Vec2 layout_child_offset(const LayoutEngine* le, const LayoutNode& n) noexcept {
+    return n.cold_idx != kLayoutInvalidNode ? le->cold_nodes.data[n.cold_idx].child_offset : Vec2{};
+}
+
+inline Vec2 layout_content_size(const LayoutEngine* le, const LayoutNode& n) noexcept {
+    if (n.cold_idx != kLayoutInvalidNode) {
+        const LayoutNodeCold& c = le->cold_nodes.data[n.cold_idx];
+        if (c.has_content_size) return c.content_size;
+    }
+    return {n.width, n.height};
+}
+
+inline float layout_cross_gap(const LayoutEngine* le, const LayoutNode& n) noexcept {
+    if (n.cold_idx != kLayoutInvalidNode) {
+        const LayoutNodeCold& c = le->cold_nodes.data[n.cold_idx];
+        if (c.has_custom_cross_gap) return c.cross_gap;
+    }
+    return n.cfg.child_gap;
+}
+
+inline PositionMode layout_position_mode(const LayoutEngine* le, const LayoutNode& n) noexcept {
+    return n.cold_idx != kLayoutInvalidNode ? le->cold_nodes.data[n.cold_idx].position_mode : PositionMode::Flow;
+}
+
+inline HitboxBehavior layout_hitbox_behavior(const LayoutEngine* le, const LayoutNode& n) noexcept {
+    return n.cold_idx != kLayoutInvalidNode ? le->cold_nodes.data[n.cold_idx].hitbox_behavior : HitboxBehavior::Normal;
+}
+
+inline AlignSelf layout_align_self(const LayoutEngine* le, const LayoutNode& n) noexcept {
+    return n.cold_idx != kLayoutInvalidNode ? le->cold_nodes.data[n.cold_idx].align_self : AlignSelf::Auto;
+}
+
+inline float layout_flex_grow(const LayoutEngine* le, const LayoutNode& n) noexcept {
+    return n.cold_idx != kLayoutInvalidNode ? le->cold_nodes.data[n.cold_idx].flex_grow : 0.0f;
+}
+
+inline float layout_flex_shrink(const LayoutEngine* le, const LayoutNode& n) noexcept {
+    return n.cold_idx != kLayoutInvalidNode ? le->cold_nodes.data[n.cold_idx].flex_shrink : 1.0f;
+}
+
+inline float layout_aspect_ratio(const LayoutEngine* le, const LayoutNode& n) noexcept {
+    return n.cold_idx != kLayoutInvalidNode ? le->cold_nodes.data[n.cold_idx].aspect_ratio : 0.0f;
+}
+
+inline int16_t layout_z_index(const LayoutEngine* le, const LayoutNode& n) noexcept {
+    return n.cold_idx != kLayoutInvalidNode ? le->cold_nodes.data[n.cold_idx].z_index : int16_t(0);
+}
+
+inline bool layout_node_is_passive_container(const LayoutEngine* le, const LayoutNode& node) noexcept {
+    if (node.child_count == 0u || node.is_floating || node.is_absolute) return false;
+    if (node.cold_idx == kLayoutInvalidNode) return true;
+    const LayoutNodeCold& c = le->cold_nodes.data[node.cold_idx];
+    return c.z_index == 0 && c.hitbox_behavior != HitboxBehavior::BlockMouse;
+}
 
 // True Occlusion Hitbox Tree entry (built in paint order during end_frame).
 struct HitboxEntry {
@@ -883,6 +1056,7 @@ struct WidgetState {
     uint32_t prev_seen_frame = 0;
     uint32_t focus_scope = 0;
     uint32_t popup_owner = 0;
+    uint32_t last_layout_node_idx = kLayoutInvalidNode;
     float    hover_t = 0.0f, hover_vel = 0.0f, press_t = 0.0f, press_vel = 0.0f;
     float    spring_pos = 0.0f, spring_vel = 0.0f;
     Vec2     scroll_pos = {};
@@ -1000,6 +1174,27 @@ struct ShapedGlyph {
 
 static_assert(sizeof(ShapedGlyph) == 28);
 
+enum class AsciiCharClass : uint8_t {
+    Unsupported    = 0u,
+    Simple         = 1u,
+    LigatureMember = 2u,
+};
+
+struct AsciiFastFont {
+    static constexpr uint32_t kFirst = 0x20u;
+    static constexpr uint32_t kCount = 95u;
+    static constexpr int16_t  kPairUnknown = -32768;
+    static constexpr int16_t  kPairComplex = 32767;
+
+    uint32_t       glyph_id[kCount];
+    int32_t        adv_fu[kCount];
+    float          adv_1px[kCount];
+    AsciiCharClass char_class[kCount];
+    uint8_t        has_kern_table;
+    uint8_t        disabled;
+    int16_t        pair_kern_fu[kCount][kCount];
+};
+
 struct FontSlot {
     stbtt_fontinfo font_info = {};
     uint8_t*       font_file_data = nullptr;
@@ -1054,6 +1249,7 @@ struct FontSlot {
     uint8_t        default_feature_count = 0;
     uint64_t       variation_hash = 0;
     bool           is_variation = false;
+    AsciiFastFont* ascii_fast = nullptr;
 };
 
 inline constexpr uint32_t kMaxVectorIconLayers = 8u;
@@ -1275,6 +1471,7 @@ struct VisualLayerNode {
 struct BoxBuildStack {
     BoxBuildStack* parent = nullptr;
     const VisualLayerNode* previous_layer = nullptr;
+    uint32_t depth = 0;
     bool animate_direct_children = false;
     SpringSpec child_transition = SpringSpec::snappy();
 };
@@ -1347,33 +1544,66 @@ struct CanvasWireExtra {
 };
 
 struct CodeEditorExtra;
-struct BoxExtra {
-    float world_scale = 1;
-    bool geometry_recorded = false;
-    bool retain_hover = false;
-    const VisualLayerNode* layer = nullptr;
-    Rect layout_rect_logical = {};
-    CodeEditorExtra* code_editor = nullptr;
-    CustomCmdKind    kind = CustomCmdKind::Box;
+struct BoxExtraCold {
     BoxDesc          desc = {};
-    TextInputExtra*  text_input = nullptr;
-    CanvasGridExtra* canvas_grid = nullptr;
-    CanvasWireExtra* canvas_wire = nullptr;
     IconDesc         icon_desc = {};
     DrawCmdNode*     draw_head = nullptr;
     DrawCmdNode*     draw_tail = nullptr;
     DrawCmdNode*     fg_draw_head = nullptr;
     DrawCmdNode*     fg_draw_tail = nullptr;
-    bool             keyboard_focus_ring = false;
-    bool             is_virtual_list = false;
-    bool             is_canvas = false;
+    Rect             layout_rect_logical = {};
+    CodeEditorExtra* code_editor = nullptr;
+    TextInputExtra*  text_input = nullptr;
+    CanvasGridExtra* canvas_grid = nullptr;
+    CanvasWireExtra* canvas_wire = nullptr;
+    Color            hover_background = {};
+    Color            hover_border_color = {};
     Color            focus_ring_color = {};
     float            focus_ring_radius_px = 0.0f;
     Color            scrollbar_track = {};
     Color            scrollbar_thumb = {};
     Color            scrollbar_thumb_hover = {};
     Color            scrollbar_thumb_drag = {};
+    float            scroll_fade_px = 0.0f;
+    Padding          edge_fade = {};
+    bool             has_full_desc = false;
 };
+struct BoxExtra {
+    const VisualLayerNode* layer = nullptr;
+    BoxExtraCold*    cold = nullptr;
+    Corners          radius = {};
+    uint32_t         id = 0;
+    Color            background = {};
+    Color            border_color = {};
+    float            border_width = 0.0f;
+    float            world_scale = 1.0f;
+    CustomCmdKind    kind = CustomCmdKind::Box;
+    BorderAlign      border_align = BorderAlign::Inside;
+    BlendMode        blend_mode = BlendMode::Normal;
+    bool             continuous_corners : 1 = false;
+    bool             clip_children : 1 = false;
+    bool             scroll_x : 1 = false;
+    bool             scroll_y : 1 = false;
+    bool             shrink_width : 1 = false;
+    bool             shrink_height : 1 = false;
+    bool             show_scrollbar : 1 = true;
+    bool             stick_to_bottom : 1 = false;
+    bool             focusable : 1 = false;
+    bool             window_drag_passthrough : 1 = false;
+    bool             geometry_recorded : 1 = false;
+    bool             retain_hover : 1 = false;
+    bool             keyboard_focus_ring : 1 = false;
+    bool             is_virtual_list : 1 = false;
+    bool             is_canvas : 1 = false;
+    bool             has_cold_visual : 1 = false;
+    bool             has_anim_box : 1 = false;
+};
+static_assert(sizeof(BoxExtra) <= 64);
+inline BoxExtraCold* ensure_box_extra_cold(Arena& arena, BoxExtra* extra) noexcept {
+    if (!extra) return nullptr;
+    if (!extra->cold) extra->cold = arena.alloc<BoxExtraCold>();
+    return extra->cold;
+}
 
 struct SplitStackEntry {
     uint32_t    id = 0;
@@ -1455,6 +1685,8 @@ struct RichTextExtra {
     uint32_t          span_count = 0;
     const char*       full_utf8 = nullptr;
     uint32_t          total_bytes = 0;
+    const char*       plain_utf8 = nullptr;
+    uint32_t          plain_bytes = 0;
     bool              has_icon_markers = false;
     float             line_height_px = 0.0f;
     float             max_ascent_px = 0.0f;
@@ -1697,7 +1929,7 @@ struct DesktopPopup { uint32_t id = 0; Vec2 anchor = {}; uint32_t opened_frame =
 struct DropRecord { uint32_t offset, length; };
 struct PendingA11yAction { uint32_t id = 0; A11yAction action = {}; bool consumed = false; uint8_t age = 0; float number = 0; uint32_t length = 0; char text[1024] = {}; };
 inline constexpr uint32_t kA11yIndexInitialCapacity = 32u;
-struct A11yBuild { A11yNode node = {}; A11yBuild* next = nullptr; A11yBuild* parent = nullptr; uint32_t index = 0, elem_id = 0; bool has_explicit_bounds = false; bool is_cached_range = false; };
+struct A11yBuild { A11yNode node = {}; A11yBuild* next = nullptr; A11yBuild* parent = nullptr; uint32_t index = 0, elem_id = 0, layout_node_idx = kLayoutInvalidNode; bool has_explicit_bounds = false; bool is_cached_range = false; };
 struct A11yCachedRange { A11yBuild marker = {}; const SubtreeMeta* meta = nullptr; A11yBuild* edits = nullptr; };
 struct A11yIdMask {
     uint64_t low = 0u;
@@ -1728,11 +1960,23 @@ struct SelectionGroupMember {
     uint32_t    text_len = 0;
 };
 
+struct FrameSelectableText {
+    uint32_t id;
+    uint32_t text_len;
+    const char* text_ptr;
+    bool is_static;
+};
+
 struct WindowUiState {
     static constexpr uint32_t kMaxPendingA11yActions = 16u;
     static constexpr uint32_t kMaxTableDepth = 8u;
     const VisualLayerNode* current_layer = nullptr;
     BoxBuildStack* box_build_stack = nullptr;
+    uint32_t box_build_depth = 0u;
+    bool a11y_snapshot_dirty = false;
+    bool a11y_ever_queried = false;
+    bool has_any_layer = false;
+    bool has_anim_handoffs = false;
     Arena a11y_arena = {}; A11yNode* a11y_nodes = nullptr; uint32_t a11y_node_count = 0;
     uint32_t* a11y_parent_indices = nullptr;
     A11ySnapshotRange* a11y_snapshot_ranges = nullptr;
@@ -1773,6 +2017,9 @@ struct WindowUiState {
     PodBuf<uint32_t> pointer_over_ids = {};
     uint32_t topmost_hovered_id = 0;
     uint32_t hovered_span_id = 0;
+    uint64_t span_hitbox_bloom = 0;
+    bool has_lazy_selectable = false;
+    PodBuf<FrameSelectableText> frame_selectables = {};
     float last_released_drag_dist_sq = 0.0f;
     SubtreeCache subtree_cache = {};
     SubtreeMeta* subtree_capture = nullptr;
@@ -2075,6 +2322,20 @@ struct ShaderSurfaceSlot {
     bool continuous_time = false, sampler_mirror_repeat = false, enable_feedback = false, owner_bound = false, initialized = false, dirty = true, recorded = false, swapped_this_frame = false;
 };
 
+struct DeferredA11yEmit {
+    DeferredA11yEmit* next;
+    uint32_t element_id;
+    uint32_t parent_layout_idx;
+    uint32_t after_layout_count;
+    A11yRole role;
+    Str label;
+    Str value_text;
+    uint32_t state_flags;
+    uint32_t actions_mask;
+    float value_num;
+    Rect bounds;
+};
+
 struct Context {
     ShaderSurfaceSlot shader_surfaces[64] = {};
     const VisualLayerNode* active_render_layer = nullptr;
@@ -2083,8 +2344,14 @@ struct Context {
     bool reduced_motion = false;
     A11yIndexEntry* a11y_index = nullptr; uint32_t a11y_index_cap = 0, a11y_index_count = 0;
     A11yBuild* a11y_first = nullptr; A11yBuild* a11y_last = nullptr; A11yBuild* a11y_parent = nullptr;
+    DeferredA11yEmit* a11y_deferred_first = nullptr;
+    DeferredA11yEmit* a11y_deferred_last = nullptr;
+    A11yPatch* a11y_deferred_patch_first = nullptr;
+    A11yPatch* a11y_deferred_patch_last = nullptr;
     uint32_t a11y_count = 0;
+    uint32_t a11y_deferred_count = 0;
     bool a11y_has_patches = false;
+    bool a11y_defer_build = false;
 
     WindowUiState* headless_ui = nullptr;
     WindowUiState* active_ui = nullptr;
@@ -2795,6 +3062,10 @@ void apply_platform_window_chrome(Context* ctx, ClaimedWindowSlot* slot) noexcep
 void os_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void os_a11y_detach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void os_a11y_notify_commit(Context* ctx) noexcept;
+bool os_a11y_provider_active(const Context* ctx) noexcept;
+#if defined(_WIN32)
+bool win32_a11y_provider_active(const Context* ctx) noexcept;
+#endif
 #if defined(_WIN32)
 void win32_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void win32_a11y_detach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
@@ -2813,6 +3084,7 @@ void linux_atspi_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 // Cross-TU internals (etch_a11y.cpp)
 A11yIndexEntry* a11y_index(Context* ctx, uint32_t id, bool insert = false) noexcept;
 A11yBuild* a11y_emit(Context* ctx, uint32_t id, A11yRole role, Str label = {}, Str value = {}, uint32_t states = 0, uint32_t actions = 0) noexcept;
+void a11y_materialize_from_layout(Context* ctx) noexcept;
 bool a11y_reserve_cached_subtree(Context* ctx, const SubtreeCacheEntry& entry) noexcept;
 void a11y_replay_cached_subtree(Context* ctx, SubtreeMeta* meta) noexcept;
 void a11y_begin(Context* ctx) noexcept;
@@ -2886,9 +3158,11 @@ bool layout_engine_is_passive_container(const LayoutEngine* le, uint32_t id) noe
 void layout_begin(LayoutEngine* le, float viewport_w, float viewport_h) noexcept;
 uint32_t layout_open(LayoutEngine* le, uint32_t explicit_id) noexcept;
 void layout_configure_open(LayoutEngine* le, const LayoutNodeConfig& cfg) noexcept;
+void layout_attach_open(LayoutEngine* le, uint32_t idx) noexcept;
 void layout_close(LayoutEngine* le) noexcept;
-uint32_t layout_open_text(LayoutEngine* le, Str text, const LayoutTextConfig& cfg) noexcept;
+uint32_t layout_open_text(LayoutEngine* le, Str text, const LayoutTextConfig& cfg, uint32_t* out_node_idx = nullptr) noexcept;
 std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept;
+void layout_flush_deferred_positions(LayoutEngine* le) noexcept;
 bool hitbox_rounded_contains(Rect r, float radius, Vec2 pt) noexcept;
 bool hitbox_contains_point(const HitboxEntry& h, Vec2 pointer_pos) noexcept;
 void hitbox_run_hit_test( const HitboxEntry* hitboxes, uint32_t count, Vec2 pointer_pos, bool has_pointer, PodBuf<uint32_t>* out_over_ids, uint32_t* out_topmost_id, uint32_t* out_hovered_span_id) noexcept;
@@ -2914,6 +3188,7 @@ bool step_scroll_axis(float* pos, float* vel, float max_val, float decay, float 
 bool step_scroll_axis_d(double* pos, double* vel, double max_val, double decay, double step_factor) noexcept;
 ScrollbarGeom compute_hscrollbar_geom(const WidgetState* ws) noexcept;
 bool ensure_window_ui_layout(Context* ctx, WindowUiState* ui, float logical_w, float logical_h) noexcept;
+bool etch_measure_ascii_fast_layout(Str text, const LayoutTextConfig& cfg, void* user_data, Vec2* out_unwrapped, float* out_min_w) noexcept;
 Rect snap_pixel_rect(Rect r) noexcept;
 ClipEntry make_box_clip(Context* ctx,const ClipEntry& parent,Rect bounds,Corners radii,bool continuous,Vec4 fade = {}) noexcept;
 Vec4 box_scroll_fade(Context* ctx,const BoxExtra* extra,float dpi) noexcept;
@@ -2946,6 +3221,8 @@ uint32_t utf8_decode_at(const char* s, uint32_t len, uint32_t pos) noexcept;
 
 // Cross-TU internals (etch_slug.cpp)
 uint16_t resolve_font_slot_idx(FontAtlas* atlas, uint16_t font_id) noexcept;
+AsciiFastFont* ensure_ascii_fast_font(Context* ctx, uint16_t slot_idx) noexcept;
+int16_t ascii_fast_pair_kern(Context* ctx, uint16_t slot_idx, AsciiFastFont* af, uint8_t a, uint8_t b) noexcept;
 float scaled_font_span_px(Context* ctx, uint16_t font_id, float logical_font_px) noexcept;
 SlugColrLayers slug_get_colr_layers(const FontSlot& s, uint32_t glyph) noexcept;
 void ensure_system_fallbacks_loaded(FontAtlas* atlas) noexcept;

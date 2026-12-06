@@ -6,40 +6,47 @@ namespace etch {
 
 namespace {
 void emit_frame_box_background(Context* ctx, const BoxExtra* extra, Rect box, const ClipEntry& clip, float dpi, bool use_hover) noexcept {
-    if (use_hover) {
+    if (use_hover && extra->cold) {
         BoxExtra painted = *extra;
-        if (painted.desc.hover_background.a) painted.desc.background = painted.desc.hover_background;
-        if (painted.desc.hover_border_color.a) painted.desc.border_color = painted.desc.hover_border_color;
+        if (extra->cold->hover_background.a) painted.background = extra->cold->hover_background;
+        if (extra->cold->hover_border_color.a) painted.border_color = extra->cold->hover_border_color;
         emit_box_background_and_shadow(ctx, &painted, box, clip, dpi);
     } else {
         emit_box_background_and_shadow(ctx, extra, box, clip, dpi);
     }
 }
 
-bool capture_subtree_layout(SubtreeCacheEntry& entry, std::span<const LayoutNode> nodes,
-    const LayoutWrappedLine* lines, Rect origin, size_t metadata_bytes) noexcept
+bool capture_subtree_layout(SubtreeCacheEntry& entry, const LayoutEngine* le, std::span<const LayoutNode> nodes,
+    const LayoutTextData* text_data, const LayoutWrappedLine* lines, Rect origin, size_t metadata_bytes) noexcept
 {
     uint32_t boxes = 0u, texts = 0u;
     size_t text_bytes = 0u;
     for (const LayoutNode& node : nodes) {
-        const auto& cfg = node.cfg;
-        if (node.is_floating || node.is_absolute || cfg.position_mode != PositionMode::Flow ||
-            cfg.clip_x || cfg.clip_y || cfg.cached_subtree_id || cfg.emit_border || cfg.emit_image) {
+        if (node.is_floating || node.is_absolute || layout_position_mode(le, node) != PositionMode::Flow ||
+            node.clip_x || node.clip_y || node.has_cached_subtree || node.emit_border || node.emit_image) {
             return false;
         }
         if (node.is_text) {
-            if (node.text_cfg.user_data || node.text_cfg.is_rich || node.text_cfg.font_feature_count) return false;
-            texts += node.wrapped_count;
-            for (uint32_t i = 0u; i < node.wrapped_count; ++i) {
-                text_bytes += lines[node.wrapped_start + i].line.length;
+            const LayoutTextData& td = text_data[node.text_idx];
+            if (td.cfg.user_data || td.cfg.is_rich || td.cfg.font_feature_count) return false;
+            if (td.wrapped_count == 0u) {
+                if (td.text.length > 0u) {
+                    ++texts;
+                    text_bytes += td.text.length;
+                }
+            } else {
+                texts += td.wrapped_count;
+                for (uint32_t i = 0u; i < td.wrapped_count; ++i) {
+                    text_bytes += lines[td.wrapped_start + i].line.length;
+                }
             }
-        } else if (cfg.emit_custom) {
-            const auto* extra = static_cast<const BoxExtra*>(cfg.custom_data);
-            if (extra->kind != CustomCmdKind::Box || extra->layer || extra->code_editor || extra->text_input ||
-                extra->is_canvas || extra->is_virtual_list || extra->draw_head || extra->fg_draw_head ||
-                extra->keyboard_focus_ring || extra->desc.focusable || extra->desc.shadow_count ||
-                extra->desc.elevation != Elevation::None || extra->desc.gradient.kind != GradientKind::None ||
-                extra->desc.backdrop_blur > 0.0f || has_segmented_border(extra->desc)) {
+        } else if (node.emit_custom) {
+            const auto* extra = static_cast<const BoxExtra*>(node.cfg.user_data);
+            if (extra->kind != CustomCmdKind::Box || extra->layer || extra->has_cold_visual ||
+                extra->is_canvas || extra->is_virtual_list ||
+                extra->keyboard_focus_ring || extra->focusable ||
+                (extra->cold && (extra->cold->draw_head || extra->cold->fg_draw_head ||
+                                 extra->cold->code_editor || extra->cold->text_input))) {
                 return false;
             }
             ++boxes;
@@ -64,12 +71,12 @@ bool capture_subtree_layout(SubtreeCacheEntry& entry, std::span<const LayoutNode
     for (const LayoutNode& node : nodes) {
         const Rect local{node.bounds.x - origin.x, node.bounds.y - origin.y, node.bounds.w, node.bounds.h};
         if (node.is_text) {
-            LayoutTextConfig text_config = node.text_cfg;
+            const LayoutTextData& td = text_data[node.text_idx];
+            LayoutTextConfig text_config = td.cfg;
             text_config.font_features = nullptr;
-            for (uint32_t i = 0u; i < node.wrapped_count; ++i) {
-                const auto& line = lines[node.wrapped_start + i];
-                if (!line.line.length) continue;
-                Rect bounds = layout_wrapped_line_bounds(node, line, i);
+            const auto push_line = [&](const LayoutWrappedLine& line, uint32_t li) noexcept {
+                if (!line.line.length) return;
+                Rect bounds = layout_wrapped_line_bounds(node, td.cfg.align_x, line, li);
                 bounds.x -= origin.x;
                 bounds.y -= origin.y;
                 entry.paint.data[entry.paint.count++] = {
@@ -87,22 +94,37 @@ bool capture_subtree_layout(SubtreeCacheEntry& entry, std::span<const LayoutNode
                 };
                 std::memcpy(entry.paint_text.data + entry.paint_text.count, line.line.chars, line.line.length);
                 entry.paint_text.count += line.line.length;
+            };
+            if (td.wrapped_count == 0u) {
+                if (td.text.length > 0u) {
+                    const LayoutWrappedLine single{
+                        .line = td.text,
+                        .width = td.cfg.wrap ? node.width : std::min(td.preferred.x, node.width),
+                        .height = node.height,
+                        .max_width = node.width,
+                        .truncated = false,
+                    };
+                    push_line(single, 0u);
+                }
+            } else {
+                for (uint32_t i = 0u; i < td.wrapped_count; ++i) {
+                    push_line(lines[td.wrapped_start + i], i);
+                }
             }
-        } else if (node.cfg.emit_custom) {
-            const auto& extra = *static_cast<const BoxExtra*>(node.cfg.custom_data);
-            const auto& d = extra.desc;
+        } else if (node.emit_custom) {
+            const auto& extra = *static_cast<const BoxExtra*>(node.cfg.user_data);
             entry.paint.data[entry.paint.count++] = {.bounds = local, .payload_index = entry.box_paint.count};
             entry.box_paint.data[entry.box_paint.count++] = {
-                .id = d.id,
-                .background = d.background,
-                .border_color = d.border_color,
-                .hover_background = extra.retain_hover ? d.hover_background : Color{},
-                .hover_border_color = extra.retain_hover ? d.hover_border_color : Color{},
-                .radius = d.radius,
-                .border_width = d.border_width,
-                .border_align = d.border_align,
-                .blend_mode = d.blend_mode,
-                .continuous_corners = d.continuous_corners,
+                .id = extra.id,
+                .background = extra.background,
+                .border_color = extra.border_color,
+                .hover_background = (extra.retain_hover && extra.cold) ? extra.cold->hover_background : Color{},
+                .hover_border_color = (extra.retain_hover && extra.cold) ? extra.cold->hover_border_color : Color{},
+                .radius = extra.radius,
+                .border_width = extra.border_width,
+                .border_align = extra.border_align,
+                .blend_mode = extra.blend_mode,
+                .continuous_corners = extra.continuous_corners,
             };
         }
     }
@@ -159,22 +181,22 @@ void replay_subtree_layout(Context* ctx, const SubtreeCacheEntry& entry, Rect or
                 std::max(0.0f, typed.border_width * dpi));
             const Rect extent{box.x - pad, box.y - pad, box.w + 2.0f * pad, box.h + 2.0f * pad};
             if (!extent.intersects(clip.rect)) return;
-            const BoxExtra extra{
-                .retain_hover = typed.hover_background.a || typed.hover_border_color.a,
-                .desc = {
-                    .id = typed.id,
-                    .background = typed.background,
-                    .border_color = typed.border_color,
-                    .border_width = typed.border_width,
-                    .radius = typed.radius,
-                    .continuous_corners = typed.continuous_corners,
-                    .border_align = typed.border_align,
-                    .hover_background = typed.hover_background,
-                    .hover_border_color = typed.hover_border_color,
-                    .blend_mode = typed.blend_mode,
-                },
-            };
-            emit_frame_box_background(ctx, &extra, box, clip, dpi, extra.retain_hover && hovered(typed.id));
+            BoxExtra extra = {};
+            extra.id = typed.id;
+            extra.background = typed.background;
+            extra.border_color = typed.border_color;
+            extra.radius = typed.radius;
+            extra.border_width = typed.border_width;
+            extra.border_align = typed.border_align;
+            extra.blend_mode = typed.blend_mode;
+            extra.continuous_corners = typed.continuous_corners;
+            extra.retain_hover = typed.hover_background.a || typed.hover_border_color.a;
+            const bool use_hover = extra.retain_hover && hovered(typed.id);
+            if (use_hover) {
+                if (typed.hover_background.a) extra.background = typed.hover_background;
+                if (typed.hover_border_color.a) extra.border_color = typed.hover_border_color;
+            }
+            emit_box_background_and_shadow(ctx, &extra, box, clip, dpi);
         }
     };
     const Rect logical_clip{clip.rect.x / dpi, clip.rect.y / dpi, clip.rect.w / dpi, clip.rect.h / dpi};
@@ -369,11 +391,13 @@ void end_frame(Context* ctx_arg) noexcept {
     const std::span<const LayoutCmd> cmds = layout_end(le);
 
     // Resolve bounds before walking commands: floating descendants can render before ancestors.
-    for (size_t i = 0; i < cmds.size(); ++i) {
-        const LayoutCmd& cmd = cmds[i];
-        if (cmd.kind == LayoutCmdKind::Custom) {
-            auto* extra = static_cast<BoxExtra*>(cmd.custom_data);
-            if (extra) extra->layout_rect_logical = cmd.bounds;
+    if (ctx->active_ui->has_any_layer) {
+        for (size_t i = 0; i < cmds.size(); ++i) {
+            const LayoutCmd& cmd = cmds[i];
+            if (cmd.kind == LayoutCmdKind::Custom) {
+                auto* extra = static_cast<BoxExtra*>(cmd.custom_data);
+                if (extra && extra->cold) extra->cold->layout_rect_logical = cmd.bounds;
+            }
         }
     }
     bool corrected_heights = false;
@@ -403,6 +427,7 @@ void end_frame(Context* ctx_arg) noexcept {
     handle_selection_group_keys(ctx);
 
     ctx->active_ui->hitboxes.clear();
+    ctx->active_ui->span_hitbox_bloom = 0u;
     ctx->active_ui->cached_hitbox_ranges.clear();
     ctx->active_ui->geometry_index.clear();
     ctx->active_ui->geometry_scan_budget = UINT32_MAX;
@@ -606,14 +631,14 @@ void end_frame(Context* ctx_arg) noexcept {
                     entry->retain_layout = true;
                     entry->last_used_frame = ctx->active_ui->frame_index;
                     entry->dpi_scale = dpi;
-                    const auto& wrapper = le->nodes.data[cmd->node_idx].cfg;
+                    const auto& wrapper = le->nodes.data[cmd->node_idx];
                     const size_t metadata_bytes = size_t(meta->node_end - first_node) * sizeof(LayoutBoundsEntry) +
                         size_t(hb_cnt) * sizeof(HitboxEntry) + size_t(a_cnt) * sizeof(CachedA11yRecord) + total_str;
                     if (wrapper.emit_custom || wrapper.emit_border || wrapper.emit_image || wrapper.clip_x || wrapper.clip_y ||
                         unsupported_semantics || ctx->frame_arena.peak_offset == ctx->frame_arena.capacity ||
-                        !capture_subtree_layout(*entry,
+                        !capture_subtree_layout(*entry, le,
                         {le->nodes.data + first_node, meta->node_end - first_node},
-                        le->wrapped_lines.data, cmd->bounds, metadata_bytes)) {
+                        le->text_data.data, le->wrapped_lines.data, cmd->bounds, metadata_bytes)) {
                         subtree_cache_evict(subtree_cache, *entry);
                         break;
                     }
@@ -643,10 +668,10 @@ void end_frame(Context* ctx_arg) noexcept {
                         .id = child.id,
                         .bounds = {child.bounds.x - cmd->bounds.x, child.bounds.y - cmd->bounds.y,
                                    child.bounds.w, child.bounds.h},
-                        .content_size = child.content_size,
-                        .has_scroll = child.cfg.clip_x || child.cfg.clip_y,
+                        .content_size = layout_content_size(le, child),
+                        .has_scroll = (child.clip_x || child.clip_y),
                         .is_replayed = true,
-                        .is_passive_container = layout_node_is_passive_container(child),
+                        .is_passive_container = layout_node_is_passive_container(le, child),
                     };
                 }
                 if (!subtree_cache_publish_bounds(*entry, retain_layout)) {
@@ -733,9 +758,13 @@ void end_frame(Context* ctx_arg) noexcept {
                         if (b->index < a_start) continue;
                         CachedA11yRecord rec = {};
                         rec.node = b->node;
-                        bool found = false;
-                        const Rect bb = layout_engine_bounds(le, b->elem_id, &found);
-                        if (found) rec.node.bounds = bb;
+                        if (b->layout_node_idx < le->nodes.count && le->nodes.data[b->layout_node_idx].positioned) {
+                            rec.node.bounds = le->nodes.data[b->layout_node_idx].bounds;
+                        } else {
+                            bool found = false;
+                            const Rect bb = layout_engine_bounds(le, b->elem_id, &found);
+                            if (found) rec.node.bounds = bb;
+                        }
                         rec.parent_rel = (b->parent && b->parent->index >= a_start && b->parent->index < a_end)
                             ? (b->parent->index - a_start)
                             : UINT32_MAX;
@@ -875,22 +904,26 @@ void end_frame(Context* ctx_arg) noexcept {
             case LayoutCmdKind::Custom: {
                 BoxExtra* extra = static_cast<BoxExtra*>(cmd->custom_data);
                 if (extra) {
-                    const bool use_hover = extra->retain_hover && hovered(extra->desc.id);
+                    const BoxExtraCold* cold = extra->cold;
+                    const bool use_hover = extra->retain_hover && hovered(extra->id);
                     const Rect visual = layer_rect(ctx, raw_box_px);
                     const Rect visible = rect_intersect(visual, cur_clip.rect);
                     const auto* layer = ctx->active_render_layer;
-                    if (extra->kind != CustomCmdKind::CanvasWire || extra->desc.id != 0u) {
+                    if (extra->kind != CustomCmdKind::CanvasWire || extra->id != 0u) {
                         const LayoutNode& node = le->nodes.data[cmd->node_idx];
                         const bool is_wire = (extra->kind == CustomCmdKind::CanvasWire);
+                        const bool has_cold_opaque = cold && (
+                            cold->code_editor != nullptr || cold->text_input != nullptr ||
+                            (cold->has_full_desc && (
+                                (cold->desc.gradient.kind != GradientKind::None && cold->desc.gradient.stop_count >= 2u) ||
+                                cold->desc.backdrop_blur > 0.0f)));
                         const bool opaque_surface = !is_wire && (
-                            (use_hover && extra->desc.hover_background.a ? extra->desc.hover_background.a : extra->desc.background.a) > 0u ||
-                            (extra->desc.gradient.kind != GradientKind::None && extra->desc.gradient.stop_count >= 2u) ||
-                            extra->desc.backdrop_blur > 0.0f ||
-                            extra->code_editor != nullptr || extra->text_input != nullptr ||
+                            (use_hover && cold && cold->hover_background.a ? cold->hover_background.a : extra->background.a) > 0u ||
+                            has_cold_opaque ||
                             extra->kind == CustomCmdKind::Icon);
                         const uint32_t hb_idx = ctx->active_ui->hitboxes.count;
                         HitboxEntry hb_entry = {
-                            .id = extra->desc.id,
+                            .id = extra->id,
                             .layout_elem_id = node.id,
                             .parent_idx = find_parent_hitbox_for_node(ctx, cmd->node_idx),
                             .world_scale = extra->world_scale,
@@ -904,13 +937,13 @@ void end_frame(Context* ctx_arg) noexcept {
                             .clip_radius = std::fabs(cur_clip.radius) / dpi,
                             .paint_order = hb_idx,
                             .z_index = cmd->z_index,
-                            .behavior = is_wire ? HitboxBehavior::Passthrough : node.cfg.hitbox_behavior,
+                            .behavior = is_wire ? HitboxBehavior::Passthrough : layout_hitbox_behavior(ctx->active_ui->layout, node),
                             .has_affine = (layer != nullptr),
                             .is_floating_root = !is_wire && node.is_floating,
                             .is_absolute = !is_wire && node.is_absolute,
                             .is_opaque_surface = opaque_surface,
                             .is_text_span = false,
-                            .window_drag_passthrough = extra->desc.window_drag_passthrough,
+                            .window_drag_passthrough = extra->window_drag_passthrough,
                         };
                         if (layer) {
                             hb_entry.affine_m[0] = layer->resolved_m[0];
@@ -921,19 +954,34 @@ void end_frame(Context* ctx_arg) noexcept {
                             hb_entry.affine_m[5] = layer->resolved_m[5] / dpi;
                         }
                         ctx->active_ui->hitboxes.push(hb_entry);
+                        if (extra->id != 0u && !is_wire && hb_entry.behavior != HitboxBehavior::Passthrough) {
+                            if (WidgetState* hws = state_map_get_or_insert(*ctx->active_ui, extra->id)) {
+                                hws->is_user_element = true;
+                                hws->last_box_logical = cmd->bounds;
+                                hws->last_layout_node_idx = cmd->node_idx;
+                                if (extra->kind == CustomCmdKind::Box && !extra->is_virtual_list && !extra->is_canvas &&
+                                    !(cold && (cold->code_editor || cold->text_input)))
+                                {
+                                    hws->is_scroll_x = extra->scroll_x;
+                                    hws->is_scroll_y = extra->scroll_y;
+                                    hws->show_scrollbar = extra->show_scrollbar;
+                                    hws->is_focusable = extra->focusable;
+                                }
+                            }
+                        }
                         extra->geometry_recorded = true;
                         if (!is_wire && ctx->active_ui->active_node_to_hitbox && cmd->node_idx < ctx->active_ui->active_node_to_hitbox_count) {
                             ctx->active_ui->active_node_to_hitbox[cmd->node_idx] = hb_idx;
                         }
                     }
-                    if (extra->code_editor) {
-                        emit_code_editor_command(ctx, extra->code_editor, cmd->bounds, cur_clip, dpi);
-                    } else if (extra->text_input) {
-                        emit_text_input_command(ctx, extra->text_input, cmd->bounds, box_px, cur_clip, dpi);
-                    } else if (extra->kind == CustomCmdKind::CanvasWire && extra->canvas_wire) {
-                        emit_canvas_wire_command(ctx, extra->canvas_wire, cmd->bounds, cur_clip, dpi);
-                    } else if (extra->kind == CustomCmdKind::Icon) {
-                        const IconDesc& idesc = extra->icon_desc;
+                    if (cold && cold->code_editor) {
+                        emit_code_editor_command(ctx, cold->code_editor, cmd->bounds, cur_clip, dpi);
+                    } else if (cold && cold->text_input) {
+                        emit_text_input_command(ctx, cold->text_input, cmd->bounds, box_px, cur_clip, dpi);
+                    } else if (extra->kind == CustomCmdKind::CanvasWire && cold && cold->canvas_wire) {
+                        emit_canvas_wire_command(ctx, cold->canvas_wire, cmd->bounds, cur_clip, dpi);
+                    } else if (extra->kind == CustomCmdKind::Icon && cold) {
+                        const IconDesc& idesc = cold->icon_desc;
                         const float sc = std::isfinite(idesc.scale) ? idesc.scale : 1.0f;
                         if (sc > 1e-4f) {
                             Rect icon_px = raw_box_px;
@@ -953,30 +1001,30 @@ void end_frame(Context* ctx_arg) noexcept {
                         }
                     } else {
                         emit_frame_box_background(ctx, extra, box_px, cur_clip, dpi, use_hover);
-                        if (extra->keyboard_focus_ring) {
+                        if (extra->keyboard_focus_ring && cold) {
                             push_prim(
                                 ctx,
-                                Prim::make_rect(box_px, cur_clip.rect, {}, scale_corners_uniform(Corners::all(extra->focus_ring_radius_px), dpi),
-                                    extra->focus_ring_color, 2 * dpi, 1, cur_clip.radius),
+                                Prim::make_rect(box_px, cur_clip.rect, {}, scale_corners_uniform(Corners::all(cold->focus_ring_radius_px), dpi),
+                                    cold->focus_ring_color, 2 * dpi, 1, cur_clip.radius),
                                 nullptr,
                                 2.0f,
                                 nullptr,
                                 BlendMode::Normal,
                                 true);
                         }
-                        if (extra->draw_head) {
+                        if (cold && cold->draw_head) {
                             ClipEntry draw_clip = cur_clip;
                             const bool box_clips =
-                                extra->desc.clip_children || extra->desc.scroll_x || extra->desc.scroll_y || extra->desc.shrink_width || extra->desc.shrink_height || extra->is_canvas;
+                                extra->clip_children || extra->scroll_x || extra->scroll_y || extra->shrink_width || extra->shrink_height || extra->is_canvas;
                             const uint32_t saved_clip_depth = ctx->render_clip_depth;
                             if (box_clips) {
                                 const ClipEntry& draw_base = (ctx->active_filter_group && clip_stack.overflow == 0u &&
                                     clip_stack.depth == ctx->active_filter_group->ancestor_clip_depth)
                                     ? clip_stack.entries[0] : cur_clip;
-                                draw_clip=make_box_clip(ctx,draw_base,box_px,scale_corners(extra->desc.radius,dpi),extra->desc.continuous_corners,box_scroll_fade(ctx,extra,dpi));
+                                draw_clip=make_box_clip(ctx,draw_base,box_px,scale_corners(extra->radius,dpi),extra->continuous_corners,box_scroll_fade(ctx,extra,dpi));
                                 ++ctx->render_clip_depth;
                             }
-                            emit_draw_list_command(ctx, extra->draw_head, raw_box_px, draw_clip, dpi);
+                            emit_draw_list_command(ctx, cold->draw_head, raw_box_px, draw_clip, dpi);
                             ctx->render_clip_depth = saved_clip_depth;
                         }
                     }
@@ -986,9 +1034,9 @@ void end_frame(Context* ctx_arg) noexcept {
             case LayoutCmdKind::ScissorStart: {
                 if (cap_depth) cap_stack[cap_depth - 1u].viewport_clip_only = false;
                 const BoxExtra* extra = static_cast<const BoxExtra*>(cmd->user_data);
-                if (extra && extra->desc.id != 0u) {
+                if (extra && extra->id != 0u) {
                     if (extra->is_virtual_list) {
-                        if (WidgetState* ws = state_map_find(&ctx->active_ui->states, extra->desc.id)) {
+                        if (WidgetState* ws = state_map_find(&ctx->active_ui->states, extra->id)) {
                             const double view_h = static_cast<double>(cmd->bounds.h);
                             if (std::fabs(ws->viewport_dim.x - cmd->bounds.w) > .5f || std::fabs(ws->viewport_dim.y - cmd->bounds.h) > .5f) request_redraw(ctx);
                             ws->viewport_dim = Vec2{ cmd->bounds.w, cmd->bounds.h };
@@ -1000,9 +1048,9 @@ void end_frame(Context* ctx_arg) noexcept {
                                 c->vscroll_pos_y = clamp_double(c->vscroll_pos_y, 0.0, c->vscroll_max_y);
                             }
                         }
-                    } else if (extra->desc.scroll_x || extra->desc.scroll_y) {
-                        if (WidgetState* ws = state_map_find(&ctx->active_ui->states, extra->desc.id)) {
-                            const LayoutScrollData sc = layout_engine_scroll_data(le, extra->desc.id);
+                    } else if (extra->scroll_x || extra->scroll_y) {
+                        if (WidgetState* ws = state_map_find(&ctx->active_ui->states, extra->id)) {
+                            const LayoutScrollData sc = layout_engine_scroll_data(le, extra->id);
                             if (sc.found) {
                                 ws->viewport_dim = sc.viewport_dim;
                                 ws->content_dim = sc.content_dim;
@@ -1011,7 +1059,7 @@ void end_frame(Context* ctx_arg) noexcept {
                                     (sc.content_dim.y > sc.viewport_dim.y) ? (sc.content_dim.y - sc.viewport_dim.y) : 0.0f,
                                 };
                                 ws->scroll_pos.x = clamp_range(ws->scroll_pos.x, 0.0f, ws->scroll_max.x);
-                                if (extra->desc.scroll_y && extra->desc.stick_to_bottom && ws->scroll_stuck_bottom) {
+                                if (extra->scroll_y && extra->stick_to_bottom && ws->scroll_stuck_bottom) {
                                     const float prev_y = ws->scroll_pos.y;
                                     ws->scroll_pos.y = ws->scroll_max.y;
                                     if (std::fabs(ws->scroll_pos.y - prev_y) > 0.5f) {
@@ -1035,7 +1083,7 @@ void end_frame(Context* ctx_arg) noexcept {
                         clip_stack.depth == ctx->active_filter_group->ancestor_clip_depth)
                         ? clip_stack.entries[0] : cur_clip;
                     const Vec4 fade=extra ? box_scroll_fade(ctx,extra,dpi) : Vec4{};
-                    clip_stack.entries[clip_stack.depth]=extra ? make_box_clip(ctx,clip_base,box_px,scale_corners(extra->desc.radius,dpi),extra->desc.continuous_corners,fade)
+                    clip_stack.entries[clip_stack.depth]=extra ? make_box_clip(ctx,clip_base,box_px,scale_corners(extra->radius,dpi),extra->continuous_corners,fade)
                         : ClipEntry{rect_intersect(clip_base.rect,box_px),clip_base.radius,clip_base.shape,clip_base.indexed};
                     if(extra && extra->is_canvas) {
                         ctx->active_ui->last_canvas_clip_px=clip_stack.entries[clip_stack.depth].rect;
@@ -1060,54 +1108,51 @@ void end_frame(Context* ctx_arg) noexcept {
                 if (!extra) {
                     break;
                 }
-                if (extra->fg_draw_head) {
-                    emit_draw_list_command(ctx, extra->fg_draw_head, raw_box_px, cur_clip, dpi);
+                const BoxExtraCold* cold = extra->cold;
+                if (cold && cold->fg_draw_head) {
+                    emit_draw_list_command(ctx, cold->fg_draw_head, raw_box_px, cur_clip, dpi);
                 }
-                const BoxDesc& d = extra->desc;
-                const Color border_color = extra->retain_hover && d.hover_border_color.a && hovered(d.id)
-                    ? d.hover_border_color : d.border_color;
-                const bool is_scroll = d.scroll_x || d.scroll_y || extra->is_virtual_list;
-                const bool any_clip = d.clip_children || is_scroll || d.shrink_width || d.shrink_height;
+                const Color border_color = extra->retain_hover && cold && cold->hover_border_color.a && hovered(extra->id)
+                    ? cold->hover_border_color : extra->border_color;
+                const bool is_scroll = extra->scroll_x || extra->scroll_y || extra->is_virtual_list;
+                const bool any_clip = extra->clip_children || is_scroll || extra->shrink_width || extra->shrink_height;
 
-                if ((d.scroll_x || d.scroll_y || extra->is_virtual_list) && d.show_scrollbar && d.id != 0u) {
-                    // ScissorEnd already popped this container's own clip; cur_clip is the parent clip.
-                    // Clip the scrollbar to this container's geometry & ancestor masks, excluding content fade.
-                    const ClipEntry scrollbar_clip = make_box_clip(ctx, cur_clip, box_px, scale_corners(d.radius, dpi), d.continuous_corners);
+                if (is_scroll && extra->show_scrollbar && extra->id != 0u && cold) {
+                    const ClipEntry scrollbar_clip = make_box_clip(ctx, cur_clip, box_px, scale_corners(extra->radius, dpi), extra->continuous_corners);
                     ctx->render_clip_index=scrollbar_clip.indexed ? scrollbar_clip.shape : 0;
                     ctx->render_clip_shape=scrollbar_clip.shape;
-                    if (const WidgetState* ws = state_map_find(&ctx->active_ui->states, d.id)) {
+                    if (const WidgetState* ws = state_map_find(&ctx->active_ui->states, extra->id)) {
                         for (uint32_t axis = 0u; axis < 2u; ++axis) {
                             const bool horizontal = (axis != 0u);
                             const ScrollbarGeom sb = horizontal ? compute_hscrollbar_geom(ws) : compute_vscrollbar_geom(ws);
                             emit_scrollbar_overlay(
-                                ctx, d.id, sb, horizontal, scrollbar_clip,
-                                extra->scrollbar_track, extra->scrollbar_thumb,
-                                extra->scrollbar_thumb_hover, extra->scrollbar_thumb_drag, dpi);
+                                ctx, extra->id, sb, horizontal, scrollbar_clip,
+                                cold->scrollbar_track, cold->scrollbar_thumb,
+                                cold->scrollbar_thumb_hover, cold->scrollbar_thumb_drag, dpi);
                         }
                     }
                     ctx->render_clip_index = cur_clip.indexed ? cur_clip.shape : 0;
                     ctx->render_clip_shape = cur_clip.shape;
                 }
 
-                if(d.border_beam.color.a>0 || d.border_beam.base_color.a>0 || d.top_rim_alpha>0) {
-                    // ScissorEnd already ran before Border, so cur_clip is the parent container clip.
+                const bool has_full = cold && cold->has_full_desc;
+                if (has_full && (cold->desc.border_beam.color.a > 0 || cold->desc.border_beam.base_color.a > 0 || cold->desc.top_rim_alpha > 0)) {
                     ctx->render_clip_index=cur_clip.indexed ? cur_clip.shape : 0;
                     ctx->render_clip_shape=cur_clip.shape;
-                    emit_border_beam(ctx,box_px,cur_clip,scale_corners(d.radius,dpi),d.border_beam,d.top_rim_alpha,d.continuous_corners,dpi);
+                    emit_border_beam(ctx,box_px,cur_clip,scale_corners(extra->radius,dpi),cold->desc.border_beam,cold->desc.top_rim_alpha,extra->continuous_corners,dpi);
                 }
-                if (has_segmented_border(d) && border_color.a > 0u &&
-                    (d.border_width > 0.0f || has_border_sides(d))) {
+                if (has_full && has_segmented_border(cold->desc) && border_color.a > 0u &&
+                    (extra->border_width > 0.0f || has_border_sides(cold->desc))) {
                     ctx->render_clip_index = cur_clip.indexed ? cur_clip.shape : 0;
                     ctx->render_clip_shape = cur_clip.shape;
-                    BoxDesc painted = d;
+                    BoxDesc painted = cold->desc;
                     painted.border_color = border_color;
                     emit_segmented_border(ctx, painted, box_px, cur_clip, dpi);
-                } else if (any_clip && d.border_width > 0.0f && border_color.a > 0u) {
-                    // ScissorEnd already popped our own clip; clip border against parent (cur_clip) so AA edge isn't halved.
+                } else if (any_clip && extra->border_width > 0.0f && border_color.a > 0u) {
                     ctx->render_clip_index=cur_clip.indexed ? cur_clip.shape : 0;
                     ctx->render_clip_shape=cur_clip.shape;
-                    Rect border_bounds=box_px;Corners border_corners=scale_corners(d.radius,dpi);
-                    align_border_bounds(&border_bounds,&border_corners,d.border_width*dpi,d.border_align);
+                    Rect border_bounds=box_px;Corners border_corners=scale_corners(extra->radius,dpi);
+                    align_border_bounds(&border_bounds,&border_corners,extra->border_width*dpi,extra->border_align);
                     push_prim(
                         ctx,
                         continuous_prim(Prim::make_rect(
@@ -1116,13 +1161,13 @@ void end_frame(Context* ctx_arg) noexcept {
                             Color::transparent(),
                             border_corners,
                             border_color,
-                            d.border_width * dpi,
+                            extra->border_width * dpi,
                             1.0f,
-                            cur_clip.radius), d.continuous_corners),
+                            cur_clip.radius), extra->continuous_corners),
                         nullptr,
                         2.0f,
                         nullptr,
-                        d.blend_mode,
+                        extra->blend_mode,
                         true);
                 }
                 break;
@@ -1211,43 +1256,6 @@ void end_frame(Context* ctx_arg) noexcept {
     }
     ctx->subtree_render_capture = nullptr;
     finalize_filter_group(ctx);
-
-    // Retain coordinate mapping for viewport-culled boxes without emitting primitives or disabling culling.
-    for (uint32_t i = 0; i < le->nodes.count; ++i) {
-        const LayoutNode& element = le->nodes.data[i];
-        if (element.is_text || !element.cfg.emit_custom || !element.cfg.custom_data) continue;
-        auto* extra = static_cast<BoxExtra*>(element.cfg.custom_data);
-        if (!extra->desc.id || extra->geometry_recorded || !element.positioned) continue;
-        const Rect& r = element.bounds;
-        ctx->active_render_layer = extra->layer;
-        if (extra->layer) resolve_layer_chain(ctx, extra->layer, dpi);
-        const Rect visual = layer_rect(ctx, {r.x * dpi, r.y * dpi, r.w * dpi, r.h * dpi});
-        const auto* layer = extra->layer;
-        HitboxEntry culled_hb = {
-            .id = extra->desc.id,
-            .layout_elem_id = element.id,
-            .world_scale = extra->world_scale,
-            .layout_rect = r,
-            .visual_rect = {visual.x / dpi, visual.y / dpi, visual.w / dpi, visual.h / dpi},
-            .local_scale = {extra->world_scale * (layer ? layer->resolved_scale.x : 1.0f), extra->world_scale * (layer ? layer->resolved_scale.y : 1.0f)},
-            .visual_opacity = layer ? layer->resolved_opacity : 1.0f,
-            .rotation_rad = layer ? layer->resolved_rotation_rad : 0.0f,
-            .paint_order = ctx->active_ui->hitboxes.count,
-            .z_index = element.cfg.z_index,
-            .behavior = HitboxBehavior::Passthrough,
-            .has_affine = (layer != nullptr),
-        };
-        if (layer) {
-            culled_hb.affine_m[0] = layer->resolved_m[0];
-            culled_hb.affine_m[1] = layer->resolved_m[1];
-            culled_hb.affine_m[2] = layer->resolved_m[2] / dpi;
-            culled_hb.affine_m[3] = layer->resolved_m[3];
-            culled_hb.affine_m[4] = layer->resolved_m[4];
-            culled_hb.affine_m[5] = layer->resolved_m[5] / dpi;
-        }
-        ctx->active_ui->hitboxes.push(culled_hb);
-        extra->geometry_recorded = true;
-    }
     ctx->active_render_layer = nullptr;
     ctx->active_ui->active_node_to_hitbox = nullptr;
     ctx->active_ui->active_node_to_hitbox_count = 0u;
@@ -1372,8 +1380,16 @@ void end_frame(Context* ctx_arg) noexcept {
     visit_frame_states([&](WidgetState& ws) noexcept {
         const bool split_init = ws.cold && ws.cold->split_initialized;
         if (!(ws.is_user_element || split_init || ws.is_canvas || ws.is_canvas_node || ws.is_virtual_list)) return;
+        Rect bb = {};
         bool found = false;
-        const Rect bb = layout_engine_bounds(le, ws.key, &found);
+        if (ws.last_layout_node_idx < le->nodes.count) {
+            const LayoutNode& ln = le->nodes.data[ws.last_layout_node_idx];
+            if (ln.id == ws.key && ln.positioned) {
+                bb = ln.bounds;
+                found = true;
+            }
+        }
+        if (!found) bb = layout_engine_bounds(le, ws.key, &found);
         if (!found) return;
         ws.last_box_logical = bb;
         if (ws.cold && ws.cold->edit_text_buffer) {
@@ -1767,10 +1783,23 @@ void end_frame(Context* ctx_arg) noexcept {
     }
     // A window-only context consumes global invalidations through its primary pass.
     if (!ctx->headless && ctx->active_window == ctx->window && ctx->headless_ui) ctx->headless_ui->redraw_budget = 0;
-    const bool a11y_ok = a11y_commit_snapshot(ctx);
+    const bool need_a11y_commit =
+        ctx->active_ui->a11y_ever_queried ||
+        ctx->active_ui->frame_a11y_action_count > 0u ||
+        ctx->active_ui->a11y_announce_dirty ||
+        ctx->claimed_window_count > 1u ||
+        os_a11y_provider_active(ctx);
+    bool a11y_ok = false;
+    if (need_a11y_commit) {
+        a11y_ok = a11y_commit_snapshot(ctx);
+    } else {
+        ctx->active_ui->a11y_snapshot_dirty = true;
+        ctx->stats.a11y_node_count = ctx->a11y_defer_build ? ctx->a11y_deferred_count : ctx->a11y_count;
+    }
     ctx->active_render_layer=nullptr;
     ctx->active_ui->current_layer=nullptr;
     ctx->active_ui->box_build_stack=nullptr;
+    ctx->active_ui->box_build_depth=0u;
     optimize_render_batches(ctx);
     ctx->in_frame = false;
     ctx->stats.sprite_count = ctx->atlas.sprite_live;

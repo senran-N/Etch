@@ -67,11 +67,17 @@ static bool arena_suite() noexcept {
     const bool retained = grown && first.length == 16u && std::strcmp(first.chars, "first allocation") == 0;
     scratch->rewind(mark);
     const bool rewound = grown && scratch->alloc_uninit<uint8_t>(1u) == grown;
-    for (uint32_t i = 0u; i < 400u; ++i) {
-        box({.width=Sizing::fixed(1), .height=Sizing::fixed(1), .background=Color::white()});
+    begin_box({.axis=Axis::Col, .width=Sizing::fixed(800), .height=Sizing::fixed(500)});
+    for (uint32_t r = 0u; r < 2u; ++r) {
+        begin_box({.axis=Axis::Row});
+        for (uint32_t i = 0u; i < 600u; ++i) {
+            box({.width=Sizing::fixed(1), .height=Sizing::fixed(1), .background=Color::white()});
+        }
+        end_box();
     }
+    end_box();
     end_frame(c);
-    const bool elastic = frame_stats(c).prim_count == 400u && frame_stats(c).arena_used_bytes > 64u * 1024u;
+    const bool elastic = frame_stats(c).prim_count == 1200u && frame_stats(c).arena_used_bytes > 64u * 1024u;
     destroy_context(c);
     return ok && reset && ca_ok && retained && rewound && elastic;
 }

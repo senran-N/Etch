@@ -4177,12 +4177,14 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     *extra = {};
     extra->layer = ctx->active_ui->current_layer;
     extra->kind = CustomCmdKind::CodeEditor;
-    extra->code_editor = e;
-    extra->desc.id = d.id;
+    extra->id = d.id;
     extra->is_virtual_list = !d.auto_height;
-    extra->desc.show_scrollbar = d.show_scrollbar;
+    extra->show_scrollbar = d.show_scrollbar;
+    if (BoxExtraCold* box_cold = ensure_box_extra_cold(ctx->frame_arena, extra)) {
+        box_cold->code_editor = e;
+    }
 
-    layout_open(ctx->active_ui->layout, d.id);
+    const uint32_t ce_node_idx = layout_open(ctx->active_ui->layout, d.id);
     LayoutNodeConfig decl = {};
     decl.width = d.width;
     decl.height = d.auto_height
@@ -4192,6 +4194,9 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     decl.custom_data = extra;
     decl.user_data = extra;
     layout_configure_open(ctx->active_ui->layout, decl);
+    if (ce_node_idx < ctx->active_ui->layout->nodes.count) {
+        ctx->active_ui->layout->nodes.data[ce_node_idx].has_overflow_visual = true;
+    }
     layout_close(ctx->active_ui->layout);
     if (changed) request_redraw(ctx);
     if (focus && !d.read_only) {
@@ -4209,6 +4214,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     summary_size = utf8_clamp_boundary(summary, summary_size, summary_size);
     auto* semantic = a11y_emit(ctx, d.id, A11yRole::CodeEditor, {}, { summary, summary_size }, A11yState_Multiline | (d.read_only ? A11yState_ReadOnly : 0u), 1u | (d.read_only ? 0u : 128u));
     if (semantic) {
+        semantic->layout_node_idx = ce_node_idx;
         semantic->node.min_value = 1.0f;
         semantic->node.max_value = float(post_lines);
         semantic->node.value_num = float(lc.line + 1u);

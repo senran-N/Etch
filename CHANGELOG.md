@@ -72,6 +72,12 @@ only when an explicit release is cut.
 - Sort large absolute-position sibling groups without repeated full scans.
 - Index completed hitboxes on demand for bulk geometry and screen-to-local queries.
 - Scan contiguous spans of the editor's gap buffer during case-sensitive text search, including matches that cross the gap.
+- Split hot and cold layout-node fields so flex, grid, wrap, and bounds passes read compact records while rare styling and transforms stay in cold storage.
+- Measure, wrap, and render clean ASCII single-line and rich-text runs with per-font cached metric tables instead of HarfBuzz shaping and repeated atlas lookups.
+- Defer accessibility node assembly, overrides, and text-span metadata into frame-arena queues and materialize the semantic tree only when automation or OS providers query it.
+- Track un-interacted selectable text rows in lightweight per-frame records and allocate persistent widget state only on hover, focus, click, or programmatic selection.
+- Clear only the active Windows UI Automation tracking table capacity when the semantic tree shrinks.
+- Reuse frame-arena batching, hitbox bloom filtering, and transient GPU upload staging across low-activity and high-density frames.
 
 ### Refactored
 

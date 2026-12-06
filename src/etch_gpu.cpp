@@ -1202,9 +1202,10 @@ bool record_frame_commands(
 
     const bool use_seg0_depth = ctx->gpu_use_early_z && ctx->supports_d32_depth;
     const bool bloom = ctx->active_ui->bloom_intensity > 0.0f;
+    const bool needs_scene_rt = (ctx->gpu_blur_split_count > 0u) || bloom;
     const bool target_srgb = is_srgb_gpu_format(target_fmt);
     const SDL_GPUTextureFormat scene_fmt =
-        (target_srgb && SDL_GPUTextureSupportsFormat(ctx->device, target_fmt, SDL_GPU_TEXTURETYPE_2D,
+        (needs_scene_rt && target_srgb && SDL_GPUTextureSupportsFormat(ctx->device, target_fmt, SDL_GPU_TEXTURETYPE_2D,
             SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER))
         ? target_fmt
         : kBlurTexFormat;
@@ -2520,62 +2521,72 @@ bool try_emit_rect_and_grayscale(Context* ctx, bool allow_opaque) noexcept {
     const PrimKind last_kind = kind_of(prims[count - 1u]);
     if ((first_kind != PrimKind::Rect && first_kind != PrimKind::Glyph) ||
         (last_kind != PrimKind::Rect && last_kind != PrimKind::Glyph)) return false;
-    const uint32_t first = first_kind == PrimKind::Rect &&
-        classify_prim_pipeline(prims[0], false, 0u, allow_opaque, false) ==
-        GpuPipelineKind::QuadOpaque ? 1u : 0u;
-    const bool reverse = last_kind == PrimKind::Rect;
-    uint32_t quad_count = 0u;
-    bool has_extent = false;
-    Vec4 extent = {};
-    for (uint32_t at = first; at < count; ++at) {
-        const Prim& prim = prims[reverse ? count - 1u - (at - first) : at];
-        const PrimKind kind = kind_of(prim);
-        const bool glyph = kind == PrimKind::Glyph;
-        if (!glyph) {
-            if (kind != PrimKind::Rect ||
-                (allow_opaque && classify_prim_pipeline(prim, false, 0u, true, false) == GpuPipelineKind::QuadOpaque))
-                return false;
-            ++quad_count;
-        }
 
-        // A stable pipeline sort only crosses previous glyphs or, in reverse, later rects.
-        const bool extend = glyph != reverse;
-        if (!extend && !has_extent) continue;
-        Vec4 bounds;
-        compute_prim_screen_aabb(prim, &bounds.x, &bounds.y, &bounds.z, &bounds.w);
-        if (extend) {
-            extent = has_extent ? Vec4{std::min(extent.x, bounds.x), std::min(extent.y, bounds.y),
-                                       std::max(extent.z, bounds.z), std::max(extent.w, bounds.w)} : bounds;
-            has_extent = true;
-        } else if (!(bounds.z <= extent.x || bounds.x >= extent.z || bounds.w <= extent.y || bounds.y >= extent.w)) {
-            return false;
+    uint32_t quad_count = 0u;
+    bool has_glyph = false;
+    bool has_alpha_rect = false;
+    Vec4 glyph_extent = {};
+    Vec4 alpha_extent = {};
+    const auto overlaps = [](const Vec4& a, const Vec4& b) noexcept {
+        return !(a.z <= b.x || a.x >= b.z || a.w <= b.y || a.y >= b.w);
+    };
+    const auto expand = [](Vec4& dst, bool& has, const Vec4& b) noexcept {
+        dst = has ? Vec4{std::min(dst.x, b.x), std::min(dst.y, b.y),
+                         std::max(dst.z, b.z), std::max(dst.w, b.w)} : b;
+        has = true;
+    };
+
+    for (uint32_t at = 0u; at < count; ++at) {
+        const Prim& prim = prims[at];
+        const PrimKind kind = kind_of(prim);
+        if (kind == PrimKind::Glyph) {
+            Vec4 b;
+            compute_prim_screen_aabb(prim, &b.x, &b.y, &b.z, &b.w);
+            expand(glyph_extent, has_glyph, b);
+            continue;
         }
+        if (kind != PrimKind::Rect) return false;
+        const bool is_opaque = allow_opaque &&
+            classify_prim_pipeline(prim, false, 0u, true, false) == GpuPipelineKind::QuadOpaque;
+        const bool need_aabb = has_glyph || (is_opaque ? has_alpha_rect : allow_opaque);
+        if (need_aabb) {
+            Vec4 b;
+            compute_prim_screen_aabb(prim, &b.x, &b.y, &b.z, &b.w);
+            if (has_glyph && overlaps(b, glyph_extent)) return false;
+            if (is_opaque) {
+                if (has_alpha_rect && overlaps(b, alpha_extent)) return false;
+            } else if (allow_opaque) {
+                expand(alpha_extent, has_alpha_rect, b);
+            }
+        } else if (!is_opaque) {
+            has_alpha_rect = true;
+        }
+        ++quad_count;
     }
 
-    const uint32_t glyph_first = first + quad_count;
-    const uint32_t glyph_count = count - glyph_first;
-    const uint32_t batch_count = first + (quad_count ? 1u : 0u) + (glyph_count ? 1u : 0u);
+    const uint32_t glyph_count = count - quad_count;
+    const uint32_t batch_count = (quad_count ? 1u : 0u) + (glyph_count ? 1u : 0u);
     if (!ensure_batch_cap_array(&ctx->gpu_batches, &ctx->gpu_batch_cap, batch_count - 1u)) return false;
     const auto emit_batch = [&](uint32_t offset, uint32_t size, GpuPipelineKind pipeline) noexcept {
         ctx->gpu_batches[ctx->gpu_batch_count++] = {.first_prim = offset, .prim_count = size, .pipeline = pipeline};
     };
-    if (first) {
-        ctx->gpu_prims[0] = prims[0];
-        ctx->gpu_prim_depths[0] = 0u;
-        emit_batch(0u, first, GpuPipelineKind::QuadOpaque);
+    if (quad_count) {
+        emit_batch(0u, quad_count, (allow_opaque && !has_alpha_rect) ? GpuPipelineKind::QuadOpaque : GpuPipelineKind::QuadAlpha);
     }
-    if (quad_count) emit_batch(first, quad_count, GpuPipelineKind::QuadAlpha);
-    if (glyph_count) emit_batch(glyph_first, glyph_count, GpuPipelineKind::GrayscaleText);
+    if (glyph_count) {
+        emit_batch(quad_count, glyph_count, GpuPipelineKind::GrayscaleText);
+    }
 
-    uint32_t quad_cursor = first;
-    uint32_t glyph_cursor = glyph_first;
-    for (uint32_t pos = first; pos < count;) {
+    uint32_t quad_cursor = 0u;
+    uint32_t glyph_cursor = quad_count;
+    for (uint32_t pos = 0u; pos < count;) {
         const PrimKind kind = kind_of(prims[pos]);
         uint32_t end = pos + 1u;
         while (end < count && kind_of(prims[end]) == kind) ++end;
-        uint32_t& cursor = kind == PrimKind::Glyph ? glyph_cursor : quad_cursor;
+        uint32_t& cursor = (kind == PrimKind::Glyph) ? glyph_cursor : quad_cursor;
         std::memcpy(ctx->gpu_prims + cursor, prims + pos, size_t(end - pos) * sizeof(Prim));
-        while (pos < end) ctx->gpu_prim_depths[cursor++] = pos++;
+        cursor += (end - pos);
+        pos = end;
     }
     return true;
 }

@@ -203,6 +203,45 @@ void measure_line_segment_x(
     }
 
     const FontSlot& primary = ctx->atlas.slots[slot_idx];
+    if (!mask_bullets && !visit && !out_xa && !out_xb &&
+        ctx->active_ot_flags == 0u && ctx->active_ot_feature_count == 0u && seg_len > 0u)
+    {
+        if (AsciiFastFont* af = ensure_ascii_fast_font(ctx, slot_idx); af && !af->disabled) {
+            const bool has_kern = af->has_kern_table != 0u;
+            const float scale_1px = primary.scale_1px;
+            float w = 0.0f;
+            bool ok = true;
+            AsciiCharClass prev_cls = AsciiCharClass::Unsupported;
+            for (uint32_t i = 0u; i < seg_len; ++i) {
+                const uint32_t a = static_cast<uint8_t>(seg[i]) - AsciiFastFont::kFirst;
+                if (a >= AsciiFastFont::kCount) { ok = false; break; }
+                const AsciiCharClass cls = af->char_class[a];
+                if (cls == AsciiCharClass::Unsupported ||
+                    (prev_cls == AsciiCharClass::LigatureMember && cls == AsciiCharClass::LigatureMember)) {
+                    ok = false;
+                    break;
+                }
+                prev_cls = cls;
+                float adv_1px = af->adv_1px[a];
+                if (has_kern && i + 1u < seg_len) {
+                    const uint32_t b = static_cast<uint8_t>(seg[i + 1u]) - AsciiFastFont::kFirst;
+                    if (b >= AsciiFastFont::kCount) { ok = false; break; }
+                    int16_t k = af->pair_kern_fu[a][b];
+                    if (k == AsciiFastFont::kPairUnknown) {
+                        k = ascii_fast_pair_kern(ctx, slot_idx, af, static_cast<uint8_t>(a), static_cast<uint8_t>(b));
+                    }
+                    if (k == AsciiFastFont::kPairComplex) { ok = false; break; }
+                    if (k != 0) adv_1px = static_cast<float>(af->adv_fu[a] + k) * scale_1px;
+                }
+                const float sp = (!spacing_between_glyphs_only || i > 0u) ? letter_spacing : 0.0f;
+                w += adv_1px * base_px + sp;
+            }
+            if (ok) {
+                if (out_total_w) *out_total_w = w;
+                return;
+            }
+        }
+    }
     if (mask_bullets) {
         const float bullet_adv = primary.bullet_advance_em * base_px;
         const char* p = seg;
@@ -385,6 +424,112 @@ Vec2 etch_measure_text(Str text, const LayoutTextConfig& config, void* user_data
     return dims;
 }
 
+bool etch_measure_ascii_fast_layout(
+    Str text,
+    const LayoutTextConfig& config,
+    void* user_data,
+    Vec2* out_unwrapped,
+    float* out_min_w) noexcept
+{
+    Context* ctx = static_cast<Context*>(user_data);
+    if (!ctx || !ctx->atlas.font_valid ||
+        config.opentype_flags != 0u || config.font_feature_count != 0u ||
+        !text.chars || text.length == 0u)
+    {
+        return false;
+    }
+    uint16_t req_font_id = config.font_id;
+    float logical_px = config.font_size_px > 0.0f ? config.font_size_px : 14.0f;
+    float ls = config.letter_spacing;
+    float metric_h = 0.0f;
+    if (config.is_rich) {
+        const auto* rich = static_cast<const RichTextExtra*>(config.user_data);
+        if (!rich || !rich->spans || rich->span_count != 1u || rich->has_icon_markers) {
+            return false;
+        }
+        const RichSpanInternal& sp = rich->spans[0];
+        if (sp.byte_start != 0u || sp.byte_end != text.length ||
+            sp.padding_x != 0.0f || sp.icon_size != 0.0f || sp.icon_advance != 0.0f)
+        {
+            return false;
+        }
+        req_font_id = sp.font_id;
+        logical_px = sp.font_size_px > 0.0f ? sp.font_size_px : 14.0f;
+        ls = sp.letter_spacing;
+        metric_h = rich->line_height_px;
+    } else {
+        metric_h = scaled_font_span_px(ctx, req_font_id, logical_px);
+    }
+    const uint16_t slot_idx = resolve_font_slot_idx(&ctx->atlas, req_font_id);
+    if (slot_idx == kInvalidFont) return false;
+    AsciiFastFont* af = ensure_ascii_fast_font(ctx, slot_idx);
+    if (!af || af->disabled) return false;
+
+    const FontSlot& slot = ctx->atlas.slots[slot_idx];
+    const float scale_1px = slot.scale_1px;
+    const bool has_kern = af->has_kern_table != 0u;
+    const char* s = text.chars;
+    const uint32_t len = text.length;
+
+    const auto measure_ascii_word = [&](const char* word, uint32_t wlen, float* out_w) noexcept -> bool {
+        float w = 0.0f;
+        AsciiCharClass prev_cls = AsciiCharClass::Unsupported;
+        for (uint32_t i = 0u; i < wlen; ++i) {
+            const uint32_t a = static_cast<uint8_t>(word[i]) - AsciiFastFont::kFirst;
+            if (a >= AsciiFastFont::kCount) return false;
+            const AsciiCharClass cls = af->char_class[a];
+            if (cls == AsciiCharClass::Unsupported ||
+                (prev_cls == AsciiCharClass::LigatureMember && cls == AsciiCharClass::LigatureMember)) {
+                return false;
+            }
+            prev_cls = cls;
+            float adv_1px = af->adv_1px[a];
+            if (has_kern && i + 1u < wlen) {
+                const uint32_t b = static_cast<uint8_t>(word[i + 1u]) - AsciiFastFont::kFirst;
+                if (b >= AsciiFastFont::kCount) return false;
+                int16_t k = af->pair_kern_fu[a][b];
+                if (k == AsciiFastFont::kPairUnknown) {
+                    k = ascii_fast_pair_kern(ctx, slot_idx, af, static_cast<uint8_t>(a), static_cast<uint8_t>(b));
+                }
+                if (k == AsciiFastFont::kPairComplex) return false;
+                if (k != 0) adv_1px = static_cast<float>(af->adv_fu[a] + k) * scale_1px;
+            }
+            w += adv_1px * logical_px + (i > 0u ? ls : 0.0f);
+        }
+        *out_w = w;
+        return true;
+    };
+
+    if (!config.wrap) {
+        float w = 0.0f;
+        if (!measure_ascii_word(s, len, &w)) return false;
+        *out_unwrapped = {w, metric_h};
+        *out_min_w = 0.0f;
+        return true;
+    }
+
+    const float space_w = af->adv_1px[0] * logical_px;
+    float total_w = 0.0f;
+    float min_w = 0.0f;
+    uint32_t pos = 0u;
+    while (pos < len) {
+        if (s[pos] == ' ') {
+            total_w += space_w;
+            ++pos;
+            continue;
+        }
+        const uint32_t start = pos;
+        while (pos < len && s[pos] != ' ') ++pos;
+        float word_w = 0.0f;
+        if (!measure_ascii_word(s + start, pos - start, &word_w)) return false;
+        if (word_w > min_w) min_w = word_w;
+        total_w += word_w;
+    }
+    *out_unwrapped = {total_w, metric_h};
+    *out_min_w = min_w;
+    return true;
+}
+
 bool ensure_window_ui_layout(Context* ctx, WindowUiState* ui, float logical_w, float logical_h) noexcept {
     if (!ctx || !ui) return false;
     if (ui->layout) return true;
@@ -393,6 +538,7 @@ bool ensure_window_ui_layout(Context* ctx, WindowUiState* ui, float logical_w, f
     }
     ui->layout = layout_engine_create(etch_measure_text, ctx);
     if (!ui->layout) return false;
+    ui->layout->measure_ascii_fn = etch_measure_ascii_fast_layout;
     const float w = (logical_w > 0.0f) ? logical_w : 1280.0f;
     const float h = (logical_h > 0.0f) ? logical_h : 720.0f;
     layout_engine_set_viewport(ui->layout, w, h);
@@ -561,12 +707,12 @@ uint32_t ensure_layer_alpha_mask_clip(
         return node->cached_mask_clip_idx;
     }
     Rect mask_bounds_px = fallback_bounds_px;
-    if (anchor) {
+    if (anchor && anchor->cold) {
         const Rect raw = {
-            anchor->layout_rect_logical.x * dpi,
-            anchor->layout_rect_logical.y * dpi,
-            anchor->layout_rect_logical.w * dpi,
-            anchor->layout_rect_logical.h * dpi,
+            anchor->cold->layout_rect_logical.x * dpi,
+            anchor->cold->layout_rect_logical.y * dpi,
+            anchor->cold->layout_rect_logical.w * dpi,
+            anchor->cold->layout_rect_logical.h * dpi,
         };
         const Vec2 s = node->resolved_scale;
         if (std::fabs(node->resolved_rotation_rad) > 1e-4f) {
@@ -630,31 +776,33 @@ ClipEntry make_box_clip(Context* ctx,const ClipEntry& parent,Rect bounds,Corners
 }
 
 Vec4 box_scroll_fade(Context* ctx,const BoxExtra* extra,float dpi) noexcept {
+    const BoxExtraCold* cold = extra ? extra->cold : nullptr;
+    if (!cold) return {};
     Vec4 fade = {
-        (std::isfinite(extra->desc.edge_fade.top) && extra->desc.edge_fade.top > 0.0f) ? extra->desc.edge_fade.top * dpi : 0.0f,
-        (std::isfinite(extra->desc.edge_fade.bottom) && extra->desc.edge_fade.bottom > 0.0f) ? extra->desc.edge_fade.bottom * dpi : 0.0f,
-        (std::isfinite(extra->desc.edge_fade.left) && extra->desc.edge_fade.left > 0.0f) ? extra->desc.edge_fade.left * dpi : 0.0f,
-        (std::isfinite(extra->desc.edge_fade.right) && extra->desc.edge_fade.right > 0.0f) ? extra->desc.edge_fade.right * dpi : 0.0f,
+        (std::isfinite(cold->edge_fade.top) && cold->edge_fade.top > 0.0f) ? cold->edge_fade.top * dpi : 0.0f,
+        (std::isfinite(cold->edge_fade.bottom) && cold->edge_fade.bottom > 0.0f) ? cold->edge_fade.bottom * dpi : 0.0f,
+        (std::isfinite(cold->edge_fade.left) && cold->edge_fade.left > 0.0f) ? cold->edge_fade.left * dpi : 0.0f,
+        (std::isfinite(cold->edge_fade.right) && cold->edge_fade.right > 0.0f) ? cold->edge_fade.right * dpi : 0.0f,
     };
-    if(extra->desc.scroll_fade_px<=0 || !extra->desc.id) return fade;
-    const auto* ws=state_map_find(&ctx->active_ui->states,extra->desc.id);
-    if(!ws) return fade;
+    if (cold->scroll_fade_px <= 0.0f || !extra->id) return fade;
+    const auto* ws = state_map_find(&ctx->active_ui->states, extra->id);
+    if (!ws) return fade;
     const WidgetCold* c = ws->cold;
-    const double pos=extra->is_virtual_list ? (c ? c->vscroll_pos_y : 0.0) : ws->scroll_pos.y;
-    double max=extra->is_virtual_list ? (c ? c->vscroll_max_y : 0.0) : ws->scroll_max.y;
-    float max_x=ws->scroll_max.x;
-    if((extra->desc.scroll_y || extra->desc.scroll_x) && !extra->is_virtual_list) {
-        const LayoutScrollData sc = layout_engine_scroll_data(ctx->active_ui->layout, extra->desc.id);
-        if(sc.found) {
+    const double pos = extra->is_virtual_list ? (c ? c->vscroll_pos_y : 0.0) : ws->scroll_pos.y;
+    double max = extra->is_virtual_list ? (c ? c->vscroll_max_y : 0.0) : ws->scroll_max.y;
+    float max_x = ws->scroll_max.x;
+    if ((extra->scroll_y || extra->scroll_x) && !extra->is_virtual_list) {
+        const LayoutScrollData sc = layout_engine_scroll_data(ctx->active_ui->layout, extra->id);
+        if (sc.found) {
             max = std::fmax(0.0f, sc.content_dim.y - sc.viewport_dim.y);
             max_x = std::fmax(0.0f, sc.content_dim.x - sc.viewport_dim.x);
         }
     }
     return {
-        std::fmax(fade.x, extra->is_virtual_list || extra->desc.scroll_y ? float(std::fmin(extra->desc.scroll_fade_px,pos))*dpi : 0.0f),
-        std::fmax(fade.y, extra->is_virtual_list || extra->desc.scroll_y ? float(std::fmin(extra->desc.scroll_fade_px,std::fmax(0.0,max-pos)))*dpi : 0.0f),
-        std::fmax(fade.z, extra->desc.scroll_x ? std::fmin(extra->desc.scroll_fade_px,ws->scroll_pos.x)*dpi : 0.0f),
-        std::fmax(fade.w, extra->desc.scroll_x ? std::fmin(extra->desc.scroll_fade_px,std::fmax(0.f,max_x-ws->scroll_pos.x))*dpi : 0.0f),
+        std::fmax(fade.x, extra->is_virtual_list || extra->scroll_y ? float(std::fmin(cold->scroll_fade_px, pos)) * dpi : 0.0f),
+        std::fmax(fade.y, extra->is_virtual_list || extra->scroll_y ? float(std::fmin(cold->scroll_fade_px, std::fmax(0.0, max - pos))) * dpi : 0.0f),
+        std::fmax(fade.z, extra->scroll_x ? std::fmin(cold->scroll_fade_px, ws->scroll_pos.x) * dpi : 0.0f),
+        std::fmax(fade.w, extra->scroll_x ? std::fmin(cold->scroll_fade_px, std::fmax(0.0f, max_x - ws->scroll_pos.x)) * dpi : 0.0f),
     };
 }
 
@@ -1667,9 +1815,34 @@ void emit_box_background_and_shadow(
     if (!extra) {
         return;
     }
-    const BoxDesc& d = extra->desc;
+    Corners rad_px = scale_corners(extra->radius, dpi);
+    if (!extra->has_cold_visual && !extra->is_canvas) {
+        const bool has_fill = extra->background.a > 0u;
+        const bool any_clip = extra->clip_children || extra->scroll_x || extra->scroll_y || extra->shrink_width || extra->shrink_height;
+        const bool draw_border_here = !any_clip && extra->border_width > 0.0f && extra->border_color.a > 0u;
+        if (!has_fill && !draw_border_here) return;
+        if (draw_border_here) align_border_bounds(&box_px, &rad_px, extra->border_width * dpi, extra->border_align);
+        push_prim(
+            ctx,
+            continuous_prim(Prim::make_rect(
+                box_px,
+                clip.rect,
+                extra->background,
+                rad_px,
+                draw_border_here ? extra->border_color : Color{},
+                draw_border_here ? (extra->border_width * dpi) : 0.0f,
+                1.0f,
+                clip.radius), extra->continuous_corners),
+            nullptr,
+            2.0f,
+            nullptr,
+            extra->blend_mode);
+        return;
+    }
+    const BoxExtraCold* cold = extra->cold;
+    static constexpr BoxDesc kEmptyDesc = {};
+    const BoxDesc& d = (cold && cold->has_full_desc) ? cold->desc : kEmptyDesc;
     const Rect base_box_px = box_px;
-    Corners rad_px = scale_corners(d.radius, dpi);
     const Corners base_rad_px = rad_px;
     const bool want_multi_grad = (d.gradient.kind != GradientKind::None) && (d.gradient.stop_count >= 2u);
     const Rect visual_box = layer_rect(ctx, box_px);
@@ -1693,7 +1866,7 @@ void emit_box_background_and_shadow(
             ctx,
             continuous_prim(
                 Prim::make_shadow(base_box_px, clip.rect, col, base_rad_px, br, clip.radius, {ox, oy}, sp, inset),
-                d.continuous_corners));
+                extra->continuous_corners));
     };
 
     const uint8_t sc = d.shadow_count < 4u ? d.shadow_count : 4u;
@@ -1759,13 +1932,13 @@ void emit_box_background_and_shadow(
         }
     }
 
-    const bool has_fill = (d.background.a > 0u) || want_multi_grad;
-    const bool any_clip = d.clip_children || d.scroll_x || d.scroll_y || d.shrink_width || d.shrink_height;
-    const bool draw_border_here = !any_clip && !has_segmented_border(d) && d.border_width > 0.0f && d.border_color.a > 0u;
-    if (draw_border_here) align_border_bounds(&box_px, &rad_px, d.border_width * dpi, d.border_align);
+    const bool has_fill = (extra->background.a > 0u) || want_multi_grad;
+    const bool any_clip = extra->clip_children || extra->scroll_x || extra->scroll_y || extra->shrink_width || extra->shrink_height;
+    const bool draw_border_here = !any_clip && !has_segmented_border(d) && extra->border_width > 0.0f && extra->border_color.a > 0u;
+    if (draw_border_here) align_border_bounds(&box_px, &rad_px, extra->border_width * dpi, extra->border_align);
     if (has_fill || draw_border_here || use_blur) {
-        const Color border_col = draw_border_here ? d.border_color : Color{};
-        const float border_w = draw_border_here ? (d.border_width * dpi) : 0.0f;
+        const Color border_col = draw_border_here ? extra->border_color : Color{};
+        const float border_w = draw_border_here ? (extra->border_width * dpi) : 0.0f;
 
         if (use_blur) {
             push_prim(
@@ -1773,7 +1946,7 @@ void emit_box_background_and_shadow(
                 continuous_prim(Prim::make_blur_glass(
                     box_px,
                     clip.rect,
-                    d.background,
+                    extra->background,
                     rad_px,
                     border_col,
                     border_w,
@@ -1781,36 +1954,36 @@ void emit_box_background_and_shadow(
                     clip.radius,
                     d.backdrop_saturation,
                     d.backdrop_brightness,
-                    d.backdrop_noise), d.continuous_corners),
+                    d.backdrop_noise), extra->continuous_corners),
                 blur_tex_sentinel(),
                 2.0f,
                 nullptr,
-                d.blend_mode);
+                extra->blend_mode);
         } else if (want_multi_grad) {
             push_prim(
                 ctx,
                 make_multistop_or_fallback_rect_prim(
-                    ctx, box_px, clip, d.gradient, d.background, rad_px, border_col, border_w, d.continuous_corners),
+                    ctx, box_px, clip, d.gradient, extra->background, rad_px, border_col, border_w, extra->continuous_corners),
                 nullptr,
                 2.0f,
                 nullptr,
-                d.blend_mode);
+                extra->blend_mode);
         } else {
             push_prim(
                 ctx,
                 continuous_prim(Prim::make_rect(
                     box_px,
                     clip.rect,
-                    d.background,
+                    extra->background,
                     rad_px,
                     border_col,
                     border_w,
                     1.0f,
-                    clip.radius), d.continuous_corners),
+                    clip.radius), extra->continuous_corners),
                 nullptr,
                 2.0f,
                 nullptr,
-                d.blend_mode);
+                extra->blend_mode);
         }
     }
 
@@ -1821,10 +1994,10 @@ void emit_box_background_and_shadow(
         }
     }
 
-    if (extra->is_canvas && extra->canvas_grid && box_visible) {
+    if (extra->is_canvas && cold && cold->canvas_grid && box_visible) {
         const Rect canvas_clip_rect = rect_intersect(clip.rect, layer_rect(ctx,box_px));
         float canvas_clip_r = min4f(rad_px.tl, rad_px.tr, rad_px.br, rad_px.bl);
-        if (d.continuous_corners) canvas_clip_r = -canvas_clip_r;
+        if (extra->continuous_corners) canvas_clip_r = -canvas_clip_r;
         if (canvas_clip_r == 0.0f &&
             canvas_clip_rect.x == clip.rect.x &&
             canvas_clip_rect.y == clip.rect.y &&
@@ -1835,7 +2008,7 @@ void emit_box_background_and_shadow(
         }
         emit_canvas_grid_command(
             ctx,
-            extra->canvas_grid,
+            cold->canvas_grid,
             box_px,
             ClipEntry{ .rect = canvas_clip_rect, .radius = canvas_clip_r },
             dpi);
@@ -2047,7 +2220,9 @@ inline void push_span_hitbox(Context* ctx, uint32_t span_id, uint32_t layout_ele
         span_hb.affine_m[4] = layer->resolved_m[4];
         span_hb.affine_m[5] = layer->resolved_m[5] / dpi;
     }
-    ctx->active_ui->hitboxes.push(span_hb);
+    if (ctx->active_ui->hitboxes.push(span_hb)) {
+        ctx->active_ui->span_hitbox_bloom |= (1ull << (hash_u32(span_id) & 63u));
+    }
 }
 
 SelectionLine selection_line(const LayoutCmd* cmd) noexcept {
@@ -2261,6 +2436,10 @@ void emit_rich_text_command(
     struct RichLineChunk {
         const RichSpanInternal* sp = nullptr;
         std::span<const ShapedGlyph> glyphs = {};
+        const char* ascii_ptr = nullptr;
+        uint32_t ascii_len = 0u;
+        uint16_t ascii_slot = kInvalidFont;
+        const AsciiFastFont* ascii_af = nullptr;
         bool trim_last_spacing = false;
         bool first_glyph_has_ls = false;
         float start_x_px = 0.0f;
@@ -2362,20 +2541,76 @@ void emit_rich_text_command(
                 }
                 const float chunk_start_x = pen_logical;
                 const bool first_has_ls = (!is_last_on_line || glyph_idx > 0u);
-                const std::span<const ShapedGlyph> glyphs =
-                    shape_utf8_run(ctx, slot_idx, base + pos, run_end - pos);
-                for (const ShapedGlyph& g : glyphs) {
-                    pen_logical += g.x_advance_1px * sp.font_size_px + next_spacing();
+                const uint32_t run_len = run_end - pos;
+                bool used_ascii_fast = false;
+                if (!cmd->text_truncated && !sp.has_wipe && !primary.has_color_emoji &&
+                    ctx->active_ot_flags == 0u && ctx->active_ot_feature_count == 0u && run_len > 0u)
+                {
+                    if (AsciiFastFont* af = ensure_ascii_fast_font(ctx, slot_idx); af && !af->disabled) {
+                        const bool has_kern = af->has_kern_table != 0u;
+                        const float scale_1px = primary.scale_1px;
+                        const char* seg = base + pos;
+                        float run_w = 0.0f;
+                        bool ok = true;
+                        AsciiCharClass prev_cls = AsciiCharClass::Unsupported;
+                        for (uint32_t ci = 0u; ci < run_len; ++ci) {
+                            const uint32_t a = static_cast<uint8_t>(seg[ci]) - AsciiFastFont::kFirst;
+                            if (a >= AsciiFastFont::kCount) { ok = false; break; }
+                            const AsciiCharClass cls = af->char_class[a];
+                            if (cls == AsciiCharClass::Unsupported ||
+                                (prev_cls == AsciiCharClass::LigatureMember && cls == AsciiCharClass::LigatureMember)) {
+                                ok = false;
+                                break;
+                            }
+                            prev_cls = cls;
+                            float adv_1px = af->adv_1px[a];
+                            if (has_kern && ci + 1u < run_len) {
+                                const uint32_t b = static_cast<uint8_t>(seg[ci + 1u]) - AsciiFastFont::kFirst;
+                                if (b >= AsciiFastFont::kCount) { ok = false; break; }
+                                int16_t k = af->pair_kern_fu[a][b];
+                                if (k == AsciiFastFont::kPairUnknown) {
+                                    k = ascii_fast_pair_kern(ctx, slot_idx, af, static_cast<uint8_t>(a), static_cast<uint8_t>(b));
+                                }
+                                if (k == AsciiFastFont::kPairComplex) { ok = false; break; }
+                                if (k != 0) adv_1px = static_cast<float>(af->adv_fu[a] + k) * scale_1px;
+                            }
+                            const float ls_step = (!is_last_on_line || (glyph_idx + ci) > 0u) ? sp.letter_spacing : 0.0f;
+                            run_w += adv_1px * sp.font_size_px + ls_step;
+                        }
+                        if (ok) {
+                            pen_logical += run_w;
+                            glyph_idx += run_len;
+                            push_chunk(RichLineChunk{
+                                .sp = &sp,
+                                .ascii_ptr = seg,
+                                .ascii_len = run_len,
+                                .ascii_slot = slot_idx,
+                                .ascii_af = af,
+                                .trim_last_spacing = is_last_on_line,
+                                .first_glyph_has_ls = first_has_ls,
+                                .start_x_px = chunk_start_x * dpi,
+                                .span_text_x0_px = text_x0 * dpi,
+                            });
+                            used_ascii_fast = true;
+                        }
+                    }
                 }
-                if (!glyphs.empty()) {
-                    push_chunk(RichLineChunk{
-                        .sp = &sp,
-                        .glyphs = glyphs,
-                        .trim_last_spacing = is_last_on_line,
-                        .first_glyph_has_ls = first_has_ls,
-                        .start_x_px = chunk_start_x * dpi,
-                        .span_text_x0_px = text_x0 * dpi,
-                    });
+                if (!used_ascii_fast) {
+                    const std::span<const ShapedGlyph> glyphs =
+                        shape_utf8_run(ctx, slot_idx, base + pos, run_len);
+                    for (const ShapedGlyph& g : glyphs) {
+                        pen_logical += g.x_advance_1px * sp.font_size_px + next_spacing();
+                    }
+                    if (!glyphs.empty()) {
+                        push_chunk(RichLineChunk{
+                            .sp = &sp,
+                            .glyphs = glyphs,
+                            .trim_last_spacing = is_last_on_line,
+                            .first_glyph_has_ls = first_has_ls,
+                            .start_x_px = chunk_start_x * dpi,
+                            .span_text_x0_px = text_x0 * dpi,
+                        });
+                    }
                 }
                 pos = run_end;
             }
@@ -2505,6 +2740,44 @@ void emit_rich_text_command(
             const float center_px = ch.span_text_x0_px + sp->wipe_x * dpi;
             const float half_f = 0.5f * sp->wipe_feather_px * dpi;
             wipe = {true, sp->color_end, center_px - half_f, center_px + half_f};
+        }
+        if (ch.ascii_len > 0u) {
+            const FontSlot& slot = ctx->atlas.slots[ch.ascii_slot];
+            const AsciiFastFont* af = ch.ascii_af;
+            const bool has_kern = af->has_kern_table != 0u;
+            const float scale_1px = slot.scale_1px;
+            const float scale_px = scale_1px * phys_px;
+            const bool flat_hinted = !ctx->active_render_layer && snap_text &&
+                ctx->atlas.hinted_small_text && (phys_px / dpi <= 24.5f);
+            const uint64_t key_prefix = flat_hinted
+                ? prepare_hinted_glyph_key(ctx->atlas, ch.ascii_slot, phys_px)
+                : 0ull;
+            ellipsis_span = sp;
+            for (uint32_t ci = 0u; ci < ch.ascii_len; ++ci) {
+                if (ch.trim_last_spacing && (ch.first_glyph_has_ls || ci > 0u)) {
+                    gx += ls_px;
+                }
+                const uint8_t a = static_cast<uint8_t>(static_cast<uint8_t>(ch.ascii_ptr[ci]) - AsciiFastFont::kFirst);
+                if (a != 0u) {
+                    const uint32_t gid = af->glyph_id[a];
+                    if (key_prefix) {
+                        if (!emit_hinted_glyph_quad(ctx, key_prefix, gid, gx, baseline_y_px, effective_clip, sp->color)) {
+                            emit_unhinted_outline_quad(ctx, ch.ascii_slot, gid, scale_px, gx, baseline_y_px, 0.0f, 0.0f, effective_clip, sp->color);
+                        }
+                    } else {
+                        emit_unhinted_outline_quad(ctx, ch.ascii_slot, gid, scale_px, gx, baseline_y_px, 0.0f, 0.0f, effective_clip, sp->color);
+                    }
+                }
+                float adv_1px = af->adv_1px[a];
+                if (has_kern && ci + 1u < ch.ascii_len) {
+                    const uint8_t b = static_cast<uint8_t>(static_cast<uint8_t>(ch.ascii_ptr[ci + 1u]) - AsciiFastFont::kFirst);
+                    const int16_t k = af->pair_kern_fu[a][b];
+                    if (k != 0) adv_1px = static_cast<float>(af->adv_fu[a] + k) * scale_1px;
+                }
+                gx += adv_1px * phys_px + (ch.trim_last_spacing ? 0.0f : ls_px);
+                visible_end_px = gx;
+            }
+            continue;
         }
         if (ch.glyphs.empty()) {
             const float size = sp->icon_size * dpi;
@@ -2660,6 +2933,62 @@ void emit_text_command(
     }
     float pen_x = snap_text ? std::round(cmd->bounds.x * dpi) : (cmd->bounds.x * dpi);
     const uint32_t ulen = static_cast<uint32_t>(len);
+    if (flat_hinted && !primary.has_color_emoji && td.opentype_flags == 0u && td.font_feature_count == 0u) {
+        if (AsciiFastFont* af = ensure_ascii_fast_font(ctx, primary_slot); af && !af->disabled) {
+            bool ascii_ok = true;
+            AsciiCharClass prev_cls = AsciiCharClass::Unsupported;
+            const bool has_kern = af->has_kern_table != 0u;
+            for (uint32_t i = 0u; i < ulen; ++i) {
+                const uint32_t a = static_cast<uint8_t>(chars[i]) - AsciiFastFont::kFirst;
+                if (a >= AsciiFastFont::kCount) { ascii_ok = false; break; }
+                const AsciiCharClass cls = af->char_class[a];
+                if (cls == AsciiCharClass::Unsupported ||
+                    (prev_cls == AsciiCharClass::LigatureMember && cls == AsciiCharClass::LigatureMember)) {
+                    ascii_ok = false;
+                    break;
+                }
+                prev_cls = cls;
+                if (has_kern && i + 1u < ulen) {
+                    const uint32_t b = static_cast<uint8_t>(chars[i + 1u]) - AsciiFastFont::kFirst;
+                    if (b >= AsciiFastFont::kCount) { ascii_ok = false; break; }
+                    int16_t k = af->pair_kern_fu[a][b];
+                    if (k == AsciiFastFont::kPairUnknown) {
+                        k = ascii_fast_pair_kern(ctx, primary_slot, af, static_cast<uint8_t>(a), static_cast<uint8_t>(b));
+                    }
+                    if (k == AsciiFastFont::kPairComplex) { ascii_ok = false; break; }
+                }
+            }
+            if (ascii_ok) {
+                const float scale_1px = primary.scale_1px;
+                const float scale_px = scale_1px * phys_px;
+                const uint64_t key_prefix = prepare_hinted_glyph_key(ctx->atlas, primary_slot, phys_px);
+                for (uint32_t i = 0u; i < ulen; ++i) {
+                    const uint8_t a = static_cast<uint8_t>(static_cast<uint8_t>(chars[i]) - AsciiFastFont::kFirst);
+                    const uint32_t gid = af->glyph_id[a];
+                    if (a != 0u) {
+                        if (key_prefix) {
+                            if (!emit_hinted_glyph_quad(ctx, key_prefix, gid, pen_x, baseline_y, clip, tint)) {
+                                emit_unhinted_outline_quad(ctx, primary_slot, gid, scale_px, pen_x, baseline_y, 0.0f, 0.0f, clip, tint);
+                            }
+                        } else {
+                            emit_slug_glyph_quad(ctx, primary_slot, gid, phys_px, pen_x, baseline_y, 0.0f, 0.0f, clip, tint);
+                        }
+                    }
+                    float adv_1px = af->adv_1px[a];
+                    if (has_kern && i + 1u < ulen) {
+                        const uint8_t b = static_cast<uint8_t>(static_cast<uint8_t>(chars[i + 1u]) - AsciiFastFont::kFirst);
+                        const int16_t k = af->pair_kern_fu[a][b];
+                        if (k != 0) adv_1px = static_cast<float>(af->adv_fu[a] + k) * scale_1px;
+                    }
+                    pen_x += adv_1px * phys_px + letter_spacing_px;
+                }
+                ctx->active_ot_flags = prev_ot_flags;
+                ctx->active_ot_features = prev_ot_feats;
+                ctx->active_ot_feature_count = prev_ot_count;
+                return;
+            }
+        }
+    }
     uint32_t pos = 0u;
     while (pos < ulen) {
         if (chars[pos] == '\t') {

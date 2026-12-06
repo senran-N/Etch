@@ -556,14 +556,14 @@ bool verify_arena_exhausted_glyph_pipeline_and_caches() noexcept {
                                a.subpixel_pixels && a.subpixel_pixels[size_t(e->tile_y) * a.subpixel_w + e->tile_x] == 0xC3u);
         }
 
-        // Verify ShapeCache handles >1500 distinct strings via elastic growth (1024 -> 4096/8192).
         static_assert(Context::ShapeCache::kEntryCap >= 1024u, "ShapeCache bank must support high-density frames");
+        constexpr char kNonAsciiShapeCacheSampleFmt[] = "cell_%04u_\xC3\xA9";
         bool shape_ok = true;
         for (int pass = 0; pass < 2 && shape_ok; ++pass) {
             begin_frame(ctx, {.viewport_w = 400, .viewport_h = 200});
             for (uint32_t i = 0u; i < 1500u && shape_ok; ++i) {
                 char buf[32];
-                const int len = std::snprintf(buf, sizeof(buf), "cell_%04u_val", i);
+                const int len = std::snprintf(buf, sizeof(buf), kNonAsciiShapeCacheSampleFmt, i);
                 const Vec2 sz = measure_text(Str{buf, static_cast<uint32_t>(len)}, kFontSans, 13.0f);
                 shape_ok &= (sz.x > 0.0f);
             }

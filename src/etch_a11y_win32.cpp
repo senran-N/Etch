@@ -188,6 +188,7 @@ struct WinUiaSlot {
     HWND hwnd;
     DWORD owner_tid;
     bool subclass_attached;
+    bool provider_requested;
     WinUiaNode* root;
     WinUiaNode** nodes;
     uint32_t node_count;
@@ -198,6 +199,7 @@ struct WinUiaSlot {
     uint64_t prev_struct_hash;
     WinUiaTrackedNode* prev_tracked;
     uint32_t prev_tracked_cap;
+    uint32_t prev_tracked_storage_cap;
     uint32_t prev_tracked_count;
 };
 
@@ -3222,15 +3224,16 @@ bool uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, const 
     const uint32_t want = (n_nodes < kUiaMaxTrackedNodes) ? n_nodes : kUiaMaxTrackedNodes;
     uint32_t cap = 64u;
     while (cap < want * 2u && cap < 16384u) cap *= 2u;
-    if (cap > uia->prev_tracked_cap) {
+    if (cap > uia->prev_tracked_storage_cap) {
         auto* next = static_cast<WinUiaTrackedNode*>(std::calloc(cap, sizeof(WinUiaTrackedNode)));
         if (!next) return false;
         std::free(uia->prev_tracked);
         uia->prev_tracked = next;
-        uia->prev_tracked_cap = cap;
-    } else if (uia->prev_tracked) {
-        std::memset(uia->prev_tracked, 0, static_cast<size_t>(uia->prev_tracked_cap) * sizeof(WinUiaTrackedNode));
+        uia->prev_tracked_storage_cap = cap;
+    } else {
+        std::memset(uia->prev_tracked, 0, static_cast<size_t>(cap) * sizeof(WinUiaTrackedNode));
     }
+    uia->prev_tracked_cap = cap;
     uia->prev_tracked_count = 0u;
     const uint32_t mask = uia->prev_tracked_cap - 1u;
     const auto insert = [&](const A11yNode& an) noexcept {
@@ -3405,6 +3408,7 @@ LRESULT CALLBACK etch_uia_subclass_proc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     if (msg == WM_GETOBJECT && static_cast<LONG>(lParam) == static_cast<LONG>(UiaRootObjectId) &&
         slot && slot->ctx && slot->ctx->enable_os_a11y && ensure_win_uia_api())
     {
+        slot->provider_requested = true;
         if (!slot->root) {
             const uint32_t rid = id_index(id("etch_a11y_window"), SDL_GetWindowID(slot->window));
             slot->root = uia_get_or_create_node(slot, rid, true);
@@ -3434,7 +3438,7 @@ void win32_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
         return;
     }
     HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(slot->window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
-    if (!hwnd || !ensure_win_uia_api()) {
+    if (!hwnd) {
         return;
     }
     auto* uia = static_cast<WinUiaSlot*>(std::calloc(1u, sizeof(WinUiaSlot)));
@@ -3446,18 +3450,7 @@ void win32_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
     uia->window = slot->window;
     uia->hwnd = hwnd;
     uia->owner_tid = GetWindowThreadProcessId(hwnd, nullptr);
-    const uint32_t rid = id_index(id("etch_a11y_window"), SDL_GetWindowID(slot->window));
-    uia_get_or_create_node(uia, rid, true);
     if (!SetWindowSubclass(hwnd, etch_uia_subclass_proc, kUiaSubclassId, reinterpret_cast<DWORD_PTR>(uia))) {
-        for (uint32_t i = 0u; i < uia->node_count; ++i) {
-            if (uia->nodes[i]) {
-                InterlockedExchange(&uia->nodes[i]->detached, 1L);
-                uia->nodes[i]->slot = nullptr;
-                uia_release(uia->nodes[i]);
-            }
-        }
-        std::free(uia->prev_tracked);
-        std::free(uia->nodes);
         std::free(uia);
         return;
     }
@@ -3497,6 +3490,13 @@ void win32_a11y_detach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
     std::free(uia);
 }
 
+bool win32_a11y_provider_active(const Context* ctx) noexcept {
+    if (!ctx || !ctx->enable_os_a11y || ctx->headless || !ctx->active_window) return false;
+    const ClaimedWindowSlot* slot = find_claimed_slot(ctx, ctx->active_window);
+    if (!slot || !slot->os_a11y) return false;
+    return static_cast<const WinUiaSlot*>(slot->os_a11y)->provider_requested;
+}
+
 void win32_a11y_notify_commit(Context* ctx) noexcept {
     if (!ctx) {
         return;
@@ -3515,6 +3515,11 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
         return;
     }
     auto* uia = static_cast<WinUiaSlot*>(slot->os_a11y);
+    if (!uia->provider_requested) {
+        slot->ui.prev_a11y_focus_id = slot->ui.focus_id;
+        slot->ui.a11y_announce_dirty = false;
+        return;
+    }
     const WindowUiState& ui = slot->ui;
     const auto span = frame_a11y_nodes(ctx, slot->window);
     const auto reuse = ui.a11y_snapshot_reuse;

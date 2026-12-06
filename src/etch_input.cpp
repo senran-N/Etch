@@ -857,15 +857,22 @@ bool hovered(uint32_t element_id) noexcept {
     if (element_id == 0u || !ctx || !ctx->active_ui->layout) {
         return false;
     }
-    if (ctx->active_ui->active_id != 0u && ctx->active_ui->active_id != element_id) {
+    WindowUiState* ui = ctx->active_ui;
+    if (ui->active_id != 0u && ui->active_id != element_id) {
         return false;
     }
-    if (const WidgetState* ws = state_map_find(&ctx->active_ui->states, element_id)) {
+    if (element_id == ui->hovered_span_id) {
+        return true;
+    }
+    if (!pointer_over_id(ui, element_id)) {
+        return false;
+    }
+    if (const WidgetState* ws = state_map_find(&ui->states, element_id)) {
         if (ws->is_text_span) {
             return ws->span_hovered;
         }
     }
-    return pointer_over_id(ctx->active_ui, element_id);
+    return true;
 }
 
 uint32_t topmost_hovered_id() noexcept {

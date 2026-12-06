@@ -79,6 +79,7 @@ namespace {
 void push_layer(const LayerDesc& desc) noexcept {
     Context* ctx=current_context();
     if(!ctx || !ctx->in_frame) return;
+    ctx->active_ui->has_any_layer = true;
     LayerDesc local=desc;
     if(!std::isfinite(local.opacity) || !std::isfinite(local.translate.x) || !std::isfinite(local.translate.y) ||
        !std::isfinite(local.scale.x) || !std::isfinite(local.scale.y) || local.scale.x<=0 || local.scale.y<=0 ||
@@ -148,22 +149,25 @@ void resolve_layer_chain(Context* ctx, const VisualLayerNode* node, float dpi) n
     LayerDesc inherited=d;
     if(node->source_box) {
         const auto& box=*node->source_box;
+        if (box.cold && box.cold->has_full_desc) {
+        const BoxDesc& bdesc = box.cold->desc;
         float hover=0,press=0; bool interaction_moving=false;
-        if(const auto* own=state_map_find(&ctx->active_ui->states,box.desc.id)) {
+        if(const auto* own=state_map_find(&ctx->active_ui->states,box.id)) {
             hover=own->hover_t;press=own->press_t;
             interaction_moving=own->hover_vel!=0 || own->press_vel!=0;
         }
-        const uint32_t key=box.desc.hero_id ? box.desc.hero_id : box.desc.id;
+        const uint32_t key=bdesc.hero_id ? bdesc.hero_id : box.id;
         if(key) {
             auto* ws=state_map_get_or_insert(*ctx->active_ui, key);
             if(ws) {
-                const auto spec=box.desc.transition;
-                const Rect r=box.layout_rect_logical;
+                const auto spec=bdesc.transition;
+                const Rect r=box.cold ? box.cold->layout_rect_logical : Rect{};
                 Rect target=r;
                 const BoxExtra* animated_parent=nullptr;
-                if(!box.desc.hero_id) {
+                if(!bdesc.hero_id) {
                     for(auto* parent=node->parent;parent;parent=parent->parent) {
-                        if(parent->source_box && (parent->source_box->desc.animate_layout || parent->source_box->desc.hero_id)) {
+                        if(parent->source_box && parent->source_box->cold && parent->source_box->cold->has_full_desc &&
+                           (parent->source_box->cold->desc.animate_layout || parent->source_box->cold->desc.hero_id)) {
                             animated_parent=parent->source_box;break;
                         }
                     }
@@ -171,12 +175,12 @@ void resolve_layer_chain(Context* ctx, const VisualLayerNode* node, float dpi) n
                 // Animate descendants in their parent's layout coordinates so inherited
                 // movement and resizing are applied once by the layer composition.
                 if(animated_parent) {
-                    const Rect p=animated_parent->layout_rect_logical;
+                    const Rect p=animated_parent->cold ? animated_parent->cold->layout_rect_logical : Rect{};
                     if(p.w>0 && p.h>0) target={(r.x-p.x)/p.w,(r.y-p.y)/p.h,r.w/p.w,r.h/p.h};
                     else animated_parent=nullptr;
                 }
                 bool moving=false;
-                if(box.desc.animate_layout || box.desc.hero_id) {
+                if(bdesc.animate_layout || bdesc.hero_id) {
                     WidgetCold* cold=ensure_widget_cold(ws);
                     if(cold) {
                         if(cold->anim_handoff_pending) {
@@ -187,10 +191,9 @@ void resolve_layer_chain(Context* ctx, const VisualLayerNode* node, float dpi) n
                                 cold->anim_vel_size={};
                                 cold->anim_handoff_active=false;
                             } else {
-                                const float sx=(animated_parent && animated_parent->layout_rect_logical.w>0.0f)
-                                    ? (1.0f/animated_parent->layout_rect_logical.w) : 1.0f;
-                                const float sy=(animated_parent && animated_parent->layout_rect_logical.h>0.0f)
-                                    ? (1.0f/animated_parent->layout_rect_logical.h) : 1.0f;
+                                const Rect ap_rect = (animated_parent && animated_parent->cold) ? animated_parent->cold->layout_rect_logical : Rect{};
+                                const float sx=(ap_rect.w>0.0f) ? (1.0f/ap_rect.w) : 1.0f;
+                                const float sy=(ap_rect.h>0.0f) ? (1.0f/ap_rect.h) : 1.0f;
                                 cold->anim_rect=Rect{
                                     target.x+cold->anim_handoff_offset.x*sx,
                                     target.y+cold->anim_handoff_offset.y*sy,
@@ -222,13 +225,13 @@ void resolve_layer_chain(Context* ctx, const VisualLayerNode* node, float dpi) n
                             }
                         }
                         Rect animated=cold->anim_rect;
-                        if(animated_parent) {
-                            const Rect p=animated_parent->layout_rect_logical;
+                        if(animated_parent && animated_parent->cold) {
+                            const Rect p=animated_parent->cold->layout_rect_logical;
                             animated={p.x+animated.x*p.w,p.y+animated.y*p.h,animated.w*p.w,animated.h*p.h};
                         }
                         // Shared heroes retain absolute coordinates across parent changes.
                         // Remove the inherited transform before composing that absolute spring.
-                        if(box.desc.hero_id && node->parent) {
+                        if(bdesc.hero_id && node->parent) {
                             animated={(animated.x*inherited_scale.x+(inherited_offset.x-parent_offset.x)/dpi)/parent_scale.x,
                                       (animated.y*inherited_scale.y+(inherited_offset.y-parent_offset.y)/dpi)/parent_scale.y,
                                       animated.w*inherited_scale.x/parent_scale.x,animated.h*inherited_scale.y/parent_scale.y};
@@ -240,20 +243,21 @@ void resolve_layer_chain(Context* ctx, const VisualLayerNode* node, float dpi) n
                         }
                     }
                 }
-                const float interaction_scale=(1+(box.desc.hover_scale-1)*hover)*(1+(box.desc.press_scale-1)*press);
+                const float interaction_scale=(1+(bdesc.hover_scale-1)*hover)*(1+(bdesc.press_scale-1)*press);
                 d.scale={d.scale.x*interaction_scale,d.scale.y*interaction_scale};
                 inherited.scale={inherited.scale.x*interaction_scale,inherited.scale.y*interaction_scale};
                 d.animating |= moving || interaction_moving;
             }
         }
+        }
     }
 
     Vec2 pivot={0,0};
-    if(node->source_box) {
-        const Rect r=node->source_box->layout_rect_logical;
+    if(node->source_box && node->source_box->cold) {
+        const Rect r=node->source_box->cold->layout_rect_logical;
         pivot={(r.x+r.w*d.pivot_norm.x)*dpi,(r.y+r.h*d.pivot_norm.y)*dpi};
-    } else if(node->pivot_box) {
-        const Rect r=node->pivot_box->layout_rect_logical;
+    } else if(node->pivot_box && node->pivot_box->cold) {
+        const Rect r=node->pivot_box->cold->layout_rect_logical;
         pivot={(r.x+r.w*d.pivot_norm.x)*dpi,(r.y+r.h*d.pivot_norm.y)*dpi};
     }
     Vec2 inherited_pivot=pivot;
@@ -579,6 +583,7 @@ void layout_handoff_offset(uint32_t element_id, Vec2 visual_offset, Vec2 velocit
     cold->anim_handoff_vel = ctx->reduced_motion ? Vec2{} : velocity;
     cold->anim_handoff_pending = true;
     cold->anim_handoff_active = !ctx->reduced_motion;
+    ctx->active_ui->has_anim_handoffs = true;
     if (!ctx->reduced_motion && ctx->time_scale > 0.0f) {
         ++ctx->active_ui->active_anim_count;
         request_redraw(ctx);

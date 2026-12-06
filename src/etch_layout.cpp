@@ -116,14 +116,17 @@ DrawCmdNode* append_open_box_draw_cmd(Context* ctx, bool foreground) noexcept {
     }
     if (!ctx->layout_draw_target && !foreground) {
         if (!open_elem) open_elem = layout_engine_open_node(ctx->active_ui->layout);
-        if (open_elem && !open_elem->cfg.emit_custom) {
-            open_elem->cfg.emit_custom = true;
-            open_elem->cfg.custom_data = extra;
+        if (open_elem) {
+            open_elem->has_overflow_visual = true;
+            if (!open_elem->emit_custom) {
+                open_elem->emit_custom = true;
+            }
         }
     } else if (!ctx->layout_draw_target) {
         if (!open_elem) open_elem = layout_engine_open_node(ctx->active_ui->layout);
         if (open_elem) {
-            open_elem->cfg.emit_border = true;
+            open_elem->has_overflow_visual = true;
+            open_elem->emit_border = true;
         }
     }
     DrawCmdNode* node = ctx->frame_arena.alloc<DrawCmdNode>();
@@ -132,21 +135,25 @@ DrawCmdNode* append_open_box_draw_cmd(Context* ctx, bool foreground) noexcept {
     }
     node->layer = ctx->layout_draw_target ? ctx->active_render_layer : ctx->active_ui->current_layer;
     node->world_scale = ctx->layout_draw_target ? ctx->layout_draw_scale : current_world_scale(ctx);
+    BoxExtraCold* dcold = ensure_box_extra_cold(ctx->frame_arena, extra);
+    if (!dcold) {
+        return nullptr;
+    }
     if (!foreground) {
-        if (!extra->draw_head) {
-            extra->draw_head = node;
-            extra->draw_tail = node;
+        if (!dcold->draw_head) {
+            dcold->draw_head = node;
+            dcold->draw_tail = node;
         } else {
-            extra->draw_tail->next = node;
-            extra->draw_tail = node;
+            dcold->draw_tail->next = node;
+            dcold->draw_tail = node;
         }
     } else {
-        if (!extra->fg_draw_head) {
-            extra->fg_draw_head = node;
-            extra->fg_draw_tail = node;
+        if (!dcold->fg_draw_head) {
+            dcold->fg_draw_head = node;
+            dcold->fg_draw_tail = node;
         } else {
-            extra->fg_draw_tail->next = node;
-            extra->fg_draw_tail = node;
+            dcold->fg_draw_tail->next = node;
+            dcold->fg_draw_tail = node;
         }
     }
     return node;
@@ -551,8 +558,10 @@ void emit_draw_list_command(
                 node->cb.fn({0,0,box_px.w / scale,box_px.h / scale},node->cb.data);
                 pop_theme();
                 ctx->layout_draw_target = nullptr;
-                emit_draw_list_command(ctx,target.draw_head,box_px,clip,dpi);
-                emit_draw_list_command(ctx,target.fg_draw_head,box_px,clip,dpi);
+                if (target.cold) {
+                    emit_draw_list_command(ctx,target.cold->draw_head,box_px,clip,dpi);
+                    emit_draw_list_command(ctx,target.cold->fg_draw_head,box_px,clip,dpi);
+                }
                 break;
             }
             case DrawCmdKind::Beam: {
@@ -908,7 +917,10 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->subtree_depth = 0u;
     ctx->active_ui->cached_subtree_hits = 0u;
     ctx->active_ui->last_released_drag_dist_sq = 0.0f;
-    ctx->active_ui->box_build_stack=nullptr;
+    ctx->active_ui->box_build_stack = nullptr;
+    ctx->active_ui->box_build_depth = 0u;
+    ctx->active_ui->a11y_snapshot_dirty = false;
+    ctx->active_ui->has_any_layer = false;
     ctx->active_render_layer=nullptr;
     ctx->active_ui->focus_scope_depth = 0;
     ctx->active_ui->popup_depth = 0;
@@ -1077,6 +1089,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->sel_group_depth = 0u;
     ctx->active_ui->sel_group_overflow = 0u;
     ctx->active_ui->sel_group_members.clear();
+    ctx->active_ui->frame_selectables.clear();
     ++ctx->arena_epoch;
     shape_cache_begin_frame(ctx);
     ctx->clip_shape_count = 1u;
@@ -1242,7 +1255,17 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     const uint32_t hovered_span_id = (ctx->active_ui->has_pointer && pointer_pos.x >= 0.0f && pointer_pos.y >= 0.0f)
         ? ctx->active_ui->hovered_span_id : 0u;
     if (hovered_span_id != 0u) {
-        if (WidgetState* sws = state_map_find(&ctx->active_ui->states, hovered_span_id)) {
+        WidgetState* sws = state_map_find(&ctx->active_ui->states, hovered_span_id);
+        if (!sws && ctx->active_ui->has_lazy_selectable) {
+            sws = state_map_get_or_insert(*ctx->active_ui, hovered_span_id);
+            if (sws) {
+                sws->is_user_element = true;
+                sws->is_text_span = true;
+                sws->is_selectable_text = true;
+                sws->is_focusable = true;
+            }
+        }
+        if (sws) {
             sws->span_hovered = true;
             track_widget_input_edges(*ctx->active_ui, *sws);
         }
@@ -1672,144 +1695,133 @@ void begin_box(const BoxDesc& desc_in) noexcept {
         return;
     }
 
-    const BoxBuildStack* parent_build = ctx->active_ui->box_build_stack;
-    auto* build=ctx->frame_arena.alloc_uninit<BoxBuildStack>();
+    auto& ui = *ctx->active_ui;
+    const uint32_t prev_depth = ui.box_build_depth;
+    const BoxBuildStack* parent_build = (ui.box_build_stack && ui.box_build_stack->depth == prev_depth) ? ui.box_build_stack : nullptr;
     const float wscale = current_world_scale(ctx);
-    BoxDesc desc = desc_in;
-    desc.transition=valid_spring_spec(desc.transition);
-    if (parent_build && parent_build->animate_direct_children && desc.id != 0u && !desc.animate_layout && desc.hero_id == 0u) {
-        desc.animate_layout = true;
-        const SpringSpec def_sp = SpringSpec::snappy();
-        if (desc_in.transition.response == def_sp.response &&
-            desc_in.transition.damping_ratio == def_sp.damping_ratio) {
-            desc.transition = parent_build->child_transition;
+    const bool scaled = (wscale != 1.0f);
+
+    bool eff_animate_layout = desc_in.animate_layout;
+    SpringSpec eff_transition = SpringSpec::snappy();
+    const bool need_transition = desc_in.animate_children || desc_in.animate_layout || desc_in.hero_id != 0u ||
+        (parent_build && parent_build->animate_direct_children && desc_in.id != 0u) ||
+        desc_in.hover_background.a != 0u || desc_in.hover_border_color.a != 0u ||
+        desc_in.hover_scale != 1.0f || desc_in.press_scale != 1.0f;
+    if (need_transition) {
+        eff_transition = valid_spring_spec(desc_in.transition);
+        if (parent_build && parent_build->animate_direct_children && desc_in.id != 0u && !eff_animate_layout && desc_in.hero_id == 0u) {
+            eff_animate_layout = true;
+            const SpringSpec def_sp = SpringSpec::snappy();
+            if (desc_in.transition.response == def_sp.response &&
+                desc_in.transition.damping_ratio == def_sp.damping_ratio) {
+                eff_transition = parent_build->child_transition;
+            }
         }
-    }
-    if(build) {
-        *build={ctx->active_ui->box_build_stack, ctx->active_ui->current_layer, desc.animate_children, desc.transition};
-        ctx->active_ui->box_build_stack=build;
-    }
-    const auto positive_px = [](float px) noexcept {
-        return std::isfinite(px) && px > 0.0f ? (px < 65504.0f ? px : 65504.0f) : 0.0f;
-    };
-    desc.border_sides = {positive_px(desc.border_sides.left), positive_px(desc.border_sides.right),
-                         positive_px(desc.border_sides.top), positive_px(desc.border_sides.bottom)};
-    desc.border_dash_px = positive_px(desc.border_dash_px);
-    desc.border_gap_px = positive_px(desc.border_gap_px);
-    desc.scroll_fade_px=std::isfinite(desc.scroll_fade_px) && desc.scroll_fade_px>0 ? desc.scroll_fade_px : 0;
-    desc.edge_fade = {positive_px(desc.edge_fade.left), positive_px(desc.edge_fade.right),
-                      positive_px(desc.edge_fade.top), positive_px(desc.edge_fade.bottom)};
-    desc.top_rim_alpha=std::isfinite(desc.top_rim_alpha) ? clamp_range(desc.top_rim_alpha,0,1) : 0;
-    const bool has_beam = desc.border_beam.color.a || desc.border_beam.base_color.a || desc.top_rim_alpha > 0.0f;
-    if (has_beam) {
-        desc.border_beam = valid_border_beam(desc.border_beam);
-        if (desc.border_beam.color.a && desc.border_beam.beam_active && desc.border_beam.speed != 0.0f &&
-            !ctx->reduced_motion && ctx->time_scale > 0.0f) {
-            ++ctx->active_ui->active_anim_count;
-        }
-    }
-    desc.opacity = std::isfinite(desc.opacity) ? clamp_range(desc.opacity, 0.0f, 1.0f) : 1.0f;
-    if(!std::isfinite(desc.hover_scale) || desc.hover_scale<=0) desc.hover_scale=1;
-    if(!std::isfinite(desc.press_scale) || desc.press_scale<=0) desc.press_scale=1;
-    desc.backdrop_saturation = std::isfinite(desc.backdrop_saturation) ? clamp_range(desc.backdrop_saturation, 0.0f, 2.5f) : 1.0f;
-    desc.backdrop_brightness = std::isfinite(desc.backdrop_brightness) ? clamp_range(desc.backdrop_brightness, 0.0f, 2.0f) : 1.0f;
-    desc.backdrop_noise = std::isfinite(desc.backdrop_noise) ? clamp_range(desc.backdrop_noise, 0.0f, 0.1f) : 0.0f;
-    desc.insets.mask &= InsetFlag_All;
-    if (!std::isfinite(desc.insets.left)) desc.insets.left = 0.0f;
-    if (!std::isfinite(desc.insets.top)) desc.insets.top = 0.0f;
-    if (!std::isfinite(desc.insets.right)) desc.insets.right = 0.0f;
-    if (!std::isfinite(desc.insets.bottom)) desc.insets.bottom = 0.0f;
-    if (desc.shadow_count > 4u) desc.shadow_count = 4u;
-    if (wscale != 1.0f) {
-        desc.width = scale_sizing(desc.width, wscale);
-        desc.height = scale_sizing(desc.height, wscale);
-        desc.padding = scale_padding(desc.padding, wscale);
-        desc.margin = scale_padding(desc.margin, wscale);
-        desc.insets.left *= wscale;
-        desc.insets.top *= wscale;
-        desc.insets.right *= wscale;
-        desc.insets.bottom *= wscale;
-        desc.gap *= wscale;
-        if (desc.row_gap >= 0) desc.row_gap *= wscale;
-        desc.border_width *= wscale;
-        desc.border_sides.left *= wscale;
-        desc.border_sides.right *= wscale;
-        desc.border_sides.top *= wscale;
-        desc.border_sides.bottom *= wscale;
-        desc.border_dash_px *= wscale;
-        desc.border_gap_px *= wscale;
-        desc.border_beam.width *= wscale;
-        desc.border_beam.glow_px *= wscale;
-        desc.scroll_fade_px *= wscale;
-        desc.edge_fade = scale_padding(desc.edge_fade, wscale);
-        desc.radius = scale_corners_uniform(desc.radius, wscale);
-        for (uint8_t si = 0u; si < desc.shadow_count; ++si) {
-            desc.shadows[si].blur_px *= wscale;
-            desc.shadows[si].spread_px *= wscale;
-            desc.shadows[si].offset.x *= wscale;
-            desc.shadows[si].offset.y *= wscale;
-        }
-        desc.floating_offset.x *= wscale;
-        desc.floating_offset.y *= wscale;
     }
 
+    const auto positive_px = [](float px) noexcept {
+        return px > 0.0f && std::isfinite(px) ? (px < 65504.0f ? px : 65504.0f) : 0.0f;
+    };
+    const float eff_top_rim = (desc_in.top_rim_alpha != 0.0f && std::isfinite(desc_in.top_rim_alpha))
+        ? clamp_range(desc_in.top_rim_alpha, 0.0f, 1.0f) : 0.0f;
+    const bool has_beam = desc_in.border_beam.color.a != 0u || desc_in.border_beam.base_color.a != 0u || eff_top_rim > 0.0f;
+    const float eff_opacity = (desc_in.opacity != 1.0f)
+        ? (std::isfinite(desc_in.opacity) ? clamp_range(desc_in.opacity, 0.0f, 1.0f) : 1.0f) : 1.0f;
+    const float eff_hover_scale = (desc_in.hover_scale != 1.0f)
+        ? ((std::isfinite(desc_in.hover_scale) && desc_in.hover_scale > 0.0f) ? desc_in.hover_scale : 1.0f) : 1.0f;
+    const float eff_press_scale = (desc_in.press_scale != 1.0f)
+        ? ((std::isfinite(desc_in.press_scale) && desc_in.press_scale > 0.0f) ? desc_in.press_scale : 1.0f) : 1.0f;
+
+    const bool has_seg_border =
+        (desc_in.border_sides.left > 0.0f && std::isfinite(desc_in.border_sides.left)) ||
+        (desc_in.border_sides.right > 0.0f && std::isfinite(desc_in.border_sides.right)) ||
+        (desc_in.border_sides.top > 0.0f && std::isfinite(desc_in.border_sides.top)) ||
+        (desc_in.border_sides.bottom > 0.0f && std::isfinite(desc_in.border_sides.bottom)) ||
+        (desc_in.border_dash_px > 0.0f && std::isfinite(desc_in.border_dash_px));
+    const float eff_scroll_fade_px = (desc_in.scroll_fade_px > 0.0f && std::isfinite(desc_in.scroll_fade_px))
+        ? (scaled ? desc_in.scroll_fade_px * wscale : desc_in.scroll_fade_px) : 0.0f;
+    const bool has_edge_fade_raw = desc_in.edge_fade.left > 0.0f || desc_in.edge_fade.right > 0.0f ||
+        desc_in.edge_fade.top > 0.0f || desc_in.edge_fade.bottom > 0.0f;
+    const Padding eff_edge_fade = has_edge_fade_raw ? Padding{
+        positive_px(desc_in.edge_fade.left) * wscale,
+        positive_px(desc_in.edge_fade.right) * wscale,
+        positive_px(desc_in.edge_fade.top) * wscale,
+        positive_px(desc_in.edge_fade.bottom) * wscale,
+    } : Padding{};
+    const bool has_fade = eff_scroll_fade_px > 0.0f ||
+        (has_edge_fade_raw && (eff_edge_fade.left > 0.0f || eff_edge_fade.right > 0.0f || eff_edge_fade.top > 0.0f || eff_edge_fade.bottom > 0.0f));
+
     WidgetState* box_ws = nullptr;
-    if (desc.id != 0u) {
-        box_ws = state_map_get_or_insert(*ctx->active_ui, desc.id);
+    const bool need_box_state = (desc_in.id != 0u) && (
+        desc_in.scroll_x || desc_in.scroll_y || desc_in.focusable ||
+        desc_in.pointer_passthrough || desc_in.window_drag_passthrough ||
+        desc_in.hover_background.a != 0u || desc_in.hover_border_color.a != 0u ||
+        eff_hover_scale != 1.0f || eff_press_scale != 1.0f ||
+        eff_animate_layout || desc_in.hero_id != 0u ||
+        ui.popup_depth > 0u || ui.canvas_depth > 0u ||
+        ui.modal_scope != 0u || ui.focus_scope != 0u ||
+        ui.chrome_desc.enabled || ui.has_anim_handoffs ||
+        desc_in.id == ui.focus_id || desc_in.id == ui.active_id || desc_in.id == ui.right_active_id ||
+        !ui.layout->culling_enabled);
+    if (need_box_state) {
+        box_ws = state_map_get_or_insert(ui, desc_in.id);
         if (box_ws) {
-            box_ws->is_user_element = !desc.pointer_passthrough;
-            box_ws->window_drag_passthrough = desc.window_drag_passthrough;
-            box_ws->popup_owner=ctx->active_ui->popup_depth ? ctx->active_ui->popup_build_ids[ctx->active_ui->popup_depth-1] : 0;
-            box_ws->is_focusable = desc.focusable;
-            box_ws->focus_scope = ctx->active_ui->modal_scope && focus_scope_contains(*ctx->active_ui, ctx->active_ui->modal_scope) ? ctx->active_ui->modal_scope : ctx->active_ui->focus_scope;
-            box_ws->show_scrollbar = desc.show_scrollbar;
-            box_ws->is_scroll_x = desc.scroll_x;
-            box_ws->is_scroll_y = desc.scroll_y;
-            if (desc.scroll_y && desc.stick_to_bottom && !box_ws->scroll_stick_initialized) {
+            box_ws->is_user_element = !desc_in.pointer_passthrough;
+            box_ws->window_drag_passthrough = desc_in.window_drag_passthrough;
+            box_ws->popup_owner = ui.popup_depth ? ui.popup_build_ids[ui.popup_depth - 1u] : 0u;
+            box_ws->is_focusable = desc_in.focusable;
+            box_ws->focus_scope = ui.modal_scope && focus_scope_contains(ui, ui.modal_scope) ? ui.modal_scope : ui.focus_scope;
+            box_ws->show_scrollbar = desc_in.show_scrollbar;
+            box_ws->is_scroll_x = desc_in.scroll_x;
+            box_ws->is_scroll_y = desc_in.scroll_y;
+            if (desc_in.scroll_y && desc_in.stick_to_bottom && !box_ws->scroll_stick_initialized) {
                 box_ws->scroll_stuck_bottom = true;
                 box_ws->scroll_stick_initialized = true;
             }
             box_ws->is_text_input_writable = false;
-            if (ctx->active_ui->canvas_depth > 0u) {
+            if (ui.canvas_depth > 0u) {
                 if (WidgetCold* bc = ensure_widget_cold(box_ws)) {
-                    bc->owner_canvas_id = ctx->active_ui->canvas_stack[ctx->active_ui->canvas_depth - 1u].id;
+                    bc->owner_canvas_id = ui.canvas_stack[ui.canvas_depth - 1u].id;
                 }
             } else if (box_ws->cold) {
                 box_ws->cold->owner_canvas_id = 0u;
             }
         }
-        if (desc.focusable && reserve_focus(ctx->active_ui)) {
-            ctx->active_ui->focus_order[ctx->active_ui->focus_count++] = desc.id;
-            if (ctx->active_ui->modal_needs_focus && focus_scope_contains(*ctx->active_ui, ctx->active_ui->modal_scope)) {
-                ctx->active_ui->focus_id = desc.id;
-                ctx->active_ui->modal_needs_focus = false;
+        if (desc_in.focusable && reserve_focus(&ui)) {
+            ui.focus_order[ui.focus_count++] = desc_in.id;
+            if (ui.modal_needs_focus && focus_scope_contains(ui, ui.modal_scope)) {
+                ui.focus_id = desc_in.id;
+                ui.modal_needs_focus = false;
                 clear_ime_composition(ctx);
             }
         }
     }
-    const uint32_t node_idx = layout_open(ctx->active_ui->layout, desc.id);
+    const uint32_t node_idx = layout_open(ui.layout, desc_in.id);
     if (node_idx == kLayoutInvalidNode) {
         return;
     }
+    if (box_ws) box_ws->last_layout_node_idx = node_idx;
+    const uint32_t my_depth = ++ui.box_build_depth;
 
-    if (box_ws && (desc.scroll_x || desc.scroll_y)) {
+    const bool is_scroll = desc_in.scroll_x || desc_in.scroll_y;
+    if (box_ws && is_scroll && ui.frame_a11y_action_count > 0u) {
         constexpr uint32_t kScrollActionMask =
             12u | a11y_action_bit(A11yAction::ScrollUp) | a11y_action_bit(A11yAction::ScrollDown);
         PendingA11yAction sc_cmd = {};
         float delta_x = 0.0f;
         float delta_y = 0.0f;
         const float page_y = std::fmax(40.0f, box_ws->viewport_dim.y * 0.85f);
-        while (a11y_take_any(desc.id, kScrollActionMask, &sc_cmd)) {
+        while (a11y_take_any(desc_in.id, kScrollActionMask, &sc_cmd)) {
             if (sc_cmd.action == A11yAction::ScrollUp || sc_cmd.action == A11yAction::ScrollDown) {
                 const float step = (sc_cmd.number > 0.0f && std::isfinite(sc_cmd.number)) ? sc_cmd.number : page_y;
                 delta_y += (sc_cmd.action == A11yAction::ScrollDown) ? step : -step;
             } else {
                 const float d = (sc_cmd.action == A11yAction::Increment) ? 40.0f : -40.0f;
-                if (desc.scroll_y) delta_y += d;
+                if (desc_in.scroll_y) delta_y += d;
                 else delta_x += d;
             }
         }
-        if (delta_y != 0.0f && desc.scroll_y) {
+        if (delta_y != 0.0f && desc_in.scroll_y) {
             box_ws->scroll_pos.y = clamp_range(box_ws->scroll_pos.y + delta_y, 0.0f, box_ws->scroll_max.y);
             box_ws->scroll_vel.y = 0.0f;
             if (delta_y < 0.0f) {
@@ -1819,94 +1831,194 @@ void begin_box(const BoxDesc& desc_in) noexcept {
             }
             request_redraw(ctx);
         }
-        if (delta_x != 0.0f && desc.scroll_x) {
+        if (delta_x != 0.0f && desc_in.scroll_x) {
             box_ws->scroll_pos.x = clamp_range(box_ws->scroll_pos.x + delta_x, 0.0f, box_ws->scroll_max.x);
             box_ws->scroll_vel.x = 0.0f;
             request_redraw(ctx);
         }
     }
-    const Theme& thm = active_theme(ctx);
-    BoxDesc eff_desc = desc;
-    if (box_ws && box_ws->cold && (box_ws->cold->anim_handoff_pending || box_ws->cold->anim_handoff_active)) {
-        eff_desc.animate_layout = true;
-    }
-    eff_desc.background = resolve_theme_color(eff_desc.background, thm.bg_surface);
-    eff_desc.border_color = resolve_theme_color(eff_desc.border_color, thm.border_subtle);
-    for (uint8_t si = 0u; si < eff_desc.shadow_count; ++si) {
-        eff_desc.shadows[si].color = resolve_theme_color(eff_desc.shadows[si].color, thm.shadow);
-    }
-    resolve_gradient_theme_colors(&eff_desc.gradient, thm);
-    eff_desc.radius = resolve_theme_corners(eff_desc.radius, Corners::all(thm.radius_panel_px));
 
-    SubtreeMeta* subtree = ctx->active_ui->subtree_capture;
-    const bool retain_hover = subtree && subtree->retain_layout && desc.id &&
-        desc.hover_scale == 1.0f && desc.press_scale == 1.0f &&
-        (desc.hover_background.a || desc.hover_border_color.a);
-    if(box_ws && !retain_hover && (desc.hover_background.a || desc.hover_border_color.a || desc.hover_scale!=1 || desc.press_scale!=1)) {
-        advance_motion(ctx,&box_ws->hover_t,&box_ws->hover_vel,hovered(desc.id) ? 1.f : 0.f,desc.transition);
-        advance_motion(ctx,&box_ws->press_t,&box_ws->press_vel,pressed(desc.id) ? 1.f : 0.f,desc.transition);
-        if(desc.hover_background.a) eff_desc.background=Color::lerp_oklab(eff_desc.background,desc.hover_background,box_ws->hover_t);
-        if(desc.hover_border_color.a) eff_desc.border_color=Color::lerp_oklab(eff_desc.border_color,desc.hover_border_color,box_ws->hover_t);
+    const bool bg_auto = desc_in.background.is_theme_auto();
+    const bool border_auto = desc_in.border_color.is_theme_auto();
+    const bool radius_auto =
+        (desc_in.radius.tl < 0.0f || desc_in.radius.tr < 0.0f || desc_in.radius.br < 0.0f || desc_in.radius.bl < 0.0f);
+    const bool focus_ring = desc_in.focusable && keyboard_focus_visible(desc_in.id);
+    const bool has_scrollbar = is_scroll && desc_in.show_scrollbar;
+    const bool has_multi_grad = (desc_in.gradient.kind != GradientKind::None) && (desc_in.gradient.stop_count >= 2u);
+    const bool has_multi_shadow = (desc_in.shadow_count > 0u) || (desc_in.elevation != Elevation::None);
+    const bool has_blur = desc_in.backdrop_blur > 0.0f;
+    const bool has_cold_visual = has_multi_grad || has_multi_shadow || has_blur || has_beam || has_seg_border;
+    const Theme* thm_ptr = (bg_auto || border_auto || radius_auto || focus_ring || has_scrollbar || has_cold_visual)
+        ? &active_theme(ctx) : nullptr;
+    if (box_ws && box_ws->cold && (box_ws->cold->anim_handoff_pending || box_ws->cold->anim_handoff_active)) {
+        eff_animate_layout = true;
     }
-    const bool focus_ring = eff_desc.focusable && keyboard_focus_visible(eff_desc.id);
-    const bool is_scroll = eff_desc.scroll_x || eff_desc.scroll_y;
-    const bool any_clip = eff_desc.clip_children || is_scroll || eff_desc.shrink_width || eff_desc.shrink_height;
-    const HitboxBehavior eff_hitbox = eff_desc.pointer_passthrough ? HitboxBehavior::Passthrough : eff_desc.hitbox_behavior;
+    Color eff_bg = bg_auto ? thm_ptr->bg_surface : desc_in.background;
+    Color eff_border = border_auto ? thm_ptr->border_subtle : desc_in.border_color;
+    Corners eff_radius = scaled ? scale_corners_uniform(desc_in.radius, wscale) : desc_in.radius;
+    if (radius_auto) eff_radius = resolve_theme_corners(eff_radius, Corners::all(thm_ptr->radius_panel_px));
+    const float eff_border_w = scaled ? (desc_in.border_width * wscale) : desc_in.border_width;
+
+    SubtreeMeta* subtree = ui.subtree_capture;
+    const bool retain_hover = subtree && subtree->retain_layout && desc_in.id &&
+        eff_hover_scale == 1.0f && eff_press_scale == 1.0f &&
+        (desc_in.hover_background.a || desc_in.hover_border_color.a);
+    if (box_ws && !retain_hover && (desc_in.hover_background.a || desc_in.hover_border_color.a || eff_hover_scale != 1.0f || eff_press_scale != 1.0f)) {
+        advance_motion(ctx, &box_ws->hover_t, &box_ws->hover_vel, hovered(desc_in.id) ? 1.f : 0.f, eff_transition);
+        advance_motion(ctx, &box_ws->press_t, &box_ws->press_vel, pressed(desc_in.id) ? 1.f : 0.f, eff_transition);
+        if (desc_in.hover_background.a) eff_bg = Color::lerp_oklab(eff_bg, desc_in.hover_background, box_ws->hover_t);
+        if (desc_in.hover_border_color.a) eff_border = Color::lerp_oklab(eff_border, desc_in.hover_border_color, box_ws->hover_t);
+    }
+
+    const bool any_clip = desc_in.clip_children || is_scroll || desc_in.shrink_width || desc_in.shrink_height;
+    const HitboxBehavior eff_hitbox = desc_in.pointer_passthrough ? HitboxBehavior::Passthrough : desc_in.hitbox_behavior;
     const bool is_floating_blocker =
-        (eff_desc.attach_to != AttachTo::None || eff_desc.position_mode == PositionMode::Fixed) &&
+        (desc_in.attach_to != AttachTo::None || desc_in.position_mode == PositionMode::Fixed) &&
         eff_hitbox != HitboxBehavior::Passthrough;
-    const bool has_border = (eff_desc.border_color.a > 0u &&
-        (eff_desc.border_width > 0.0f || has_border_sides(eff_desc))) || has_beam;
-    const bool has_scrollbar = is_scroll && eff_desc.show_scrollbar;
-    const bool has_multi_grad = (eff_desc.gradient.kind != GradientKind::None) && (eff_desc.gradient.stop_count >= 2u);
-    const bool has_multi_shadow = (eff_desc.shadow_count > 0u) || (eff_desc.elevation != Elevation::None);
+    const bool has_border = (eff_border.a > 0u && (eff_border_w > 0.0f || has_seg_border)) || has_beam;
     const bool has_visual =
-        eff_desc.background.a > 0u || retain_hover ||
-        has_multi_grad ||
-        has_multi_shadow ||
-        eff_desc.backdrop_blur > 0.0f ||
-        has_border || focus_ring;
+        eff_bg.a > 0u || retain_hover || has_multi_grad || has_multi_shadow || has_blur || has_border || focus_ring;
+    const bool has_anim_layer = eff_opacity < 1.0f || eff_animate_layout || desc_in.hero_id != 0u ||
+        eff_hover_scale != 1.0f || eff_press_scale != 1.0f;
+    BoxBuildStack* build = nullptr;
+    if (desc_in.animate_children || has_anim_layer) {
+        build = ctx->frame_arena.alloc_uninit<BoxBuildStack>();
+        if (build) {
+            *build = {ui.box_build_stack, ui.current_layer, my_depth, desc_in.animate_children, eff_transition};
+            ui.box_build_stack = build;
+        }
+    }
 
     if (SubtreeMeta* sm = subtree) {
-        if (desc.id != 0u) sm->has_interactive = true;
-        if (eff_desc.attach_to != AttachTo::None || eff_desc.position_mode == PositionMode::Fixed ||
-            eff_desc.position_mode == PositionMode::Sticky ||
-            eff_desc.backdrop_blur > 0.0f || has_multi_grad ||
-            eff_desc.opacity < 1.0f || eff_desc.animate_layout || eff_desc.animate_children || eff_desc.hero_id != 0u || is_scroll)
+        if (desc_in.id != 0u) sm->has_interactive = true;
+        if (desc_in.attach_to != AttachTo::None || desc_in.position_mode == PositionMode::Fixed ||
+            desc_in.position_mode == PositionMode::Sticky ||
+            has_blur || has_multi_grad ||
+            eff_opacity < 1.0f || eff_animate_layout || desc_in.animate_children || desc_in.hero_id != 0u || is_scroll)
         {
             sm->tainted = true;
         }
-        if (sm->retain_layout && (eff_desc.focusable || eff_desc.hover_scale != 1.0f || eff_desc.press_scale != 1.0f)) {
+        if (sm->retain_layout && (desc_in.focusable || eff_hover_scale != 1.0f || eff_press_scale != 1.0f)) {
             sm->tainted = true;
         }
     }
 
     BoxExtra* extra = nullptr;
     if (has_visual || any_clip || is_floating_blocker || eff_hitbox == HitboxBehavior::BlockMouse ||
-        eff_desc.id || ctx->active_ui->current_layer || eff_desc.opacity<1 || eff_desc.animate_layout ||
-        eff_desc.hero_id || eff_desc.hover_scale!=1 || eff_desc.press_scale!=1)
+        desc_in.id != 0u || ui.current_layer || has_anim_layer)
     {
-        extra = ctx->frame_arena.alloc<BoxExtra>();
+        extra = ctx->frame_arena.alloc_uninit<BoxExtra>();
         if (extra) {
-            extra->desc = eff_desc;
-            extra->retain_hover = retain_hover;
-            extra->world_scale = wscale;
-            if(eff_desc.opacity<1 || eff_desc.animate_layout || eff_desc.hero_id || eff_desc.hover_scale!=1 || eff_desc.press_scale!=1) {
-                push_layer({.opacity=eff_desc.opacity});
-                if(build && ctx->active_ui->current_layer!=build->previous_layer) const_cast<VisualLayerNode*>(ctx->active_ui->current_layer)->source_box=extra;
+            *extra = BoxExtra{
+                .radius = eff_radius,
+                .id = desc_in.id,
+                .background = eff_bg,
+                .border_color = eff_border,
+                .border_width = eff_border_w,
+                .world_scale = wscale,
+                .kind = CustomCmdKind::Box,
+                .border_align = desc_in.border_align,
+                .blend_mode = desc_in.blend_mode,
+                .continuous_corners = desc_in.continuous_corners,
+                .clip_children = desc_in.clip_children,
+                .scroll_x = desc_in.scroll_x,
+                .scroll_y = desc_in.scroll_y,
+                .shrink_width = desc_in.shrink_width,
+                .shrink_height = desc_in.shrink_height,
+                .show_scrollbar = desc_in.show_scrollbar,
+                .stick_to_bottom = desc_in.stick_to_bottom,
+                .focusable = desc_in.focusable,
+                .window_drag_passthrough = desc_in.window_drag_passthrough,
+                .retain_hover = retain_hover,
+                .keyboard_focus_ring = focus_ring,
+                .has_cold_visual = has_cold_visual,
+                .has_anim_box = eff_animate_layout || desc_in.hero_id != 0u || eff_hover_scale != 1.0f || eff_press_scale != 1.0f,
+            };
+
+            if (has_cold_visual || has_anim_layer || focus_ring || has_scrollbar || has_fade || retain_hover) {
+                if (BoxExtraCold* c = ensure_box_extra_cold(ctx->frame_arena, extra)) {
+                    const Theme& thm = thm_ptr ? *thm_ptr : active_theme(ctx);
+                    c->hover_background = desc_in.hover_background;
+                    c->hover_border_color = desc_in.hover_border_color;
+                    c->scroll_fade_px = eff_scroll_fade_px;
+                    c->edge_fade = eff_edge_fade;
+                    if (focus_ring) {
+                        c->focus_ring_color = thm.focus_ring;
+                        c->focus_ring_radius_px = thm.radius_small_px * 0.8f;
+                    }
+                    if (has_scrollbar) {
+                        c->scrollbar_track = thm.scrollbar_track;
+                        c->scrollbar_thumb = thm.scrollbar_thumb;
+                        c->scrollbar_thumb_hover = thm.scrollbar_thumb_hover;
+                        c->scrollbar_thumb_drag = thm.scrollbar_thumb_drag;
+                    }
+                    if (has_cold_visual || has_anim_layer) {
+                        c->has_full_desc = true;
+                        BoxDesc& cd = c->desc;
+                        cd = desc_in;
+                        cd.transition = eff_transition;
+                        cd.animate_layout = eff_animate_layout;
+                        cd.background = eff_bg;
+                        cd.border_color = eff_border;
+                        cd.radius = eff_radius;
+                        cd.border_width = eff_border_w;
+                        cd.opacity = eff_opacity;
+                        cd.hover_scale = eff_hover_scale;
+                        cd.press_scale = eff_press_scale;
+                        cd.backdrop_saturation = std::isfinite(cd.backdrop_saturation) ? clamp_range(cd.backdrop_saturation, 0.0f, 2.5f) : 1.0f;
+                        cd.backdrop_brightness = std::isfinite(cd.backdrop_brightness) ? clamp_range(cd.backdrop_brightness, 0.0f, 2.0f) : 1.0f;
+                        cd.backdrop_noise = std::isfinite(cd.backdrop_noise) ? clamp_range(cd.backdrop_noise, 0.0f, 0.1f) : 0.0f;
+                        cd.top_rim_alpha = eff_top_rim;
+                        if (has_beam) {
+                            auto eff_beam = valid_border_beam(desc_in.border_beam);
+                            if (eff_beam.color.a && eff_beam.beam_active && eff_beam.speed != 0.0f &&
+                                !ctx->reduced_motion && ctx->time_scale > 0.0f) {
+                                ++ui.active_anim_count;
+                            }
+                            if (scaled) {
+                                eff_beam.width *= wscale;
+                                eff_beam.glow_px *= wscale;
+                            }
+                            cd.border_beam = eff_beam;
+                        }
+                        cd.border_sides = {
+                            positive_px(cd.border_sides.left) * wscale,
+                            positive_px(cd.border_sides.right) * wscale,
+                            positive_px(cd.border_sides.top) * wscale,
+                            positive_px(cd.border_sides.bottom) * wscale,
+                        };
+                        cd.border_dash_px = positive_px(cd.border_dash_px) * wscale;
+                        cd.border_gap_px = positive_px(cd.border_gap_px) * wscale;
+                        cd.scroll_fade_px = eff_scroll_fade_px;
+                        cd.edge_fade = eff_edge_fade;
+                        if (cd.shadow_count > 4u) cd.shadow_count = 4u;
+                        for (uint8_t si = 0u; si < cd.shadow_count; ++si) {
+                            cd.shadows[si].color = resolve_theme_color(cd.shadows[si].color, thm.shadow);
+                            if (scaled) {
+                                cd.shadows[si].blur_px *= wscale;
+                                cd.shadows[si].spread_px *= wscale;
+                                cd.shadows[si].offset.x *= wscale;
+                                cd.shadows[si].offset.y *= wscale;
+                            }
+                        }
+                        if (has_multi_grad) resolve_gradient_theme_colors(&cd.gradient, thm);
+                    }
+                }
             }
-            if (const VisualLayerNode* parent_layer = build ? build->previous_layer : ctx->active_ui->current_layer;
+
+            if (has_anim_layer) {
+                push_layer({.opacity = eff_opacity});
+                if (build && ui.current_layer != build->previous_layer) {
+                    (void)ensure_box_extra_cold(ctx->frame_arena, extra);
+                    const_cast<VisualLayerNode*>(ui.current_layer)->source_box = extra;
+                }
+            }
+            if (const VisualLayerNode* parent_layer = build ? build->previous_layer : ui.current_layer;
                 parent_layer && !parent_layer->source_box && !parent_layer->pivot_box) {
+                (void)ensure_box_extra_cold(ctx->frame_arena, extra);
                 const_cast<VisualLayerNode*>(parent_layer)->pivot_box = extra;
             }
-            extra->layer=ctx->active_ui->current_layer;
-            extra->keyboard_focus_ring = focus_ring;
-            extra->focus_ring_color = thm.focus_ring;
-            extra->focus_ring_radius_px = thm.radius_small_px * 0.8f;
-            extra->scrollbar_track = thm.scrollbar_track;
-            extra->scrollbar_thumb = thm.scrollbar_thumb;
-            extra->scrollbar_thumb_hover = thm.scrollbar_thumb_hover;
-            extra->scrollbar_thumb_drag = thm.scrollbar_thumb_drag;
+            extra->layer = ui.current_layer;
         }
     }
 
@@ -1931,94 +2043,138 @@ void begin_box(const BoxDesc& desc_in) noexcept {
         *out_cnt = static_cast<uint16_t>(n);
     };
 
-    LayoutNodeConfig decl = {};
-    decl.width = desc.width;
-    decl.height = desc.height;
-    decl.padding = desc.padding;
-    decl.margin = desc.margin;
-    decl.child_gap = std::isfinite(desc.gap) && desc.gap > 0.0f ? desc.gap : 0.0f;
-    decl.cross_gap = std::isfinite(desc.row_gap) && desc.row_gap >= 0.0f ? desc.row_gap : decl.child_gap;
-    decl.axis = desc.axis;
-    decl.align_x = desc.align_x;
-    decl.align_y = desc.align_y;
-    decl.justify = desc.justify;
-    decl.align_self = desc.align_self;
-    decl.flex_grow = std::isfinite(desc.flex_grow) && desc.flex_grow > 0.0f ? desc.flex_grow : 0.0f;
-    decl.flex_shrink = std::isfinite(desc.flex_shrink) && desc.flex_shrink >= 0.0f ? desc.flex_shrink : 1.0f;
-    decl.aspect_ratio = std::isfinite(desc.aspect_ratio) && desc.aspect_ratio > 0.0f ? desc.aspect_ratio : 0.0f;
-    decl.wrap = desc.wrap;
-    decl.rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
-    decl.shrink_width = desc.shrink_width;
-    decl.shrink_height = desc.shrink_height;
-    decl.grid_columns = desc.grid_columns;
-    decl.grid_col_span = desc.grid_col_span > 0u ? desc.grid_col_span : 1u;
-    decl.grid_row_span = desc.grid_row_span > 0u ? desc.grid_row_span : 1u;
-    pack_grid_tracks(desc.grid_tracks, &decl.grid_col_tracks, &decl.grid_col_track_count);
-    pack_grid_tracks(desc.grid_row_tracks, &decl.grid_row_tracks, &decl.grid_row_track_count);
-    decl.corner_radius = desc.radius;
-    decl.nonrect_clip = any_clip &&
-        (desc.radius.tl > 0.0f || desc.radius.tr > 0.0f || desc.radius.br > 0.0f || desc.radius.bl > 0.0f ||
-         desc.edge_fade.left > 0.0f || desc.edge_fade.right > 0.0f || desc.edge_fade.top > 0.0f ||
-         desc.edge_fade.bottom > 0.0f || desc.scroll_fade_px > 0.0f);
-    decl.hitbox_behavior = eff_hitbox;
+    LayoutNode& ln = ui.layout->nodes.data[node_idx];
+    LayoutNodeHotCfg& decl = ln.cfg;
+    decl.width = scaled ? scale_sizing(desc_in.width, wscale) : desc_in.width;
+    decl.height = scaled ? scale_sizing(desc_in.height, wscale) : desc_in.height;
+    decl.padding = scaled ? scale_padding(desc_in.padding, wscale) : desc_in.padding;
+    const float raw_gap = scaled ? (desc_in.gap * wscale) : desc_in.gap;
+    decl.child_gap = std::isfinite(raw_gap) && raw_gap > 0.0f ? raw_gap : 0.0f;
+    decl.axis = desc_in.axis;
+    decl.align_x = desc_in.align_x;
+    decl.align_y = desc_in.align_y;
+    decl.justify = desc_in.justify;
     decl.user_data = extra;
 
-    if ((has_visual || is_floating_blocker || eff_hitbox == HitboxBehavior::BlockMouse || desc.id || (extra && extra->layer)) && extra) {
-        decl.emit_custom = true;
-        decl.custom_data = extra;
-    }
-    if (desc.attach_to != AttachTo::None) {
-        decl.attach_to = desc.attach_to;
-        decl.attach_element_id = desc.attach_element_id;
-        decl.anchor_element = desc.anchor_element;
-        decl.anchor_parent = desc.anchor_parent;
-        decl.floating_offset = desc.floating_offset;
-        decl.z_index = desc.z_index;
-        decl.clip_to_parent = desc.clip_to_parent;
-        decl.clamp_to_viewport = desc.clamp_to_viewport;
-        decl.flip_on_overflow = desc.flip_on_overflow;
-    } else if (desc.position_mode == PositionMode::Absolute ||
-               desc.position_mode == PositionMode::Fixed ||
-               desc.position_mode == PositionMode::Sticky) {
-        decl.position_mode = desc.position_mode;
-        decl.insets = desc.insets;
-        decl.z_index = desc.z_index;
-        decl.clip_to_parent = desc.clip_to_parent;
-        decl.absolute_scrolls_with_parent = desc.absolute_scrolls_with_parent;
+    ln.wrap = desc_in.wrap;
+    ln.rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
+    ln.shrink_width = desc_in.shrink_width;
+    ln.shrink_height = desc_in.shrink_height;
+    ln.nonrect_clip = any_clip &&
+        (eff_radius.tl > 0.0f || eff_radius.tr > 0.0f || eff_radius.br > 0.0f || eff_radius.bl > 0.0f || has_fade);
+
+    if ((has_visual || is_floating_blocker || eff_hitbox == HitboxBehavior::BlockMouse || desc_in.id || (extra && extra->layer)) && extra) {
+        ln.emit_custom = true;
     }
     if (any_clip) {
-        decl.clip_x = desc.clip_children || desc.scroll_x || desc.shrink_width;
-        decl.clip_y = desc.clip_children || desc.scroll_y || desc.shrink_height;
-        decl.scroll_x = desc.scroll_x;
-        decl.scroll_y = desc.scroll_y;
-        if (is_scroll && box_ws) {
-            if (desc.scroll_y && desc.stick_to_bottom && box_ws->scroll_stuck_bottom) {
-                box_ws->scroll_pos.y = box_ws->scroll_max.y;
-                box_ws->scroll_vel.y = 0.0f;
-            }
-            decl.child_offset = Vec2{ -box_ws->scroll_pos.x, -box_ws->scroll_pos.y };
-        }
+        ln.clip_x = desc_in.clip_children || desc_in.scroll_x || desc_in.shrink_width;
+        ln.clip_y = desc_in.clip_children || desc_in.scroll_y || desc_in.shrink_height;
+        ln.scroll_x = desc_in.scroll_x;
+        ln.scroll_y = desc_in.scroll_y;
     }
-    if ((has_border && (any_clip || has_segmented_border(eff_desc))) || (any_clip && has_scrollbar) || has_beam) {
-        decl.emit_border = true;
+    if ((has_border && (any_clip || has_seg_border)) || (any_clip && has_scrollbar) || has_beam) {
+        ln.emit_border = true;
     }
 
-    layout_configure_open(ctx->active_ui->layout, decl);
-    const uint32_t aid = ctx->active_ui->layout->nodes.data[node_idx].id;
-    constexpr uint32_t kScrollBits =
-        12u | a11y_action_bit(A11yAction::ScrollUp) | a11y_action_bit(A11yAction::ScrollDown);
-    auto* semantic = a11y_emit(ctx, desc.id ? desc.id : aid, is_scroll ? A11yRole::ScrollArea : A11yRole::Group, {}, {}, 0, (is_scroll ? kScrollBits : 0u) | (desc.id ? 2u : 0u) | (desc.focusable ? 1u : 0u));
-    if (semantic) { semantic->elem_id = aid; ctx->a11y_parent = semantic; }
+    const bool has_margin = (desc_in.margin.left != 0.0f || desc_in.margin.right != 0.0f ||
+                             desc_in.margin.top != 0.0f || desc_in.margin.bottom != 0.0f);
+    const bool has_custom_row_gap = (std::isfinite(desc_in.row_gap) && desc_in.row_gap >= 0.0f);
+    const bool has_pos = (desc_in.attach_to != AttachTo::None ||
+                          desc_in.position_mode == PositionMode::Absolute ||
+                          desc_in.position_mode == PositionMode::Fixed ||
+                          desc_in.position_mode == PositionMode::Sticky);
+    const bool has_scroll_off = (any_clip && is_scroll && box_ws != nullptr);
+    const bool need_cold = has_margin || has_custom_row_gap || has_pos || has_scroll_off ||
+        desc_in.align_self != AlignSelf::Auto ||
+        desc_in.flex_grow != 0.0f || desc_in.flex_shrink != 1.0f || desc_in.aspect_ratio != 0.0f ||
+        desc_in.grid_columns != 0u || desc_in.grid_col_span > 1u || desc_in.grid_row_span > 1u ||
+        !desc_in.grid_tracks.empty() || !desc_in.grid_row_tracks.empty() ||
+        eff_hitbox != HitboxBehavior::Normal;
+
+    if (need_cold) {
+        if (LayoutNodeCold* cold = layout_ensure_cold(ui.layout, ln)) {
+            if (has_margin) cold->margin = scaled ? scale_padding(desc_in.margin, wscale) : desc_in.margin;
+            if (has_custom_row_gap) {
+                cold->cross_gap = scaled ? (desc_in.row_gap * wscale) : desc_in.row_gap;
+                cold->has_custom_cross_gap = true;
+            }
+            cold->align_self = desc_in.align_self;
+            cold->flex_grow = std::isfinite(desc_in.flex_grow) && desc_in.flex_grow > 0.0f ? desc_in.flex_grow : 0.0f;
+            cold->flex_shrink = std::isfinite(desc_in.flex_shrink) && desc_in.flex_shrink >= 0.0f ? desc_in.flex_shrink : 1.0f;
+            cold->aspect_ratio = std::isfinite(desc_in.aspect_ratio) && desc_in.aspect_ratio > 0.0f ? desc_in.aspect_ratio : 0.0f;
+            cold->grid_columns = desc_in.grid_columns;
+            cold->grid_col_span = desc_in.grid_col_span > 0u ? desc_in.grid_col_span : 1u;
+            cold->grid_row_span = desc_in.grid_row_span > 0u ? desc_in.grid_row_span : 1u;
+            if (!desc_in.grid_tracks.empty()) pack_grid_tracks(desc_in.grid_tracks, &cold->grid_col_tracks, &cold->grid_col_track_count);
+            if (!desc_in.grid_row_tracks.empty()) pack_grid_tracks(desc_in.grid_row_tracks, &cold->grid_row_tracks, &cold->grid_row_track_count);
+            cold->hitbox_behavior = eff_hitbox;
+            if (desc_in.attach_to != AttachTo::None) {
+                cold->attach_to = desc_in.attach_to;
+                cold->attach_element_id = desc_in.attach_element_id;
+                cold->anchor_element = desc_in.anchor_element;
+                cold->anchor_parent = desc_in.anchor_parent;
+                cold->floating_offset = scaled ? Vec2{desc_in.floating_offset.x * wscale, desc_in.floating_offset.y * wscale} : desc_in.floating_offset;
+                cold->z_index = desc_in.z_index;
+                cold->clip_to_parent = desc_in.clip_to_parent;
+                cold->clamp_to_viewport = desc_in.clamp_to_viewport;
+                cold->flip_on_overflow = desc_in.flip_on_overflow;
+            } else if (desc_in.position_mode == PositionMode::Absolute ||
+                       desc_in.position_mode == PositionMode::Fixed ||
+                       desc_in.position_mode == PositionMode::Sticky) {
+                cold->position_mode = desc_in.position_mode;
+                Insets ins = desc_in.insets;
+                ins.mask &= InsetFlag_All;
+                ins.left = std::isfinite(ins.left) ? ins.left * wscale : 0.0f;
+                ins.top = std::isfinite(ins.top) ? ins.top * wscale : 0.0f;
+                ins.right = std::isfinite(ins.right) ? ins.right * wscale : 0.0f;
+                ins.bottom = std::isfinite(ins.bottom) ? ins.bottom * wscale : 0.0f;
+                cold->insets = ins;
+                cold->z_index = desc_in.z_index;
+                cold->clip_to_parent = desc_in.clip_to_parent;
+                cold->absolute_scrolls_with_parent = desc_in.absolute_scrolls_with_parent;
+            }
+            if (has_scroll_off) {
+                if (desc_in.scroll_y && desc_in.stick_to_bottom && box_ws->scroll_stuck_bottom) {
+                    box_ws->scroll_pos.y = box_ws->scroll_max.y;
+                    box_ws->scroll_vel.y = 0.0f;
+                }
+                cold->child_offset = Vec2{ -box_ws->scroll_pos.x, -box_ws->scroll_pos.y };
+            }
+        }
+    }
+
+    layout_attach_open(ui.layout, node_idx);
+    ln.has_layer = (extra && extra->layer != nullptr) || scaled;
+    ln.has_overflow_visual = has_multi_shadow || has_blur || has_beam || has_seg_border || focus_ring ||
+        (has_border && desc_in.border_align != BorderAlign::Inside);
+    if (ctx->a11y_defer_build) {
+        ln.a11y_kind = LayoutA11yKind::Box;
+        ln.a11y_focusable = desc_in.focusable;
+        ++ctx->a11y_deferred_count;
+    } else {
+        const uint32_t aid = ln.id;
+        constexpr uint32_t kScrollBits =
+            12u | a11y_action_bit(A11yAction::ScrollUp) | a11y_action_bit(A11yAction::ScrollDown);
+        auto* semantic = a11y_emit(ctx, desc_in.id ? desc_in.id : aid, is_scroll ? A11yRole::ScrollArea : A11yRole::Group, {}, {}, 0, (is_scroll ? kScrollBits : 0u) | (desc_in.id ? 2u : 0u) | (desc_in.focusable ? 1u : 0u));
+        if (semantic) { semantic->elem_id = aid; semantic->layout_node_idx = node_idx; ctx->a11y_parent = semantic; }
+    }
 }
 
 void end_box() noexcept {
-    if (!current_context() || !current_context()->in_frame) {
+    Context* ctx = current_context();
+    if (!ctx || !ctx->in_frame) {
         return;
     }
-    if (current_context()->a11y_parent) current_context()->a11y_parent = current_context()->a11y_parent->parent;
-    layout_close(current_context()->active_ui->layout);
-    auto& ui=*current_context()->active_ui;
-    if(ui.box_build_stack) {ui.current_layer=ui.box_build_stack->previous_layer;ui.box_build_stack=ui.box_build_stack->parent;}
+    if (!ctx->a11y_defer_build && ctx->a11y_parent) ctx->a11y_parent = ctx->a11y_parent->parent;
+    auto& ui = *ctx->active_ui;
+    layout_close(ui.layout);
+    if (ui.box_build_depth > 0u) {
+        if (ui.box_build_stack && ui.box_build_stack->depth == ui.box_build_depth) {
+            ui.current_layer = ui.box_build_stack->previous_layer;
+            ui.box_build_stack = ui.box_build_stack->parent;
+        }
+        --ui.box_build_depth;
+    }
 }
 
 void box(const BoxDesc& desc) noexcept {
@@ -2029,7 +2185,24 @@ void box(const BoxDesc& desc) noexcept {
 static void register_selectable_text(Context* ctx, uint32_t element_id, const char* full_utf8, uint32_t total_bytes, bool is_static_backing) noexcept {
     auto& ui = *ctx->active_ui;
     const uint32_t active_gid = (ui.sel_group_depth > 0u) ? ui.sel_group_stack[ui.sel_group_depth - 1u] : 0u;
-    WidgetState* ws = state_map_get_or_insert(ui, element_id);
+    const bool allowed = !ui.modal_scope || focus_scope_contains(ui,ui.modal_scope);
+    if (allowed && reserve_focus(&ui)) ui.focus_order[ui.focus_count++] = element_id;
+    WidgetState* ws = state_map_find(&ui.states, element_id);
+    if (!ws && active_gid == 0u && !ui.left_pressed_this_frame && !ui.mouse_captured &&
+        ui.focus_id != element_id && ui.active_id != element_id &&
+        ui.topmost_hovered_id != element_id && ui.hovered_span_id != element_id &&
+        ui.canvas_depth == 0u && ui.modal_scope == 0u && !os_a11y_provider_active(ctx))
+    {
+        ui.has_lazy_selectable = true;
+        ui.frame_selectables.push(FrameSelectableText{
+            .id = element_id,
+            .text_len = total_bytes,
+            .text_ptr = full_utf8,
+            .is_static = is_static_backing,
+        });
+        return;
+    }
+    if (!ws) ws = state_map_get_or_insert(ui, element_id);
     WidgetCold* c = ensure_widget_cold(ws);
     if (!c) return;
     ws->is_user_element = true; ws->is_text_span = true; ws->is_selectable_text = true; ws->is_focusable = true;
@@ -2037,8 +2210,6 @@ static void register_selectable_text(Context* ctx, uint32_t element_id, const ch
     ws->is_text_input_writable = false; ws->is_scroll_x = false; ws->is_scroll_y = false;
     c->owner_canvas_id = ui.canvas_depth ? ui.canvas_stack[ui.canvas_depth-1u].id : 0u;
     ws->focus_scope = ui.modal_scope && focus_scope_contains(ui,ui.modal_scope) ? ui.modal_scope : ui.focus_scope;
-    const bool allowed = !ui.modal_scope || focus_scope_contains(ui,ui.modal_scope);
-    if (allowed && reserve_focus(&ui)) ui.focus_order[ui.focus_count++] = element_id;
     c->sel_text_ptr = full_utf8; c->sel_text_len = total_bytes;
     c->sel_group_id = active_gid;
     c->sel_text_epoch = ctx->arena_epoch; c->sel_text_static = is_static_backing;
@@ -2121,15 +2292,13 @@ void text(Str content, const TextDesc& desc) noexcept {
     const float raw_px = (desc.font_size_px > 0.0f) ? desc.font_size_px : 14.0f;
     const float clamped_px = clamp_range(raw_px * wscale * tscale, 0.25f, 65535.0f);
 
-    const Theme& thm = active_theme(ctx);
-    const Color eff_color = resolve_theme_color(desc.color, thm.text_primary);
-    const Color eff_sel_color = resolve_theme_color(desc.selection_color, thm.selection);
+    const Color eff_color = desc.color.is_theme_auto() ? active_theme(ctx).text_primary : desc.color;
 
     LayoutTextConfig cfg = {};
     cfg.text_color = eff_color;
     cfg.font_id = (desc.font_id < kMaxFontSlots) ? desc.font_id : kFontSans;
     cfg.font_size_px = clamped_px;
-    cfg.letter_spacing = std::isfinite(desc.letter_spacing) ? desc.letter_spacing * wscale : 0.0f;
+    cfg.letter_spacing = (desc.letter_spacing != 0.0f && std::isfinite(desc.letter_spacing)) ? desc.letter_spacing * wscale : 0.0f;
     cfg.line_height = desc.line_height_px > 0.0f ? (desc.line_height_px * wscale * tscale) : 0.0f;
     cfg.ellipsis = desc.ellipsis;
     cfg.max_lines = desc.max_lines;
@@ -2157,6 +2326,7 @@ void text(Str content, const TextDesc& desc) noexcept {
         : 0u;
     SelectableTextExtra* extra = nullptr;
     if (eff_sel_id != 0u || ctx->active_ui->current_layer) {
+        const Color eff_sel_color = resolve_theme_color(desc.selection_color, active_theme(ctx).selection);
         extra = ctx->frame_arena.alloc<SelectableTextExtra>();
         if (!extra) return;
         extra->layer = ctx->active_ui->current_layer;
@@ -2168,10 +2338,18 @@ void text(Str content, const TextDesc& desc) noexcept {
             if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) sm->has_interactive = true;
         }
     }
-    const uint32_t cid = layout_open_text(ctx->active_ui->layout, text_str, cfg);
+    uint32_t text_node_idx = kLayoutInvalidNode;
+    const uint32_t cid = layout_open_text(ctx->active_ui->layout, text_str, cfg, &text_node_idx);
     if (cid != 0u) {
-        auto* n = a11y_emit(ctx, eff_sel_id ? eff_sel_id : (desc.id ? desc.id : cid), A11yRole::StaticText, content);
-        if (n) n->elem_id = cid;
+        if (ctx->a11y_defer_build) {
+            LayoutNode& tln = ctx->active_ui->layout->nodes.data[text_node_idx];
+            tln.a11y_kind = LayoutA11yKind::Text;
+            ctx->active_ui->layout->text_data.data[tln.text_idx].explicit_a11y_id = desc.id;
+            ++ctx->a11y_deferred_count;
+        } else {
+            auto* n = a11y_emit(ctx, eff_sel_id ? eff_sel_id : (desc.id ? desc.id : cid), A11yRole::StaticText, Str{text_str.chars, text_str.length, true});
+            if (n) { n->elem_id = cid; n->layout_node_idx = text_node_idx; }
+        }
         if (extra) extra->elem_id = cid;
     }
 }
@@ -2343,6 +2521,8 @@ void text_spans(std::span<const TextSpan> spans, const RichTextDesc& desc) noexc
     rich->span_count = out_idx;
     rich->full_utf8 = full_utf8;
     rich->total_bytes = total_bytes;
+    rich->plain_utf8 = plain_utf8;
+    rich->plain_bytes = text_bytes;
     rich->has_icon_markers = icon_count != 0u;
     rich->line_height_px = final_lh;
     rich->max_ascent_px = max_asc;
@@ -2385,11 +2565,19 @@ void text_spans(std::span<const TextSpan> spans, const RichTextDesc& desc) noexc
         if (any_interactive) sm->has_interactive = true;
     }
 
-    const uint32_t cid = layout_open_text(ctx->active_ui->layout, Str{full_utf8, total_bytes, false}, cfg);
+    uint32_t rich_node_idx = kLayoutInvalidNode;
+    const uint32_t cid = layout_open_text(ctx->active_ui->layout, Str{full_utf8, total_bytes, false}, cfg, &rich_node_idx);
     if (cid != 0u) {
         rich->elem_id = cid;
-        auto* n = a11y_emit(ctx, desc.id ? desc.id : cid, A11yRole::StaticText, {plain_utf8, text_bytes});
-        if (n) n->elem_id = cid;
+        if (ctx->a11y_defer_build) {
+            LayoutNode& rln = ctx->active_ui->layout->nodes.data[rich_node_idx];
+            rln.a11y_kind = LayoutA11yKind::Text;
+            ctx->active_ui->layout->text_data.data[rln.text_idx].explicit_a11y_id = desc.id;
+            ++ctx->a11y_deferred_count;
+        } else {
+            auto* n = a11y_emit(ctx, desc.id ? desc.id : cid, A11yRole::StaticText, Str{plain_utf8, text_bytes, true});
+            if (n) { n->elem_id = cid; n->layout_node_idx = rich_node_idx; }
+        }
     }
 }
 
@@ -2430,7 +2618,8 @@ void image(const ImageDesc& desc_in) noexcept {
     extra->layer=ctx->active_ui->current_layer;
     extra->desc = desc;
 
-    if (layout_open(ctx->active_ui->layout, desc.id) == kLayoutInvalidNode) {
+    const uint32_t img_node_idx = layout_open(ctx->active_ui->layout, desc.id);
+    if (img_node_idx == kLayoutInvalidNode) {
         return;
     }
 
@@ -2439,12 +2628,14 @@ void image(const ImageDesc& desc_in) noexcept {
     decl.height = desc.height;
     decl.aspect_ratio = std::isfinite(desc.aspect_ratio) && desc.aspect_ratio > 0.0f ? desc.aspect_ratio : 0.0f;
     decl.grid_col_span = desc.grid_col_span > 0u ? desc.grid_col_span : 1u;
-    decl.corner_radius = desc.radius;
     decl.emit_image = true;
     decl.image_data = extra;
     decl.user_data = extra;
 
     layout_configure_open(ctx->active_ui->layout, decl);
+    if (extra->layer != nullptr) {
+        ctx->active_ui->layout->nodes.data[img_node_idx].has_layer = true;
+    }
     layout_close(ctx->active_ui->layout);
 }
 
@@ -2474,7 +2665,8 @@ void icon(const IconDesc& desc_in) noexcept {
             }
         }
     }
-    if (layout_open(ctx->active_ui->layout, desc.id) == kLayoutInvalidNode) {
+    const uint32_t icon_node_idx = layout_open(ctx->active_ui->layout, desc.id);
+    if (icon_node_idx == kLayoutInvalidNode) {
         return;
     }
 
@@ -2485,13 +2677,19 @@ void icon(const IconDesc& desc_in) noexcept {
     if (extra) {
         extra->layer = ctx->active_ui->current_layer;
         extra->kind = CustomCmdKind::Icon;
-        extra->desc.id = desc.id;
-        extra->icon_desc = desc;
+        extra->id = desc.id;
+        if (BoxExtraCold* c = ensure_box_extra_cold(ctx->frame_arena, extra)) {
+            c->icon_desc = desc;
+        }
         decl.emit_custom = true;
         decl.custom_data = extra;
         decl.user_data = extra;
     }
     layout_configure_open(ctx->active_ui->layout, decl);
+    if (icon_node_idx < ctx->active_ui->layout->nodes.count) {
+        ctx->active_ui->layout->nodes.data[icon_node_idx].has_overflow_visual = (desc.scale != 1.0f || desc.rotation_rad != 0.0f);
+        ctx->active_ui->layout->nodes.data[icon_node_idx].has_layer = (extra && extra->layer != nullptr) || wscale != 1.0f;
+    }
     layout_close(ctx->active_ui->layout);
 }
 
@@ -2868,7 +3066,26 @@ const HitboxEntry* element_geometry_hitbox(WindowUiState& ui, uint32_t id, Hitbo
         cached.visible_rect = rect_intersect(cached.visual_rect, range.clip);
         return &cached;
     }
-    return live;
+    if (live) return live;
+    if (ui.layout) {
+        bool found = false;
+        const Rect r = layout_engine_bounds(ui.layout, id, &found);
+        if (found) {
+            cached = HitboxEntry{
+                .id = id,
+                .layout_elem_id = id,
+                .world_scale = 1.0f,
+                .layout_rect = r,
+                .visual_rect = r,
+                .visible_rect = {},
+                .local_scale = {1.0f, 1.0f},
+                .visual_opacity = 1.0f,
+                .behavior = HitboxBehavior::Passthrough,
+            };
+            return &cached;
+        }
+    }
+    return nullptr;
 }
 }
 
@@ -2949,7 +3166,28 @@ Rect element_bounds(uint32_t element_id) noexcept {
     }
     bool found = false;
     const Rect b = layout_engine_bounds(ctx->active_ui->layout, element_id, &found);
-    return found ? b : Rect{};
+    if (found) return b;
+    if (ctx->active_ui->has_lazy_selectable &&
+        (ctx->active_ui->span_hitbox_bloom & (1ull << (hash_u32(element_id) & 63u))) != 0u)
+    {
+        float min_x = 0.0f, min_y = 0.0f, max_x = 0.0f, max_y = 0.0f;
+        for (uint32_t i = 0u; i < ctx->active_ui->hitboxes.count; ++i) {
+            const HitboxEntry& h = ctx->active_ui->hitboxes.data[i];
+            if (!h.is_text_span || h.id != element_id) continue;
+            const Rect& r = h.layout_rect;
+            if (!found) {
+                min_x = r.x; min_y = r.y; max_x = r.x + r.w; max_y = r.y + r.h;
+                found = true;
+            } else {
+                if (r.x < min_x) min_x = r.x;
+                if (r.y < min_y) min_y = r.y;
+                if (r.x + r.w > max_x) max_x = r.x + r.w;
+                if (r.y + r.h > max_y) max_y = r.y + r.h;
+            }
+        }
+        return found ? Rect{ min_x, min_y, max_x - min_x, max_y - min_y } : Rect{};
+    }
+    return {};
 }
 
 static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool retain_layout) noexcept {
@@ -2969,7 +3207,7 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
     bool rectangular_ancestors = true;
     if (cache_eligible && !retain_layout) {
         for (const uint32_t idx : std::span(ui.layout->open_stack.data, ui.layout->open_stack.count)) {
-            if (ui.layout->nodes.data[idx].cfg.nonrect_clip) {
+            if (ui.layout->nodes.data[idx].nonrect_clip) {
                 rectangular_ancestors = false;
                 break;
             }
@@ -3024,6 +3262,7 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
                 }
             }
             if (!interactive_hot && a11y_reserve_cached_subtree(ctx, *entry)) {
+                if (ctx->a11y_defer_build) a11y_materialize_from_layout(ctx);
                 if (auto* meta = ctx->frame_arena.alloc<SubtreeMeta>()) {
                     *meta = SubtreeMeta{
                         .id = subtree_id,
@@ -3067,6 +3306,7 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
     // Track nested scopes so their ends cannot close the outer capture.
     ++ui.subtree_depth;
     if (!cache_eligible) return true;
+    if (ctx->a11y_defer_build) a11y_materialize_from_layout(ctx);
 
     SubtreeMeta* meta = ctx->frame_arena.alloc<SubtreeMeta>();
     if (!meta) return true;

@@ -561,6 +561,19 @@ void os_a11y_detach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
 #endif
 }
 
+bool os_a11y_provider_active(const Context* ctx) noexcept {
+#if defined(_WIN32) && ETCH_ENABLE_OS_A11Y
+    return win32_a11y_provider_active(ctx);
+#elif (defined(ETCH_USE_ACCESSKIT) || (defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX) || defined(__linux__)) && ETCH_ENABLE_OS_A11Y
+    if (!ctx || !ctx->enable_os_a11y || ctx->headless || !ctx->active_window) return false;
+    const ClaimedWindowSlot* slot = find_claimed_slot(ctx, ctx->active_window);
+    return slot && slot->os_a11y != nullptr;
+#else
+    (void)ctx;
+    return false;
+#endif
+}
+
 void os_a11y_notify_commit(Context* ctx) noexcept {
 #if defined(_WIN32) && ETCH_ENABLE_OS_A11Y
     win32_a11y_notify_commit(ctx);

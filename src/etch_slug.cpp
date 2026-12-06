@@ -117,6 +117,8 @@ void* map_or_load_font_file(const char* path, size_t* out_size, bool* out_mapped
 }
 
 void destroy_font_slot(FontSlot* slot) noexcept {
+    std::free(slot->ascii_fast);
+    slot->ascii_fast = nullptr;
     release_platform_font_face(slot);
     if (slot->hb_font) hb_font_destroy(slot->hb_font);
     if (!slot->is_variation) {
@@ -729,6 +731,7 @@ bool init_variation_into_slot(
     next.hb_font = var_font;
     next.dwrite_face = nullptr;
     next.dwrite_probed = false;
+    next.ascii_fast = nullptr;
     next.parent_slot = root_id;
     next.axis_count = axis_count;
     std::fill_n(next.axes, ETCH_COUNTOF(next.axes), FontAxisValue{});
@@ -1865,7 +1868,328 @@ uint32_t build_hb_features(const Context* ctx, const FontSlot& primary, hb_featu
     return count;
 }
 
+uint32_t build_hb_default_features(const FontSlot& primary, hb_feature_t* out, uint32_t cap) noexcept {
+    uint32_t count = 0u;
+    auto set_feat = [&](hb_tag_t tag, uint32_t value) noexcept {
+        if (tag == 0u) return;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (out[i].tag == tag) {
+                out[i].value = value;
+                return;
+            }
+        }
+        if (count < cap) {
+            out[count++] = hb_feature_t{ tag, value, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END };
+        }
+    };
+    set_feat(HB_TAG('k', 'e', 'r', 'n'), 1u);
+    set_feat(HB_TAG('l', 'i', 'g', 'a'), 1u);
+    set_feat(HB_TAG('c', 'a', 'l', 't'), 1u);
+    if (primary.tabular_numbers) {
+        set_feat(HB_TAG('t', 'n', 'u', 'm'), 1u);
+    }
+    const uint32_t def_n = primary.default_feature_count <= 8u ? primary.default_feature_count : 8u;
+    for (uint32_t i = 0u; i < def_n; ++i) {
+        set_feat(primary.default_features[i].tag, primary.default_features[i].value);
+    }
+    return count;
+}
+
 } // namespace
+
+AsciiFastFont* ensure_ascii_fast_font(Context* ctx, uint16_t slot_idx) noexcept {
+    if (!ctx || slot_idx >= ctx->atlas.slot_cap) return nullptr;
+    FontSlot& slot = ctx->atlas.slots[slot_idx];
+    if (slot.ascii_fast) return slot.ascii_fast;
+    auto* af = static_cast<AsciiFastFont*>(std::calloc(1u, sizeof(AsciiFastFont)));
+    if (!af) return nullptr;
+    slot.ascii_fast = af;
+    if (!slot.loaded || !slot.hb_font || !slot.hb_face || slot.has_color_emoji) {
+        af->disabled = 1u;
+        return af;
+    }
+
+    hb_feature_t features[16];
+    const uint32_t feat_count = build_hb_default_features(slot, features, 16u);
+    hb_buffer_t* tmp = hb_buffer_create();
+    if (!tmp) {
+        af->disabled = 1u;
+        return af;
+    }
+
+    hb_codepoint_t nominal_gid[AsciiFastFont::kCount] = {};
+    for (uint32_t i = 0u; i < AsciiFastFont::kCount; ++i) {
+        const char ch = static_cast<char>(AsciiFastFont::kFirst + i);
+        hb_font_get_nominal_glyph(slot.hb_font, static_cast<hb_codepoint_t>(static_cast<uint8_t>(ch)), &nominal_gid[i]);
+        hb_buffer_clear_contents(tmp);
+        hb_buffer_set_cluster_level(tmp, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
+        hb_buffer_add_utf8(tmp, &ch, 1, 0, 1);
+        hb_buffer_set_direction(tmp, HB_DIRECTION_LTR);
+        hb_buffer_set_script(tmp, HB_SCRIPT_LATIN);
+        hb_shape(slot.hb_font, tmp, features, feat_count);
+        unsigned int count = 0u;
+        const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(tmp, &count);
+        const hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(tmp, &count);
+        if (count == 1u && infos && pos && infos[0].codepoint != 0u && pos[0].x_offset == 0 && pos[0].y_offset == 0) {
+            af->glyph_id[i] = infos[0].codepoint;
+            af->adv_fu[i] = pos[0].x_advance;
+            af->adv_1px[i] = static_cast<float>(pos[0].x_advance) * slot.scale_1px;
+            af->char_class[i] = AsciiCharClass::Simple;
+        }
+    }
+    hb_buffer_destroy(tmp);
+
+    hb_face_t* face = slot.hb_face;
+    hb_set_t* lookups = hb_set_create();
+    hb_set_t* g_before = hb_set_create();
+    hb_set_t* g_input = hb_set_create();
+    hb_set_t* g_after = hb_set_create();
+    hb_set_t* g_output = hb_set_create();
+    hb_set_t* ascii_set = hb_set_create();
+    hb_set_t* closure_set = hb_set_create();
+    hb_set_t* ctx_unsafe = hb_set_create();
+    hb_set_t* liga_glyphs = hb_set_create();
+    if (!lookups || !g_before || !g_input || !g_after || !g_output ||
+        !ascii_set || !closure_set || !ctx_unsafe || !liga_glyphs)
+    {
+        if (lookups) hb_set_destroy(lookups);
+        if (g_before) hb_set_destroy(g_before);
+        if (g_input) hb_set_destroy(g_input);
+        if (g_after) hb_set_destroy(g_after);
+        if (g_output) hb_set_destroy(g_output);
+        if (ascii_set) hb_set_destroy(ascii_set);
+        if (closure_set) hb_set_destroy(closure_set);
+        if (ctx_unsafe) hb_set_destroy(ctx_unsafe);
+        if (liga_glyphs) hb_set_destroy(liga_glyphs);
+        af->disabled = 1u;
+        return af;
+    }
+
+    for (uint32_t i = 0u; i < AsciiFastFont::kCount; ++i) {
+        if (nominal_gid[i]) hb_set_add(ascii_set, nominal_gid[i]);
+        if (af->glyph_id[i]) hb_set_add(ascii_set, af->glyph_id[i]);
+    }
+    const unsigned int ascii_pop = hb_set_get_population(ascii_set);
+
+    const auto lookup_can_trigger_on_set = [&](hb_codepoint_t li, const hb_set_t* base_set, unsigned int base_pop, const hb_set_t* out_set) noexcept -> bool {
+        hb_set_set(closure_set, base_set);
+        hb_ot_layout_lookup_substitute_closure(face, li, closure_set);
+        if (hb_set_get_population(closure_set) > base_pop) return true;
+        // Also guard against substitutions that output another glyph already inside base_set.
+        hb_set_set(closure_set, out_set);
+        hb_set_intersect(closure_set, base_set);
+        return !hb_set_is_empty(closure_set);
+    };
+
+    const auto collect_gsub_lookups = [&](const hb_tag_t* feat_tags, bool ctx_only) noexcept {
+        hb_set_clear(lookups);
+        hb_ot_layout_collect_lookups(face, HB_OT_TAG_GSUB, nullptr, nullptr, feat_tags, lookups);
+        hb_codepoint_t li = HB_SET_VALUE_INVALID;
+        while (hb_set_next(lookups, &li)) {
+            hb_set_clear(g_before);
+            hb_set_clear(g_input);
+            hb_set_clear(g_after);
+            hb_set_clear(g_output);
+            hb_ot_layout_lookup_collect_glyphs(face, HB_OT_TAG_GSUB, li, g_before, g_input, g_after, g_output);
+            if (ctx_only && hb_set_is_empty(g_before) && hb_set_is_empty(g_after)) continue;
+            if (!lookup_can_trigger_on_set(li, ascii_set, ascii_pop, g_output)) continue;
+            // If lookahead-only (e.g. SegUIVar ccmp i/j + lookahead) and removing g_after \cap ascii_set prevents triggering,
+            // exclude only those lookahead ASCII glyphs so base letters remain on the fast path.
+            if (hb_set_is_empty(g_before) && !hb_set_is_empty(g_after)) {
+                hb_set_t* reduced = hb_set_copy(ascii_set);
+                if (reduced) {
+                    hb_set_subtract(reduced, g_after);
+                    const unsigned int rpop = hb_set_get_population(reduced);
+                    if (rpop < ascii_pop && !lookup_can_trigger_on_set(li, reduced, rpop, g_output)) {
+                        hb_set_set(closure_set, g_after);
+                        hb_set_intersect(closure_set, ascii_set);
+                        hb_set_union(ctx_unsafe, closure_set);
+                        hb_set_destroy(reduced);
+                        continue;
+                    }
+                    hb_set_destroy(reduced);
+                }
+            }
+            hb_set_union(ctx_unsafe, g_before);
+            hb_set_union(ctx_unsafe, g_input);
+            hb_set_union(ctx_unsafe, g_after);
+        }
+    };
+
+    if (hb_ot_layout_has_substitution(face)) {
+        hb_tag_t ctx_gsub_feats[20] = {
+            HB_TAG('c', 'c', 'm', 'p'), HB_TAG('r', 'l', 'i', 'g'), HB_TAG('c', 'l', 'i', 'g'),
+            HB_TAG('c', 'a', 'l', 't'), HB_TAG('r', 'c', 'l', 't'), HB_TAG_NONE,
+        };
+        uint32_t cf = 5u;
+        const uint32_t def_n = slot.default_feature_count <= 8u ? slot.default_feature_count : 8u;
+        for (uint32_t i = 0u; i < def_n && cf < 18u; ++i) {
+            const hb_tag_t t = slot.default_features[i].tag;
+            if (slot.default_features[i].value != 0u &&
+                t != HB_TAG('k', 'e', 'r', 'n') && t != HB_TAG('l', 'i', 'g', 'a') &&
+                t != HB_TAG('t', 'n', 'u', 'm') && t != HB_TAG('l', 'n', 'u', 'm') &&
+                t != HB_TAG('o', 'n', 'u', 'm') && t != HB_TAG('p', 'n', 'u', 'm') &&
+                t != HB_TAG('z', 'e', 'r', 'o'))
+            {
+                ctx_gsub_feats[cf++] = t;
+            }
+        }
+        ctx_gsub_feats[cf] = HB_TAG_NONE;
+        collect_gsub_lookups(ctx_gsub_feats, false);
+
+        const hb_tag_t single_gsub_feats[] = {
+            HB_TAG('l', 'o', 'c', 'l'), HB_TAG('r', 'v', 'r', 'n'), HB_TAG('t', 'n', 'u', 'm'), HB_TAG_NONE,
+        };
+        collect_gsub_lookups(single_gsub_feats, true);
+
+        const hb_tag_t liga_feats[] = { HB_TAG('l', 'i', 'g', 'a'), HB_TAG_NONE };
+        hb_set_clear(lookups);
+        hb_ot_layout_collect_lookups(face, HB_OT_TAG_GSUB, nullptr, nullptr, liga_feats, lookups);
+        hb_codepoint_t li = HB_SET_VALUE_INVALID;
+        while (hb_set_next(lookups, &li)) {
+            hb_set_clear(g_before);
+            hb_set_clear(g_input);
+            hb_set_clear(g_after);
+            hb_set_clear(g_output);
+            hb_ot_layout_lookup_collect_glyphs(face, HB_OT_TAG_GSUB, li, g_before, g_input, g_after, g_output);
+            if (!lookup_can_trigger_on_set(li, ascii_set, ascii_pop, g_output)) continue;
+            if (!hb_set_is_empty(g_before) || !hb_set_is_empty(g_after)) {
+                hb_set_union(ctx_unsafe, g_before);
+                hb_set_union(ctx_unsafe, g_input);
+                hb_set_union(ctx_unsafe, g_after);
+            } else {
+                hb_set_union(liga_glyphs, g_input);
+            }
+        }
+    }
+
+    bool has_kern = false;
+    if (hb_ot_layout_has_positioning(face)) {
+        const auto intersects_ascii = [&](const hb_set_t* s) noexcept -> bool {
+            hb_set_set(closure_set, s);
+            hb_set_intersect(closure_set, ascii_set);
+            return !hb_set_is_empty(closure_set);
+        };
+        const hb_tag_t nonkern_gpos_feats[] = {
+            HB_TAG('c', 'u', 'r', 's'), HB_TAG('d', 'i', 's', 't'),
+            HB_TAG('m', 'a', 'r', 'k'), HB_TAG('m', 'k', 'm', 'k'),
+            HB_TAG_NONE,
+        };
+        hb_set_clear(lookups);
+        hb_ot_layout_collect_lookups(face, HB_OT_TAG_GPOS, nullptr, nullptr, nonkern_gpos_feats, lookups);
+        hb_codepoint_t li = HB_SET_VALUE_INVALID;
+        while (hb_set_next(lookups, &li)) {
+            hb_set_clear(g_before);
+            hb_set_clear(g_input);
+            hb_set_clear(g_after);
+            hb_ot_layout_lookup_collect_glyphs(face, HB_OT_TAG_GPOS, li, g_before, g_input, g_after, nullptr);
+            if (!intersects_ascii(g_input)) continue;
+            if (!hb_set_is_empty(g_before) && !intersects_ascii(g_before)) continue;
+            if (!hb_set_is_empty(g_after) && !intersects_ascii(g_after)) continue;
+            hb_set_union(ctx_unsafe, g_before);
+            hb_set_union(ctx_unsafe, g_input);
+            hb_set_union(ctx_unsafe, g_after);
+        }
+
+        const hb_tag_t kern_feats[] = { HB_TAG('k', 'e', 'r', 'n'), HB_TAG_NONE };
+        hb_set_clear(lookups);
+        hb_ot_layout_collect_lookups(face, HB_OT_TAG_GPOS, nullptr, nullptr, kern_feats, lookups);
+        if (!hb_set_is_empty(lookups)) {
+            has_kern = true;
+            li = HB_SET_VALUE_INVALID;
+            while (hb_set_next(lookups, &li)) {
+                hb_set_clear(g_before);
+                hb_set_clear(g_input);
+                hb_set_clear(g_after);
+                hb_ot_layout_lookup_collect_glyphs(face, HB_OT_TAG_GPOS, li, g_before, g_input, g_after, nullptr);
+                if (!hb_set_is_empty(g_before) || !hb_set_is_empty(g_after)) {
+                    hb_set_union(ctx_unsafe, g_before);
+                    hb_set_union(ctx_unsafe, g_input);
+                    hb_set_union(ctx_unsafe, g_after);
+                }
+            }
+        }
+    }
+    if (!has_kern) {
+        if (hb_blob_t* kern_blob = hb_face_reference_table(face, HB_TAG('k', 'e', 'r', 'n'))) {
+            has_kern = hb_blob_get_length(kern_blob) > 0u;
+            hb_blob_destroy(kern_blob);
+        }
+    }
+    if (hb_blob_t* morx_blob = hb_face_reference_table(face, HB_TAG('m', 'o', 'r', 'x'))) {
+        if (hb_blob_get_length(morx_blob) > 0u) af->disabled = 1u;
+        hb_blob_destroy(morx_blob);
+    }
+    if (!has_kern) {
+        if (hb_blob_t* kerx_blob = hb_face_reference_table(face, HB_TAG('k', 'e', 'r', 'x'))) {
+            has_kern = hb_blob_get_length(kerx_blob) > 0u;
+            hb_blob_destroy(kerx_blob);
+        }
+    }
+
+    for (uint32_t i = 0u; i < AsciiFastFont::kCount; ++i) {
+        if (af->char_class[i] == AsciiCharClass::Unsupported) continue;
+        const hb_codepoint_t g0 = nominal_gid[i];
+        const hb_codepoint_t g1 = af->glyph_id[i];
+        if (hb_set_has(ctx_unsafe, g0) || hb_set_has(ctx_unsafe, g1)) {
+            af->char_class[i] = AsciiCharClass::Unsupported;
+        } else if (hb_set_has(liga_glyphs, g0) || hb_set_has(liga_glyphs, g1)) {
+            af->char_class[i] = AsciiCharClass::LigatureMember;
+        }
+    }
+
+    af->has_kern_table = has_kern ? 1u : 0u;
+    if (has_kern) {
+        for (uint32_t a = 0u; a < AsciiFastFont::kCount; ++a) {
+            for (uint32_t b = 0u; b < AsciiFastFont::kCount; ++b) {
+                af->pair_kern_fu[a][b] = AsciiFastFont::kPairUnknown;
+            }
+        }
+    }
+
+    hb_set_destroy(lookups);
+    hb_set_destroy(g_before);
+    hb_set_destroy(g_input);
+    hb_set_destroy(g_after);
+    hb_set_destroy(g_output);
+    hb_set_destroy(ascii_set);
+    hb_set_destroy(closure_set);
+    hb_set_destroy(ctx_unsafe);
+    hb_set_destroy(liga_glyphs);
+    return af;
+}
+
+int16_t ascii_fast_pair_kern(Context* ctx, uint16_t slot_idx, AsciiFastFont* af, uint8_t a, uint8_t b) noexcept {
+    const FontSlot& slot = ctx->atlas.slots[slot_idx];
+    hb_buffer_t* buf = ctx->atlas.hb_buf;
+    if (!buf || !slot.hb_font) return AsciiFastFont::kPairComplex;
+    const char pair[2] = { static_cast<char>(AsciiFastFont::kFirst + a), static_cast<char>(AsciiFastFont::kFirst + b) };
+    hb_buffer_clear_contents(buf);
+    hb_buffer_set_cluster_level(buf, HB_BUFFER_CLUSTER_LEVEL_MONOTONE_GRAPHEMES);
+    hb_buffer_add_utf8(buf, pair, 2, 0, 2);
+    hb_buffer_set_direction(buf, HB_DIRECTION_LTR);
+    hb_buffer_set_script(buf, HB_SCRIPT_LATIN);
+    hb_feature_t features[16];
+    const uint32_t feat_count = build_hb_default_features(slot, features, 16u);
+    hb_shape(slot.hb_font, buf, features, feat_count);
+    unsigned int count = 0u;
+    const hb_glyph_info_t* infos = hb_buffer_get_glyph_infos(buf, &count);
+    const hb_glyph_position_t* pos = hb_buffer_get_glyph_positions(buf, &count);
+    int16_t result = AsciiFastFont::kPairComplex;
+    if (count == 2u && infos && pos &&
+        infos[0].codepoint == af->glyph_id[a] && infos[1].codepoint == af->glyph_id[b] &&
+        pos[0].x_offset == 0 && pos[0].y_offset == 0 &&
+        pos[1].x_offset == 0 && pos[1].y_offset == 0 &&
+        pos[1].x_advance == af->adv_fu[b])
+    {
+        const int32_t delta = pos[0].x_advance - af->adv_fu[a];
+        if (delta > AsciiFastFont::kPairUnknown && delta < AsciiFastFont::kPairComplex) {
+            result = static_cast<int16_t>(delta);
+        }
+    }
+    af->pair_kern_fu[a][b] = result;
+    return result;
+}
 
 std::span<const ShapedGlyph> shape_directional_run(
     Context* ctx,
@@ -2514,6 +2838,8 @@ bool set_font_tabular_numbers(Context* ctx, uint16_t font_id, bool enabled) noex
     FontSlot& slot = ctx->atlas.slots[font_id];
     if (slot.tabular_numbers == enabled) return true;
     slot.tabular_numbers = enabled;
+    std::free(slot.ascii_fast);
+    slot.ascii_fast = nullptr;
     slot.metric_hash ^= 0x746E756Du;
     ++ctx->atlas.font_revision;
     mark_font_redraw(ctx);
@@ -2551,6 +2877,8 @@ bool set_font_scale_adjust(Context* ctx, uint16_t font_id, float scale_factor) n
     }
     slot.scale_adjust = clamped;
     slot.scale_1px = slot.base_scale_1px * clamped;
+    std::free(slot.ascii_fast);
+    slot.ascii_fast = nullptr;
     update_font_slot_scaled_metrics(&slot, font_id);
     evict_font_slot_emoji_bitmaps(&ctx->atlas, font_id);
     evict_font_slot_hinted_glyphs(&ctx->atlas, font_id);

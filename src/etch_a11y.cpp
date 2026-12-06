@@ -91,6 +91,10 @@ Rect a11y_viewport_bounds(const WindowUiState& ui) noexcept {
 
 Rect a11y_live_bounds(WindowUiState& ui, const A11yBuild& build) noexcept {
     if (!build.has_explicit_bounds) {
+        if (ui.layout && build.layout_node_idx < ui.layout->nodes.count) {
+            const LayoutNode& ln = ui.layout->nodes.data[build.layout_node_idx];
+            if (ln.positioned) return ln.bounds;
+        }
         bool found = false;
         const Rect box = layout_engine_bounds(ui.layout, build.elem_id, &found);
         if (found) return box;
@@ -99,10 +103,27 @@ Rect a11y_live_bounds(WindowUiState& ui, const A11yBuild& build) noexcept {
     return build.node.bounds;
 }
 
+inline uint64_t a11y_bloom_bit(uint32_t id) noexcept {
+    return uint64_t{1} << ((id * 2654435761u) >> 26u);
+}
+
+inline uint64_t a11y_build_interaction_bloom(const WindowUiState& ui) noexcept {
+    uint64_t bloom = 0u;
+    if (ui.focus_id) bloom |= a11y_bloom_bit(ui.focus_id);
+    if (ui.active_id) bloom |= a11y_bloom_bit(ui.active_id);
+    if (ui.hovered_span_id) bloom |= a11y_bloom_bit(ui.hovered_span_id);
+    for (uint32_t i = 0u; i < ui.pointer_over_ids.count; ++i) {
+        const uint32_t id = ui.pointer_over_ids.data[i];
+        if (id) bloom |= a11y_bloom_bit(id);
+    }
+    return bloom;
+}
+
 uint32_t a11y_interaction_states(const WindowUiState& ui, uint32_t id) noexcept {
+    if (!id) return ui.focus_id == 0u ? A11yState_Focused : 0u;
     uint32_t flags = ui.focus_id == id ? A11yState_Focused : 0u;
-    if (id && ui.active_id == id) flags |= A11yState_Pressed;
-    if ((id == ui.hovered_span_id || pointer_over_id(&ui, id)) && hovered(id)) flags |= A11yState_Hovered;
+    if (ui.active_id == id) flags |= A11yState_Pressed;
+    if ((id == ui.hovered_span_id || (ui.pointer_over_ids.count > 0u && pointer_over_id(&ui, id))) && hovered(id)) flags |= A11yState_Hovered;
     return flags;
 }
 
@@ -215,8 +236,12 @@ bool a11y_refresh_snapshot(Context& ctx, WindowUiState& ui, A11yRefreshPlan plan
         }
         return true;
     };
+    const uint64_t interaction_bloom = a11y_build_interaction_bloom(ui);
     const auto update_node = [&](A11yNode& n, const A11yNode& src, Rect bounds) noexcept {
-        const uint32_t states = src.state_flags | a11y_interaction_states(ui, n.id);
+        const uint32_t interact = (interaction_bloom && (interaction_bloom & a11y_bloom_bit(n.id)))
+            ? a11y_interaction_states(ui, n.id)
+            : (n.id == 0u && ui.focus_id == 0u ? A11yState_Focused : 0u);
+        const uint32_t states = src.state_flags | interact;
         const bool label_changed = update_text(n.label, src.label);
         const bool value_changed = update_text(n.value_text, src.value_text);
         reuse.roles &= n.role == src.role;
@@ -298,8 +323,154 @@ bool a11y_refresh_snapshot(Context& ctx, WindowUiState& ui, A11yRefreshPlan plan
 
 } // namespace
 
+static void a11y_apply_emit_node(
+    Context* ctx,
+    uint32_t element_id,
+    A11yRole role,
+    Str label,
+    Str value_text,
+    uint32_t state_flags,
+    uint32_t actions_mask,
+    float value_num,
+    Rect bounds) noexcept
+{
+    A11yIndexEntry* existing = a11y_index(ctx, element_id, false);
+    A11yBuild* b = (existing && existing->build) ? existing->build : nullptr;
+    if (!b) {
+        b = a11y_emit(ctx, element_id, role, label, value_text, state_flags, actions_mask);
+        if (!b) return;
+    } else {
+        b->node.role = role;
+        b->node.label = (label.is_static || label.length == 0u) ? label : ctx->frame_arena.push_str(label.chars, label.length);
+        b->node.value_text = (value_text.is_static || value_text.length == 0u) ? value_text : ctx->frame_arena.push_str(value_text.chars, value_text.length);
+        b->node.state_flags = state_flags;
+        b->node.actions_mask = actions_mask;
+        for (auto* p = existing->patches; p; p = p->next) {
+            a11y_patch(b->node, p->desc);
+        }
+    }
+    b->node.value_num = std::isfinite(value_num) ? value_num : 0.0f;
+    if (std::isfinite(bounds.x) && std::isfinite(bounds.y) &&
+        std::isfinite(bounds.w) && std::isfinite(bounds.h) &&
+        bounds.w > 0.0f && bounds.h > 0.0f)
+    {
+        b->node.bounds = bounds;
+        b->has_explicit_bounds = true;
+    }
+}
+
+void a11y_materialize_from_layout(Context* ctx) noexcept {
+    if (!ctx || !ctx->a11y_defer_build) return;
+    ctx->a11y_defer_build = false;
+    DeferredA11yEmit* def = ctx->a11y_deferred_first;
+    ctx->a11y_deferred_first = nullptr;
+    ctx->a11y_deferred_last = nullptr;
+    A11yPatch* def_patches = ctx->a11y_deferred_patch_first;
+    ctx->a11y_deferred_patch_first = nullptr;
+    ctx->a11y_deferred_patch_last = nullptr;
+    auto replay_deferred_patches = [&]() noexcept {
+        while (def_patches) {
+            A11yPatch* p = def_patches;
+            def_patches = def_patches->next;
+            p->next = nullptr;
+            if (auto* entry = a11y_index(ctx, p->desc.element_id, true)) {
+                ctx->a11y_has_patches = true;
+                if (entry->tail) entry->tail->next = p; else entry->patches = p;
+                entry->tail = p;
+                if (entry->build) a11y_patch(entry->build->node, p->desc);
+            }
+        }
+    };
+    auto& ui = *ctx->active_ui;
+    LayoutEngine* le = ui.layout;
+    if (!le || le->nodes.count <= 1u) {
+        while (def) {
+            ctx->a11y_parent = ctx->a11y_first;
+            a11y_apply_emit_node(ctx, def->element_id, def->role, def->label, def->value_text,
+                                 def->state_flags, def->actions_mask, def->value_num, def->bounds);
+            def = def->next;
+        }
+        replay_deferred_patches();
+        return;
+    }
+    const uint32_t count = le->nodes.count;
+    A11yBuild* stack_map[256];
+    A11yBuild** node_map = (count <= 256u)
+        ? stack_map
+        : static_cast<A11yBuild**>(std::malloc(size_t(count) * sizeof(A11yBuild*)));
+    if (!node_map) return;
+    node_map[0] = ctx->a11y_first;
+    constexpr uint32_t kScrollBits =
+        12u | a11y_action_bit(A11yAction::ScrollUp) | a11y_action_bit(A11yAction::ScrollDown);
+    auto replay_deferred = [&](uint32_t limit) noexcept {
+        while (def && def->after_layout_count <= limit) {
+            ctx->a11y_parent = (def->parent_layout_idx < limit && def->parent_layout_idx < count)
+                ? node_map[def->parent_layout_idx] : ctx->a11y_first;
+            a11y_apply_emit_node(ctx, def->element_id, def->role, def->label, def->value_text,
+                                 def->state_flags, def->actions_mask, def->value_num, def->bounds);
+            def = def->next;
+        }
+    };
+    for (uint32_t i = 1u; i < count; ++i) {
+        replay_deferred(i);
+        const LayoutNode& ln = le->nodes.data[i];
+        A11yBuild* pbuild = (ln.parent_idx < i) ? node_map[ln.parent_idx] : ctx->a11y_first;
+        ctx->a11y_parent = pbuild;
+        node_map[i] = pbuild;
+        if (ln.a11y_kind == LayoutA11yKind::Box) {
+            const bool is_scroll = (ln.scroll_x || ln.scroll_y);
+            const uint32_t acts = (is_scroll ? kScrollBits : 0u) | (ln.has_explicit_id ? 2u : 0u) | (ln.a11y_focusable ? 1u : 0u);
+            if (A11yBuild* b = a11y_emit(ctx, ln.id, is_scroll ? A11yRole::ScrollArea : A11yRole::Group, {}, {}, 0u, acts)) {
+                b->elem_id = ln.id;
+                b->layout_node_idx = i;
+                node_map[i] = b;
+            }
+        } else if (ln.a11y_kind == LayoutA11yKind::List) {
+            if (A11yBuild* b = a11y_emit(ctx, ln.id, A11yRole::List, {}, {}, 0u, 12u)) {
+                b->elem_id = ln.id;
+                b->layout_node_idx = i;
+                node_map[i] = b;
+            }
+        } else if (ln.a11y_kind == LayoutA11yKind::Text) {
+            const LayoutTextData& td = le->text_data.data[ln.text_idx];
+            if (td.cfg.is_rich) {
+                const RichTextExtra* rich = static_cast<const RichTextExtra*>(td.cfg.user_data);
+                const uint32_t sem_id = td.explicit_a11y_id ? td.explicit_a11y_id : ln.id;
+                const Str plain_lbl = rich
+                    ? Str{rich->plain_utf8 ? rich->plain_utf8 : rich->full_utf8,
+                          rich->plain_utf8 ? rich->plain_bytes : rich->total_bytes, true}
+                    : Str{};
+                if (A11yBuild* b = a11y_emit(ctx, sem_id, A11yRole::StaticText, plain_lbl)) {
+                    b->elem_id = ln.id;
+                    b->layout_node_idx = i;
+                    node_map[i] = b;
+                }
+            } else {
+                const SelectableTextExtra* sex = static_cast<const SelectableTextExtra*>(td.cfg.user_data);
+                const uint32_t sem_id = (sex && sex->selectable_id) ? sex->selectable_id
+                    : (td.explicit_a11y_id ? td.explicit_a11y_id : ln.id);
+                if (A11yBuild* b = a11y_emit(ctx, sem_id, A11yRole::StaticText, Str{td.text.chars, td.text.length, true})) {
+                    b->elem_id = ln.id;
+                    b->layout_node_idx = i;
+                    node_map[i] = b;
+                }
+            }
+        }
+    }
+    replay_deferred(UINT32_MAX);
+    replay_deferred_patches();
+    if (le->open_stack.count > 0u) {
+        const uint32_t top = le->open_stack.data[le->open_stack.count - 1u];
+        ctx->a11y_parent = (top < count) ? node_map[top] : ctx->a11y_first;
+    } else {
+        ctx->a11y_parent = ctx->a11y_first;
+    }
+    if (node_map != stack_map) std::free(node_map);
+}
+
 A11yIndexEntry* a11y_index(Context* ctx, uint32_t id, bool insert) noexcept {
     if (!id) return nullptr;
+    if (ctx->a11y_defer_build) a11y_materialize_from_layout(ctx);
     // Sequential snapshot builds need the ID index only after the first keyed lookup.
     if (!ctx->a11y_index_cap) {
         if (!a11y_index_reserve(ctx, ctx->a11y_count + 1u)) return nullptr;
@@ -325,6 +496,7 @@ bool a11y_reserve_cached_subtree(Context* ctx, const SubtreeCacheEntry& entry) n
 }
 
 void a11y_replay_cached_subtree(Context* ctx, SubtreeMeta* meta) noexcept {
+    if (ctx->a11y_defer_build) a11y_materialize_from_layout(ctx);
     if (meta->a11y_records.empty()) return;
     auto* range = ctx->frame_arena.alloc_uninit<A11yCachedRange>();
     if (!range) return;
@@ -340,15 +512,34 @@ void a11y_replay_cached_subtree(Context* ctx, SubtreeMeta* meta) noexcept {
 }
 
 A11yBuild* a11y_emit(Context* ctx,uint32_t id,A11yRole role,Str label,Str value,uint32_t states,uint32_t actions) noexcept {
+    if (ctx->a11y_defer_build) a11y_materialize_from_layout(ctx);
     if ((role == A11yRole::ScrollArea || role == A11yRole::List || role == A11yRole::Table) &&
         (actions & 12u) == 12u)
     {
         actions |= kA11yScrollActionBits;
     }
-    auto* b=ctx->frame_arena.alloc_uninit<A11yBuild>();if(!b)return nullptr;
-    *b={};b->node.id=id;b->node.role=role;b->node.state_flags=states;b->node.actions_mask=actions;
-    b->node.label=ctx->frame_arena.push_str(label.chars,label.length);b->node.value_text=ctx->frame_arena.push_str(value.chars,value.length);
-    b->parent=ctx->a11y_parent;b->index=ctx->a11y_count++;b->elem_id=id;
+    auto* b = ctx->frame_arena.alloc_uninit<A11yBuild>();
+    if (!b) return nullptr;
+    b->node.id = id;
+    b->node.parent_id = 0u;
+    b->node.first_child_idx = UINT32_MAX;
+    b->node.next_sibling_idx = UINT32_MAX;
+    b->node.role = role;
+    b->node.state_flags = states;
+    b->node.actions_mask = actions;
+    b->node.bounds = {};
+    b->node.value_num = 0.0f;
+    b->node.min_value = 0.0f;
+    b->node.max_value = 0.0f;
+    b->node.label = (label.is_static || label.length == 0u) ? label : ctx->frame_arena.push_str(label.chars, label.length);
+    b->node.value_text = (value.is_static || value.length == 0u) ? value : ctx->frame_arena.push_str(value.chars, value.length);
+    b->next = nullptr;
+    b->parent = ctx->a11y_parent;
+    b->index = ctx->a11y_count++;
+    b->elem_id = id;
+    b->layout_node_idx = kLayoutInvalidNode;
+    b->has_explicit_bounds = false;
+    b->is_cached_range = false;
     if(ctx->a11y_last)ctx->a11y_last->next=b;else ctx->a11y_first=b;ctx->a11y_last=b;
     if (ctx->a11y_index_cap) a11y_index_build(ctx, b);
     return b;
@@ -393,9 +584,18 @@ void a11y_begin(Context* ctx) noexcept {
     }
     ctx->a11y_index=nullptr;ctx->a11y_index_cap=ctx->a11y_index_count=0;
     ctx->a11y_first=ctx->a11y_last=ctx->a11y_parent=nullptr;ctx->a11y_has_patches=false;ctx->a11y_count=0;
+    ctx->a11y_deferred_first=ctx->a11y_deferred_last=nullptr;
+    ctx->a11y_deferred_patch_first=ctx->a11y_deferred_patch_last=nullptr;
+    ctx->a11y_defer_build=false;ctx->a11y_deferred_count=0u;
     const uint32_t root=id_index(id("etch_a11y_window"),ctx->active_window?SDL_GetWindowID(ctx->active_window):0u);
     const char* title=ctx->active_window?SDL_GetWindowTitle(ctx->active_window):nullptr;
     ctx->a11y_parent=a11y_emit(ctx,root,A11yRole::Window,str_cstr(title));
+    ctx->a11y_defer_build = !ui.a11y_ever_queried &&
+                            ui.frame_a11y_action_count == 0u &&
+                            !ui.a11y_announce_dirty &&
+                            ctx->claimed_window_count <= 1u &&
+                            !os_a11y_provider_active(ctx);
+    ctx->a11y_deferred_count = ctx->a11y_count;
 }
 
 void a11y_finish_actions(Context* ctx,bool snapshot_updated) noexcept {
@@ -434,6 +634,9 @@ void a11y_finish_actions(Context* ctx,bool snapshot_updated) noexcept {
 
 bool a11y_commit_snapshot(Context* ctx) noexcept {
     auto& ui=*ctx->active_ui;
+    if (ctx->a11y_defer_build) a11y_materialize_from_layout(ctx);
+    layout_flush_deferred_positions(ui.layout);
+    ui.a11y_snapshot_dirty = false;
     A11yRefreshPlan plan;
     if (a11y_plan_refresh(*ctx, ui, plan) && a11y_refresh_snapshot(*ctx, ui, plan)) {
         ctx->stats.a11y_node_count = ui.a11y_node_count;
@@ -470,6 +673,7 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
     ui.a11y_snapshot_ranges = ui.a11y_arena.alloc_uninit<A11ySnapshotRange>(range_count);
     ui.a11y_snapshot_range_capacity = range_count;
     ui.a11y_snapshot_reuse = {};
+    const uint64_t interaction_bloom = a11y_build_interaction_bloom(ui);
     for(uint32_t i=0;i<ctx->a11y_count;++i)tails[i]=0xFFFFFFFFu;
     const auto publish = [&](uint32_t index, A11yNode node, uint32_t parent) noexcept {
         auto& n = ui.a11y_nodes[index];
@@ -483,7 +687,11 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
         } else {
             n.bounds = a11y_viewport_bounds(ui);
         }
-        n.state_flags |= a11y_interaction_states(ui, n.id);
+        if (interaction_bloom && (interaction_bloom & a11y_bloom_bit(n.id))) {
+            n.state_flags |= a11y_interaction_states(ui, n.id);
+        } else if (n.id == 0u && ui.focus_id == 0u) {
+            n.state_flags |= A11yState_Focused;
+        }
         if (ctx->a11y_has_patches) {
             if (const auto* entry = a11y_index(ctx, n.id)) {
                 for (auto* p = entry->patches; p; p = p->next) {
@@ -585,14 +793,29 @@ namespace {
 void set_a11y_override(const A11yOverrideDesc& desc) noexcept {
     auto* ctx=current_context();if(!ctx || !ctx->in_frame || !desc.element_id || (desc.label.length && !desc.label.chars) || (desc.value_text.length && !desc.value_text.chars))return;
     auto* p=ctx->frame_arena.alloc<A11yPatch>();if(!p)return;p->desc=desc;p->next=nullptr;
-    p->desc.label=ctx->frame_arena.push_str(desc.label.chars,desc.label.length);p->desc.value_text=ctx->frame_arena.push_str(desc.value_text.chars,desc.value_text.length);
+    p->desc.label=(desc.label.is_static || !desc.label.length) ? desc.label : ctx->frame_arena.push_str(desc.label.chars,desc.label.length);
+    p->desc.value_text=(desc.value_text.is_static || !desc.value_text.length) ? desc.value_text : ctx->frame_arena.push_str(desc.value_text.chars,desc.value_text.length);
+    if (ctx->a11y_defer_build) {
+        if (ctx->a11y_deferred_patch_last) ctx->a11y_deferred_patch_last->next = p;
+        else ctx->a11y_deferred_patch_first = p;
+        ctx->a11y_deferred_patch_last = p;
+        return;
+    }
     auto* entry=a11y_index(ctx,desc.element_id,true);if(!entry)return;
     ctx->a11y_has_patches = true;
     if(entry->tail)entry->tail->next=p;else entry->patches=p;entry->tail=p;
     if(entry->build)a11y_patch(entry->build->node,p->desc);
 }
 std::span<const A11yNode> frame_a11y_nodes(const Context* ctx,SDL_Window* window) noexcept {
-    if(!ctx) { ctx=current_context(); } if(!ctx) { return {}; } const auto* ui=(!window && ctx->headless)?ctx->headless_ui:window_ui(ctx,window);return ui?std::span<const A11yNode>(ui->a11y_nodes,ui->a11y_node_count):std::span<const A11yNode>{};
+    if(!ctx) { ctx=current_context(); }
+    if(!ctx) { return {}; }
+    auto* ui=const_cast<WindowUiState*>((!window && ctx->headless)?ctx->headless_ui:window_ui(ctx,window));
+    if(!ui) { return {}; }
+    ui->a11y_ever_queried = true;
+    if(ui->a11y_snapshot_dirty && ctx->active_ui == ui && !ctx->in_frame) {
+        a11y_commit_snapshot(const_cast<Context*>(ctx));
+    }
+    return std::span<const A11yNode>(ui->a11y_nodes,ui->a11y_node_count);
 }
 const A11yNode* find_a11y_node(uint32_t id,const Context* ctx,SDL_Window* window) noexcept {
     for(const auto& n:frame_a11y_nodes(ctx,window)) { if(n.id==id) return &n; } return nullptr;
@@ -622,29 +845,27 @@ void emit_a11y_node(
     {
         return;
     }
-    A11yIndexEntry* existing = a11y_index(ctx, element_id, false);
-    A11yBuild* b = (existing && existing->build) ? existing->build : nullptr;
-    if (!b) {
-        b = a11y_emit(ctx, element_id, role, label, value_text, state_flags, actions_mask);
-        if (!b) return;
-    } else {
-        b->node.role = role;
-        b->node.label = ctx->frame_arena.push_str(label.chars, label.length);
-        b->node.value_text = ctx->frame_arena.push_str(value_text.chars, value_text.length);
-        b->node.state_flags = state_flags;
-        b->node.actions_mask = actions_mask;
-        for (auto* p = existing->patches; p; p = p->next) {
-            a11y_patch(b->node, p->desc);
-        }
+    if (ctx->a11y_defer_build) {
+        auto* d = ctx->frame_arena.alloc_uninit<DeferredA11yEmit>();
+        if (!d) return;
+        const LayoutEngine* le = ctx->active_ui ? ctx->active_ui->layout : nullptr;
+        d->next = nullptr;
+        d->element_id = element_id;
+        d->parent_layout_idx = (le && le->open_stack.count > 0u) ? le->open_stack.data[le->open_stack.count - 1u] : 0u;
+        d->after_layout_count = le ? le->nodes.count : 1u;
+        d->role = role;
+        d->label = (label.is_static || label.length == 0u) ? label : ctx->frame_arena.push_str(label.chars, label.length);
+        d->value_text = (value_text.is_static || value_text.length == 0u) ? value_text : ctx->frame_arena.push_str(value_text.chars, value_text.length);
+        d->state_flags = state_flags;
+        d->actions_mask = actions_mask;
+        d->value_num = value_num;
+        d->bounds = bounds;
+        if (ctx->a11y_deferred_last) ctx->a11y_deferred_last->next = d;
+        else ctx->a11y_deferred_first = d;
+        ctx->a11y_deferred_last = d;
+        return;
     }
-    b->node.value_num = std::isfinite(value_num) ? value_num : 0.0f;
-    if (std::isfinite(bounds.x) && std::isfinite(bounds.y) &&
-        std::isfinite(bounds.w) && std::isfinite(bounds.h) &&
-        bounds.w > 0.0f && bounds.h > 0.0f)
-    {
-        b->node.bounds = bounds;
-        b->has_explicit_bounds = true;
-    }
+    a11y_apply_emit_node(ctx, element_id, role, label, value_text, state_flags, actions_mask, value_num, bounds);
 }
 void announce_a11y(Str message, A11yLiveMode priority, Context* ctx, SDL_Window* window) noexcept {
     if (!ctx) { ctx = current_context(); }

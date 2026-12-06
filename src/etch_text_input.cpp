@@ -2560,7 +2560,25 @@ void set_text_selection(uint32_t element_id, uint32_t anchor_byte, uint32_t curs
         return;
     }
     c->edit_initialized = true;
-    const bool valid_backing = c->sel_text_ptr && (c->sel_text_static || c->sel_text_epoch == ctx->arena_epoch);
+    bool valid_backing = c->sel_text_ptr && (c->sel_text_static || c->sel_text_epoch == ctx->arena_epoch);
+    if (!valid_backing && ctx->active_ui->frame_selectables.count > 0u) {
+        const auto& fs = ctx->active_ui->frame_selectables;
+        for (uint32_t i = fs.count; i > 0u; --i) {
+            const FrameSelectableText& rec = fs.data[i - 1u];
+            if (rec.id == element_id) {
+                ws->is_user_element = true;
+                ws->is_text_span = true;
+                ws->is_selectable_text = true;
+                ws->is_focusable = true;
+                c->sel_text_ptr = rec.text_ptr;
+                c->sel_text_len = rec.text_len;
+                c->sel_text_epoch = ctx->arena_epoch;
+                c->sel_text_static = rec.is_static;
+                valid_backing = (rec.text_ptr != nullptr);
+                break;
+            }
+        }
+    }
     c->edit_sel_anchor = valid_backing ? utf8_clamp_boundary(c->sel_text_ptr,c->sel_text_len,anchor_byte) : anchor_byte;
     c->edit_cursor = valid_backing ? utf8_clamp_boundary(c->sel_text_ptr,c->sel_text_len,cursor_byte) : cursor_byte;
     c->edit_preferred_x = -1.0f;
@@ -3430,8 +3448,10 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         ti_extra->is_focused = is_focused;
         ti_extra->hover_t = ws ? clamp_range(ws->hover_t, 0.0f, 1.0f) : 0.0f;
         ti_extra->leading_icon_pad_left = orig_pad_left;
-        extra->desc.id = desc.id;
-        extra->text_input = ti_extra;
+        extra->id = desc.id;
+        if (BoxExtraCold* c = ensure_box_extra_cold(ctx->frame_arena, extra)) {
+            c->text_input = ti_extra;
+        }
     }
 
     const uint32_t ti_node_idx = layout_open(ctx->active_ui->layout, desc.id);
@@ -3441,7 +3461,6 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         decl.width = desc.width;
         decl.height = desc.height;
         decl.padding = desc.padding;
-        decl.corner_radius = desc.radius;
         {
             const float font_px = (desc.font_size_px > 0.0f) ? desc.font_size_px : 13.0f;
             const float line_h = scaled_font_span_px(ctx, desc.font_id, font_px);
@@ -3461,6 +3480,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
             decl.user_data = extra;
         }
         layout_configure_open(ctx->active_ui->layout, decl);
+        ctx->active_ui->layout->nodes.data[ti_node_idx].has_overflow_visual = true;
         if (SubtreeMeta* sm = ctx->active_ui->subtree_capture) sm->tainted = true;
         if (show_clear) {
             const bool ch = hovered(clear_id);
@@ -3493,9 +3513,10 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         char* bullets=ctx->frame_arena.alloc<char>(size_t(count)*3+1);
         if(bullets) {for(uint32_t i=0;i<count;++i)std::memcpy(bullets+i*3,"\xE2\x80\xA2",3);semantic_value={bullets,count*3};} else semantic_value={};
     }
-    a11y_emit(ctx,desc.id ? desc.id : semantic_id,A11yRole::TextInput,{},semantic_value,
-        (desc.password?A11yState_Password:0u)|(desc.read_only?A11yState_ReadOnly:0u)|(desc.multiline?A11yState_Multiline:0u)|(desc.disabled?A11yState_Disabled:0u),
-        desc.disabled ? 0u : (1u|(writable?128u:0u)));
+    auto* ti_sem = a11y_emit(ctx, desc.id ? desc.id : semantic_id, A11yRole::TextInput, {}, semantic_value,
+        (desc.password ? A11yState_Password : 0u) | (desc.read_only ? A11yState_ReadOnly : 0u) | (desc.multiline ? A11yState_Multiline : 0u) | (desc.disabled ? A11yState_Disabled : 0u),
+        desc.disabled ? 0u : (1u | (writable ? 128u : 0u)));
+    if (ti_sem) ti_sem->layout_node_idx = ti_node_idx;
     return TextInputResult{
         .changed = changed,
         .submitted = submitted,

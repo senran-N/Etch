@@ -459,8 +459,56 @@ uint64_t compute_active_ot_feature_hash(const Context* ctx) noexcept {
 std::span<const ShapedGlyph> shape_utf8_run(Context* ctx, uint16_t font_id, const char* utf8, uint32_t byte_len, bool* out_is_rtl) noexcept {
     if (out_is_rtl) *out_is_rtl = false;
     if (!byte_len || !ctx->atlas.font_valid) return {};
+    const uint16_t slot = resolve_font_slot_idx(&ctx->atlas, font_id);
+    if (slot != kInvalidFont && ctx->active_ot_flags == 0u && ctx->active_ot_feature_count == 0u) {
+        if (AsciiFastFont* af = ensure_ascii_fast_font(ctx, slot); af && !af->disabled) {
+            bool ok = true;
+            AsciiCharClass prev_cls = AsciiCharClass::Unsupported;
+            for (uint32_t i = 0u; i < byte_len; ++i) {
+                const uint32_t c = static_cast<uint8_t>(utf8[i]) - AsciiFastFont::kFirst;
+                if (c >= AsciiFastFont::kCount) { ok = false; break; }
+                const AsciiCharClass cls = af->char_class[c];
+                if (cls == AsciiCharClass::Unsupported ||
+                    (prev_cls == AsciiCharClass::LigatureMember && cls == AsciiCharClass::LigatureMember)) {
+                    ok = false;
+                    break;
+                }
+                prev_cls = cls;
+            }
+            if (ok) {
+                const size_t mark = ctx->frame_arena.mark();
+                ShapedGlyph* out = ctx->frame_arena.alloc_uninit<ShapedGlyph>(byte_len);
+                if (out) {
+                    const float scale_1px = ctx->atlas.slots[slot].scale_1px;
+                    const bool has_kern = af->has_kern_table != 0u;
+                    for (uint32_t i = 0u; i < byte_len; ++i) {
+                        const uint8_t a = static_cast<uint8_t>(static_cast<uint8_t>(utf8[i]) - AsciiFastFont::kFirst);
+                        float adv_1px = af->adv_1px[a];
+                        if (has_kern && i + 1u < byte_len) {
+                            const uint8_t b = static_cast<uint8_t>(static_cast<uint8_t>(utf8[i + 1u]) - AsciiFastFont::kFirst);
+                            int16_t k = af->pair_kern_fu[a][b];
+                            if (k == AsciiFastFont::kPairUnknown) k = ascii_fast_pair_kern(ctx, slot, af, a, b);
+                            if (k == AsciiFastFont::kPairComplex) { ok = false; break; }
+                            if (k != 0) adv_1px = static_cast<float>(af->adv_fu[a] + k) * scale_1px;
+                        }
+                        out[i] = ShapedGlyph{
+                            .glyph_id = af->glyph_id[a],
+                            .cluster = i,
+                            .font_slot = slot,
+                            .is_rtl = 0u,
+                            .cluster_end = i + 1u,
+                            .x_advance_1px = adv_1px,
+                            .x_offset_em = 0.0f,
+                            .y_offset_em = 0.0f,
+                        };
+                    }
+                    if (ok) return {out, byte_len};
+                    ctx->frame_arena.rewind(mark);
+                }
+            }
+        }
+    }
     if (byte_len <= 1024u && shape_cache_ensure(ctx)) {
-        const uint16_t slot = resolve_font_slot_idx(&ctx->atlas, font_id);
         const uint32_t font_rev = ctx->atlas.font_revision;
         const uint64_t ot_feature_hash = compute_active_ot_feature_hash(ctx);
         const uint64_t h = hash_u64(

@@ -244,9 +244,11 @@ SplitResult begin_split(const SplitDesc& desc) noexcept {
 
     if (desc.sizing == SplitSizing::Ratio) {
         if (LayoutNode* open_n = layout_engine_open_node(ctx->active_ui->layout)) {
-            open_n->cfg.percent_after_fixed = true;
-            open_n->cfg.percent_min_first = desc.min_first_px;
-            open_n->cfg.percent_min_second = desc.min_second_px;
+            if (LayoutNodeCold* oc = layout_ensure_cold(ctx->active_ui->layout, *open_n)) {
+                oc->percent_after_fixed = true;
+                oc->percent_min_first = desc.min_first_px;
+                oc->percent_min_second = desc.min_second_px;
+            }
         }
     }
     const Sizing first_primary = (desc.sizing == SplitSizing::Ratio)
@@ -972,29 +974,28 @@ VirtualListSlice begin_virtual_list_with_c_measure(const VirtualListDesc& desc, 
         extra->layer = ctx->active_ui->current_layer;
         extra->kind = CustomCmdKind::Box;
         extra->is_virtual_list = true;
-        extra->world_scale = 1;
-        extra->scrollbar_track = thm.scrollbar_track;
-        extra->scrollbar_thumb = thm.scrollbar_thumb;
-        extra->scrollbar_thumb_hover = thm.scrollbar_thumb_hover;
-        extra->scrollbar_thumb_drag = thm.scrollbar_thumb_drag;
-        extra->desc = BoxDesc{
-            .id = desc.id,
-            .axis = Axis::Col,
-            .width = desc.width,
-            .height = desc.height,
-            .padding = desc.padding,
-            .gap = gap_px,
-            .background = eff_bg,
-            .border_color = eff_border,
-            .border_width = desc.border_width,
-            .radius = eff_radius,
-            .clip_children = true,
-            .show_scrollbar = desc.show_scrollbar,
-            .scroll_fade_px = std::isfinite(desc.scroll_fade_px) && desc.scroll_fade_px>0 ? desc.scroll_fade_px*current_world_scale(ctx) : 0,
-        };
+        extra->world_scale = 1.0f;
+        extra->id = desc.id;
+        extra->background = eff_bg;
+        extra->border_color = eff_border;
+        extra->border_width = desc.border_width;
+        extra->radius = eff_radius;
+        extra->clip_children = true;
+        extra->show_scrollbar = desc.show_scrollbar;
+        const float eff_fade = std::isfinite(desc.scroll_fade_px) && desc.scroll_fade_px > 0.0f
+            ? desc.scroll_fade_px * current_world_scale(ctx) : 0.0f;
+        if (desc.show_scrollbar || eff_fade > 0.0f) {
+            if (BoxExtraCold* c = ensure_box_extra_cold(ctx->frame_arena, extra)) {
+                c->scrollbar_track = thm.scrollbar_track;
+                c->scrollbar_thumb = thm.scrollbar_thumb;
+                c->scrollbar_thumb_hover = thm.scrollbar_thumb_hover;
+                c->scrollbar_thumb_drag = thm.scrollbar_thumb_drag;
+                c->scroll_fade_px = eff_fade;
+            }
+        }
     }
 
-    layout_open(ctx->active_ui->layout, desc.id);
+    const uint32_t vl_node_idx = layout_open(ctx->active_ui->layout, desc.id);
 
     const bool has_border = (desc.border_width > 0.0f && eff_border.a > 0u);
 
@@ -1004,7 +1005,6 @@ VirtualListSlice begin_virtual_list_with_c_measure(const VirtualListDesc& desc, 
     decl.padding = desc.padding;
     decl.child_gap = float(gap_u16);
     decl.axis = Axis::Col;
-    decl.corner_radius = eff_radius;
     decl.user_data = extra;
     if (extra) {
         decl.emit_custom = true;
@@ -1019,8 +1019,20 @@ VirtualListSlice begin_virtual_list_with_c_measure(const VirtualListDesc& desc, 
     }
 
     layout_configure_open(ctx->active_ui->layout, decl);
+    if (vl_node_idx < ctx->active_ui->layout->nodes.count) {
+        ctx->active_ui->layout->nodes.data[vl_node_idx].has_overflow_visual = true;
+    }
 
-    ctx->a11y_parent=a11y_emit(ctx,desc.id,A11yRole::List,{}, {},0,12u);
+    if (ctx->a11y_defer_build) {
+        if (vl_node_idx < ctx->active_ui->layout->nodes.count) {
+            ctx->active_ui->layout->nodes.data[vl_node_idx].a11y_kind = LayoutA11yKind::List;
+        }
+        ++ctx->a11y_deferred_count;
+    } else {
+        auto* vl_sem = a11y_emit(ctx, desc.id, A11yRole::List, {}, {}, 0, 12u);
+        if (vl_sem) vl_sem->layout_node_idx = vl_node_idx;
+        ctx->a11y_parent = vl_sem;
+    }
     const bool at_bottom = (vc->vscroll_max_y <= 0.5) || (vc->vscroll_pos_y >= vc->vscroll_max_y - 2.0);
     return VirtualListSlice{
         .first_index = first_idx,
@@ -1034,11 +1046,12 @@ VirtualListSlice begin_virtual_list_with_c_measure(const VirtualListDesc& desc, 
 }
 
 void end_virtual_list() noexcept {
-    if (!current_context() || !current_context()->in_frame) {
+    Context* ctx = current_context();
+    if (!ctx || !ctx->in_frame) {
         return;
     }
-    if(current_context()->a11y_parent)current_context()->a11y_parent=current_context()->a11y_parent->parent;
-    layout_close(current_context()->active_ui->layout);
+    if (!ctx->a11y_defer_build && ctx->a11y_parent) ctx->a11y_parent = ctx->a11y_parent->parent;
+    layout_close(ctx->active_ui->layout);
 }
 
 double virtual_list_scroll_offset(uint32_t list_id) noexcept {
@@ -1214,37 +1227,32 @@ CanvasState begin_canvas(const CanvasDesc& desc_in) noexcept {
         extra->layer = ctx->active_ui->current_layer;
         extra->kind = CustomCmdKind::Box;
         extra->is_canvas = true;
-        extra->world_scale = 1;
-        extra->desc = BoxDesc{
-            .id = desc.id,
-            .axis = Axis::Col,
-            .width = desc.width,
-            .height = desc.height,
-            .background = desc.background,
-            .radius = desc.radius,
-            .clip_children = true,
-        };
+        extra->world_scale = 1.0f;
+        extra->id = desc.id;
+        extra->background = desc.background;
+        extra->radius = desc.radius;
+        extra->clip_children = true;
         if (desc.show_grid) {
             CanvasGridExtra* cg = ctx->frame_arena.alloc<CanvasGridExtra>();
-            if (cg) {
+            BoxExtraCold* c = ensure_box_extra_cold(ctx->frame_arena, extra);
+            if (cg && c) {
                 cg->pan = cc->canvas_pan;
                 cg->zoom = cc->canvas_zoom;
                 cg->grid_step_world = desc.grid_step_world;
                 cg->major_subdiv = desc.major_grid_subdiv;
                 cg->minor_color = desc.minor_grid_color;
                 cg->major_color = desc.major_grid_color;
-                extra->canvas_grid = cg;
+                c->canvas_grid = cg;
             }
         }
     }
 
-    layout_open(ctx->active_ui->layout, desc.id);
+    const uint32_t cv_node_idx = layout_open(ctx->active_ui->layout, desc.id);
 
     LayoutNodeConfig decl = {};
     decl.width = desc.width;
     decl.height = desc.height;
     decl.axis = Axis::Col;
-    decl.corner_radius = desc.radius;
     decl.user_data = extra;
     if (extra) {
         decl.emit_custom = true;
@@ -1254,7 +1262,12 @@ CanvasState begin_canvas(const CanvasDesc& desc_in) noexcept {
     decl.clip_y = true;
 
     layout_configure_open(ctx->active_ui->layout, decl);
-    ctx->a11y_parent=a11y_emit(ctx,desc.id,A11yRole::Canvas);
+    if (cv_node_idx < ctx->active_ui->layout->nodes.count) {
+        ctx->active_ui->layout->nodes.data[cv_node_idx].has_overflow_visual = true;
+    }
+    auto* cv_sem = a11y_emit(ctx, desc.id, A11yRole::Canvas);
+    if (cv_sem) cv_sem->layout_node_idx = cv_node_idx;
+    ctx->a11y_parent = cv_sem;
     return cs;
 }
 
@@ -1325,9 +1338,11 @@ void canvas_wire(const CanvasWireDesc& desc) noexcept {
     cw->axis = (desc.axis == Axis::Col) ? Axis::Col : Axis::Row;
     extra->layer = ctx->active_ui->current_layer;
     extra->kind = CustomCmdKind::CanvasWire;
-    extra->canvas_wire = cw;
+    if (BoxExtraCold* c = ensure_box_extra_cold(ctx->frame_arena, extra)) {
+        c->canvas_wire = cw;
+    }
 
-    layout_open(ctx->active_ui->layout, 0u);
+    const uint32_t cw_node_idx = layout_open(ctx->active_ui->layout, 0u);
     LayoutNodeConfig decl = {};
     decl.width = Sizing::percent(1.0f);
     decl.height = Sizing::percent(1.0f);
@@ -1341,6 +1356,9 @@ void canvas_wire(const CanvasWireDesc& desc) noexcept {
     decl.hitbox_behavior = HitboxBehavior::Passthrough;
     decl.clip_to_parent = true;
     layout_configure_open(ctx->active_ui->layout, decl);
+    if (cw_node_idx < ctx->active_ui->layout->nodes.count) {
+        ctx->active_ui->layout->nodes.data[cw_node_idx].has_overflow_visual = true;
+    }
     layout_close(ctx->active_ui->layout);
 }
 
@@ -3273,10 +3291,10 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
         .row_gap_px = desc.row_gap_px, .overscan_rows = desc.overscan_rows, .width = Sizing::grow(), .height = Sizing::grow(),
         .padding = desc.padding, .background = Color::transparent(), .border_width = 0, .show_scrollbar = desc.show_scrollbar, .scroll_fade_px=desc.scroll_fade_px });
     if (LayoutNode* open_n = layout_engine_open_node(ctx->active_ui->layout)) {
-        open_n->cfg.shrink_width = true;
+        open_n->shrink_width = true;
         // The list viewport must shrink inside the clipped table body. Its rows
         // describe scrollable content, not a minimum height for the table.
-        open_n->cfg.shrink_height = true;
+        open_n->shrink_height = true;
     }
     // Rows own the horizontal insets, including the scrollbar gutter. Keep the list's vertical padding.
     ws=state_map_find(&ctx->active_ui->states,desc.id);
