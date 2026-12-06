@@ -77,6 +77,10 @@ only when an explicit release is cut.
 
 - Share the JSON writer used for dock layouts and automation reports.
 
+### Testing
+
+- Run the Windows CI suite in Unity and Modular builds, and test Linux with SDL 3.4 on its offscreen video driver.
+
 ### Documentation
 
 - Reduce the architecture brief to design boundaries and link to the engineering contract for verification.

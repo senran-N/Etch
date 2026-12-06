@@ -12,8 +12,16 @@ concurrency:
 
 jobs:
   windows:
-    name: Windows (MSVC + Ninja + vcpkg)
+    name: Windows (MSVC, ${{ matrix.build_name }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build_name: Unity
+            unity: "ON"
+          - build_name: Modular
+            unity: "OFF"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -36,12 +44,13 @@ jobs:
             --triplet x64-windows `
             --x-install-root=C:\vcpkg_installed
 
-      - name: Configure (Release, Unity)
+      - name: Configure (Release)
         shell: pwsh
         run: |
           cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_PREFIX_PATH="C:/vcpkg_installed/x64-windows" `
+            -DETCH_UNITY_BUILD=${{ matrix.unity }} `
             -DETCH_BUILD_EXAMPLES=ON `
             -DETCH_BUILD_TESTS=ON `
             -DETCH_INSTALL=ON `
@@ -55,6 +64,7 @@ jobs:
         shell: pwsh
         env:
           PATH: C:\vcpkg_installed\x64-windows\bin;${{ env.PATH }}
+          SDL_GPU_DRIVER: direct3d12
         run: ctest --test-dir build --output-on-failure
 
       - name: Headless Smoke (Direct3D12 WARP)
@@ -72,6 +82,8 @@ jobs:
   linux:
     name: Linux (Ubuntu 24.04 + GCC/Clang + Lavapipe Vulkan)
     runs-on: ubuntu-24.04
+    env:
+      SDL_RELEASE: release-3.4.20
     strategy:
       fail-fast: false
       matrix:
@@ -104,12 +116,12 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/sdl3-install
-          key: sdl3-ubuntu-24.04-release-3.2.8-v1
+          key: sdl3-ubuntu-24.04-${{ env.SDL_RELEASE }}-v1
 
       - name: Build SDL3 from release source
         if: steps.cache-sdl3.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --branch release-3.2.8 https://github.com/libsdl-org/SDL.git "${{ runner.temp }}/sdl3-src"
+          git clone --depth 1 --branch "$SDL_RELEASE" https://github.com/libsdl-org/SDL.git "${{ runner.temp }}/sdl3-src"
           cmake -S "${{ runner.temp }}/sdl3-src" -B "${{ runner.temp }}/sdl3-build" -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="${{ runner.temp }}/sdl3-install" \
@@ -136,7 +148,7 @@ jobs:
       - name: Run CTest (Lavapipe Vulkan)
         env:
           LD_LIBRARY_PATH: ${{ runner.temp }}/sdl3-install/lib
-          SDL_VIDEODRIVER: dummy
+          SDL_VIDEODRIVER: offscreen
           SDL_GPU_DRIVER: vulkan
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
           VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
