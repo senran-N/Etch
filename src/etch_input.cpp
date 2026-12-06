@@ -1105,34 +1105,7 @@ bool consume_frame_key_at(uint32_t index) noexcept {
     return true;
 }
 
-bool shortcut(uint16_t required_mods, uint32_t keycode, bool allow_when_typing) noexcept {
-    Context* ctx = current_context();
-    if (!ctx || keycode == 0u) {
-        return false;
-    }
-    if (ctx->active_ui->modal_scope && !focus_scope_contains(*ctx->active_ui, ctx->active_ui->modal_scope)) return false;
-    if (!allow_when_typing) {
-        if (ctx->active_ui->ime_comp_len > 0u) {
-            return false;
-        }
-        if (ctx->active_ui->focus_id != 0u) {
-            const WidgetState* fws = state_map_find(&ctx->active_ui->states, ctx->active_ui->focus_id);
-            if (fws && fws->is_text_input_writable && (fws->last_seen_frame + 1u >= ctx->active_ui->frame_index)) {
-                return false;
-            }
-        }
-    }
-    constexpr uint16_t kModMask = static_cast<uint16_t>(Mod_Shift | Mod_Ctrl | Mod_Alt | Mod_Super);
-    for (uint32_t i = 0u; i < ctx->active_ui->frame_key_count; ++i) {
-        const KeyEventEntry& ev = ctx->active_ui->frame_keys[i];
-        if (!ev.consumed && !ev.repeat && ev.key == keycode && (ev.mods & kModMask) == required_mods) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool consume_shortcut(uint16_t required_mods, uint32_t keycode, bool allow_when_typing) noexcept {
+static bool match_shortcut(uint16_t required_mods, uint32_t keycode, bool allow_when_typing, bool consume) noexcept {
     Context* ctx = current_context();
     if (!ctx || keycode == 0u) {
         return false;
@@ -1153,11 +1126,19 @@ bool consume_shortcut(uint16_t required_mods, uint32_t keycode, bool allow_when_
     for (uint32_t i = 0u; i < ctx->active_ui->frame_key_count; ++i) {
         KeyEventEntry& ev = ctx->active_ui->frame_keys[i];
         if (!ev.consumed && !ev.repeat && ev.key == keycode && (ev.mods & kModMask) == required_mods) {
-            ev.consumed = true;
+            if (consume) ev.consumed = true;
             return true;
         }
     }
     return false;
+}
+
+bool shortcut(uint16_t required_mods, uint32_t keycode, bool allow_when_typing) noexcept {
+    return match_shortcut(required_mods, keycode, allow_when_typing, false);
+}
+
+bool consume_shortcut(uint16_t required_mods, uint32_t keycode, bool allow_when_typing) noexcept {
+    return match_shortcut(required_mods, keycode, allow_when_typing, true);
 }
 
 Vec2 pointer_pos() noexcept {

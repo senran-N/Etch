@@ -3388,6 +3388,15 @@ void sync_desktop_window(SDL_Window* window, Context* ctx = nullptr) noexcept;
 void shutdown_dialog_queue(Context* ctx) noexcept;
 void shutdown_native_os_integration(Context* ctx) noexcept;
 
+template <typename Fn>
+inline void for_each_prim_list(Context* ctx, Fn&& fn) noexcept {
+    fn(ctx->prims, ctx->prim_count);
+    if (!ctx->in_frame && ctx->gpu_batch_count != 0u) {
+        fn(ctx->gpu_prims, ctx->prim_count);
+    }
+    fn(ctx->filter_prims, ctx->filter_prim_count);
+}
+
 // Cross-TU internals (etch_window_chrome.cpp)
 void apply_win32_chrome(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void detach_win32_chrome(ClaimedWindowSlot* slot) noexcept;

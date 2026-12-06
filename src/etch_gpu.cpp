@@ -4030,6 +4030,83 @@ bool render_to_texture(Context* ctx, const RenderTargetDesc& desc) noexcept {
     return submitted;
 }
 
+static SDL_GPUFence* submit_headless_readback(
+    Context* ctx,
+    uint32_t frame_w,
+    uint32_t frame_h,
+    uint32_t src_x,
+    uint32_t src_y,
+    uint32_t width,
+    uint32_t height,
+    uint32_t aligned_pixels_per_row,
+    Color clear_color,
+    SDL_GPUTransferBuffer* dl_buf) noexcept
+{
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(ctx->device);
+    if (!cmd) {
+        ctx->gpu_device_lost = true;
+        return nullptr;
+    }
+
+    if (!record_frame_commands(
+            ctx,
+            cmd,
+            ctx->headless_tex,
+            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB,
+            frame_w,
+            frame_h,
+            clear_color))
+    {
+        SDL_CancelGPUCommandBuffer(cmd);
+        complete_shader_surfaces(ctx, ctx->active_window, false);
+        return nullptr;
+    }
+
+    SDL_GPUCopyPass* dl_pass = SDL_BeginGPUCopyPass(cmd);
+    if (!dl_pass) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        complete_shader_surfaces(ctx, ctx->active_window, false);
+        return nullptr;
+    }
+
+    const SDL_GPUTextureRegion src_reg = {
+        .texture = ctx->headless_tex,
+        .mip_level = 0u,
+        .layer = 0u,
+        .x = src_x,
+        .y = src_y,
+        .z = 0u,
+        .w = width,
+        .h = height,
+        .d = 1u,
+    };
+    const SDL_GPUTextureTransferInfo dst_info = {
+        .transfer_buffer = dl_buf,
+        .offset = 0u,
+        .pixels_per_row = aligned_pixels_per_row,
+        .rows_per_layer = height,
+    };
+    SDL_DownloadFromGPUTexture(dl_pass, &src_reg, &dst_info);
+    SDL_EndGPUCopyPass(dl_pass);
+
+    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    complete_shader_surfaces(ctx, ctx->active_window, fence != nullptr);
+    if (!fence) {
+        ctx->gpu_device_lost = true;
+    }
+    return fence;
+}
+
+static void record_headless_submit_stats(Context* ctx, uint64_t t0) noexcept {
+    const uint64_t t1 = SDL_GetPerformanceCounter();
+    const uint64_t freq = SDL_GetPerformanceFrequency();
+    ctx->stats.draw_call_count = ctx->gpu_batch_count;
+    ctx->stats.gpu_submit_ms = (freq > 0u)
+        ? (static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(freq))
+        : 0.0;
+    trace_record_frame(ctx);
+}
+
 bool render_headless_pixels(Context* ctx, const ReadPixelsDesc& desc) noexcept {
     if (!ctx || ctx->in_frame || ctx->gpu_device_lost || !desc.receive || desc.frame_width > 16384u || desc.frame_height > 16384u ||
         desc.x >= desc.frame_width || desc.y >= desc.frame_height) return false;
@@ -4052,57 +4129,10 @@ bool render_headless_pixels(Context* ctx, const ReadPixelsDesc& desc) noexcept {
     }
 
     const uint64_t t0 = SDL_GetPerformanceCounter();
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(ctx->device);
-    if (!cmd) {
-        ctx->gpu_device_lost = true;
-        return false;
-    }
-
-    if (!record_frame_commands(
-            ctx,
-            cmd,
-            ctx->headless_tex,
-            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB,
-            desc.frame_width,
-            desc.frame_height,
-            desc.clear_color))
-    {
-        SDL_CancelGPUCommandBuffer(cmd);
-        complete_shader_surfaces(ctx, ctx->active_window, false);
-        return false;
-    }
-
-    SDL_GPUCopyPass* dl_pass = SDL_BeginGPUCopyPass(cmd);
-    if (!dl_pass) {
-        SDL_CancelGPUCommandBuffer(cmd);
-        complete_shader_surfaces(ctx, ctx->active_window, false);
-        return false;
-    }
-
-    const SDL_GPUTextureRegion src_reg = {
-        .texture = ctx->headless_tex,
-        .mip_level = 0u,
-        .layer = 0u,
-        .x = desc.x,
-        .y = desc.y,
-        .z = 0u,
-        .w = width,
-        .h = height,
-        .d = 1u,
-    };
-    const SDL_GPUTextureTransferInfo dst_info = {
-        .transfer_buffer = ctx->headless_dl_buf,
-        .offset = 0u,
-        .pixels_per_row = aligned_pixels_per_row,
-        .rows_per_layer = height,
-    };
-    SDL_DownloadFromGPUTexture(dl_pass, &src_reg, &dst_info);
-    SDL_EndGPUCopyPass(dl_pass);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-    complete_shader_surfaces(ctx, ctx->active_window, fence != nullptr);
+    SDL_GPUFence* fence = submit_headless_readback(
+        ctx, desc.frame_width, desc.frame_height, desc.x, desc.y, width, height,
+        aligned_pixels_per_row, desc.clear_color, ctx->headless_dl_buf);
     if (!fence) {
-        ctx->gpu_device_lost = true;
         return false;
     }
     const bool waited = SDL_WaitForGPUFences(ctx->device, true, &fence, 1u);
@@ -4119,14 +4149,7 @@ bool render_headless_pixels(Context* ctx, const ReadPixelsDesc& desc) noexcept {
     const bool received = desc.receive(static_cast<const uint8_t*>(pixels), width, height, stride_bytes, desc.user_data);
     SDL_UnmapGPUTransferBuffer(ctx->device, ctx->headless_dl_buf);
 
-    const uint64_t t1 = SDL_GetPerformanceCounter();
-    const uint64_t freq = SDL_GetPerformanceFrequency();
-    ctx->stats.draw_call_count = ctx->gpu_batch_count;
-    ctx->stats.gpu_submit_ms = (freq > 0u)
-        ? (static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(freq))
-        : 0.0;
-    trace_record_frame(ctx);
-
+    record_headless_submit_stats(ctx, t0);
     return received;
 }
 
@@ -4185,57 +4208,10 @@ bool begin_async_readback(Context* ctx, uint32_t width, uint32_t height, Color c
     }
 
     const uint64_t t0 = SDL_GetPerformanceCounter();
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(ctx->device);
-    if (!cmd) {
-        ctx->gpu_device_lost = true;
-        return false;
-    }
-
-    if (!record_frame_commands(
-            ctx,
-            cmd,
-            ctx->headless_tex,
-            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB,
-            width,
-            height,
-            clear_color))
-    {
-        SDL_CancelGPUCommandBuffer(cmd);
-        complete_shader_surfaces(ctx, ctx->active_window, false);
-        return false;
-    }
-
-    SDL_GPUCopyPass* dl_pass = SDL_BeginGPUCopyPass(cmd);
-    if (!dl_pass) {
-        SDL_CancelGPUCommandBuffer(cmd);
-        complete_shader_surfaces(ctx, ctx->active_window, false);
-        return false;
-    }
-
-    const SDL_GPUTextureRegion src_reg = {
-        .texture = ctx->headless_tex,
-        .mip_level = 0u,
-        .layer = 0u,
-        .x = 0u,
-        .y = 0u,
-        .z = 0u,
-        .w = width,
-        .h = height,
-        .d = 1u,
-    };
-    const SDL_GPUTextureTransferInfo dst_info = {
-        .transfer_buffer = ctx->async_readback_buf,
-        .offset = 0u,
-        .pixels_per_row = aligned_pixels_per_row,
-        .rows_per_layer = height,
-    };
-    SDL_DownloadFromGPUTexture(dl_pass, &src_reg, &dst_info);
-    SDL_EndGPUCopyPass(dl_pass);
-
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
-    complete_shader_surfaces(ctx, ctx->active_window, fence != nullptr);
+    SDL_GPUFence* fence = submit_headless_readback(
+        ctx, width, height, 0u, 0u, width, height,
+        aligned_pixels_per_row, clear_color, ctx->async_readback_buf);
     if (!fence) {
-        ctx->gpu_device_lost = true;
         return false;
     }
 
@@ -4244,13 +4220,7 @@ bool begin_async_readback(Context* ctx, uint32_t width, uint32_t height, Color c
     ctx->async_readback_h = height;
     ctx->async_readback_pitch = stride_bytes;
 
-    const uint64_t t1 = SDL_GetPerformanceCounter();
-    const uint64_t freq = SDL_GetPerformanceFrequency();
-    ctx->stats.draw_call_count = ctx->gpu_batch_count;
-    ctx->stats.gpu_submit_ms = (freq > 0u)
-        ? (static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(freq))
-        : 0.0;
-    trace_record_frame(ctx);
+    record_headless_submit_stats(ctx, t0);
     return true;
 }
 

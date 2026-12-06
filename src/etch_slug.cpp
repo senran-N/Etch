@@ -2045,7 +2045,7 @@ uint32_t build_hb_features(const Context* ctx, const FontSlot& primary, hb_featu
     for (uint32_t i = 0u; i < def_n; ++i) {
         set_feat(primary.default_features[i].tag, primary.default_features[i].value);
     }
-    const uint32_t flags = ctx->active_ot_flags;
+    const uint32_t flags = ctx ? ctx->active_ot_flags : 0u;
     if (flags != 0u) {
         if (flags & OpenTypeFlag_NoLiga) {
             set_feat(HB_TAG('l', 'i', 'g', 'a'), 0u);
@@ -2059,7 +2059,7 @@ uint32_t build_hb_features(const Context* ctx, const FontSlot& primary, hb_featu
         if (flags & OpenTypeFlag_StylisticSet01) set_feat(HB_TAG('s', 's', '0', '1'), 1u);
         if (flags & OpenTypeFlag_StylisticSet02) set_feat(HB_TAG('s', 's', '0', '2'), 1u);
     }
-    if (ctx->active_ot_features && ctx->active_ot_feature_count > 0u) {
+    if (ctx && ctx->active_ot_features && ctx->active_ot_feature_count > 0u) {
         for (uint32_t i = 0u; i < ctx->active_ot_feature_count; ++i) {
             set_feat(ctx->active_ot_features[i].tag, ctx->active_ot_features[i].value);
         }
@@ -2068,30 +2068,7 @@ uint32_t build_hb_features(const Context* ctx, const FontSlot& primary, hb_featu
 }
 
 uint32_t build_hb_default_features(const FontSlot& primary, hb_feature_t* out, uint32_t cap) noexcept {
-    uint32_t count = 0u;
-    auto set_feat = [&](hb_tag_t tag, uint32_t value) noexcept {
-        if (tag == 0u) return;
-        for (uint32_t i = 0u; i < count; ++i) {
-            if (out[i].tag == tag) {
-                out[i].value = value;
-                return;
-            }
-        }
-        if (count < cap) {
-            out[count++] = hb_feature_t{ tag, value, HB_FEATURE_GLOBAL_START, HB_FEATURE_GLOBAL_END };
-        }
-    };
-    set_feat(HB_TAG('k', 'e', 'r', 'n'), 1u);
-    set_feat(HB_TAG('l', 'i', 'g', 'a'), 1u);
-    set_feat(HB_TAG('c', 'a', 'l', 't'), 1u);
-    if (primary.tabular_numbers) {
-        set_feat(HB_TAG('t', 'n', 'u', 'm'), 1u);
-    }
-    const uint32_t def_n = primary.default_feature_count <= 8u ? primary.default_feature_count : 8u;
-    for (uint32_t i = 0u; i < def_n; ++i) {
-        set_feat(primary.default_features[i].tag, primary.default_features[i].value);
-    }
-    return count;
+    return build_hb_features(nullptr, primary, out, cap);
 }
 
 } // namespace

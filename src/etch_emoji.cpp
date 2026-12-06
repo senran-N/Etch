@@ -546,10 +546,9 @@ bool ensure_subpixel_atlas(
         ++a.uv_epoch;
         const float sx = float(old_w) / float(next_w);
         const float sy = float(old_h) / float(next_h);
-        remap_subpixel_prims_scale(ctx->prims, ctx->prim_count, sx, sy);
-        if (!ctx->in_frame && ctx->gpu_batch_count != 0u)
-            remap_subpixel_prims_scale(ctx->gpu_prims, ctx->prim_count, sx, sy);
-        remap_subpixel_prims_scale(ctx->filter_prims, ctx->filter_prim_count, sx, sy);
+        for_each_prim_list(ctx, [&](Prim* list, uint32_t count) noexcept {
+            remap_subpixel_prims_scale(list, count, sx, sy);
+        });
     }
     return false;
 }
@@ -1481,6 +1480,126 @@ void release_platform_font_factory(FontAtlas* a) noexcept {
 namespace {
 #endif
 
+struct HintedScratchBuf {
+    uint8_t stack[4096];
+    uint8_t* ptr = nullptr;
+    size_t arena_mark = 0u;
+    bool used_arena = false;
+    bool used_heap = false;
+};
+
+[[maybe_unused]] uint8_t* hinted_scratch_alloc(Context* ctx, HintedScratchBuf* s, size_t bytes) noexcept {
+    if (bytes <= sizeof(s->stack)) {
+        s->ptr = s->stack;
+        return s->ptr;
+    }
+    s->arena_mark = ctx->frame_arena.mark();
+    s->ptr = ctx->frame_arena.alloc_uninit<uint8_t>(bytes);
+    if (s->ptr) {
+        s->used_arena = true;
+    } else {
+        s->ptr = static_cast<uint8_t*>(std::malloc(bytes));
+        s->used_heap = (s->ptr != nullptr);
+    }
+    return s->ptr;
+}
+
+[[maybe_unused]] void hinted_scratch_free(Context* ctx, HintedScratchBuf* s) noexcept {
+    if (s->used_arena) ctx->frame_arena.rewind(s->arena_mark);
+    if (s->used_heap) std::free(s->ptr);
+    s->ptr = nullptr;
+    s->used_arena = false;
+    s->used_heap = false;
+}
+
+[[maybe_unused]] void blit_gray_to_subpixel_atlas(
+    FontAtlas& a,
+    const uint8_t* src,
+    uint32_t w,
+    uint32_t h,
+    int src_pitch,
+    uint32_t tx,
+    uint32_t ty) noexcept
+{
+    for (uint32_t row = 0u; row < h; ++row) {
+        const uint8_t* src_row = (src_pitch >= 0)
+            ? (src + size_t(row) * size_t(src_pitch))
+            : (src + size_t(h - 1u - row) * size_t(-src_pitch));
+        if (a.subpixel_is_r8) {
+            std::memcpy(a.subpixel_pixels + size_t(ty + row) * a.subpixel_w + tx, src_row, w);
+        } else {
+            uint8_t* dst_row = a.subpixel_pixels + (size_t(ty + row) * a.subpixel_w + tx) * 4u;
+            for (uint32_t col = 0u; col < w; ++col) {
+                const uint8_t g = src_row[col];
+                dst_row[col * 4u + 0u] = g;
+                dst_row[col * 4u + 1u] = g;
+                dst_row[col * 4u + 2u] = g;
+                dst_row[col * 4u + 3u] = g;
+            }
+        }
+    }
+}
+
+[[maybe_unused]] void blit_rgb_to_subpixel_atlas(
+    FontAtlas& a,
+    const uint8_t* src,
+    uint32_t w,
+    uint32_t h,
+    int src_pitch,
+    uint32_t tx,
+    uint32_t ty) noexcept
+{
+    for (uint32_t row = 0u; row < h; ++row) {
+        const uint8_t* src_row = (src_pitch >= 0)
+            ? (src + size_t(row) * size_t(src_pitch))
+            : (src + size_t(h - 1u - row) * size_t(-src_pitch));
+        if (a.subpixel_is_r8) {
+            uint8_t* dst_row = a.subpixel_pixels + size_t(ty + row) * a.subpixel_w + tx;
+            for (uint32_t col = 0u; col < w; ++col) {
+                const uint32_t cr = src_row[col * 3u + 0u];
+                const uint32_t cg = src_row[col * 3u + 1u];
+                const uint32_t cb = src_row[col * 3u + 2u];
+                dst_row[col] = static_cast<uint8_t>((cr * 77u + cg * 150u + cb * 29u + 128u) >> 8);
+            }
+        } else {
+            uint8_t* dst_row = a.subpixel_pixels + (size_t(ty + row) * a.subpixel_w + tx) * 4u;
+            for (uint32_t col = 0u; col < w; ++col) {
+                const uint8_t cr = src_row[col * 3u + 0u];
+                const uint8_t cg = src_row[col * 3u + 1u];
+                const uint8_t cb = src_row[col * 3u + 2u];
+                dst_row[col * 4u + 0u] = cr;
+                dst_row[col * 4u + 1u] = cg;
+                dst_row[col * 4u + 2u] = cb;
+                dst_row[col * 4u + 3u] = static_cast<uint8_t>((uint32_t(cr) + uint32_t(cg) + uint32_t(cb) + 1u) / 3u);
+            }
+        }
+    }
+}
+
+void mark_hinted_tile_ready(
+    FontAtlas& a,
+    EmojiBitmapEntry* entry,
+    uint32_t tx,
+    uint32_t ty,
+    uint32_t w,
+    uint32_t h,
+    float bearing_x,
+    float bearing_y_top,
+    uint16_t shelf_idx) noexcept
+{
+    a.subpixel_dirty = true;
+    if (ty < a.subpixel_dirty_y0) a.subpixel_dirty_y0 = ty;
+    if (ty + h > a.subpixel_dirty_y1) a.subpixel_dirty_y1 = ty + h;
+    entry->tile_x = tx;
+    entry->tile_y = ty;
+    entry->width_px = w;
+    entry->height_px = h;
+    entry->bearing_x = bearing_x;
+    entry->bearing_y_top = bearing_y_top;
+    entry->shelf_idx = shelf_idx;
+    entry->has_bitmap = true;
+}
+
 #if !defined(_WIN32)
 const EmojiBitmapEntry* rasterize_hinted_stbtt(
     Context* ctx,
@@ -1516,54 +1635,17 @@ const EmojiBitmapEntry* rasterize_hinted_stbtt(
             static_cast<int>(w), static_cast<int>(h), static_cast<int>(a.subpixel_w),
             scale, scale, shift_x, 0.0f, static_cast<int>(glyph_id));
     } else {
-        const size_t gray_bytes = size_t(w) * size_t(h);
-        uint8_t stack_gray[4096];
-        uint8_t* gray = nullptr;
-        size_t arena_mark = 0u;
-        bool used_arena = false;
-        bool used_heap = false;
-        if (gray_bytes <= sizeof(stack_gray)) {
-            gray = stack_gray;
-        } else {
-            arena_mark = ctx->frame_arena.mark();
-            gray = ctx->frame_arena.alloc_uninit<uint8_t>(gray_bytes);
-            if (gray) {
-                used_arena = true;
-            } else {
-                gray = static_cast<uint8_t*>(std::malloc(gray_bytes));
-                used_heap = (gray != nullptr);
-            }
-        }
+        HintedScratchBuf scratch{};
+        uint8_t* gray = hinted_scratch_alloc(ctx, &scratch, size_t(w) * size_t(h));
         if (!gray) return {};
         stbtt_MakeGlyphBitmapSubpixel(
             &s.font_info, gray,
             static_cast<int>(w), static_cast<int>(h), static_cast<int>(w),
             scale, scale, shift_x, 0.0f, static_cast<int>(glyph_id));
-        for (uint32_t row = 0u; row < h; ++row) {
-            const uint8_t* src_row = gray + size_t(row) * w;
-            uint8_t* dst_row = a.subpixel_pixels + (size_t(ty + row) * a.subpixel_w + tx) * 4u;
-            for (uint32_t col = 0u; col < w; ++col) {
-                const uint8_t g = src_row[col];
-                dst_row[col * 4u + 0u] = g;
-                dst_row[col * 4u + 1u] = g;
-                dst_row[col * 4u + 2u] = g;
-                dst_row[col * 4u + 3u] = g;
-            }
-        }
-        if (used_arena) ctx->frame_arena.rewind(arena_mark);
-        if (used_heap) std::free(gray);
+        blit_gray_to_subpixel_atlas(a, gray, w, h, static_cast<int>(w), tx, ty);
+        hinted_scratch_free(ctx, &scratch);
     }
-    a.subpixel_dirty = true;
-    if (ty < a.subpixel_dirty_y0) a.subpixel_dirty_y0 = ty;
-    if (ty + h > a.subpixel_dirty_y1) a.subpixel_dirty_y1 = ty + h;
-    entry.tile_x = tx;
-    entry.tile_y = ty;
-    entry.width_px = w;
-    entry.height_px = h;
-    entry.bearing_x = static_cast<float>(ix0);
-    entry.bearing_y_top = static_cast<float>(-iy0);
-    entry.shelf_idx = shelf_idx;
-    entry.has_bitmap = true;
+    mark_hinted_tile_ready(a, &entry, tx, ty, w, h, static_cast<float>(ix0), static_cast<float>(-iy0), shelf_idx);
     a.hinted_glyphs[idx] = entry;
     ++a.hinted_count;
     return &a.hinted_glyphs[idx];
@@ -1632,23 +1714,8 @@ const EmojiBitmapEntry* rasterize_hinted_glyph(Context* ctx, uint64_t key, uint3
     }
 
     const size_t rgb_bytes = size_t(w) * size_t(h) * 3u;
-    uint8_t stack_rgb[4096];
-    uint8_t* rgb = nullptr;
-    size_t arena_mark = 0u;
-    bool used_arena = false;
-    bool used_heap = false;
-    if (rgb_bytes <= sizeof(stack_rgb)) {
-        rgb = stack_rgb;
-    } else {
-        arena_mark = ctx->frame_arena.mark();
-        rgb = ctx->frame_arena.alloc_uninit<uint8_t>(rgb_bytes);
-        if (rgb) {
-            used_arena = true;
-        } else {
-            rgb = static_cast<uint8_t*>(std::malloc(rgb_bytes));
-            used_heap = (rgb != nullptr);
-        }
-    }
+    HintedScratchBuf scratch{};
+    uint8_t* rgb = hinted_scratch_alloc(ctx, &scratch, rgb_bytes);
 
     uint32_t tx = 0u, ty = 0u;
     uint16_t shelf_idx = UINT16_MAX;
@@ -1656,46 +1723,10 @@ const EmojiBitmapEntry* rasterize_hinted_glyph(Context* ctx, uint64_t key, uint3
         SUCCEEDED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &rc, rgb, static_cast<UINT32>(rgb_bytes))) &&
         ensure_subpixel_atlas(ctx, w, h, &tx, &ty, &shelf_idx))
     {
-        if (a.subpixel_is_r8) {
-            for (uint32_t row = 0u; row < h; ++row) {
-                const uint8_t* src_row = rgb + size_t(row) * w * 3u;
-                uint8_t* dst_row = a.subpixel_pixels + size_t(ty + row) * a.subpixel_w + tx;
-                for (uint32_t col = 0u; col < w; ++col) {
-                    const uint32_t cr = src_row[col * 3u + 0u];
-                    const uint32_t cg = src_row[col * 3u + 1u];
-                    const uint32_t cb = src_row[col * 3u + 2u];
-                    dst_row[col] = static_cast<uint8_t>((cr * 77u + cg * 150u + cb * 29u + 128u) >> 8);
-                }
-            }
-        } else {
-            for (uint32_t row = 0u; row < h; ++row) {
-                const uint8_t* src_row = rgb + size_t(row) * w * 3u;
-                uint8_t* dst_row = a.subpixel_pixels + (size_t(ty + row) * a.subpixel_w + tx) * 4u;
-                for (uint32_t col = 0u; col < w; ++col) {
-                    const uint8_t cr = src_row[col * 3u + 0u];
-                    const uint8_t cg = src_row[col * 3u + 1u];
-                    const uint8_t cb = src_row[col * 3u + 2u];
-                    dst_row[col * 4u + 0u] = cr;
-                    dst_row[col * 4u + 1u] = cg;
-                    dst_row[col * 4u + 2u] = cb;
-                    dst_row[col * 4u + 3u] = static_cast<uint8_t>((uint32_t(cr) + uint32_t(cg) + uint32_t(cb) + 1u) / 3u);
-                }
-            }
-        }
-        a.subpixel_dirty = true;
-        if (ty < a.subpixel_dirty_y0) a.subpixel_dirty_y0 = ty;
-        if (ty + h > a.subpixel_dirty_y1) a.subpixel_dirty_y1 = ty + h;
-        entry.tile_x = tx;
-        entry.tile_y = ty;
-        entry.width_px = w;
-        entry.height_px = h;
-        entry.bearing_x = static_cast<float>(rc.left);
-        entry.bearing_y_top = static_cast<float>(-rc.top);
-        entry.shelf_idx = shelf_idx;
-        entry.has_bitmap = true;
+        blit_rgb_to_subpixel_atlas(a, rgb, w, h, static_cast<int>(w * 3u), tx, ty);
+        mark_hinted_tile_ready(a, &entry, tx, ty, w, h, static_cast<float>(rc.left), static_cast<float>(-rc.top), shelf_idx);
     }
-    if (used_arena) ctx->frame_arena.rewind(arena_mark);
-    if (used_heap) std::free(rgb);
+    hinted_scratch_free(ctx, &scratch);
     analysis->Release();
 
     if (!entry.has_bitmap) {
@@ -1790,23 +1821,8 @@ const EmojiBitmapEntry* rasterize_hinted_glyph(Context* ctx, uint64_t key, uint3
     }
 
     const size_t gray_bytes = size_t(w) * size_t(h);
-    uint8_t stack_gray[4096];
-    uint8_t* gray = nullptr;
-    size_t arena_mark = 0u;
-    bool used_arena = false;
-    bool used_heap = false;
-    if (gray_bytes <= sizeof(stack_gray)) {
-        gray = stack_gray;
-    } else {
-        arena_mark = ctx->frame_arena.mark();
-        gray = ctx->frame_arena.alloc_uninit<uint8_t>(gray_bytes);
-        if (gray) {
-            used_arena = true;
-        } else {
-            gray = static_cast<uint8_t*>(std::malloc(gray_bytes));
-            used_heap = (gray != nullptr);
-        }
-    }
+    HintedScratchBuf scratch{};
+    uint8_t* gray = hinted_scratch_alloc(ctx, &scratch, gray_bytes);
 
     uint32_t tx = 0u, ty = 0u;
     uint16_t shelf_idx = UINT16_MAX;
@@ -1828,41 +1844,13 @@ const EmojiBitmapEntry* rasterize_hinted_glyph(Context* ctx, uint64_t key, uint3
             CGContextSetGrayFillColor(cg, 1.0, 1.0);
             const CGPoint pos = CGPointMake(shift_x - static_cast<CGFloat>(ix0), static_cast<CGFloat>(-iy_bot));
             CTFontDrawGlyphs(ct_font, &cg_glyph, &pos, 1, cg);
-            if (a.subpixel_is_r8) {
-                for (uint32_t row = 0u; row < h; ++row) {
-                    std::memcpy(a.subpixel_pixels + size_t(ty + row) * a.subpixel_w + tx,
-                                gray + size_t(row) * w, w);
-                }
-            } else {
-                for (uint32_t row = 0u; row < h; ++row) {
-                    const uint8_t* src_row = gray + size_t(row) * w;
-                    uint8_t* dst_row = a.subpixel_pixels + (size_t(ty + row) * a.subpixel_w + tx) * 4u;
-                    for (uint32_t col = 0u; col < w; ++col) {
-                        const uint8_t g = src_row[col];
-                        dst_row[col * 4u + 0u] = g;
-                        dst_row[col * 4u + 1u] = g;
-                        dst_row[col * 4u + 2u] = g;
-                        dst_row[col * 4u + 3u] = g;
-                    }
-                }
-            }
-            a.subpixel_dirty = true;
-            if (ty < a.subpixel_dirty_y0) a.subpixel_dirty_y0 = ty;
-            if (ty + h > a.subpixel_dirty_y1) a.subpixel_dirty_y1 = ty + h;
-            entry.tile_x = tx;
-            entry.tile_y = ty;
-            entry.width_px = w;
-            entry.height_px = h;
-            entry.bearing_x = static_cast<float>(ix0);
-            entry.bearing_y_top = static_cast<float>(iy_top);
-            entry.shelf_idx = shelf_idx;
-            entry.has_bitmap = true;
+            blit_gray_to_subpixel_atlas(a, gray, w, h, static_cast<int>(w), tx, ty);
+            mark_hinted_tile_ready(a, &entry, tx, ty, w, h, static_cast<float>(ix0), static_cast<float>(iy_top), shelf_idx);
         }
         if (cg) CGContextRelease(cg);
         if (cs) CGColorSpaceRelease(cs);
     }
-    if (used_arena) ctx->frame_arena.rewind(arena_mark);
-    if (used_heap) std::free(gray);
+    hinted_scratch_free(ctx, &scratch);
     CFRelease(ct_font);
 
     if (!entry.has_bitmap) return {};
@@ -1905,46 +1893,16 @@ const EmojiBitmapEntry* rasterize_hinted_glyph(Context* ctx, uint64_t key, uint3
     uint32_t tx = 0u, ty = 0u;
     uint16_t shelf_idx = UINT16_MAX;
     if (!ensure_subpixel_atlas(ctx, w, h, &tx, &ty, &shelf_idx)) return {};
-    const int pitch = bm.pitch;
-    for (uint32_t row = 0u; row < h; ++row) {
-        const uint8_t* src_row = (pitch >= 0)
-            ? (bm.buffer + size_t(row) * size_t(pitch))
-            : (bm.buffer + size_t(h - 1u - row) * size_t(-pitch));
-        if (a.subpixel_is_r8) {
-            std::memcpy(a.subpixel_pixels + size_t(ty + row) * a.subpixel_w + tx, src_row, w);
-        } else if (lcd_mode) {
-            uint8_t* dst_row = a.subpixel_pixels + (size_t(ty + row) * a.subpixel_w + tx) * 4u;
-            for (uint32_t col = 0u; col < w; ++col) {
-                const uint8_t cr = src_row[col * 3u + 0u];
-                const uint8_t cg = src_row[col * 3u + 1u];
-                const uint8_t cb = src_row[col * 3u + 2u];
-                dst_row[col * 4u + 0u] = cr;
-                dst_row[col * 4u + 1u] = cg;
-                dst_row[col * 4u + 2u] = cb;
-                dst_row[col * 4u + 3u] = static_cast<uint8_t>((uint32_t(cr) + uint32_t(cg) + uint32_t(cb) + 1u) / 3u);
-            }
-        } else {
-            uint8_t* dst_row = a.subpixel_pixels + (size_t(ty + row) * a.subpixel_w + tx) * 4u;
-            for (uint32_t col = 0u; col < w; ++col) {
-                const uint8_t g = src_row[col];
-                dst_row[col * 4u + 0u] = g;
-                dst_row[col * 4u + 1u] = g;
-                dst_row[col * 4u + 2u] = g;
-                dst_row[col * 4u + 3u] = g;
-            }
-        }
+    if (lcd_mode) {
+        blit_rgb_to_subpixel_atlas(a, bm.buffer, w, h, bm.pitch, tx, ty);
+    } else {
+        blit_gray_to_subpixel_atlas(a, bm.buffer, w, h, bm.pitch, tx, ty);
     }
-    a.subpixel_dirty = true;
-    if (ty < a.subpixel_dirty_y0) a.subpixel_dirty_y0 = ty;
-    if (ty + h > a.subpixel_dirty_y1) a.subpixel_dirty_y1 = ty + h;
-    entry.tile_x = tx;
-    entry.tile_y = ty;
-    entry.width_px = w;
-    entry.height_px = h;
-    entry.bearing_x = static_cast<float>(face->glyph->bitmap_left);
-    entry.bearing_y_top = static_cast<float>(face->glyph->bitmap_top);
-    entry.shelf_idx = shelf_idx;
-    entry.has_bitmap = true;
+    mark_hinted_tile_ready(
+        a, &entry, tx, ty, w, h,
+        static_cast<float>(face->glyph->bitmap_left),
+        static_cast<float>(face->glyph->bitmap_top),
+        shelf_idx);
     a.hinted_glyphs[idx] = entry;
     ++a.hinted_count;
     return &a.hinted_glyphs[idx];

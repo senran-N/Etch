@@ -2370,6 +2370,30 @@ inline Anchor layout_flip_anchor_x(Anchor a) noexcept {
     }
 }
 
+inline float layout_cross_align_offset(
+    const LayoutNode& ch,
+    const LayoutNodeCold* chc,
+    bool is_row,
+    const LayoutNodeHotCfg& c,
+    float cross_extra) noexcept
+{
+    float offset = is_row
+        ? (c.align_y == AlignY::Center ? cross_extra * 0.5f : (c.align_y == AlignY::Bottom ? cross_extra : 0.0f))
+        : (c.align_x == AlignX::Left ? 0.0f : (c.align_x == AlignX::Center ? cross_extra * 0.5f : cross_extra));
+    if (chc && !ch.is_text && chc->align_self != AlignSelf::Auto) {
+        if (chc->align_self == AlignSelf::Start || chc->align_self == AlignSelf::Stretch ||
+            (!is_row && chc->align_self == AlignSelf::Baseline))
+        {
+            offset = 0.0f;
+        } else if (chc->align_self == AlignSelf::Center) {
+            offset = cross_extra * 0.5f;
+        } else if (chc->align_self == AlignSelf::End) {
+            offset = cross_extra;
+        }
+    }
+    return offset;
+}
+
 inline void layout_position_subtree(LayoutEngine* le, uint32_t root_idx, Vec2 root_pos, bool allow_defer = false) noexcept {
     le->nodes.data[root_idx].bounds = {root_pos.x, root_pos.y, le->nodes.data[root_idx].width, le->nodes.data[root_idx].height};
     le->nodes.data[root_idx].positioned = true;
@@ -2554,13 +2578,7 @@ inline void layout_position_subtree(LayoutEngine* le, uint32_t root_idx, Vec2 ro
                         ch_y = n.bounds.y + c.padding.top + cell_y + child_offset.y +
                                (row_asc[static_cast<uint32_t>(cell_row)] - eff_b);
                     } else {
-                        float ay = c.align_y == AlignY::Center ? dy * 0.5f : (c.align_y == AlignY::Bottom ? dy : 0.0f);
-                        const AlignSelf as = (!ch.is_text && chc) ? chc->align_self : AlignSelf::Auto;
-                        if (as != AlignSelf::Auto) {
-                            if (as == AlignSelf::Start || as == AlignSelf::Stretch) ay = 0.0f;
-                            else if (as == AlignSelf::Center) ay = dy * 0.5f;
-                            else if (as == AlignSelf::End) ay = dy;
-                        }
+                        const float ay = layout_cross_align_offset(ch, chc, true, c, dy);
                         ch_y = n.bounds.y + c.padding.top + cell_y + child_offset.y + cm.top + ay;
                     }
                     ch.bounds = {
@@ -2594,13 +2612,7 @@ inline void layout_position_subtree(LayoutEngine* le, uint32_t root_idx, Vec2 ro
                         if (is_row) {
                             content_w += ow;
                             content_h = layout_maxf(content_h, oh);
-                            const float cross_extra = layout_maxf(0.0f, inner_h - oh);
-                            float cy = c.align_y == AlignY::Center ? cross_extra * 0.5f : (c.align_y == AlignY::Bottom ? cross_extra : 0.0f);
-                            if (chc && !ch.is_text && chc->align_self != AlignSelf::Auto) {
-                                if (chc->align_self == AlignSelf::Start || chc->align_self == AlignSelf::Stretch) cy = 0.0f;
-                                else if (chc->align_self == AlignSelf::Center) cy = cross_extra * 0.5f;
-                                else if (chc->align_self == AlignSelf::End) cy = cross_extra;
-                            }
+                            const float cy = layout_cross_align_offset(ch, chc, true, c, layout_maxf(0.0f, inner_h - oh));
                             ch.bounds = {
                                 base_x + cursor + ml,
                                 base_y + cy + mt,
@@ -2611,13 +2623,7 @@ inline void layout_position_subtree(LayoutEngine* le, uint32_t root_idx, Vec2 ro
                         } else {
                             content_w = layout_maxf(content_w, ow);
                             content_h += oh;
-                            const float cross_extra = layout_maxf(0.0f, inner_w - ow);
-                            float cx = c.align_x == AlignX::Left ? 0.0f : (c.align_x == AlignX::Center ? cross_extra * 0.5f : cross_extra);
-                            if (chc && !ch.is_text && chc->align_self != AlignSelf::Auto) {
-                                if (chc->align_self == AlignSelf::Start || chc->align_self == AlignSelf::Stretch || chc->align_self == AlignSelf::Baseline) cx = 0.0f;
-                                else if (chc->align_self == AlignSelf::Center) cx = cross_extra * 0.5f;
-                                else if (chc->align_self == AlignSelf::End) cx = cross_extra;
-                            }
+                            const float cx = layout_cross_align_offset(ch, chc, false, c, layout_maxf(0.0f, inner_w - ow));
                             ch.bounds = {
                                 base_x + cx + ml,
                                 base_y + cursor + mt,
@@ -2698,13 +2704,7 @@ inline void layout_position_subtree(LayoutEngine* le, uint32_t root_idx, Vec2 ro
                                 const float eff_b = layout_effective_baseline(le, ch);
                                 ch_y = n.bounds.y + c.padding.top + (row_max_ascent - eff_b) + child_offset.y;
                             } else {
-                                const float cross_extra = layout_maxf(0.0f, inner_h - oh);
-                                float cy = c.align_y == AlignY::Center ? cross_extra * 0.5f : (c.align_y == AlignY::Bottom ? cross_extra : 0.0f);
-                                if (chc && !ch.is_text && chc->align_self != AlignSelf::Auto) {
-                                    if (chc->align_self == AlignSelf::Start || chc->align_self == AlignSelf::Stretch) cy = 0.0f;
-                                    else if (chc->align_self == AlignSelf::Center) cy = cross_extra * 0.5f;
-                                    else if (chc->align_self == AlignSelf::End) cy = cross_extra;
-                                }
+                                const float cy = layout_cross_align_offset(ch, chc, true, c, layout_maxf(0.0f, inner_h - oh));
                                 ch_y = n.bounds.y + c.padding.top + cy + child_offset.y + cm.top;
                             }
                             const float cx = n.rtl ? (row_span - cursor - ow + cm.right) : (cursor + cm.left);
@@ -2716,13 +2716,7 @@ inline void layout_position_subtree(LayoutEngine* le, uint32_t root_idx, Vec2 ro
                             };
                             cursor += ow + step_gap;
                         } else {
-                            const float cross_extra = layout_maxf(0.0f, inner_w - ow);
-                            float cx = c.align_x == AlignX::Left ? 0.0f : (c.align_x == AlignX::Center ? cross_extra * 0.5f : cross_extra);
-                            if (chc && !ch.is_text && chc->align_self != AlignSelf::Auto) {
-                                if (chc->align_self == AlignSelf::Start || chc->align_self == AlignSelf::Stretch || chc->align_self == AlignSelf::Baseline) cx = 0.0f;
-                                else if (chc->align_self == AlignSelf::Center) cx = cross_extra * 0.5f;
-                                else if (chc->align_self == AlignSelf::End) cx = cross_extra;
-                            }
+                            const float cx = layout_cross_align_offset(ch, chc, false, c, layout_maxf(0.0f, inner_w - ow));
                             ch.bounds = {
                                 n.bounds.x + c.padding.left + cx + child_offset.x + cm.left,
                                 n.bounds.y + c.padding.top + cursor + child_offset.y + cm.top,
@@ -3465,6 +3459,22 @@ bool hitbox_contains_point(const HitboxEntry& h, Vec2 pointer_pos) noexcept {
     return h.visual_rect.contains(local_pt);
 }
 
+static uint32_t hitbox_find_topmost(const HitboxEntry* hitboxes, uint32_t count, Vec2 pos) noexcept {
+    for (uint32_t i = count; i > 0u; --i) {
+        const uint32_t idx = i - 1u;
+        const HitboxEntry& h = hitboxes[idx];
+        if (h.behavior == HitboxBehavior::Passthrough) continue;
+        if (!hitbox_rounded_contains(h.clip_rect, h.clip_radius, pos)) continue;
+        if (!hitbox_contains_point(h, pos)) continue;
+        if (h.is_text_span || h.behavior == HitboxBehavior::BlockMouse ||
+            h.is_floating_root || h.id != 0u || h.is_opaque_surface)
+        {
+            return idx;
+        }
+    }
+    return UINT32_MAX;
+}
+
 void hitbox_run_hit_test(
     const HitboxEntry* hitboxes,
     uint32_t count,
@@ -3479,30 +3489,13 @@ void hitbox_run_hit_test(
     *out_hovered_span_id = 0u;
     if (!has_pointer || !hitboxes || count == 0u) return;
 
-    // Walk hitboxes in reverse paint order (topmost visual element first).
-    uint32_t winner_idx = UINT32_MAX;
-    for (uint32_t i = count; i > 0u; --i) {
-        const uint32_t idx = i - 1u;
-        const HitboxEntry& h = hitboxes[idx];
-        if (h.behavior == HitboxBehavior::Passthrough) continue;
-        if (!hitbox_rounded_contains(h.clip_rect, h.clip_radius, pointer_pos)) continue;
-        if (!hitbox_contains_point(h, pointer_pos)) continue;
-
-        if (h.is_text_span) {
-            if (*out_hovered_span_id == 0u) *out_hovered_span_id = h.id;
-            if (*out_topmost_id == 0u && h.id != 0u) *out_topmost_id = h.id;
-            winner_idx = idx;
-            break;
-        }
-        // Any interactive ID, opaque surface, floating overlay, or explicit BlockMouse claims the topmost hit
-        // and occludes overlapping non-ancestor siblings behind it.
-        if (h.behavior == HitboxBehavior::BlockMouse || h.is_floating_root || h.id != 0u || h.is_opaque_surface) {
-            winner_idx = idx;
-            break;
-        }
-    }
-
+    const uint32_t winner_idx = hitbox_find_topmost(hitboxes, count, pointer_pos);
     if (winner_idx == UINT32_MAX) return;
+    const HitboxEntry& winner = hitboxes[winner_idx];
+    if (winner.is_text_span) {
+        *out_hovered_span_id = winner.id;
+        if (winner.id != 0u) *out_topmost_id = winner.id;
+    }
 
     // Collect winner + its true ancestor chain (within its floating layer) so ancestor buttons/scrollbars/canvases stay hovered
     // while overlapping non-ancestor siblings & lower overlays are strictly occluded!
@@ -3534,20 +3527,7 @@ bool hitbox_point_reaches_id(
     Vec2 pos) noexcept
 {
     if (!hitboxes || count == 0u || id == 0u) return false;
-    uint32_t winner_idx = UINT32_MAX;
-    for (uint32_t i = count; i > 0u; --i) {
-        const uint32_t idx = i - 1u;
-        const HitboxEntry& h = hitboxes[idx];
-        if (h.behavior == HitboxBehavior::Passthrough) continue;
-        if (!hitbox_rounded_contains(h.clip_rect, h.clip_radius, pos)) continue;
-        if (!hitbox_contains_point(h, pos)) continue;
-        if (h.is_text_span || h.behavior == HitboxBehavior::BlockMouse ||
-            h.is_floating_root || h.id != 0u || h.is_opaque_surface)
-        {
-            winner_idx = idx;
-            break;
-        }
-    }
+    const uint32_t winner_idx = hitbox_find_topmost(hitboxes, count, pos);
     if (winner_idx == UINT32_MAX) return false;
     uint32_t cur = winner_idx;
     for (;;) {

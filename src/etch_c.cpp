@@ -1856,7 +1856,7 @@ ETCH_API EtchLoadedTexture etch_load_texture_memory(EtchContext* ctx, const void
     const etch::LoadedTexture t = etch::load_texture_memory(to_ctx(ctx), data, size_bytes, srgb);
     return {t.texture, t.width, t.height};
 }
-ETCH_API EtchLoadedTexture etch_load_svg_file(EtchContext* ctx, const char* path, const EtchSvgRasterDesc* desc) {
+static etch::SvgRasterDesc to_cpp_svg_raster_desc(const EtchSvgRasterDesc* desc) noexcept {
     EtchSvgRasterDesc scratch{};
     const EtchSvgRasterDesc* d = desc ? resolve_c_desc(desc, &scratch, etch_svg_raster_desc_default) : nullptr;
     etch::SvgRasterDesc cpp_desc{};
@@ -1867,21 +1867,14 @@ ETCH_API EtchLoadedTexture etch_load_svg_file(EtchContext* ctx, const char* path
         cpp_desc.srgb = d->srgb;
         cpp_desc.generate_mipmaps = d->generate_mipmaps;
     }
-    const etch::LoadedTexture t = etch::load_svg_file(to_ctx(ctx), path, cpp_desc);
+    return cpp_desc;
+}
+ETCH_API EtchLoadedTexture etch_load_svg_file(EtchContext* ctx, const char* path, const EtchSvgRasterDesc* desc) {
+    const etch::LoadedTexture t = etch::load_svg_file(to_ctx(ctx), path, to_cpp_svg_raster_desc(desc));
     return {t.texture, t.width, t.height};
 }
 ETCH_API EtchLoadedTexture etch_load_svg_memory(EtchContext* ctx, const void* data, size_t size_bytes, const EtchSvgRasterDesc* desc) {
-    EtchSvgRasterDesc scratch{};
-    const EtchSvgRasterDesc* d = desc ? resolve_c_desc(desc, &scratch, etch_svg_raster_desc_default) : nullptr;
-    etch::SvgRasterDesc cpp_desc{};
-    if (d) {
-        cpp_desc.width_px = d->width_px;
-        cpp_desc.height_px = d->height_px;
-        cpp_desc.scale = d->scale;
-        cpp_desc.srgb = d->srgb;
-        cpp_desc.generate_mipmaps = d->generate_mipmaps;
-    }
-    const etch::LoadedTexture t = etch::load_svg_memory(to_ctx(ctx), data, size_bytes, cpp_desc);
+    const etch::LoadedTexture t = etch::load_svg_memory(to_ctx(ctx), data, size_bytes, to_cpp_svg_raster_desc(desc));
     return {t.texture, t.width, t.height};
 }
 ETCH_API bool etch_register_svg_font_file(const char* family, bool bold, bool italic, const char* path) {

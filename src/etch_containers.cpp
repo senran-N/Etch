@@ -43,11 +43,15 @@ SplitResult begin_split(const SplitDesc& desc) noexcept {
     const bool dragging_div = (ctx->active_ui->active_id == div_id);
     const bool hovered_div = (ctx->active_ui->active_id == 0u) && pointer_over_id(ctx->active_ui, div_id);
     const bool is_fixed_mode = (desc.sizing != SplitSizing::Ratio);
+    const bool is_first = (desc.sizing == SplitSizing::FirstFixedPx);
+    const float origin = (desc.axis == Axis::Row) ? ws_split->last_box_logical.x : ws_split->last_box_logical.y;
+    const float ptr_axis = (desc.axis == Axis::Row) ? ctx->active_ui->pointer_pos.x : ctx->active_ui->pointer_pos.y;
 
     float eff_extent = 0.0f;
+    float fallback_ext = 0.0f, min_ext = 0.0f, max_ext = 1e6f;
+    bool extent_mutated = false;
     if (is_fixed_mode) {
-        const bool is_first = (desc.sizing == SplitSizing::FirstFixedPx);
-        const float fallback_ext = (desc.default_extent_px > 0.0f)
+        fallback_ext = (desc.default_extent_px > 0.0f)
             ? desc.default_extent_px
             : ((avail > 1.0f)
                 ? (is_first ? (avail * fallback_ratio) : (avail * (1.0f - fallback_ratio)))
@@ -64,77 +68,88 @@ SplitResult begin_split(const SplitDesc& desc) noexcept {
             sc->split_extent_px = fallback_ext;
             sc->split_extent_initialized = true;
         }
-
-        float min_ext = is_first ? desc.min_first_px : desc.min_second_px;
-        float max_ext = 1e6f;
+        min_ext = is_first ? desc.min_first_px : desc.min_second_px;
         if (avail > 1.0f) {
             max_ext = std::fmax(0.0f, avail - (is_first ? desc.min_second_px : desc.min_first_px));
             if (min_ext > max_ext) {
                 const float mid = clamp_range(0.5f * (min_ext + max_ext), 0.0f, avail);
-                min_ext = mid;
-                max_ext = mid;
+                min_ext = max_ext = mid;
             }
         }
+    }
 
-        const float cur_eff = clamp_range(sc->split_extent_px, min_ext, max_ext);
-        bool extent_mutated = false;
+    const auto apply_delta_px = [&](float delta_px) noexcept {
+        if (is_fixed_mode) {
+            sc->split_extent_px = clamp_range(sc->split_extent_px + (is_first ? delta_px : -delta_px), min_ext, max_ext);
+            extent_mutated = true;
+        } else {
+            sc->split_ratio += (avail > 1.0f) ? (delta_px / avail) : (delta_px > 0.0f ? 0.01f : -0.01f);
+        }
+        request_redraw(ctx);
+    };
 
-        if (ws_div->pressed_this_frame) {
-            if (ctx->active_ui->last_mouse_clicks >= 2u) {
+    if (ws_div->pressed_this_frame) {
+        if (ctx->active_ui->last_mouse_clicks >= 2u) {
+            if (is_fixed_mode) {
                 sc->split_extent_px = clamp_range(fallback_ext, min_ext, max_ext);
-                sc->split_grab_offset = 0.0f;
                 extent_mutated = true;
-                request_redraw(ctx);
-            } else if (avail > 1.0f) {
-                const float origin = (desc.axis == Axis::Row) ? ws_split->last_box_logical.x : ws_split->last_box_logical.y;
-                const float ptr_axis = (desc.axis == Axis::Row) ? ctx->active_ui->pointer_pos.x : ctx->active_ui->pointer_pos.y;
-                const float div_start = origin + (is_first ? cur_eff : (avail - cur_eff));
-                sc->split_grab_offset = ptr_axis - div_start;
-            }
-        } else if (dragging_div && ctx->active_ui->prev_pointer_down && avail > 1.0f) {
-            const float origin = (desc.axis == Axis::Row) ? ws_split->last_box_logical.x : ws_split->last_box_logical.y;
-            const float ptr_axis = (desc.axis == Axis::Row) ? ctx->active_ui->pointer_pos.x : ctx->active_ui->pointer_pos.y;
-            const float new_first = (ptr_axis - sc->split_grab_offset) - origin;
-            const float new_ext = is_first ? new_first : (avail - new_first);
-            sc->split_extent_px = clamp_range(new_ext, min_ext, max_ext);
-            extent_mutated = true;
-            request_redraw(ctx);
-        }
-
-        PendingA11yAction action = {};
-        while (a11y_take_any(div_id, 140u, &action)) {
-            if (action.action == A11yAction::SetValue && avail > 1.0f) {
-                const float r = clamp_range(action.number, 0.0f, 1.0f);
-                sc->split_extent_px = clamp_range(is_first ? (r * avail) : ((1.0f - r) * avail), min_ext, max_ext);
             } else {
-                const float dir = (action.action == A11yAction::Increment) ? 1.0f : -1.0f;
-                sc->split_extent_px = clamp_range(sc->split_extent_px + (is_first ? dir : -dir) * desc.keyboard_step_px, min_ext, max_ext);
+                sc->split_ratio = fallback_ratio;
             }
-            extent_mutated = true;
+            sc->split_grab_offset = 0.0f;
             request_redraw(ctx);
+        } else if (avail > 1.0f) {
+            const float first_px = is_fixed_mode
+                ? (is_first ? clamp_range(sc->split_extent_px, min_ext, max_ext)
+                            : (avail - clamp_range(sc->split_extent_px, min_ext, max_ext)))
+                : (avail * sc->split_ratio);
+            sc->split_grab_offset = ptr_axis - (origin + first_px);
         }
-
-        if (focused(div_id)) {
-            float delta = 0.0f;
-            if (key_pressed(desc.axis == Axis::Row ? SDLK_LEFT : SDLK_UP, true)) delta = -desc.keyboard_step_px;
-            if (key_pressed(desc.axis == Axis::Row ? SDLK_RIGHT : SDLK_DOWN, true)) delta = desc.keyboard_step_px;
-            if (delta != 0.0f) {
-                sc->split_extent_px = clamp_range(sc->split_extent_px + (is_first ? delta : -delta), min_ext, max_ext);
-                extent_mutated = true;
-                request_redraw(ctx);
-            }
-            if (key_pressed(SDLK_HOME)) {
-                sc->split_extent_px = is_first ? min_ext : max_ext;
-                extent_mutated = true;
-                request_redraw(ctx);
-            }
-            if (key_pressed(SDLK_END)) {
-                sc->split_extent_px = is_first ? max_ext : min_ext;
-                extent_mutated = true;
-                request_redraw(ctx);
-            }
+    } else if (dragging_div && ctx->active_ui->prev_pointer_down && avail > 1.0f) {
+        const float new_first = (ptr_axis - sc->split_grab_offset) - origin;
+        if (is_fixed_mode) {
+            sc->split_extent_px = clamp_range(is_first ? new_first : (avail - new_first), min_ext, max_ext);
+            extent_mutated = true;
+        } else {
+            sc->split_ratio = clamp_range(new_first / avail, 0.0f, 1.0f);
         }
+        request_redraw(ctx);
+    }
 
+    PendingA11yAction action = {};
+    while (a11y_take_any(div_id, 140u, &action)) {
+        if (action.action == A11yAction::SetValue) {
+            if (is_fixed_mode) {
+                if (avail > 1.0f) {
+                    const float r = clamp_range(action.number, 0.0f, 1.0f);
+                    sc->split_extent_px = clamp_range(is_first ? (r * avail) : ((1.0f - r) * avail), min_ext, max_ext);
+                }
+                extent_mutated = true;
+            } else {
+                sc->split_ratio = action.number;
+            }
+            request_redraw(ctx);
+        } else {
+            apply_delta_px((action.action == A11yAction::Increment ? 1.0f : -1.0f) * desc.keyboard_step_px);
+        }
+    }
+
+    if (focused(div_id) && (is_fixed_mode || avail > 1.0f)) {
+        float delta = 0.0f;
+        if (key_pressed(desc.axis == Axis::Row ? SDLK_LEFT : SDLK_UP, true)) delta = -desc.keyboard_step_px;
+        if (key_pressed(desc.axis == Axis::Row ? SDLK_RIGHT : SDLK_DOWN, true)) delta = desc.keyboard_step_px;
+        if (delta != 0.0f) apply_delta_px(delta);
+        if (key_pressed(SDLK_HOME)) {
+            if (is_fixed_mode) { sc->split_extent_px = is_first ? min_ext : max_ext; extent_mutated = true; request_redraw(ctx); }
+            else sc->split_ratio = 0.0f;
+        }
+        if (key_pressed(SDLK_END)) {
+            if (is_fixed_mode) { sc->split_extent_px = is_first ? max_ext : min_ext; extent_mutated = true; request_redraw(ctx); }
+            else sc->split_ratio = 1.0f;
+        }
+    }
+
+    if (is_fixed_mode) {
         eff_extent = clamp_range(sc->split_extent_px, min_ext, max_ext);
         if (desc.extent_px && (extent_mutated || !std::isfinite(*desc.extent_px) || *desc.extent_px <= 0.0f)) {
             *desc.extent_px = sc->split_extent_px;
@@ -142,58 +157,15 @@ SplitResult begin_split(const SplitDesc& desc) noexcept {
         if (avail > 1.0f) {
             sc->split_ratio = clamp_range(is_first ? (eff_extent / avail) : ((avail - eff_extent) / avail), 0.0f, 1.0f);
         }
+    } else if (avail > 1.0f) {
+        float min_r = desc.min_first_px / avail;
+        float max_r = 1.0f - (desc.min_second_px / avail);
+        if (min_r > max_r) {
+            min_r = max_r = 0.5f * (min_r + max_r);
+        }
+        sc->split_ratio = clamp_range(sc->split_ratio, clamp_range(min_r, 0.0f, 1.0f), clamp_range(max_r, 0.0f, 1.0f));
     } else {
-        if (ws_div->pressed_this_frame) {
-            if (ctx->active_ui->last_mouse_clicks >= 2u) {
-                sc->split_ratio = fallback_ratio;
-                sc->split_grab_offset = 0.0f;
-                request_redraw(ctx);
-            } else if (avail > 1.0f) {
-                const float origin = (desc.axis == Axis::Row) ? ws_split->last_box_logical.x : ws_split->last_box_logical.y;
-                const float ptr_axis = (desc.axis == Axis::Row) ? ctx->active_ui->pointer_pos.x : ctx->active_ui->pointer_pos.y;
-                const float div_start = origin + avail * sc->split_ratio;
-                sc->split_grab_offset = ptr_axis - div_start;
-            }
-        } else if (dragging_div && ctx->active_ui->prev_pointer_down && avail > 1.0f) {
-            const float origin = (desc.axis == Axis::Row) ? ws_split->last_box_logical.x : ws_split->last_box_logical.y;
-            const float ptr_axis = (desc.axis == Axis::Row) ? ctx->active_ui->pointer_pos.x : ctx->active_ui->pointer_pos.y;
-            const float new_first = (ptr_axis - sc->split_grab_offset) - origin;
-            sc->split_ratio = clamp_range(new_first / avail, 0.0f, 1.0f);
-            request_redraw(ctx);
-        }
-
-        PendingA11yAction action={};
-        while(a11y_take_any(div_id,140u,&action)) {
-            const float step=avail>1 ? desc.keyboard_step_px/avail : .01f;
-            if(action.action==A11yAction::SetValue) sc->split_ratio=action.number;
-            else sc->split_ratio+=action.action==A11yAction::Increment ? step : -step;
-            request_redraw(ctx);
-        }
-
-        if(focused(div_id) && avail>1) {
-            float delta=0;
-            if(key_pressed(desc.axis==Axis::Row ? SDLK_LEFT : SDLK_UP,true)) delta=-desc.keyboard_step_px;
-            if(key_pressed(desc.axis==Axis::Row ? SDLK_RIGHT : SDLK_DOWN,true)) delta=desc.keyboard_step_px;
-            if(delta!=0) {sc->split_ratio+=delta/avail;request_redraw(ctx);}
-            if(key_pressed(SDLK_HOME)) sc->split_ratio=0;
-            if(key_pressed(SDLK_END)) sc->split_ratio=1;
-        }
-
-        if (avail > 1.0f) {
-            float min_r = desc.min_first_px / avail;
-            float max_r = 1.0f - (desc.min_second_px / avail);
-            if (min_r > max_r) {
-                const float mid = 0.5f * (min_r + max_r);
-                min_r = mid;
-                max_r = mid;
-            }
-            sc->split_ratio = clamp_range(
-                sc->split_ratio,
-                clamp_range(min_r, 0.0f, 1.0f),
-                clamp_range(max_r, 0.0f, 1.0f));
-        } else {
-            sc->split_ratio = clamp_range(sc->split_ratio, 0.02f, 0.98f);
-        }
+        sc->split_ratio = clamp_range(sc->split_ratio, 0.02f, 0.98f);
     }
 
     if (dragging_div || hovered_div) {

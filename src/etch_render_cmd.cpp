@@ -991,9 +991,10 @@ bool append_prim_to_batch(
         *prim_aux_cap = cap;
     }
 
-    if (*batch_count == 0u || force_new_batch) {
-        if (!ensure_batch_cap_array(batches, batch_cap, *batch_count)) return false;
-        (*batches)[(*batch_count)++] = DrawBatch{
+    const auto append_draw_batch = [&]() noexcept -> DrawBatch* {
+        if (!ensure_batch_cap_array(batches, batch_cap, *batch_count)) return nullptr;
+        DrawBatch* b = &(*batches)[(*batch_count)++];
+        *b = DrawBatch{
             .first_prim = *prim_count,
             .prim_count = 0u,
             .ext_textures = {},
@@ -1002,23 +1003,19 @@ bool append_prim_to_batch(
             .blend_mode = blend_mode,
             .is_punch_hole = hole,
         };
+        return b;
+    };
+
+    if (*batch_count == 0u || force_new_batch) {
+        if (!append_draw_batch()) return false;
     }
 
     DrawBatch* cur = &(*batches)[*batch_count - 1u];
     if ((cur->is_punch_hole != hole || cur->blend_mode != blend_mode || cur->mask_tex != mask_tex) &&
         cur->prim_count > 0u)
     {
-        if (!ensure_batch_cap_array(batches, batch_cap, *batch_count)) return false;
-        cur = &(*batches)[(*batch_count)++];
-        *cur = DrawBatch{
-            .first_prim = *prim_count,
-            .prim_count = 0u,
-            .ext_textures = {},
-            .ext_count = 0u,
-            .mask_tex = mask_tex,
-            .blend_mode = blend_mode,
-            .is_punch_hole = hole,
-        };
+        cur = append_draw_batch();
+        if (!cur) return false;
     }
     cur->is_punch_hole = hole;
     cur->blend_mode = blend_mode;
@@ -1039,17 +1036,8 @@ bool append_prim_to_batch(
     if (ext_tex2 && ext_tex2 != ext_tex && slot2 == 0u) ++needed;
 
     if (cur->ext_count + needed > 8u) {
-        if (!ensure_batch_cap_array(batches, batch_cap, *batch_count)) return false;
-        cur = &(*batches)[(*batch_count)++];
-        *cur = DrawBatch{
-            .first_prim = *prim_count,
-            .prim_count = 0u,
-            .ext_textures = {},
-            .ext_count = 0u,
-            .mask_tex = mask_tex,
-            .blend_mode = blend_mode,
-            .is_punch_hole = hole,
-        };
+        cur = append_draw_batch();
+        if (!cur) return false;
         tex_slot = 0u;
         slot2 = 0u;
     }

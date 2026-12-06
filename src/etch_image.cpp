@@ -182,10 +182,9 @@ bool grow_sprite_atlas(Context* ctx) noexcept {
     for (uint32_t y = 0; y < 8; ++y)
         std::memset(pixels + size_t(y) * n * 4, 255, 32);
     const float sx = float(a.width) / float(n), sy = float(a.height) / float(n);
-    remap_atlas_prims_scale(ctx->prims, ctx->prim_count, sx, sy);
-    if (!ctx->in_frame && ctx->gpu_batch_count != 0u)
-        remap_atlas_prims_scale(ctx->gpu_prims, ctx->prim_count, sx, sy);
-    remap_atlas_prims_scale(ctx->filter_prims, ctx->filter_prim_count, sx, sy);
+    for_each_prim_list(ctx, [&](Prim* list, uint32_t count) noexcept {
+        remap_atlas_prims_scale(list, count, sx, sy);
+    });
     std::free(a.pixels);
     a.pixels = pixels;
     a.width = n;
@@ -215,10 +214,9 @@ bool compact_sprite_atlas(Context* ctx) noexcept {
         for(uint32_t row=0;row<h;++row) std::memcpy(pixels+(size_t(y+row)*a.width+x)*4,a.pixels+(size_t(s.y+row)*a.width+s.x)*4,size_t(w)*4);
         s.x=x;s.y=y;s.alloc_w=w;s.alloc_h=h;x+=w;shelf=shelf>h?shelf:h;
     }
-    remap_atlas_prims_compact(ctx->prims, ctx->prim_count, a, plan);
-    if (!ctx->in_frame && ctx->gpu_batch_count != 0u)
-        remap_atlas_prims_compact(ctx->gpu_prims, ctx->prim_count, a, plan);
-    remap_atlas_prims_compact(ctx->filter_prims, ctx->filter_prim_count, a, plan);
+    for_each_prim_list(ctx, [&](Prim* list, uint32_t count) noexcept {
+        remap_atlas_prims_compact(list, count, a, plan);
+    });
     for(uint32_t row=0;row<8;++row)std::memset(pixels+size_t(row)*a.width*4,255,32);
     std::memcpy(a.sprites,plan,size_t(a.sprite_used)*sizeof(SpriteSlot));std::free(plan);std::free(a.pixels);a.pixels=pixels;
     a.shelf_x=x;a.shelf_y=y;a.shelf_h=shelf;a.dirty=true;a.dirty_y0=0;a.dirty_y1=a.height;++a.uv_epoch;
@@ -491,10 +489,7 @@ bool update_sprite_rgba(Context* ctx, uint32_t id, uint32_t w, uint32_t h, const
                                                  remap(v1, oy, oh, ny, nh, ah));
                 }
             };
-            remap_list(ctx->prims, ctx->prim_count);
-            if (!ctx->in_frame && ctx->gpu_batch_count != 0u)
-                remap_list(ctx->gpu_prims, ctx->prim_count);
-            remap_list(ctx->filter_prims, ctx->filter_prim_count);
+            for_each_prim_list(ctx, remap_list);
         }
         ++ctx->atlas.uv_epoch;
     }

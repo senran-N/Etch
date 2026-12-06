@@ -1463,13 +1463,27 @@ HRESULT STDMETHODCALLTYPE uia_get_focus(IRawElementProviderFragmentRoot* This, I
     });
 }
 
-HRESULT STDMETHODCALLTYPE uia_invoke(IInvokeProvider* This) noexcept {
-    WinUiaNode* n = uia_owner(This);
+static HRESULT uia_perform_simple_action(WinUiaNode* n, A11yAction act) noexcept {
     return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
         const A11yNode* an = uia_live_node(n);
         if (!an) return kUiaElemNotAvail;
-        return perform_a11y_action(an->id, A11yAction::Press, 0.0f, {}, n->slot->ctx, n->slot->window) ? S_OK : E_FAIL;
+        return perform_a11y_action(an->id, act, 0.0f, {}, n->slot->ctx, n->slot->window) ? S_OK : E_FAIL;
     });
+}
+
+template <typename T, typename Fn>
+static HRESULT uia_get_live_prop(WinUiaNode* n, T* pRetVal, Fn&& compute) noexcept {
+    if (!pRetVal) return E_POINTER;
+    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
+        const A11yNode* an = uia_live_node(n);
+        if (!an) return kUiaElemNotAvail;
+        *pRetVal = compute(an);
+        return S_OK;
+    });
+}
+
+HRESULT STDMETHODCALLTYPE uia_invoke(IInvokeProvider* This) noexcept {
+    return uia_perform_simple_action(uia_owner(This), A11yAction::Press);
 }
 
 HRESULT STDMETHODCALLTYPE uia_value_set(IValueProvider* This, LPCWSTR val) noexcept {
@@ -1509,13 +1523,8 @@ HRESULT STDMETHODCALLTYPE uia_value_get(IValueProvider* This, BSTR* pRetVal) noe
 }
 
 HRESULT STDMETHODCALLTYPE uia_value_readonly(IValueProvider* This, BOOL* pRetVal) noexcept {
-    if (!pRetVal) return E_POINTER;
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        *pRetVal = uia_value_is_readonly(an) ? TRUE : FALSE;
-        return S_OK;
+    return uia_get_live_prop(uia_owner(This), pRetVal, [](const A11yNode* an) noexcept {
+        return uia_value_is_readonly(an) ? TRUE : FALSE;
     });
 }
 
@@ -1536,127 +1545,55 @@ HRESULT STDMETHODCALLTYPE uia_range_set(IRangeValueProvider* This, double val) n
 }
 
 HRESULT STDMETHODCALLTYPE uia_range_get(IRangeValueProvider* This, double* pRetVal) noexcept {
-    if (!pRetVal) return E_POINTER;
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        *pRetVal = static_cast<double>(an->value_num);
-        return S_OK;
-    });
+    return uia_get_live_prop(uia_owner(This), pRetVal, [](const A11yNode* an) noexcept { return static_cast<double>(an->value_num); });
 }
 
 HRESULT STDMETHODCALLTYPE uia_range_readonly(IRangeValueProvider* This, BOOL* pRetVal) noexcept {
-    if (!pRetVal) return E_POINTER;
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        *pRetVal = uia_value_is_readonly(an) ? TRUE : FALSE;
-        return S_OK;
-    });
+    return uia_get_live_prop(uia_owner(This), pRetVal, [](const A11yNode* an) noexcept { return uia_value_is_readonly(an) ? TRUE : FALSE; });
 }
 
 HRESULT STDMETHODCALLTYPE uia_range_max(IRangeValueProvider* This, double* pRetVal) noexcept {
-    if (!pRetVal) return E_POINTER;
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        *pRetVal = static_cast<double>(an->max_value);
-        return S_OK;
-    });
+    return uia_get_live_prop(uia_owner(This), pRetVal, [](const A11yNode* an) noexcept { return static_cast<double>(an->max_value); });
 }
 
 HRESULT STDMETHODCALLTYPE uia_range_min(IRangeValueProvider* This, double* pRetVal) noexcept {
-    if (!pRetVal) return E_POINTER;
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        *pRetVal = static_cast<double>(an->min_value);
-        return S_OK;
-    });
+    return uia_get_live_prop(uia_owner(This), pRetVal, [](const A11yNode* an) noexcept { return static_cast<double>(an->min_value); });
 }
 
 HRESULT STDMETHODCALLTYPE uia_range_large(IRangeValueProvider* This, double* pRetVal) noexcept {
-    if (!pRetVal) return E_POINTER;
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        *pRetVal = uia_range_step(an, 0.1, 10.0);
-        return S_OK;
-    });
+    return uia_get_live_prop(uia_owner(This), pRetVal, [](const A11yNode* an) noexcept { return uia_range_step(an, 0.1, 10.0); });
 }
 
 HRESULT STDMETHODCALLTYPE uia_range_small(IRangeValueProvider* This, double* pRetVal) noexcept {
-    if (!pRetVal) return E_POINTER;
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        *pRetVal = uia_range_step(an, 0.01, 1.0);
-        return S_OK;
-    });
+    return uia_get_live_prop(uia_owner(This), pRetVal, [](const A11yNode* an) noexcept { return uia_range_step(an, 0.01, 1.0); });
 }
 
 HRESULT STDMETHODCALLTYPE uia_toggle(IToggleProvider* This) noexcept {
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        return perform_a11y_action(an->id, A11yAction::Press, 0.0f, {}, n->slot->ctx, n->slot->window) ? S_OK : E_FAIL;
-    });
+    return uia_perform_simple_action(uia_owner(This), A11yAction::Press);
 }
 
 HRESULT STDMETHODCALLTYPE uia_toggle_state(IToggleProvider* This, enum ToggleState* pRetVal) noexcept {
-    if (!pRetVal) return E_POINTER;
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        *pRetVal = (an->state_flags & A11yState_Checked) ? ToggleState_On : ToggleState_Off;
-        return S_OK;
+    return uia_get_live_prop(uia_owner(This), pRetVal, [](const A11yNode* an) noexcept {
+        return (an->state_flags & A11yState_Checked) ? ToggleState_On : ToggleState_Off;
     });
 }
 
 HRESULT STDMETHODCALLTYPE uia_expand(IExpandCollapseProvider* This) noexcept {
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        return perform_a11y_action(an->id, A11yAction::Expand, 0.0f, {}, n->slot->ctx, n->slot->window) ? S_OK : E_FAIL;
-    });
+    return uia_perform_simple_action(uia_owner(This), A11yAction::Expand);
 }
 
 HRESULT STDMETHODCALLTYPE uia_collapse(IExpandCollapseProvider* This) noexcept {
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        return perform_a11y_action(an->id, A11yAction::Collapse, 0.0f, {}, n->slot->ctx, n->slot->window) ? S_OK : E_FAIL;
-    });
+    return uia_perform_simple_action(uia_owner(This), A11yAction::Collapse);
 }
 
 HRESULT STDMETHODCALLTYPE uia_expand_state(IExpandCollapseProvider* This, enum ExpandCollapseState* pRetVal) noexcept {
-    if (!pRetVal) return E_POINTER;
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        *pRetVal = (an->state_flags & A11yState_Expanded) ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed;
-        return S_OK;
+    return uia_get_live_prop(uia_owner(This), pRetVal, [](const A11yNode* an) noexcept {
+        return (an->state_flags & A11yState_Expanded) ? ExpandCollapseState_Expanded : ExpandCollapseState_Collapsed;
     });
 }
 
 HRESULT STDMETHODCALLTYPE uia_select_item(ISelectionItemProvider* This) noexcept {
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        return perform_a11y_action(an->id, A11yAction::Press, 0.0f, {}, n->slot->ctx, n->slot->window) ? S_OK : E_FAIL;
-    });
+    return uia_perform_simple_action(uia_owner(This), A11yAction::Press);
 }
 
 HRESULT STDMETHODCALLTYPE uia_select_add(ISelectionItemProvider* This) noexcept {
@@ -1669,13 +1606,8 @@ HRESULT STDMETHODCALLTYPE uia_select_remove(ISelectionItemProvider* This) noexce
 }
 
 HRESULT STDMETHODCALLTYPE uia_select_is_selected(ISelectionItemProvider* This, BOOL* pRetVal) noexcept {
-    if (!pRetVal) return E_POINTER;
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        *pRetVal = (an->state_flags & A11yState_Selected) ? TRUE : FALSE;
-        return S_OK;
+    return uia_get_live_prop(uia_owner(This), pRetVal, [](const A11yNode* an) noexcept {
+        return (an->state_flags & A11yState_Selected) ? TRUE : FALSE;
     });
 }
 
@@ -2214,6 +2146,28 @@ HRESULT STDMETHODCALLTYPE uia_tr_get_text(ITextRangeProvider* This, int maxLengt
     });
 }
 
+static uint32_t uia_step_unit_count(
+    const UiaTextSnapshot& snap,
+    uint32_t start_u16,
+    enum TextUnit unit,
+    int count,
+    int* out_moved) noexcept
+{
+    const bool forward = (count > 0);
+    const uint32_t steps = static_cast<uint32_t>(forward ? count : -count);
+    uint32_t cur_byte = uia_utf16_to_utf8_byte(
+        snap.utf8, snap.utf8_len, (start_u16 <= snap.total_u16) ? start_u16 : snap.total_u16);
+    int moved_total = 0;
+    for (uint32_t i = 0u; i < steps; ++i) {
+        bool step_ok = false;
+        cur_byte = uia_step_unit_byte(snap.utf8, snap.utf8_len, cur_byte, unit, forward, &step_ok);
+        if (!step_ok) break;
+        moved_total += forward ? 1 : -1;
+    }
+    *out_moved = moved_total;
+    return cur_byte;
+}
+
 HRESULT STDMETHODCALLTYPE uia_tr_move(ITextRangeProvider* This, enum TextUnit unit, int count, int* pRetVal) noexcept {
     if (!pRetVal) return E_POINTER;
     *pRetVal = 0;
@@ -2225,18 +2179,9 @@ HRESULT STDMETHODCALLTYPE uia_tr_move(ITextRangeProvider* This, enum TextUnit un
         if (!an) return kUiaElemNotAvail;
         UiaTextSnapshot snap = {};
         uia_capture_text(r->owner, an, &snap);
-        const bool forward = (count > 0);
-        const uint32_t steps = static_cast<uint32_t>(forward ? count : -count);
         const bool was_degenerate = (r->start_u16 == r->end_u16);
-        uint32_t cur_byte = uia_utf16_to_utf8_byte(
-            snap.utf8, snap.utf8_len, (r->start_u16 <= snap.total_u16) ? r->start_u16 : snap.total_u16);
         int moved_total = 0;
-        for (uint32_t i = 0u; i < steps; ++i) {
-            bool step_ok = false;
-            cur_byte = uia_step_unit_byte(snap.utf8, snap.utf8_len, cur_byte, unit, forward, &step_ok);
-            if (!step_ok) break;
-            moved_total += forward ? 1 : -1;
-        }
+        const uint32_t cur_byte = uia_step_unit_count(snap, r->start_u16, unit, count, &moved_total);
         const uint32_t new_u16 = uia_utf8_byte_to_utf16(snap.utf8, snap.utf8_len, cur_byte);
         r->start_u16 = new_u16;
         if (was_degenerate || snap.utf8_len == 0u) {
@@ -2279,18 +2224,10 @@ HRESULT STDMETHODCALLTYPE uia_tr_move_endpoint_by_unit(
         if (!an) return kUiaElemNotAvail;
         UiaTextSnapshot snap = {};
         uia_capture_text(r->owner, an, &snap);
-        const bool forward = (count > 0);
-        const uint32_t steps = static_cast<uint32_t>(forward ? count : -count);
         uint32_t& ep = (endpoint == TextPatternRangeEndpoint_Start) ? r->start_u16 : r->end_u16;
         if (ep > snap.total_u16) ep = snap.total_u16;
-        uint32_t cur_byte = uia_utf16_to_utf8_byte(snap.utf8, snap.utf8_len, ep);
         int moved_total = 0;
-        for (uint32_t i = 0u; i < steps; ++i) {
-            bool step_ok = false;
-            cur_byte = uia_step_unit_byte(snap.utf8, snap.utf8_len, cur_byte, unit, forward, &step_ok);
-            if (!step_ok) break;
-            moved_total += forward ? 1 : -1;
-        }
+        const uint32_t cur_byte = uia_step_unit_count(snap, ep, unit, count, &moved_total);
         ep = uia_utf8_byte_to_utf16(snap.utf8, snap.utf8_len, cur_byte);
         if (endpoint == TextPatternRangeEndpoint_Start && r->start_u16 > r->end_u16) {
             r->end_u16 = r->start_u16;
@@ -2444,16 +2381,17 @@ const ITextRangeProviderVtbl kUiaTextRangeVtbl = {
     uia_tr_get_children,
 };
 
-HRESULT STDMETHODCALLTYPE uia_text_get_selection(ITextProvider* This, SAFEARRAY** pRetVal) noexcept {
+static HRESULT uia_text_single_range_array(WinUiaNode* n, bool selection_only, SAFEARRAY** pRetVal) noexcept {
     if (!pRetVal) return E_POINTER;
     *pRetVal = nullptr;
-    WinUiaNode* n = uia_owner(This);
     return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
         const A11yNode* an = uia_live_node(n);
         if (!an) return kUiaElemNotAvail;
         UiaTextSnapshot snap = {};
         uia_capture_text(n, an, &snap);
-        WinUiaTextRange* range = uia_create_text_range(n, snap.sel_start_u16, snap.sel_end_u16);
+        WinUiaTextRange* range = selection_only
+            ? uia_create_text_range(n, snap.sel_start_u16, snap.sel_end_u16)
+            : uia_create_text_range(n, 0u, snap.total_u16);
         uia_text_snapshot_free(&snap);
         if (!range) return E_OUTOFMEMORY;
         IUnknown* items[1] = {reinterpret_cast<IUnknown*>(range)};
@@ -2465,26 +2403,15 @@ HRESULT STDMETHODCALLTYPE uia_text_get_selection(ITextProvider* This, SAFEARRAY*
     });
 }
 
-HRESULT STDMETHODCALLTYPE uia_text_get_visible_ranges(ITextProvider* This, SAFEARRAY** pRetVal) noexcept {
-    if (!pRetVal) return E_POINTER;
-    *pRetVal = nullptr;
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        UiaTextSnapshot snap = {};
-        uia_capture_text(n, an, &snap);
-        WinUiaTextRange* range = uia_create_text_range(n, 0u, snap.total_u16);
-        uia_text_snapshot_free(&snap);
-        if (!range) return E_OUTOFMEMORY;
-        IUnknown* items[1] = {reinterpret_cast<IUnknown*>(range)};
-        SAFEARRAY* arr = uia_make_unk_safearray(items, 1u);
-        uia_text_range_release(range);
-        if (!arr) return E_OUTOFMEMORY;
-        *pRetVal = arr;
-        return S_OK;
-    });
+HRESULT STDMETHODCALLTYPE uia_text_get_selection(ITextProvider* This, SAFEARRAY** pRetVal) noexcept {
+    return uia_text_single_range_array(uia_owner(This), true, pRetVal);
 }
+
+HRESULT STDMETHODCALLTYPE uia_text_get_visible_ranges(ITextProvider* This, SAFEARRAY** pRetVal) noexcept {
+    return uia_text_single_range_array(uia_owner(This), false, pRetVal);
+}
+
+HRESULT STDMETHODCALLTYPE uia_text_get_document_range(ITextProvider* This, ITextRangeProvider** pRetVal) noexcept;
 
 HRESULT STDMETHODCALLTYPE uia_text_range_from_child(
     ITextProvider* This,
@@ -2492,20 +2419,7 @@ HRESULT STDMETHODCALLTYPE uia_text_range_from_child(
     ITextRangeProvider** pRetVal) noexcept
 {
     (void)childElement;
-    if (!pRetVal) return E_POINTER;
-    *pRetVal = nullptr;
-    WinUiaNode* n = uia_owner(This);
-    return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
-        if (!an) return kUiaElemNotAvail;
-        UiaTextSnapshot snap = {};
-        uia_capture_text(n, an, &snap);
-        WinUiaTextRange* range = uia_create_text_range(n, 0u, snap.total_u16);
-        uia_text_snapshot_free(&snap);
-        if (!range) return E_OUTOFMEMORY;
-        *pRetVal = reinterpret_cast<ITextRangeProvider*>(range);
-        return S_OK;
-    });
+    return uia_text_get_document_range(This, pRetVal);
 }
 
 HRESULT STDMETHODCALLTYPE uia_text_range_from_point(
@@ -2889,15 +2803,18 @@ HRESULT STDMETHODCALLTYPE uia_grid_item_get_grid(IGridItemProvider* This, IRawEl
     });
 }
 
-HRESULT STDMETHODCALLTYPE uia_table_get_row_headers(ITableProvider* This, SAFEARRAY** pRetVal) noexcept {
+static HRESULT uia_make_empty_headers_array(WinUiaNode* n, SAFEARRAY** pRetVal) noexcept {
     if (!pRetVal) return E_POINTER;
     *pRetVal = nullptr;
-    WinUiaNode* n = uia_owner(This);
     if (uia_is_detached(n)) return kUiaElemNotAvail;
     SAFEARRAY* arr = uia_make_unk_safearray(nullptr, 0u);
     if (!arr) return E_OUTOFMEMORY;
     *pRetVal = arr;
     return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE uia_table_get_row_headers(ITableProvider* This, SAFEARRAY** pRetVal) noexcept {
+    return uia_make_empty_headers_array(uia_owner(This), pRetVal);
 }
 
 HRESULT STDMETHODCALLTYPE uia_table_get_col_headers(ITableProvider* This, SAFEARRAY** pRetVal) noexcept {
@@ -2947,14 +2864,7 @@ HRESULT STDMETHODCALLTYPE uia_table_get_major(ITableProvider* This, enum RowOrCo
 }
 
 HRESULT STDMETHODCALLTYPE uia_table_item_get_row_headers(ITableItemProvider* This, SAFEARRAY** pRetVal) noexcept {
-    if (!pRetVal) return E_POINTER;
-    *pRetVal = nullptr;
-    WinUiaNode* n = uia_owner(This);
-    if (uia_is_detached(n)) return kUiaElemNotAvail;
-    SAFEARRAY* arr = uia_make_unk_safearray(nullptr, 0u);
-    if (!arr) return E_OUTOFMEMORY;
-    *pRetVal = arr;
-    return S_OK;
+    return uia_make_empty_headers_array(uia_owner(This), pRetVal);
 }
 
 HRESULT STDMETHODCALLTYPE uia_table_item_get_col_headers(ITableItemProvider* This, SAFEARRAY** pRetVal) noexcept {
