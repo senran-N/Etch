@@ -27,6 +27,18 @@ only when an explicit release is cut.
 
 - Honor `HitboxBehavior::Passthrough` consistently in `begin_box` state updates (including under custom window chrome, popups, and modals) so passthrough boxes never register as pointer-capturing elements.
 - Skip emitting opaque hitboxes for anonymous (`id == 0`) icons so decorative icons inside passthrough wrappers do not occlude siblings behind them.
+- Fix `editor_vlist_splice` shifted chunk reads, `hinted_reprobe_table` convergence starting at `step=0`, sprite `uv_epoch` invalidation on RGBA updates, scrolled `SubtreeCache` bounds/pixel-snap/hover isolation, `Fixed + flex_grow` water-filling, and short virtual-list scroll clamping.
+
+### Performance
+
+- Index editor diagnostics, inlay hints, and inline highlights for O(log N + K) viewport queries while preserving same-line highlight paint order.
+- Add an O(1) open-addressed hash table for cross-chunk borrows in `TextChunkStore`.
+- Use O(N) `std::nth_element` quickselect for LRU cutoff selection in `state_map_prune`.
+
+### Refactored
+
+- Deduplicate layout cross-alignment, hitbox topmost search, shortcut matching, split pane resize handling, HarfBuzz default feature assembly, draw batch creation, headless GPU readback submission, glyph atlas blitting, sprite prim remapping, SVG C ABI conversion, and Win32 UIA provider boilerplate.
+- Add `tests/checks_property_invariants.h`, bounded model verifier `tools/verify_etch_invariants.py`, and project skill `.agents/skills/verify-etch-invariants/SKILL.md`.
 
 ## [0.1.1] - 2026-12-06
 
