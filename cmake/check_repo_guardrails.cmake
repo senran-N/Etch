@@ -44,6 +44,7 @@ foreach(_file IN LISTS _orthodox)
     file(READ "${_file}" _content)
     forbid("${_file}" "${_content}" "#[ \t]*include[ \t]*<(vector|string|memory|functional|optional|variant|expected|exception|stdexcept|typeinfo)>" "Orthodox C++20 forbids this STL header")
     forbid("${_file}" "${_content}" "dynamic_cast[ \t\r\n]*<|typeid[ \t]*\\(" "Orthodox C++20 forbids RTTI")
+    forbid("${_file}" "${_content}" "(^|[^A-Za-z0-9_])(automation_set_recording|automation_recorded_count|automation_get_recorded|automation_clear_recording|automation_replay_frame|automation_export_failure_report_json|InputRecordRing|RecordedFrameInput|EtchRecordedFrameInput)([^A-Za-z0-9_]|$)" "removed Wave 0 legacy automation recorder API regression")
 endforeach()
 
 file(READ "${REPO_ROOT}/CMakeLists.txt" _cmake)
