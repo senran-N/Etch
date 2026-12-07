@@ -1826,8 +1826,8 @@ const EmojiBitmapEntry* rasterize_hinted_glyph(Context* ctx, uint64_t key, uint3
         if (cg) {
             CGContextSetAllowsAntialiasing(cg, true);
             CGContextSetShouldAntialias(cg, true);
-            CGContextSetAllowsFontSmoothing(cg, true);
-            CGContextSetShouldSmoothFonts(cg, true);
+            CGContextSetAllowsFontSmoothing(cg, false);
+            CGContextSetShouldSmoothFonts(cg, false);
             CGContextSetAllowsFontSubpixelPositioning(cg, true);
             CGContextSetShouldSubpixelPositionFonts(cg, true);
             CGContextSetAllowsFontSubpixelQuantization(cg, false);

@@ -76,7 +76,9 @@ SDL_Window* create_desktop_window_on_display(const char* title, float logical_w,
     SDL_Rect usable = {};
     if (!SDL_GetDisplayUsableBounds(display, &usable)) return nullptr;
     // Probe window-coordinate density before applying logical dimensions (Retina uses points).
-    SDL_Window* window = SDL_CreateWindow(title, 1, 1, flags | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
+    const int init_w = static_cast<int>(std::fmax(1.0f, std::round(usable.w > 0 ? std::fmin(logical_w, static_cast<float>(usable.w)) : logical_w)));
+    const int init_h = static_cast<int>(std::fmax(1.0f, std::round(usable.h > 0 ? std::fmin(logical_h, static_cast<float>(usable.h)) : logical_h)));
+    SDL_Window* window = SDL_CreateWindow(title, init_w, init_h, flags | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN);
     if (!window) return nullptr;
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED_DISPLAY(display), SDL_WINDOWPOS_CENTERED_DISPLAY(display));
     const float scale = desktop_coordinate_scale(window);
@@ -92,6 +94,7 @@ SDL_Window* create_desktop_window_on_display(const char* title, float logical_w,
         SDL_DestroyWindow(window); return nullptr;
     }
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED_DISPLAY(display), SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+    SDL_SyncWindow(window);
     if ((flags & SDL_WINDOW_HIDDEN) == 0) SDL_ShowWindow(window);
     return window;
 }

@@ -87,7 +87,7 @@ inline bool verify_workbench_checks() noexcept {
     text(phrase,{.wrap=false,.ellipsis=true});end_box();end_frame(ctx);
     float right=0;
     for (const auto& p:frame_prims(ctx)) if ((p.style.x&15u)==uint32_t(PrimKind::SlugGlyph) || (p.style.x&15u)==uint32_t(PrimKind::Glyph)) right=std::fmax(right,p.bounds.x+p.bounds.z);
-    check(right<81,__LINE__);
+    if (!(right<=81.0f)) { ok=false; std::fprintf(stderr,"workbench check line %d failed (right=%.2f)\n",__LINE__,right); }
 
     begin_frame(ctx,{.viewport_w=400,.viewport_h=300});
     begin_box({.axis=Axis::Col,.width=Sizing::fixed(80)});
