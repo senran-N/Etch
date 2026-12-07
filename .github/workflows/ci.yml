@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [main, "feat/**", "fix/**"]
   pull_request:
   workflow_dispatch:
 
@@ -11,6 +11,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  invariants:
+    name: Formal Invariants & Mutation Self-Test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run formal invariant verifier
+        run: python3 tools/verify_etch_invariants.py
+
+      - name: Run mutation self-test
+        run: python3 tools/verify_etch_invariants.py --mutate-selftest
+
   windows:
     name: Windows (MSVC, ${{ matrix.build_name }})
     runs-on: windows-latest
