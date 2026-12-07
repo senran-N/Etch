@@ -1621,7 +1621,7 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
         begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 200u});
         begin_box({.axis = Axis::Col, .width = Sizing::fixed(160.0f), .height = Sizing::fixed(160.0f)});
         begin_box({.id = mid_wrap_a, .width = Sizing::grow()});
-        text(str_lit("alpha beta gamma delta epsilon"), {.wrap = true});
+        text(str_lit("\xE7\x9B\xB4\xE9\xAA\xA8 alpha beta gamma delta"), {.wrap = true});
         end_box();
         if (!ctx->active_ui->layout || ctx->active_ui->layout->text_cache_count == 0u) {
             fail("mid_frame_cache_primed");
@@ -1641,7 +1641,7 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
             fail("mid_frame_rtl_immediate_sync");
         }
         begin_box({.id = mid_wrap_b, .width = Sizing::grow()});
-        text(str_lit("alpha beta gamma delta epsilon"), {.wrap = true});
+        text(str_lit("\xE7\x9B\xB4\xE9\xAA\xA8 alpha beta gamma delta"), {.wrap = true});
         end_box();
         end_box();
         end_frame(ctx);

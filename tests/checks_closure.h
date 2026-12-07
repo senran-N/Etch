@@ -125,6 +125,8 @@ inline bool verify_closure_gpu() noexcept {
         begin_box({.width=Sizing::fixed(410),.height=Sizing::fixed(190)});
         for(uint32_t i=0;i<count;++i) {
             draw_rect({.rect={float(10+i*32),8,24,24},.fill=Color::rgb_hex(0x809090)});
+        }
+        for(uint32_t i=0;i<count;++i) {
             draw_image({.texture=textures[i].texture,.rect={float(10+i*32),8,24,24}});
         }
         begin_box({.width=Sizing::fixed(80),.height=Sizing::fixed(80),.radius={32,0,24,8},.clip_children=true,
@@ -148,6 +150,6 @@ inline bool verify_closure_gpu() noexcept {
     }
     ok &= flush_texture_uploads(ctx);
     for(auto& texture:textures)destroy_texture(ctx,&texture);
-    if(!ok)std::fprintf(stderr,"closure GPU checks failed\n");
+    if(!ok)std::fprintf(stderr,"closure GPU checks failed (dcs=%u,%u)\n",dcs[0],dcs[1]);
     destroy_context(ctx);set_current_context(nullptr);return ok;
 }

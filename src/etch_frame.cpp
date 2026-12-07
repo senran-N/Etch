@@ -2088,7 +2088,9 @@ bool update_effective_locale(Context* c, const char* next_locale) noexcept {
 
 void sync_system_preferences(Context* c) noexcept {
     const SystemPreferences prefs = system_preferences(c);
-    if (c->respect_system_reduced_motion) c->reduced_motion = prefs.reduced_motion;
+    if (c->respect_system_reduced_motion) {
+        c->reduced_motion = (!c->headless || c->has_sys_prefs_override) ? prefs.reduced_motion : false;
+    }
     const char* target_locale = (c->has_locale_override && c->locale_override[0] != '\0')
         ? c->locale_override
         : prefs.locale;

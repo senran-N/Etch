@@ -1816,13 +1816,14 @@ const EmojiBitmapEntry* rasterize_hinted_glyph(Context* ctx, uint64_t key, uint3
 
     uint32_t tx = 0u, ty = 0u;
     uint16_t shelf_idx = UINT16_MAX;
+    bool raster_ok = false;
     if (gray) {
         std::memset(gray, 0, gray_bytes);
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
         CGContextRef cg = cs
             ? CGBitmapContextCreate(gray, w, h, 8, w, cs, static_cast<uint32_t>(kCGImageAlphaNone))
             : nullptr;
-        if (cg && ensure_subpixel_atlas(ctx, w, h, &tx, &ty, &shelf_idx)) {
+        if (cg) {
             CGContextSetAllowsAntialiasing(cg, true);
             CGContextSetShouldAntialias(cg, true);
             CGContextSetAllowsFontSmoothing(cg, true);
@@ -1834,8 +1835,35 @@ const EmojiBitmapEntry* rasterize_hinted_glyph(Context* ctx, uint64_t key, uint3
             CGContextSetGrayFillColor(cg, 1.0, 1.0);
             const CGPoint pos = CGPointMake(shift_x - static_cast<CGFloat>(ix0), static_cast<CGFloat>(-iy_bot));
             CTFontDrawGlyphs(ct_font, &cg_glyph, &pos, 1, cg);
-            blit_gray_to_subpixel_atlas(a, gray, w, h, static_cast<int>(w), tx, ty);
-            mark_hinted_tile_ready(a, &entry, tx, ty, w, h, static_cast<float>(ix0), static_cast<float>(iy_top), shelf_idx);
+            uint32_t min_x = w, min_y = h, max_x = 0u, max_y = 0u;
+            for (uint32_t row = 0u; row < h; ++row) {
+                const uint8_t* rp = gray + size_t(row) * size_t(w);
+                for (uint32_t col = 0u; col < w; ++col) {
+                    if (rp[col] != 0u) {
+                        if (col < min_x) min_x = col;
+                        if (col > max_x) max_x = col;
+                        if (row < min_y) min_y = row;
+                        if (row > max_y) max_y = row;
+                    }
+                }
+            }
+            if (min_x <= max_x && min_y <= max_y) {
+                const uint32_t tw = max_x - min_x + 1u;
+                const uint32_t th = max_y - min_y + 1u;
+                if (ensure_subpixel_atlas(ctx, tw, th, &tx, &ty, &shelf_idx)) {
+                    blit_gray_to_subpixel_atlas(
+                        a, gray + size_t(min_y) * size_t(w) + min_x,
+                        tw, th, static_cast<int>(w), tx, ty);
+                    mark_hinted_tile_ready(
+                        a, &entry, tx, ty, tw, th,
+                        static_cast<float>(ix0 + static_cast<int>(min_x)),
+                        static_cast<float>(iy_top - static_cast<int>(min_y)),
+                        shelf_idx);
+                    raster_ok = true;
+                }
+            } else {
+                raster_ok = true;
+            }
         }
         if (cg) CGContextRelease(cg);
         if (cs) CGColorSpaceRelease(cs);
@@ -1843,7 +1871,7 @@ const EmojiBitmapEntry* rasterize_hinted_glyph(Context* ctx, uint64_t key, uint3
     hinted_scratch_free(ctx, &scratch);
     CFRelease(ct_font);
 
-    if (!entry.has_bitmap) return {};
+    if (!raster_ok) return {};
     a.hinted_glyphs[idx] = entry;
     ++a.hinted_count;
     return &a.hinted_glyphs[idx];
