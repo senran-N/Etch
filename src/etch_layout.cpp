@@ -1473,6 +1473,12 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         }
     }
 
+    ctx->active_ui->left_press_pos = ctx->active_ui->has_event_left_press_pos
+        ? ctx->active_ui->event_left_press_pos : pointer_pos;
+    ctx->active_ui->has_left_press_pos = pressed_this_frame &&
+        (ctx->active_ui->has_event_left_press_pos || ctx->active_ui->has_pointer);
+    ctx->active_ui->has_event_left_press_pos = false;
+
     const bool had_middle_press = ctx->active_ui->event_middle_pressed_edge;
     const bool had_middle_release = ctx->active_ui->event_middle_released_edge;
     ctx->active_ui->event_middle_pressed_edge = false;
@@ -1483,6 +1489,12 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->prev_pan_button_down = middle_down;
     ctx->active_ui->middle_pressed_this_frame = middle_pressed_this_frame;
     ctx->active_ui->middle_released_this_frame = middle_released_this_frame;
+    ctx->active_ui->middle_press_pos = ctx->active_ui->has_event_middle_press_pos
+        ? ctx->active_ui->event_middle_press_pos : pointer_pos;
+    ctx->active_ui->has_middle_press_pos = middle_pressed_this_frame &&
+        (ctx->active_ui->has_event_middle_press_pos || ctx->active_ui->has_pointer);
+    ctx->active_ui->has_event_middle_press_pos = false;
+    if (middle_pressed_this_frame) ctx->active_ui->middle_active_id = 0u;
     ctx->active_ui->command_scopes.clear();
     ctx->active_ui->command_scope_overflow = 0u;
 
@@ -1496,6 +1508,11 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->prev_right_down = right_down;
     ctx->active_ui->right_pressed_this_frame = right_pressed_this_frame;
     ctx->active_ui->right_released_this_frame = right_released_this_frame;
+    ctx->active_ui->right_press_pos = ctx->active_ui->has_event_right_press_pos
+        ? ctx->active_ui->event_right_press_pos : pointer_pos;
+    ctx->active_ui->has_right_press_pos = right_pressed_this_frame &&
+        (ctx->active_ui->has_event_right_press_pos || ctx->active_ui->has_pointer);
+    ctx->active_ui->has_event_right_press_pos = false;
     if (right_pressed_this_frame || middle_pressed_this_frame) ctx->active_ui->keyboard_focus_active = false;
     ctx->active_ui->right_clicked_any_this_frame = false;
 
@@ -1579,11 +1596,16 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     }
 
     if (right_pressed_this_frame) {
-        ctx->active_ui->right_press_origin = pointer_pos;
+        ctx->active_ui->right_press_origin = ctx->active_ui->has_right_press_pos
+            ? ctx->active_ui->right_press_pos : pointer_pos;
         ctx->active_ui->right_drag_exceeded = false;
         ctx->active_ui->right_active_id = 0u;
         if (WidgetState* rws = find_topmost_user_element(ctx, over, hovered_span_id)) {
-            ctx->active_ui->right_active_id = rws->key;
+            if (!ctx->active_ui->has_right_press_pos ||
+                hitbox_point_reaches_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, rws->key, ctx->active_ui->right_press_pos))
+            {
+                ctx->active_ui->right_active_id = rws->key;
+            }
         }
     }
     if (right_down && !ctx->active_ui->right_drag_exceeded &&

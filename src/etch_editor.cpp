@@ -2575,6 +2575,7 @@ struct InlayHintMetrics {
     float pad_x = 0.0f;
     float box_w = 0.0f;
     float inline_advance = 0.0f;
+    bool  clamped = false;
 };
 constexpr float kInlayInlineGap = 3.0f;
 InlayHintMetrics measure_inlay_hint_raw(
@@ -2586,17 +2587,50 @@ InlayHintMetrics measure_inlay_hint_raw(
         hint_sz, 0.0f, false, true, &hw, &unused, &total, tab_width);
     const float pad_x = (bg.a > 0u || border.a > 0u) ? 5.0f : 0.0f;
     const float box_w = hw + pad_x * 2.0f;
-    return { hw, pad_x, box_w, box_w + kInlayInlineGap * 2.0f };
+    return { hw, pad_x, box_w, box_w + kInlayInlineGap * 2.0f, false };
 }
 InlayHintMetrics measure_inlay_hint(Context* ctx, const CodeEditorDesc& d, Str text, Color bg, Color border) noexcept {
     return measure_inlay_hint_raw(ctx, d.font_id, d.font_size_px, d.tab_width, text, bg, border);
 }
+struct InlineInlayBudget {
+    bool capped = false;
+    float max_group_w = 0.0f;
+    uint32_t last_off = UINT32_MAX;
+    float remaining_w = 0.0f;
+
+    static InlineInlayBudget make(float wrap_w, float font_size_px) noexcept {
+        if (wrap_w <= 0.0f) return {};
+        return { true, wrapped_inline_inset_max_w(wrap_w, font_size_px), UINT32_MAX, 0.0f };
+    }
+
+    InlayHintMetrics apply(uint32_t off, InlayHintMetrics m) noexcept {
+        if (!capped) return m;
+        if (off != last_off) {
+            last_off = off;
+            remaining_w = max_group_w;
+        }
+        if (m.inline_advance <= remaining_w) {
+            remaining_w -= m.inline_advance;
+            return m;
+        }
+        const float avail = remaining_w;
+        remaining_w = 0.0f;
+        if (avail <= kInlayInlineGap * 2.0f + 4.0f) {
+            return { 0.0f, 0.0f, 0.0f, 0.0f, true };
+        }
+        const float box_w = avail - kInlayInlineGap * 2.0f;
+        const float pad_x = std::fmin(m.pad_x, std::fmax(0.0f, (box_w - 2.0f) * 0.5f));
+        const float text_w = std::fmax(0.0f, box_w - pad_x * 2.0f);
+        return { text_w, pad_x, box_w, avail, true };
+    }
+};
 template <typename HintGetter>
 std::span<const WrappedInlineInset> build_line_wrap_insets(
     Context* ctx,
     uint16_t font_id,
     float font_size_px,
     uint32_t tab_width,
+    float wrap_w,
     Str line_s,
     uint32_t hint_begin,
     uint32_t hint_end,
@@ -2612,13 +2646,16 @@ std::span<const WrappedInlineInset> build_line_wrap_insets(
     if (n_inline == 0u) return {};
     auto* buf = ctx->frame_arena.alloc_uninit<WrappedInlineInset>(n_inline);
     if (!buf) return {};
+    InlineInlayBudget budget = InlineInlayBudget::make(wrap_w, font_size_px);
     uint32_t out_n = 0u;
     for (uint32_t hi = hint_begin; hi < hint_end; ++hi) {
         const CodeInlayHint h = get_hint(hi);
         if (h.col_byte >= line_s.length) break;
         if (!h.text.chars || h.text.length == 0u) continue;
         const uint32_t off = utf8_clamp_boundary(line_s.chars, line_s.length, h.col_byte);
-        const float adv = measure_inlay_hint_raw(ctx, font_id, font_size_px, tab_width, h.text, h.background, h.border_color).inline_advance;
+        const float adv = budget.apply(
+            off, measure_inlay_hint_raw(ctx, font_id, font_size_px, tab_width, h.text, h.background, h.border_color)).inline_advance;
+        if (adv <= 0.0f) continue;
         if (out_n > 0u && buf[out_n - 1u].byte_offset == off) {
             buf[out_n - 1u].width_px += adv;
         } else {
@@ -2666,12 +2703,12 @@ bool extra_has_inline_inlays(const CodeEditorExtra* e, uint32_t line_idx, uint32
     return r.begin < r.end && e->inlay_hints[r.begin].col_byte < line_len;
 }
 std::span<const WrappedInlineInset> ed_wrap_insets(
-    Context* ctx, uint16_t font_id, float font_size_px, uint32_t tab_width,
+    Context* ctx, uint16_t font_id, float font_size_px, uint32_t tab_width, float wrap_w,
     const EditorExtEntry* ext, uint32_t line_idx, Str line_s) noexcept
 {
     if (!ed_has_inline_inlays(ext, line_idx, line_s.length)) return {};
     const InlayHintRange r = ed_inlay_range(ext, line_idx);
-    return build_line_wrap_insets(ctx, font_id, font_size_px, tab_width, line_s, r.begin, r.end,
+    return build_line_wrap_insets(ctx, font_id, font_size_px, tab_width, wrap_w, line_s, r.begin, r.end,
         [&](uint32_t hi) noexcept -> CodeInlayHint {
             const auto& sh = ext->inlay_hints[hi];
             return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
@@ -2682,7 +2719,7 @@ std::span<const WrappedInlineInset> extra_wrap_insets(
 {
     if (!extra_has_inline_inlays(e, line_idx, line_s.length)) return {};
     const InlayHintRange r = extra_inlay_range(e, line_idx);
-    return build_line_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, line_s, r.begin, r.end,
+    return build_line_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, e->wrap_w, line_s, r.begin, r.end,
         [&](uint32_t hi) noexcept -> CodeInlayHint {
             return e->inlay_hints[hi];
         });
@@ -2725,6 +2762,7 @@ float editor_x_segmented(
     uint32_t total_line_len,
     uint32_t col_in_sub,
     bool after_hint_at_col,
+    float wrap_w,
     uint32_t hint_begin,
     uint32_t hint_end,
     HintGetter&& get_hint) noexcept
@@ -2735,6 +2773,7 @@ float editor_x_segmented(
     }
     const uint32_t range_end = range_start + sub_s.length;
     const uint32_t target_abs = range_start + col_in_sub;
+    InlineInlayBudget budget = InlineInlayBudget::make(wrap_w, d.font_size_px);
     float pen_x = 0.0f;
     uint32_t pos_sub = 0u;
     for (uint32_t hi = hint_begin; hi < hint_end; ++hi) {
@@ -2751,7 +2790,7 @@ float editor_x_segmented(
             pen_x += editor_x(ctx, d, chunk, chunk.length);
             pos_sub = h_rel;
         }
-        pen_x += measure_inlay_hint(ctx, d, h.text, h.background, h.border_color).inline_advance;
+        pen_x += budget.apply(h_abs, measure_inlay_hint(ctx, d, h.text, h.background, h.border_color)).inline_advance;
     }
     if (col_in_sub > pos_sub) {
         const Str tail = { sub_s.chars + pos_sub, col_in_sub - pos_sub };
@@ -2767,6 +2806,7 @@ uint32_t editor_hit_segmented(
     uint32_t range_start,
     uint32_t total_line_len,
     float target_x,
+    float wrap_w,
     bool* out_past_end,
     uint32_t hint_begin,
     uint32_t hint_end,
@@ -2778,6 +2818,7 @@ uint32_t editor_hit_segmented(
         return hit_line_segment_x(ctx, d.font_id, sub_s.chars, sub_s.length, d.font_size_px, 0.0f, false, d.tab_width, target_x, out_past_end);
     }
     const uint32_t range_end = range_start + sub_s.length;
+    InlineInlayBudget budget = InlineInlayBudget::make(wrap_w, d.font_size_px);
     float pen_x = 0.0f;
     uint32_t pos_sub = 0u;
     for (uint32_t hi = hint_begin; hi < hint_end; ++hi) {
@@ -2796,8 +2837,8 @@ uint32_t editor_hit_segmented(
             pen_x += cw;
             pos_sub = h_rel;
         }
-        const float adv = measure_inlay_hint(ctx, d, h.text, h.background, h.border_color).inline_advance;
-        if (target_x < pen_x + adv) {
+        const float adv = budget.apply(range_start + h_rel, measure_inlay_hint(ctx, d, h.text, h.background, h.border_color)).inline_advance;
+        if (adv > 0.0f && target_x < pen_x + adv) {
             return h_rel;
         }
         pen_x += adv;
@@ -2812,7 +2853,7 @@ uint32_t editor_hit_segmented(
 float editor_x_ext(Context* ctx, const CodeEditorDesc& d, const EditorExtEntry* ext, uint32_t line_idx, Str s, uint32_t col, bool after_hint = true) noexcept {
     if (!ed_has_inline_inlays(ext, line_idx, s.length)) return editor_x(ctx, d, s, col);
     const InlayHintRange r = ed_inlay_range(ext, line_idx);
-    return editor_x_segmented(ctx, d, s, 0u, s.length, col, after_hint, r.begin, r.end, [&](uint32_t hi) noexcept -> CodeInlayHint {
+    return editor_x_segmented(ctx, d, s, 0u, s.length, col, after_hint, 0.0f, r.begin, r.end, [&](uint32_t hi) noexcept -> CodeInlayHint {
         const auto& sh = ext->inlay_hints[hi];
         return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
     });
@@ -2820,7 +2861,7 @@ float editor_x_ext(Context* ctx, const CodeEditorDesc& d, const EditorExtEntry* 
 uint32_t editor_hit_ext(Context* ctx, const CodeEditorDesc& d, const EditorExtEntry* ext, uint32_t line_idx, Str s, float x) noexcept {
     if (!ed_has_inline_inlays(ext, line_idx, s.length)) return editor_hit(ctx, d, s, x);
     const InlayHintRange r = ed_inlay_range(ext, line_idx);
-    return editor_hit_segmented(ctx, d, s, 0u, s.length, x, nullptr, r.begin, r.end, [&](uint32_t hi) noexcept -> CodeInlayHint {
+    return editor_hit_segmented(ctx, d, s, 0u, s.length, x, 0.0f, nullptr, r.begin, r.end, [&](uint32_t hi) noexcept -> CodeInlayHint {
         const auto& sh = ext->inlay_hints[hi];
         return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
     });
@@ -2828,7 +2869,7 @@ uint32_t editor_hit_ext(Context* ctx, const CodeEditorDesc& d, const EditorExtEn
 float editor_x_extra_range(Context* ctx, const CodeEditorDesc& d, const CodeEditorExtra* e, uint32_t line_idx, Str sub_s, uint32_t range_start, uint32_t total_line_len, uint32_t col_in_sub, bool after_hint = true) noexcept {
     if (!extra_has_inline_inlays(e, line_idx, total_line_len)) return editor_x(ctx, d, sub_s, col_in_sub);
     const InlayHintRange r = extra_inlay_range(e, line_idx);
-    return editor_x_segmented(ctx, d, sub_s, range_start, total_line_len, col_in_sub, after_hint, r.begin, r.end, [&](uint32_t hi) noexcept -> CodeInlayHint {
+    return editor_x_segmented(ctx, d, sub_s, range_start, total_line_len, col_in_sub, after_hint, e->wrap_w, r.begin, r.end, [&](uint32_t hi) noexcept -> CodeInlayHint {
         return e->inlay_hints[hi];
     });
 }
@@ -2898,7 +2939,7 @@ float editor_measure_row_height(uint32_t row, void* ud) noexcept {
     const size_t mark = m->ctx->frame_arena.mark();
     const uint32_t doc_line = ed_document_line(m->ext, row);
     const Str s = text_buffer_line(m->buf, doc_line, &m->ctx->frame_arena);
-    const auto insets = ed_wrap_insets(m->ctx, m->font_id, m->font_size_px, m->tab_width, m->ext, doc_line, s);
+    const auto insets = ed_wrap_insets(m->ctx, m->font_id, m->font_size_px, m->tab_width, m->wrap_w, m->ext, doc_line, s);
     const uint32_t sublines = count_wrapped_sublines(
         m->ctx, m->font_id, s.chars, s.length, m->font_size_px, 0.0f, false, m->tab_width, m->wrap_w, insets);
     m->ctx->frame_arena.rewind(mark);
@@ -2918,7 +2959,7 @@ uint32_t editor_wrapped_hit(
     if (out_affinity) *out_affinity = false;
     if (!s.chars || s.length == 0u) return 0u;
     const size_t hit_mark = ctx->frame_arena.mark();
-    const auto insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, ext, line_idx, s);
+    const auto insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, wrap_w, ext, line_idx, s);
     WrappedSubline picked = {};
     bool matched = false;
     for_each_wrapped_subline(ctx, d.font_id, s.chars, s.length, d.font_size_px, 0.0f, false, d.tab_width, wrap_w,
@@ -2937,7 +2978,7 @@ uint32_t editor_wrapped_hit(
     uint32_t rel = 0u;
     if (ed_has_inline_inlays(ext, line_idx, s.length)) {
         const InlayHintRange r = ed_inlay_range(ext, line_idx);
-        rel = editor_hit_segmented(ctx, d, sub_s, picked.start, s.length, local_x, &past_end, r.begin, r.end,
+        rel = editor_hit_segmented(ctx, d, sub_s, picked.start, s.length, local_x, wrap_w, &past_end, r.begin, r.end,
             [&](uint32_t hi) noexcept -> CodeInlayHint {
                 const auto& sh = ext->inlay_hints[hi];
                 return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
@@ -2975,7 +3016,7 @@ void step_wrapped_visual_line(
     }
     const size_t mk0 = ctx->frame_arena.mark();
     const Str cur_s = text_buffer_line(b, cur_line, &ctx->frame_arena);
-    const auto cur_insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, ext, cur_line, cur_s);
+    const auto cur_insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, wrap_w, ext, cur_line, cur_s);
     float cur_x = 0.0f;
     const WrappedSubline cur_sub = locate_wrapped_offset(
         ctx, d.font_id, cur_s.chars, cur_s.length, cur_col, cur_aff,
@@ -2984,7 +3025,7 @@ void step_wrapped_visual_line(
         const InlayHintRange r = ed_inlay_range(ext, cur_line);
         const Str sub_s = { cur_s.chars ? cur_s.chars + cur_sub.start : "", cur_sub.end - cur_sub.start };
         cur_x = editor_x_segmented(ctx, d, sub_s, cur_sub.start, cur_s.length,
-            cur_col >= cur_sub.start ? (cur_col - cur_sub.start) : 0u, true, r.begin, r.end,
+            cur_col >= cur_sub.start ? (cur_col - cur_sub.start) : 0u, true, wrap_w, r.begin, r.end,
             [&](uint32_t hi) noexcept -> CodeInlayHint {
                 const auto& sh = ext->inlay_hints[hi];
                 return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
@@ -3027,7 +3068,7 @@ void step_wrapped_visual_line(
                 t_line = ed_document_line(ext, t_row);
                 const size_t mk = ctx->frame_arena.mark();
                 const Str ls = text_buffer_line(b, t_line, &ctx->frame_arena);
-                const auto t_insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, ext, t_line, ls);
+                const auto t_insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, wrap_w, ext, t_line, ls);
                 uint32_t cnt = count_wrapped_sublines(
                     ctx, d.font_id, ls.chars, ls.length, d.font_size_px, 0.0f, false, d.tab_width, wrap_w, t_insets);
                 ctx->frame_arena.rewind(mk);
@@ -3063,7 +3104,7 @@ void step_wrapped_visual_line(
                     }
                     const size_t mk = ctx->frame_arena.mark();
                     const Str ls = text_buffer_line(b, t_line, &ctx->frame_arena);
-                    const auto t_insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, ext, t_line, ls);
+                    const auto t_insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, wrap_w, ext, t_line, ls);
                     const uint32_t cnt = count_wrapped_sublines(
                         ctx, d.font_id, ls.chars, ls.length, d.font_size_px, 0.0f, false, d.tab_width, wrap_w, t_insets);
                     ctx->frame_arena.rewind(mk);
@@ -3074,7 +3115,7 @@ void step_wrapped_visual_line(
                 t_line = ed_document_line(ext, t_row);
                 const size_t mk = ctx->frame_arena.mark();
                 const Str ls = text_buffer_line(b, t_line, &ctx->frame_arena);
-                const auto t_insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, ext, t_line, ls);
+                const auto t_insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, wrap_w, ext, t_line, ls);
                 uint32_t cnt = count_wrapped_sublines(
                     ctx, d.font_id, ls.chars, ls.length, d.font_size_px, 0.0f, false, d.tab_width, wrap_w, t_insets);
                 ctx->frame_arena.rewind(mk);
@@ -3748,9 +3789,9 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     VarVirtualListCache* vc = nullptr;
     if (wrap_w > 0.0f) {
         const bool external_dirty = (cold->edit_wrap_version != 0u && b->version != cold->edit_wrap_version);
-        const bool style_dirty = (std::fabs(cold->edit_wrap_width - wrap_w) > 0.5f) ||
+        const bool style_dirty = (cold->edit_wrap_width != wrap_w) ||
             (cold->edit_wrap_tab_width != d.tab_width) ||
-            (std::fabs(cold->edit_wrap_font_size - d.font_size_px) > 0.01f) ||
+            (cold->edit_wrap_font_size != d.font_size_px) ||
             (cold->edit_wrap_font_id != d.font_id) || (cold->edit_wrap_font_revision != ctx->atlas.font_revision);
         vc = editor_vlist_prepare(&ui, d.id, pre_rows, stride, editor_measure_row_height, &mctx);
         if (vc && (external_dirty || style_dirty || (ext && (ext->wrap_folds_dirty || ext->wrap_inlays_dirty)))) {
@@ -4515,35 +4556,38 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                                     clip[used] = '\0';
                                     const bool has_embedded_nul = (used > 0u && std::memchr(clip, '\0', used) != nullptr);
                                     const bool lossless = (used == clip_bytes) && !has_embedded_nul;
-                                    if (op.key == SDLK_X) {
-                                        clip_ok = lossless && set_clipboard_text(clip);
-                                    } else {
-                                        clip_ok = set_clipboard_text(clip);
-                                    }
-                                    if (clip_ok && lossless) {
-                                        if (total_n > ctx->multi_clip_chunk_cap) {
-                                            uint32_t ncap = ctx->multi_clip_chunk_cap ? ctx->multi_clip_chunk_cap : 16u;
-                                            while (ncap < total_n) ncap *= 2u;
-                                            auto* nb = static_cast<uint32_t*>(std::realloc(ctx->multi_clip_chunk_lens, size_t(ncap) * sizeof(uint32_t)));
-                                            if (nb) {
-                                                ctx->multi_clip_chunk_lens = nb;
-                                                ctx->multi_clip_chunk_cap = ncap;
-                                            }
-                                        }
-                                        if (ctx->multi_clip_chunk_lens && ctx->multi_clip_chunk_cap >= total_n) {
+                                    if (lossless) {
+                                        struct MultiCursorClipHeader {
+                                            uint32_t magic;
+                                            uint32_t chunk_count;
+                                            uint64_t text_hash;
+                                            uint32_t text_len;
+                                            uint32_t reserved;
+                                        };
+                                        const size_t meta_bytes = sizeof(MultiCursorClipHeader) + size_t(total_n) * sizeof(uint32_t);
+                                        if (uint8_t* meta = arena.alloc_uninit<uint8_t>(meta_bytes)) {
+                                            const MultiCursorClipHeader hdr = {
+                                                0x454D4331u, total_n, fnv1a_64(clip, used), used, 0u,
+                                            };
+                                            std::memcpy(meta, &hdr, sizeof(hdr));
                                             for (uint32_t k = 0u; k < total_n; ++k) {
                                                 const uint32_t rlo = std::min(recs[k].byte, recs[k].anchor);
                                                 const uint32_t rhi = std::max(recs[k].byte, recs[k].anchor);
-                                                ctx->multi_clip_chunk_lens[k] = rhi - rlo;
+                                                const uint32_t clen = rhi - rlo;
+                                                std::memcpy(meta + sizeof(hdr) + size_t(k) * sizeof(uint32_t), &clen, sizeof(clen));
                                             }
-                                            uint64_t h = fnv1a_64(clip, used);
-                                            if (h == 0u) h = 1u;
-                                            ctx->multi_clip_hash = h;
-                                            ctx->multi_clip_chunk_count = total_n;
-                                        } else {
-                                            ctx->multi_clip_hash = 0u;
-                                            ctx->multi_clip_chunk_count = 0u;
+                                            const MimeDragEntry mime_entries[] = {
+                                                { str_lit("text/plain;charset=utf-8"), reinterpret_cast<const uint8_t*>(clip), used },
+                                                { str_lit("text/plain"), reinterpret_cast<const uint8_t*>(clip), used },
+                                                { str_lit("UTF8_STRING"), reinterpret_cast<const uint8_t*>(clip), used },
+                                                { str_lit("application/x-etch-multicursor"), meta, static_cast<uint32_t>(meta_bytes) },
+                                            };
+                                            clip_ok = set_clipboard_mime(mime_entries);
+                                        } else if (op.key != SDLK_X) {
+                                            clip_ok = set_clipboard_text(clip);
                                         }
+                                    } else if (op.key != SDLK_X) {
+                                        clip_ok = set_clipboard_text(clip);
                                     }
                                 }
                                 arena.rewind(mark);
@@ -4579,22 +4623,57 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                             hi = std::max(c, a);
                             const uint32_t total_n = 1u + ext->extra_cursor_count;
                             bool exact_multi_match = false;
-                            if (total_n > 1u && ctx->multi_clip_chunk_count == total_n &&
-                                ctx->multi_clip_hash != 0u && ctx->multi_clip_chunk_lens &&
-                                ins.chars && ins.length > 0u)
-                            {
-                                uint64_t ins_h = fnv1a_64(ins.chars, ins.length);
-                                if (ins_h == 0u) ins_h = 1u;
-                                if (ins_h == ctx->multi_clip_hash) {
-                                    uint64_t exp_len = uint64_t(total_n - 1u);
-                                    for (uint32_t k = 0u; k < total_n; ++k) exp_len += ctx->multi_clip_chunk_lens[k];
-                                    if (exp_len == ins.length) {
-                                        exact_multi_match = true;
-                                        uint32_t off = 0u;
-                                        for (uint32_t k = 0u; k + 1u < total_n; ++k) {
-                                            off += ctx->multi_clip_chunk_lens[k];
-                                            if (ins.chars[off] != '\n') { exact_multi_match = false; break; }
-                                            ++off;
+                            const uint32_t* multi_chunk_lens = nullptr;
+                            Str multi_src = ins;
+                            const size_t mc_mark = ctx->frame_arena.mark();
+                            if (total_n > 1u && ins.chars && ins.length > 0u) {
+                                struct MultiCursorClipHeader {
+                                    uint32_t magic;
+                                    uint32_t chunk_count;
+                                    uint64_t text_hash;
+                                    uint32_t text_len;
+                                    uint32_t reserved;
+                                };
+                                const ClipboardMimeData mc = get_clipboard_mime(str_lit("application/x-etch-multicursor"), &ctx->frame_arena);
+                                const size_t expect_meta = sizeof(MultiCursorClipHeader) + size_t(total_n) * sizeof(uint32_t);
+                                if (mc.bytes && mc.size_bytes == expect_meta) {
+                                    // Canonicalize CRLF -> LF because OS clipboards (Win32 CF_UNICODETEXT) expand LF to CRLF on roundtrip.
+                                    bool has_crlf = false;
+                                    for (uint32_t j = 0u; j + 1u < ins.length; ++j) {
+                                        if (ins.chars[j] == '\r' && ins.chars[j + 1u] == '\n') { has_crlf = true; break; }
+                                    }
+                                    if (has_crlf) {
+                                        if (char* norm_buf = ctx->frame_arena.alloc_uninit<char>(size_t(ins.length) + 1u)) {
+                                            uint32_t w = 0u;
+                                            for (uint32_t j = 0u; j < ins.length; ++j) {
+                                                if (ins.chars[j] == '\r' && j + 1u < ins.length && ins.chars[j + 1u] == '\n') continue;
+                                                norm_buf[w++] = ins.chars[j];
+                                            }
+                                            norm_buf[w] = '\0';
+                                            multi_src = { norm_buf, w };
+                                        }
+                                    }
+                                    MultiCursorClipHeader hdr = {};
+                                    std::memcpy(&hdr, mc.bytes, sizeof(hdr));
+                                    if (hdr.magic == 0x454D4331u && hdr.reserved == 0u &&
+                                        hdr.chunk_count == total_n && hdr.text_len == multi_src.length &&
+                                        hdr.text_hash == fnv1a_64(multi_src.chars, multi_src.length))
+                                    {
+                                        auto* lens = ctx->frame_arena.alloc_uninit<uint32_t>(total_n);
+                                        if (lens) {
+                                            std::memcpy(lens, mc.bytes + sizeof(hdr), size_t(total_n) * sizeof(uint32_t));
+                                            uint64_t exp_len = uint64_t(total_n - 1u);
+                                            for (uint32_t k = 0u; k < total_n; ++k) exp_len += lens[k];
+                                            if (exp_len == multi_src.length) {
+                                                exact_multi_match = true;
+                                                uint32_t off = 0u;
+                                                for (uint32_t k = 0u; k + 1u < total_n; ++k) {
+                                                    off += lens[k];
+                                                    if (multi_src.chars[off] != '\n') { exact_multi_match = false; break; }
+                                                    ++off;
+                                                }
+                                                if (exact_multi_match) multi_chunk_lens = lens;
+                                            }
                                         }
                                     }
                                 }
@@ -4624,8 +4703,8 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                                     for (uint32_t k = 0u; k < total_n; ++k) {
                                         Str piece = {};
                                         if (exact_multi_match) {
-                                            const uint32_t plen = ctx->multi_clip_chunk_lens[k];
-                                            piece = { ins.chars + seg_pos, plen };
+                                            const uint32_t plen = multi_chunk_lens[k];
+                                            piece = { multi_src.chars + seg_pos, plen };
                                             seg_pos += plen + (k + 1u < total_n ? 1u : 0u);
                                         } else {
                                             uint32_t seg_end = seg_pos;
@@ -4656,6 +4735,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                             } else {
                                 apply_multi_edit(lo, hi, ins);
                             }
+                            ctx->frame_arena.rewind(mc_mark);
                         } else {
                             uint32_t n = ins.length;
                             for (uint32_t j = 0u; j + 1u < ins.length; ++j) {
@@ -4918,7 +4998,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                         uint32_t res = cur_byte;
                         bool aff = false;
                         if (wrap_w > 0.0f) {
-                            const auto l_insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, ext, clc.line, lstr);
+                            const auto l_insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, wrap_w, ext, clc.line, lstr);
                             const WrappedSubline sub = locate_wrapped_offset(
                                 ctx, d.font_id, lstr.chars, lstr.length, clc.col_byte, cur_aff,
                                 d.font_size_px, 0.0f, false, d.tab_width, wrap_w, nullptr, l_insets);
@@ -5290,7 +5370,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                 preedit_delta_h = double(comp_active_h) - double(base_h);
             }
             const auto cur_wrap_insets = (!composing)
-                ? ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, ext, lc.line, eval_str)
+                ? ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, wrap_w, ext, lc.line, eval_str)
                 : std::span<const WrappedInlineInset>{};
             const WrappedSubline csub = locate_wrapped_offset(
                 ctx, d.font_id, eval_str.chars, eval_str.length, eval_col, eval_aff,
@@ -5299,7 +5379,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                 const InlayHintRange r = ed_inlay_range(ext, lc.line);
                 const Str sub_s = { eval_str.chars ? eval_str.chars + csub.start : "", csub.end - csub.start };
                 active_caret_x = editor_x_segmented(ctx, d, sub_s, csub.start, eval_str.length,
-                    eval_col >= csub.start ? (eval_col - csub.start) : 0u, true, r.begin, r.end,
+                    eval_col >= csub.start ? (eval_col - csub.start) : 0u, true, wrap_w, r.begin, r.end,
                     [&](uint32_t hi) noexcept -> CodeInlayHint {
                         const auto& sh = ext->inlay_hints[hi];
                         return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
@@ -5986,7 +6066,7 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
     }
 
     const float actual_wrap_w = editor_wrap_width(d, box.w, e->gutter);
-    if (d.word_wrap && actual_wrap_w > 0.0f && std::fabs(actual_wrap_w - e->wrap_w) > 0.5f) {
+    if (d.word_wrap && actual_wrap_w > 0.0f && actual_wrap_w != e->wrap_w) {
         request_redraw(ctx);
     }
 
@@ -6043,16 +6123,23 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
     const float hint_asc = slot != kInvalidFont ? ctx->atlas.slots[slot].ascent_em * hint_sz * dpi : hint_sz * dpi * 0.8f;
     const float hint_y_off = std::fmax(0.0f, (e->stride - hint_span) * 0.5f);
     const auto emit_inlay_pill = [&](const CodeInlayHint& h, float pill_x, float line_y, const InlayHintMetrics& m) noexcept {
+        if (m.box_w <= 0.0f) return;
         if (h.background.a > 0u || h.border_color.a > 0u) {
             push_prim(ctx, Prim::make_rect(
                 { pill_x * dpi, (line_y + 1.5f) * dpi, m.box_w * dpi, std::fmax(2.0f, e->stride - 3.0f) * dpi },
                 clip.rect, h.background, Corners::all(h.radius_px * dpi),
                 h.border_color, h.border_color.a > 0u ? dpi : 0.0f));
         }
+        if (m.text_w <= 0.0f) return;
         const Color hcol = resolve_theme_color(h.color, e->scoped_theme.text_muted);
+        ClipEntry text_clip = clip;
+        if (m.clamped) {
+            text_clip.rect = rect_intersect(clip.rect, layer_rect(ctx,
+                { (pill_x + m.pad_x) * dpi, line_y * dpi, m.text_w * dpi, e->stride * dpi }));
+        }
         float px = 0.0f, py = 0.0f;
         emit_utf8_glyph_run(ctx, d.font_id, h.text.chars, h.text.length, hint_sz, 0.0f, hint_asc, e->stride, hcol,
-            pill_x + m.pad_x, line_y + hint_y_off, 0.0f, 0.0f, clip, dpi, false, false, &px, &py, d.tab_width);
+            pill_x + m.pad_x, line_y + hint_y_off, 0.0f, 0.0f, text_clip, dpi, false, false, &px, &py, d.tab_width);
     };
     const auto emit_eol_inlay_hints = [&](uint32_t line_idx, uint32_t line_len, float start_x, float line_y) noexcept {
         const InlayHintRange hr = extra_inlay_range(e, line_idx);
@@ -6076,6 +6163,7 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
         }
         const InlayHintRange hr = extra_inlay_range(e, line_idx);
         const uint32_t range_end = range_start + sub_s.length;
+        InlineInlayBudget budget = InlineInlayBudget::make(e->wrap_w, d.font_size_px);
         float seg_x = 0.0f;
         uint32_t pos = 0u;
         for (uint32_t hi = hr.begin; hi < hr.end; ++hi) {
@@ -6095,7 +6183,7 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
                 seg_x += editor_x(ctx, d, { sub_s.chars + pos, h_rel - pos }, h_rel - pos);
                 pos = h_rel;
             }
-            seg_x += measure_inlay_hint(ctx, d, h.text, h.background, h.border_color).inline_advance;
+            seg_x += budget.apply(range_start + h_rel, measure_inlay_hint(ctx, d, h.text, h.background, h.border_color)).inline_advance;
         }
         const uint32_t tail_len = sub_s.length - pos;
         const uint32_t ia = sel_a > pos ? sel_a : pos;
@@ -6132,6 +6220,7 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
             }
             pos = c_end;
         };
+        InlineInlayBudget budget = InlineInlayBudget::make(e->wrap_w, d.font_size_px);
         for (uint32_t hi = hr.begin; hi < hr.end; ++hi) {
             const auto& h = e->inlay_hints[hi];
             if (h.col_byte >= total_len) break;
@@ -6139,9 +6228,11 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
             if (h.col_byte >= range_end) break;
             const uint32_t h_rel = utf8_clamp_boundary(sub_s.chars, sub_s.length, h.col_byte - range_start);
             if (h_rel > pos) emit_text_chunk(h_rel);
-            const InlayHintMetrics m = measure_inlay_hint(ctx, d, h.text, h.background, h.border_color);
-            emit_inlay_pill(h, ox + *io_pen_x - scroll_x + kInlayInlineGap, line_y, m);
-            *io_pen_x += m.inline_advance;
+            const InlayHintMetrics m = budget.apply(range_start + h_rel, measure_inlay_hint(ctx, d, h.text, h.background, h.border_color));
+            if (m.inline_advance > 0.0f) {
+                emit_inlay_pill(h, ox + *io_pen_x - scroll_x + kInlayInlineGap, line_y, m);
+                *io_pen_x += m.inline_advance;
+            }
         }
         if (pos < sub_s.length) emit_text_chunk(sub_s.length);
         if (!preedit_emitted) {

@@ -2153,6 +2153,12 @@ struct WindowUiState {
     bool       event_middle_released_edge = false;
     bool       event_right_pressed_edge = false;
     bool       event_right_released_edge = false;
+    Vec2       event_left_press_pos = {-1.0f, -1.0f};
+    bool       has_event_left_press_pos = false;
+    Vec2       event_middle_press_pos = {-1.0f, -1.0f};
+    bool       has_event_middle_press_pos = false;
+    Vec2       event_right_press_pos = {-1.0f, -1.0f};
+    bool       has_event_right_press_pos = false;
     Vec2       event_scroll_delta = {};
     Vec2       frame_scroll_delta = {};
     bool       prev_pointer_down = false;
@@ -2185,6 +2191,13 @@ struct WindowUiState {
     bool        left_released_this_frame = false;
     bool        middle_pressed_this_frame = false;
     bool        middle_released_this_frame = false;
+    Vec2        left_press_pos = {-1.0f, -1.0f};
+    bool        has_left_press_pos = false;
+    Vec2        middle_press_pos = {-1.0f, -1.0f};
+    bool        has_middle_press_pos = false;
+    uint32_t    middle_active_id = 0u;
+    Vec2        right_press_pos = {-1.0f, -1.0f};
+    bool        has_right_press_pos = false;
     Vec2        left_press_origin = {-1.0f, -1.0f};
     float       left_max_drag_dist_sq = 0.0f;
     bool        right_pressed_this_frame = false;
@@ -2653,10 +2666,6 @@ struct Context {
 
     char*         clipboard_fallback = nullptr;
     uint32_t      clipboard_fallback_cap = 0;
-    uint64_t      multi_clip_hash = 0u;
-    uint32_t*     multi_clip_chunk_lens = nullptr;
-    uint32_t      multi_clip_chunk_count = 0u;
-    uint32_t      multi_clip_chunk_cap = 0u;
     struct DialogSharedQueue* dialog_queue = nullptr;
     uint32_t      desktop_notification_count = 0u;
     struct Win32NotifyTagEntry {
@@ -3470,6 +3479,12 @@ struct WrappedInlineInset {
     uint32_t byte_offset = 0u;
     float    width_px = 0.0f;
 };
+inline float wrapped_inline_inset_max_w(float wrap_w, float font_size_px) noexcept {
+    if (wrap_w <= 0.0f) return 0.0f;
+    const float base_px = (font_size_px > 0.0f) ? font_size_px : 14.0f;
+    const float char_reserve = std::fmax(base_px * 2.0f, 16.0f);
+    return std::fmax(0.0f, wrap_w - char_reserve);
+}
 using WrappedSublineVisitor = bool (*)(void* user_data, const WrappedSubline& sub) noexcept;
 void for_each_wrapped_subline_cb(Context* ctx, uint16_t font_id, const char* s, uint32_t len, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w, WrappedSublineVisitor emit, void* user_data, std::span<const WrappedInlineInset> insets = {}) noexcept;
 template <typename Fn>
@@ -3507,6 +3522,8 @@ void shutdown_native_os_integration(Context* ctx) noexcept;
 #if defined(_WIN32)
 bool win32_notify_resolve_slot(Context* ctx, uint32_t tag, uint32_t* out_shell_id, bool* out_already_added) noexcept;
 void win32_notify_commit_slot(Context* ctx, uint32_t tag, uint32_t shell_id) noexcept;
+using Win32NotifyIconFn = int (*)(uint32_t message, void* nid) noexcept;
+bool win32_notify_deliver_with(Context* target, void* hwnd_ptr, const DesktopNotificationDesc& desc, Win32NotifyIconFn notify_fn) noexcept;
 #endif
 void clear_local_clipboard_mime_store() noexcept;
 

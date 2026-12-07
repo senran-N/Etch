@@ -416,14 +416,19 @@ TerminalGridResult terminal_grid_run(const TerminalGridDesc& d,const void* cells
         const bool ldown = term_ws->pressed_down;
         const bool mdown = ui.event_middle_down;
         const bool rdown = ui.prev_right_down;
-        const uint8_t pressed_btn = term_ws->pressed_this_frame
-            ? 1u
-            : (ui.middle_pressed_this_frame ? 2u : (ui.right_pressed_this_frame ? 3u : 0u));
+        const bool lpress = term_ws->pressed_this_frame &&
+            (!ui.has_left_press_pos ||
+             hitbox_point_reaches_id(ui.hitboxes.data, ui.hitboxes.count, d.id, ui.left_press_pos));
+        const bool mpress = ui.middle_pressed_this_frame && ui.has_middle_press_pos &&
+            hitbox_point_reaches_id(ui.hitboxes.data, ui.hitboxes.count, d.id, ui.middle_press_pos);
+        const bool rpress = ui.right_pressed_this_frame && ui.has_right_press_pos &&
+            hitbox_point_reaches_id(ui.hitboxes.data, ui.hitboxes.count, d.id, ui.right_press_pos);
+        const uint8_t pressed_btn = lpress ? 1u : (mpress ? 2u : (rpress ? 3u : 0u));
         const bool active_still_down =
             (term_cold->term_mouse_btn == 1u && ldown) ||
-            (term_cold->term_mouse_btn == 2u && mdown) ||
+            (term_cold->term_mouse_btn == 2u && mdown && ui.middle_active_id == d.id) ||
             (term_cold->term_mouse_btn == 3u && rdown);
-        if (res.hovered && pressed_btn != 0u) {
+        if (pressed_btn != 0u) {
             res.mouse_down = true;
             res.mouse_button = pressed_btn;
             const bool released_same_frame =
@@ -434,13 +439,16 @@ TerminalGridResult terminal_grid_run(const TerminalGridDesc& d,const void* cells
                 res.mouse_released = true;
                 term_cold->term_mouse_down = false;
                 term_cold->term_mouse_btn = 0u;
+                if (pressed_btn == 2u && ui.middle_active_id == d.id) ui.middle_active_id = 0u;
             } else {
                 term_cold->term_mouse_down = true;
                 term_cold->term_mouse_btn = pressed_btn;
+                if (pressed_btn == 2u) ui.middle_active_id = d.id;
             }
         } else if (term_cold->term_mouse_down && !active_still_down) {
             res.mouse_released = true;
             res.mouse_button = term_cold->term_mouse_btn;
+            if (term_cold->term_mouse_btn == 2u && ui.middle_active_id == d.id) ui.middle_active_id = 0u;
             term_cold->term_mouse_down = false;
             term_cold->term_mouse_btn = 0u;
         }

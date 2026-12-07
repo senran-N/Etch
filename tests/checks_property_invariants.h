@@ -45,6 +45,7 @@ inline bool verify_property_invariants() noexcept {
     if (!verify_text_chunks_avl_rope_property()) fail("verify_text_chunks_avl_rope_property");
     if (!verify_statemap_lifecycle_property()) fail("verify_statemap_lifecycle_property");
     if (!verify_hinted_reprobe_table_property()) fail("verify_hinted_reprobe_table_property");
+    if (!verify_emoji_reprobe_table_property()) fail("verify_emoji_reprobe_table_property");
     if (!verify_sprite_update_uv_epoch_property()) fail("verify_sprite_update_uv_epoch_property");
 
     Context* ctx = create_context({.frame_arena_bytes = 64u * 1024u, .headless = true, .gpu_driver = "nonexistent_driver_xyz"});

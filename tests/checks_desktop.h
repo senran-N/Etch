@@ -835,6 +835,94 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
                     end_window_frame(test);
                 }
 
+                // 8. Wave 5A Finding 4: a DockSpace clipped by a parent container MUST NOT suppress tear-off
+                //    or accept drops in its invisible clipped region, while still accepting drops in its visible area!
+                {
+                    const uint32_t cl_dk_a = id("w5a_clip_dk_a");
+                    const uint32_t cl_dk_b = id("w5a_clip_dk_b");
+                    const uint32_t cl_p1 = id("w5a_clip_p1");
+                    const uint32_t cl_p2 = id("w5a_clip_p2");
+                    const uint32_t cl_pb = id("w5a_clip_pb");
+                    auto run_cl_a = [&](uint32_t q_pane = 0u, Rect* out_r = nullptr) noexcept {
+                        begin_window_frame(test, win_a, 0.0f);
+                        begin_dock_space({.id = cl_dk_a, .width = Sizing::fixed(260), .height = Sizing::fixed(160)});
+                        while (next_dock_pane() != 0u) {
+                            box({.width = Sizing::grow(), .height = Sizing::grow()});
+                        }
+                        end_dock_space();
+                        if (q_pane != 0u && out_r) *out_r = element_bounds(id_index(q_pane, 0xD300u));
+                        end_window_frame(test);
+                    };
+                    auto run_cl_b = [&]() noexcept {
+                        begin_window_frame(test, win_b, 0.0f);
+                        // Clip cl_dk_b (raw 260x160) to visible [0..100, 0..160]!
+                        begin_box({.width = Sizing::fixed(100), .height = Sizing::fixed(160), .clip_children = true});
+                        begin_dock_space({.id = cl_dk_b, .width = Sizing::fixed(260), .height = Sizing::fixed(160)});
+                        while (next_dock_pane() != 0u) {
+                            box({.width = Sizing::grow(), .height = Sizing::grow()});
+                        }
+                        end_dock_space();
+                        end_box();
+                        end_window_frame(test);
+                    };
+                    begin_window_frame(test, win_a, 0.0f);
+                    const uint32_t cl_ra = dock_reset_root(cl_dk_a);
+                    check(cl_ra != 0u &&
+                          dock_add_pane(cl_dk_a, cl_ra, {.id = cl_p1, .title = str_lit("ClipTab1")}) &&
+                          dock_add_pane(cl_dk_a, cl_ra, {.id = cl_p2, .title = str_lit("ClipTab2")}), __LINE__);
+                    end_window_frame(test);
+                    begin_window_frame(test, win_b, 0.0f);
+                    const uint32_t cl_rb = dock_reset_root(cl_dk_b);
+                    check(cl_rb != 0u && dock_add_pane(cl_dk_b, cl_rb, {.id = cl_pb, .title = str_lit("ClipDst")}), __LINE__);
+                    end_window_frame(test);
+                    Rect cl_t1_r = {};
+                    run_cl_a();
+                    run_cl_a(cl_p1, &cl_t1_r);
+                    run_cl_b();
+                    check(cl_t1_r.w > 0.0f, __LINE__);
+
+                    // (a) Drop onto win_b at (180, 80) — inside cl_dk_b raw [0..260] but OUTSIDE clipped [0..100]:
+                    //     win_b rendering first must NOT accept the drop, and win_a must fire tear-off (NOT suppress it)!
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_DOWN, cl_t1_r.x + 8.0f, cl_t1_r.y + 8.0f);
+                    run_cl_a();
+                    send_mouse(id_a, SDL_EVENT_MOUSE_MOTION, cl_t1_r.x + 24.0f, cl_t1_r.y + 24.0f);
+                    run_cl_a();
+                    send_mouse(id_b, SDL_EVENT_MOUSE_MOTION, 180.0f, 80.0f);
+                    run_cl_b();
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_UP, cl_t1_r.x + 24.0f, cl_t1_r.y + 24.0f);
+                    run_cl_b(); // clipped region MUST NOT accept!
+                    run_cl_a(); // clipped region in dst_ui MUST NOT suppress tear-off!
+                    begin_window_frame(test, win_b, 0.0f);
+                    check(dock_find_pane_leaf(cl_dk_b, cl_p1) == 0u, __LINE__);
+                    end_window_frame(test);
+                    begin_window_frame(test, win_a, 0.0f);
+                    DockTearOffEvent cl_tear = {};
+                    check(dock_poll_tear_off(&cl_tear) && cl_tear.pane_id == cl_p1, __LINE__);
+                    end_window_frame(test);
+
+                    // (b) Drop cl_p2 onto win_b at (50, 80) — INSIDE visible clipped [0..100]:
+                    //     win_a suppresses tear-off and win_b accepts transfer cleanly!
+                    Rect cl_t2_r = {};
+                    run_cl_a();
+                    run_cl_a(cl_p2, &cl_t2_r);
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_DOWN, cl_t2_r.x + 8.0f, cl_t2_r.y + 8.0f);
+                    run_cl_a();
+                    send_mouse(id_a, SDL_EVENT_MOUSE_MOTION, cl_t2_r.x + 24.0f, cl_t2_r.y + 24.0f);
+                    run_cl_a();
+                    send_mouse(id_b, SDL_EVENT_MOUSE_MOTION, 50.0f, 80.0f);
+                    run_cl_b();
+                    send_mouse(id_a, SDL_EVENT_MOUSE_BUTTON_UP, cl_t2_r.x + 24.0f, cl_t2_r.y + 24.0f);
+                    run_cl_a();
+                    begin_window_frame(test, win_a, 0.0f);
+                    DockTearOffEvent cl_no_tear = {};
+                    check(!dock_poll_tear_off(&cl_no_tear), __LINE__);
+                    end_window_frame(test);
+                    run_cl_b();
+                    begin_window_frame(test, win_b, 0.0f);
+                    check(dock_find_pane_leaf(cl_dk_b, cl_p2) != 0u, __LINE__);
+                    end_window_frame(test);
+                }
+
                 release_window(test, win_b);
                 release_window(test, win_a);
             } else {
@@ -895,6 +983,34 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
                   dock_find_pane_leaf(grow_dst, xfer_pane) == g_rd &&
                   dock_active_pane(grow_dst, g_rd) == xfer_pane &&
                   dock_is_pane_pinned(grow_dst, xfer_pane), __LINE__);
+        }
+
+        // Wave 5A Finding 3: Left/Top pane transfer onto an inactive target tab must preserve the
+        // destination leaf's original active tab on the surviving branch (matching Right/Bottom)!
+        {
+            const uint32_t lt_src = id("w5a_lt_dk_src");
+            const uint32_t lt_dst = id("w5a_lt_dk_dst");
+            const uint32_t lt_rs = dock_reset_root(lt_src);
+            const uint32_t lt_rd = dock_reset_root(lt_dst);
+            const uint32_t lt_act = id("w5a_lt_active_tab");
+            const uint32_t lt_inact = id("w5a_lt_inactive_tab");
+            const uint32_t lt_mv1 = id("w5a_lt_move_left");
+            const uint32_t lt_mv2 = id("w5a_lt_move_top");
+            check(lt_rs != 0u && lt_rd != 0u &&
+                  dock_add_pane(lt_dst, lt_rd, {.id = lt_act, .title = str_lit("OrigActive")}) &&
+                  dock_add_pane(lt_dst, lt_rd, {.id = lt_inact, .title = str_lit("TargetInactive")}) &&
+                  dock_add_pane(lt_src, lt_rs, {.id = lt_mv1, .title = str_lit("LeftMove")}) &&
+                  dock_add_pane(lt_src, lt_rs, {.id = lt_mv2, .title = str_lit("TopMove")}), __LINE__);
+            dock_activate_pane(lt_dst, lt_act);
+            check(dock_active_pane(lt_dst, lt_rd) == lt_act, __LINE__);
+            check(dock_transfer_pane(lt_src, lt_dst, lt_mv1, lt_inact, DockZone::Left), __LINE__);
+            const uint32_t surv_leaf1 = dock_find_pane_leaf(lt_dst, lt_act);
+            check(surv_leaf1 != 0u && surv_leaf1 == dock_find_pane_leaf(lt_dst, lt_inact) &&
+                  dock_active_pane(lt_dst, surv_leaf1) == lt_act, __LINE__);
+            check(dock_transfer_pane(lt_src, lt_dst, lt_mv2, lt_inact, DockZone::Top), __LINE__);
+            const uint32_t surv_leaf2 = dock_find_pane_leaf(lt_dst, lt_act);
+            check(surv_leaf2 != 0u && surv_leaf2 == dock_find_pane_leaf(lt_dst, lt_inact) &&
+                  dock_active_pane(lt_dst, surv_leaf2) == lt_act, __LINE__);
         }
         end_frame(test);
 

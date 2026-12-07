@@ -507,6 +507,7 @@ void for_each_wrapped_subline_cb(
         ? (static_cast<float>(tab_width) * ctx->atlas.slots[slot_idx].space_advance_em * base_px + letter_spacing)
         : (static_cast<float>(tab_width) * cp_adv + letter_spacing);
 
+    const float max_inset_w = wrapped_inline_inset_max_w(wrap_w, base_px);
     uint32_t sub_start = 0u;
     uint32_t sub_idx = 0u;
     uint32_t sub_ins_start = 0u;
@@ -524,7 +525,7 @@ void for_each_wrapped_subline_cb(
                 }
                 ++ins_idx;
             }
-            return extra;
+            return (extra > max_inset_w) ? max_inset_w : extra;
         };
 
         uint32_t pos = sub_start;
@@ -1763,7 +1764,7 @@ void emit_text_input_command(
     WidgetCold* c = ensure_widget_cold(ws);
     if (c) {
         if (desc.multiline && desc.word_wrap && wrap_w > 0.0f) {
-            if (std::fabs(c->edit_wrap_width - wrap_w) > 0.5f) {
+            if (c->edit_wrap_width != wrap_w) {
                 c->edit_wrap_width = wrap_w;
                 request_redraw(ctx);
             }

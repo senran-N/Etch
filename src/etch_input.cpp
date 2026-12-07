@@ -426,12 +426,17 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             }
             if (event.button.button == SDL_BUTTON_LEFT) {
                 SDL_Window* btn_win = SDL_GetWindowFromID(event.button.windowID);
-                ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
-                    ctx, btn_win, event.button.x, event.button.y);
+                const Vec2 pos = window_to_logical_pos_for(ctx, btn_win, event.button.x, event.button.y);
+                ctx->active_ui->event_pointer_pos = pos;
                 const bool down = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
                 ctx->active_ui->event_pointer_down = down;
-                if (down) ctx->active_ui->event_left_pressed_edge = true;
-                else ctx->active_ui->event_left_released_edge = true;
+                if (down) {
+                    ctx->active_ui->event_left_pressed_edge = true;
+                    ctx->active_ui->event_left_press_pos = pos;
+                    ctx->active_ui->has_event_left_press_pos = true;
+                } else {
+                    ctx->active_ui->event_left_released_edge = true;
+                }
                 ctx->active_ui->has_event_pointer = true;
                 if (down) {
                     pointer_vel_reset(ctx->active_ui, ctx->active_ui->event_pointer_pos,
@@ -447,22 +452,34 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                 }
                 request_redraw(ctx);
             } else if (event.button.button == SDL_BUTTON_MIDDLE) {
-                ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
+                const Vec2 pos = window_to_logical_pos_for(
                     ctx, SDL_GetWindowFromID(event.button.windowID), event.button.x, event.button.y);
+                ctx->active_ui->event_pointer_pos = pos;
                 ctx->active_ui->has_event_pointer = true;
                 const bool mdown = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
                 ctx->active_ui->event_middle_down = mdown;
-                if (mdown) ctx->active_ui->event_middle_pressed_edge = true;
-                else ctx->active_ui->event_middle_released_edge = true;
+                if (mdown) {
+                    ctx->active_ui->event_middle_pressed_edge = true;
+                    ctx->active_ui->event_middle_press_pos = pos;
+                    ctx->active_ui->has_event_middle_press_pos = true;
+                } else {
+                    ctx->active_ui->event_middle_released_edge = true;
+                }
                 request_redraw(ctx);
             } else if (event.button.button == SDL_BUTTON_RIGHT) {
-                ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
+                const Vec2 pos = window_to_logical_pos_for(
                     ctx, SDL_GetWindowFromID(event.button.windowID), event.button.x, event.button.y);
+                ctx->active_ui->event_pointer_pos = pos;
                 ctx->active_ui->has_event_pointer = true;
                 const bool rdown = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
                 ctx->active_ui->event_right_down = rdown;
-                if (rdown) ctx->active_ui->event_right_pressed_edge = true;
-                else ctx->active_ui->event_right_released_edge = true;
+                if (rdown) {
+                    ctx->active_ui->event_right_pressed_edge = true;
+                    ctx->active_ui->event_right_press_pos = pos;
+                    ctx->active_ui->has_event_right_press_pos = true;
+                } else {
+                    ctx->active_ui->event_right_released_edge = true;
+                }
                 request_redraw(ctx);
             }
             break;
@@ -847,6 +864,10 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             ctx->active_ui->event_pointer_down = false;
             ctx->active_ui->event_middle_down = false;
             ctx->active_ui->event_right_down = false;
+            ctx->active_ui->has_event_left_press_pos = false;
+            ctx->active_ui->has_event_middle_press_pos = false;
+            ctx->active_ui->has_event_right_press_pos = false;
+            ctx->active_ui->middle_active_id = 0u;
             ctx->active_ui->event_key_mods = 0u;
             ctx->active_ui->right_active_id = 0u;
             ctx->active_ui->right_drag_exceeded = false;
@@ -1056,7 +1077,7 @@ bool accept_drag_payload(uint32_t target_id, uint32_t kind_hash, DragPayloadView
     }
     if (target_id != 0u) {
         const bool over_target = hovered(target_id) ||
-            (ctx->active_ui->has_pointer && element_bounds(target_id).contains(ctx->active_ui->pointer_pos));
+            (ctx->active_ui->has_pointer && pointer_over_id(ctx->active_ui, target_id));
         if (!over_target) {
             return false;
         }
@@ -1083,10 +1104,6 @@ bool accept_drag_payload(uint32_t target_id, uint32_t kind_hash, DragPayloadView
 bool set_clipboard_text(const char* utf8_text) noexcept {
     const char* src = utf8_text ? utf8_text : "";
     Context* ctx = current_context();
-    if (ctx) {
-        ctx->multi_clip_hash = 0u;
-        ctx->multi_clip_chunk_count = 0u;
-    }
     clear_local_clipboard_mime_store();
     bool fallback_ok = true;
     if (ctx) {

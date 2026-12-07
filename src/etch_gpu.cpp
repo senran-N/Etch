@@ -3866,10 +3866,6 @@ void destroy_context(Context* ctx) noexcept {
     std::free(ctx->clipboard_fallback);
     ctx->clipboard_fallback = nullptr;
     ctx->clipboard_fallback_cap = 0u;
-    std::free(ctx->multi_clip_chunk_lens);
-    ctx->multi_clip_chunk_lens = nullptr;
-    ctx->multi_clip_chunk_count = 0u;
-    ctx->multi_clip_chunk_cap = 0u;
     std::free(ctx->drag.heap_buf);
     ctx->drag = {};
     free_mime_drag_storage(ctx);

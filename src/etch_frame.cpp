@@ -2413,8 +2413,7 @@ void process_event(Context* ctx, const SDL_Event& event) noexcept {
     if (!ctx || handle_app_lifecycle_event(ctx, event, false)) return;
     if (event.type == SDL_EVENT_CLIPBOARD_UPDATE) {
         if (!event.clipboard.owner) {
-            ctx->multi_clip_hash = 0u;
-            ctx->multi_clip_chunk_count = 0u;
+            clear_local_clipboard_mime_store();
         }
         return;
     }

@@ -559,20 +559,79 @@ def strip_cpp_comments(code: str) -> str:
     return code
 
 
+def extract_braced_block(code: str, open_idx: int) -> tuple[str, int] | None:
+    if open_idx < 0 or open_idx >= len(code) or code[open_idx] != "{":
+        return None
+    depth = 0
+    i = open_idx
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            while i < n:
+                if code[i] == "\\":
+                    i += 2
+                    continue
+                if code[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return code[open_idx + 1 : i], i
+        i += 1
+    return None
+
+
 def reprobe_body_matches_fixed_loop(body: str) -> bool:
     code = strip_cpp_comments(body)
-    has_init = re.search(r"\bbool\s+moved\s*=\s*true\s*;", code) is not None
-    has_while = re.search(r"\bwhile\s*\(\s*moved\s*\)", code) is not None
-    has_reset = re.search(r"\bmoved\s*=\s*false\s*;", code) is not None
-    has_step0 = re.search(
-        r"\bfor\s*\(\s*uint32_t\s+step\s*=\s*0u\s*;\s*step\s*<\s*cap\s*;\s*\+\+step\s*\)", code
-    ) is not None
-    has_moved_update = (
-        re.search(r"\bif\s*\(\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)\s*\{?\s*moved\s*=\s*true\s*;", code) is not None
-        or re.search(r"\bmoved\s*\|=\s*\(?\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)?\s*;", code) is not None
-        or re.search(r"\bmoved\s*=\s*moved\s*\|\|\s*\(?\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)?\s*;", code) is not None
+    m_init = re.search(r"\bbool\s+moved\s*=\s*true\s*;", code)
+    m_while = re.search(r"\bwhile\s*\(\s*moved\s*\)\s*\{", code)
+    if not m_init or not m_while or m_init.end() > m_while.start():
+        return False
+    while_blk = extract_braced_block(code, m_while.end() - 1)
+    if while_blk is None:
+        return False
+    while_body, _ = while_blk
+    m_for = re.search(
+        r"\bfor\s*\(\s*uint32_t\s+step\s*=\s*0u\s*;\s*step\s*<\s*cap\s*;\s*\+\+step\s*\)\s*\{",
+        while_body,
     )
-    return has_init and has_while and has_reset and has_step0 and has_moved_update
+    if not m_for:
+        return False
+    for_blk = extract_braced_block(while_body, m_for.end() - 1)
+    if for_blk is None:
+        return False
+    for_body, for_close = for_blk
+    before_for = while_body[: m_for.start()]
+    after_for = while_body[for_close + 1 :]
+
+    if re.search(r"\bmoved\s*=\s*false\s*;", before_for) is None:
+        return False
+    if re.search(r"\b(?:break|return|goto)\b", before_for) is not None:
+        return False
+    has_moved_update = (
+        re.search(r"\bif\s*\(\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)\s*\{?\s*moved\s*=\s*true\s*;", for_body) is not None
+        or re.search(r"\bmoved\s*\|=\s*\(?\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)?\s*;", for_body) is not None
+        or re.search(r"\bmoved\s*=\s*moved\s*\|\|\s*\(?\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)?\s*;", for_body) is not None
+    )
+    if not has_moved_update:
+        return False
+    if re.search(r"\bmoved\s*(?:=\s*false|&=|\^=)", for_body) is not None:
+        return False
+    if re.search(r"\b(?:break|return|goto)\b", for_body) is not None:
+        return False
+    if re.search(r"\bmoved\s*(?:=|&=|\|=|\^=)", after_for) is not None:
+        return False
+    if re.search(r"\b(?:break|return|goto)\b", after_for) is not None:
+        return False
+    return True
 
 
 def extract_emoji_reprobe_body(repo_root: pathlib.Path, fn_name: str) -> str:
@@ -611,6 +670,29 @@ def main() -> int:
         hinted_body = extract_emoji_reprobe_body(repo_root, "hinted_reprobe_table")
         hinted_no_moved = re.sub(r"\bif\s*\(\s*j\s*!=\s*k\s*\)\s*moved\s*=\s*true\s*;", "", hinted_body)
         ok8 = (hinted_no_moved == hinted_body) or reprobe_body_matches_fixed_loop(hinted_no_moved)
+        def inject_after_for_loop(fn_body: str, stmt: str) -> str:
+            m_w = re.search(r"\bwhile\s*\(\s*moved\s*\)\s*\{", fn_body)
+            if not m_w:
+                return fn_body
+            w_blk = extract_braced_block(fn_body, m_w.end() - 1)
+            if w_blk is None:
+                return fn_body
+            w_text, w_close = w_blk
+            m_f = re.search(r"\bfor\s*\(\s*uint32_t\s+step\s*=\s*0u\s*;\s*step\s*<\s*cap\s*;\s*\+\+step\s*\)\s*\{", w_text)
+            if not m_f:
+                return fn_body
+            f_blk = extract_braced_block(w_text, m_f.end() - 1)
+            if f_blk is None:
+                return fn_body
+            _, f_close = f_blk
+            ins_pos = m_w.end() + f_close + 1
+            return fn_body[:ins_pos] + f"\n        {stmt}\n" + fn_body[ins_pos:]
+        emoji_post_false = inject_after_for_loop(emoji_body, "moved = false;")
+        ok9 = (emoji_post_false == emoji_body) or reprobe_body_matches_fixed_loop(emoji_post_false)
+        hinted_post_false = inject_after_for_loop(hinted_body, "moved = false;")
+        ok10 = (hinted_post_false == hinted_body) or reprobe_body_matches_fixed_loop(hinted_post_false)
+        emoji_post_break = inject_after_for_loop(emoji_body, "break;")
+        ok11 = (emoji_post_break == emoji_body) or reprobe_body_matches_fixed_loop(emoji_post_break)
         print(f"  [splice-bug]                  caught={not ok1} :: {msg1}")
         print(f"  [reprobe-bug]                 caught={not ok2} :: {msg2}")
         print(f"  [statemap-bug]                caught={not ok3} :: {msg3}")
@@ -619,7 +701,10 @@ def main() -> int:
         print(f"  [emoji-reprobe-no-moved-mdl]  caught={not ok6} :: {msg6}")
         print(f"  [emoji-reprobe-no-moved-src]  caught={not ok7} :: deleted 'if (j != k) moved = true;' rejected by source gate")
         print(f"  [hinted-reprobe-no-moved-src] caught={not ok8} :: deleted 'if (j != k) moved = true;' rejected by source gate")
-        return 0 if (not ok1 and not ok2 and not ok3 and not ok4 and not ok5 and not ok6 and not ok7 and not ok8) else 1
+        print(f"  [emoji-reprobe-post-false]    caught={not ok9} :: post-loop 'moved = false;' rejected by control-flow gate")
+        print(f"  [hinted-reprobe-post-false]   caught={not ok10} :: post-loop 'moved = false;' rejected by control-flow gate")
+        print(f"  [emoji-reprobe-post-break]    caught={not ok11} :: post-loop 'break;' rejected by control-flow gate")
+        return 0 if (not ok1 and not ok2 and not ok3 and not ok4 and not ok5 and not ok6 and not ok7 and not ok8 and not ok9 and not ok10 and not ok11) else 1
 
     splice_fixed = check_source_matches_fixed_splice(repo_root)
     reprobe_fixed = check_source_matches_fixed_reprobe(repo_root)

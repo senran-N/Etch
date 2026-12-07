@@ -1,6 +1,9 @@
 // Internal engine invariant checks compiled ONLY into etch_tests (zero test code in production etch.lib).
 
 #include "etch_internal.h"
+#if defined(_WIN32)
+#include <shellapi.h>
+#endif
 
 namespace etch {
 
@@ -1194,6 +1197,106 @@ bool verify_hinted_reprobe_table_property() noexcept {
     return ok;
 }
 
+bool verify_emoji_reprobe_table_property() noexcept {
+    FontAtlas atlas = {};
+    constexpr uint32_t kCap = 8u;
+    constexpr uint32_t kMask = kCap - 1u;
+    atlas.emoji_bitmaps = static_cast<EmojiBitmapEntry*>(std::calloc(kCap, sizeof(EmojiBitmapEntry)));
+    if (!atlas.emoji_bitmaps) return false;
+    atlas.emoji_cap = kCap;
+
+    auto find_key_for_bucket = [](uint16_t slot_idx, uint32_t want_bucket, uint32_t nth) noexcept -> uint64_t {
+        const uint64_t base = uint64_t(slot_idx + 1u) << 44u;
+        uint32_t seen = 0u;
+        for (uint64_t lo = 1u; lo < 100000u; ++lo) {
+            const uint64_t k = base | lo;
+            if ((uint32_t(hash_u64(k)) & kMask) == want_bucket) {
+                if (seen == nth) return k;
+                ++seen;
+            }
+        }
+        return 0u;
+    };
+    auto insert_key = [&](uint64_t k) noexcept {
+        uint32_t idx = uint32_t(hash_u64(k)) & kMask;
+        while (atlas.emoji_bitmaps[idx].key) idx = (idx + 1u) & kMask;
+        atlas.emoji_bitmaps[idx] = EmojiBitmapEntry{ .key = k, .sprite_id = kInvalidSprite };
+        ++atlas.emoji_count;
+    };
+    auto probe_find = [&](uint64_t k) noexcept -> bool {
+        uint32_t idx = uint32_t(hash_u64(k)) & kMask;
+        for (uint32_t step = 0u; step < kCap; ++step) {
+            const uint64_t cur = atlas.emoji_bitmaps[idx].key;
+            if (!cur) return false;
+            if (cur == k) return true;
+            idx = (idx + 1u) & kMask;
+        }
+        return false;
+    };
+
+    bool ok = true;
+    // 1. Direct compiled cap-8 two-pass wrap-around counterexample:
+    //    E0(h=0, slot 0 -> evict), E6(h=6, slot 0 -> evict), B(h=6, slot 1 -> keep at 7), A(h=7, slot 1 -> keep at 1).
+    //    A single pass leaves A at slot 0 with slot 7 empty (orphaning A); two passes place B at 6 and A at 7.
+    {
+        const uint64_t key_e0 = find_key_for_bucket(0u, 0u, 0u);
+        const uint64_t key_e6 = find_key_for_bucket(0u, 6u, 0u);
+        const uint64_t key_b  = find_key_for_bucket(1u, 6u, 0u);
+        const uint64_t key_a  = find_key_for_bucket(1u, 7u, 0u);
+        insert_key(key_e0);
+        insert_key(key_e6);
+        insert_key(key_b);
+        insert_key(key_a);
+        if (atlas.emoji_bitmaps[0].key != key_e0 || atlas.emoji_bitmaps[6].key != key_e6 ||
+            atlas.emoji_bitmaps[7].key != key_b  || atlas.emoji_bitmaps[1].key != key_a)
+        {
+            std::fprintf(stderr, "emoji_reprobe_table cap-8 setup mismatch\n");
+            ok = false;
+        }
+        evict_font_slot_emoji_bitmaps(&atlas, 0u);
+        if (!probe_find(key_b) || !probe_find(key_a) || probe_find(key_e0) || probe_find(key_e6) ||
+            atlas.emoji_count != 2u || atlas.emoji_bitmaps[6].key != key_b || atlas.emoji_bitmaps[7].key != key_a)
+        {
+            std::fprintf(stderr, "emoji_reprobe_table minimal cap-8 CEX failed: find(B)=%d find(A)=%d count=%u\n",
+                         int(probe_find(key_b)), int(probe_find(key_a)), atlas.emoji_count);
+            ok = false;
+        }
+    }
+
+    // 2. Randomized eviction + reprobe property test (200 trials against compiled emoji_reprobe_table).
+    PropRng rng{0x9E3779B97F4A7C15ULL};
+    for (uint32_t trial = 0u; trial < 200u && ok; ++trial) {
+        std::memset(atlas.emoji_bitmaps, 0, kCap * sizeof(EmojiBitmapEntry));
+        atlas.emoji_count = 0u;
+        uint64_t kept[kCap] = {};
+        uint32_t kept_count = 0u;
+        const uint32_t n = 2u + rng.u32(kCap - 2u);
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint16_t slot_idx = static_cast<uint16_t>(rng.u32(2u));
+            const uint64_t k = (uint64_t(slot_idx + 1u) << 44u) | (uint64_t(trial) * 64u + i + 1u);
+            insert_key(k);
+            if (slot_idx == 1u) kept[kept_count++] = k;
+        }
+        evict_font_slot_emoji_bitmaps(&atlas, 0u);
+        if (atlas.emoji_count != kept_count) {
+            std::fprintf(stderr, "emoji_reprobe_table count mismatch trial=%u got=%u want=%u\n",
+                         trial, atlas.emoji_count, kept_count);
+            ok = false;
+            break;
+        }
+        for (uint32_t i = 0u; i < kept_count; ++i) {
+            if (!probe_find(kept[i])) {
+                std::fprintf(stderr, "emoji_reprobe_table orphaned key at trial=%u item=%u\n", trial, i);
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    std::free(atlas.emoji_bitmaps);
+    return ok;
+}
+
 bool verify_sprite_update_uv_epoch_property() noexcept {
     Context* restore = current_context();
     Context* ctx = create_context({.headless = true, .gpu_driver = "nonexistent_driver_xyz"});
@@ -1737,7 +1840,190 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
                                 fail("win32_native_menu_owner_b_cleanup");
                             }
                         }
+
+                        // Wave 5A Finding 7: clearing an explicit non-owned HWND (menu_win_b) MUST NOT detach
+                        // live_ctx's menu on menu_win!
+                        if (!set_native_menu_bar(live_ctx, menu_win, top_a)) {
+                            fail("win32_native_menu_reinstall_for_w5a");
+                        } else {
+                            HMENU orig_hbar = hwnd ? GetMenu(hwnd) : nullptr;
+                            if (!orig_hbar || !set_native_menu_bar(live_ctx, menu_win_b, {})) {
+                                fail("win32_native_menu_clear_other_hwnd_call");
+                            } else {
+                                HMENU still_hbar = hwnd ? GetMenu(hwnd) : nullptr;
+                                if (still_hbar != orig_hbar || live_ctx->native_menu_hwnd != hwnd ||
+                                    live_ctx->native_menu_item_count == 0u)
+                                {
+                                    fail("win32_native_menu_other_hwnd_detached_wrong_menu");
+                                }
+                            }
+                            if (!set_native_menu_bar(live_ctx, menu_win, {}) || (hwnd && GetMenu(hwnd) != nullptr)) {
+                                fail("win32_native_menu_owned_hwnd_clear");
+                            }
+                        }
                         destroy_context(ctx_b);
+                    }
+
+                    // Wave 5A Finding 10: after Explorer restarts (shell icon table wiped), repeat tagged
+                    // and untagged notifications fail NIM_MODIFY and retry NIM_ADD with the SAME shell uID!
+                    {
+                        struct FakeTray {
+                            uint32_t ids[8] = {};
+                            uint32_t count = 0u;
+                            uint32_t add_calls = 0u;
+                            uint32_t modify_calls = 0u;
+                            uint32_t modify_fails = 0u;
+                            uint32_t last_uid = 0u;
+                            void wipe() noexcept { count = 0u; }
+                        };
+                        static FakeTray s_tray;
+                        s_tray = {};
+                        auto fake_notify = [](uint32_t msg, void* raw_nid) noexcept -> int {
+                            auto* nid = static_cast<PNOTIFYICONDATAW>(raw_nid);
+                            if (!nid) return 0;
+                            s_tray.last_uid = nid->uID;
+                            if (msg == NIM_ADD) {
+                                ++s_tray.add_calls;
+                                for (uint32_t i = 0u; i < s_tray.count; ++i) {
+                                    if (s_tray.ids[i] == nid->uID) return 0;
+                                }
+                                if (s_tray.count < 8u) s_tray.ids[s_tray.count++] = nid->uID;
+                                return 1;
+                            }
+                            if (msg == NIM_MODIFY) {
+                                ++s_tray.modify_calls;
+                                for (uint32_t i = 0u; i < s_tray.count; ++i) {
+                                    if (s_tray.ids[i] == nid->uID) return 1;
+                                }
+                                ++s_tray.modify_fails;
+                                return 0;
+                            }
+                            if (msg == NIM_DELETE) {
+                                for (uint32_t i = 0u; i < s_tray.count; ++i) {
+                                    if (s_tray.ids[i] == nid->uID) {
+                                        s_tray.ids[i] = s_tray.ids[--s_tray.count];
+                                        return 1;
+                                    }
+                                }
+                                return 0;
+                            }
+                            return 0;
+                        };
+                        HWND hwnd = static_cast<HWND>(SDL_GetPointerProperty(
+                            SDL_GetWindowProperties(menu_win), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+                        if (hwnd) {
+                            const DesktopNotificationDesc d_tag = {.title = str_lit("Etch"), .body = str_lit("One"), .tag = 9001u, .silent = true};
+                            const DesktopNotificationDesc d_untag = {.title = str_lit("Etch"), .body = str_lit("U1"), .tag = 0u, .silent = true};
+                            if (!win32_notify_deliver_with(live_ctx, hwnd, d_tag, fake_notify) ||
+                                s_tray.add_calls != 1u || s_tray.modify_calls != 0u)
+                            {
+                                fail("win32_notify_explorer_initial_add");
+                            }
+                            const uint32_t tag_uid = s_tray.last_uid;
+                            if (!win32_notify_deliver_with(live_ctx, hwnd, d_tag, fake_notify) ||
+                                s_tray.add_calls != 1u || s_tray.modify_calls != 1u || s_tray.last_uid != tag_uid)
+                            {
+                                fail("win32_notify_explorer_steady_modify");
+                            }
+                            if (!win32_notify_deliver_with(live_ctx, hwnd, d_untag, fake_notify) ||
+                                s_tray.add_calls != 2u)
+                            {
+                                fail("win32_notify_explorer_untagged_add");
+                            }
+                            const uint32_t untag_uid = s_tray.last_uid;
+                            // Simulate explorer.exe restart wiping all shell notification icons.
+                            s_tray.wipe();
+                            if (!win32_notify_deliver_with(live_ctx, hwnd, d_tag, fake_notify) ||
+                                s_tray.modify_fails != 1u || s_tray.add_calls != 3u || s_tray.last_uid != tag_uid)
+                            {
+                                fail("win32_notify_explorer_tagged_retry_add");
+                            }
+                            if (!win32_notify_deliver_with(live_ctx, hwnd, d_untag, fake_notify) ||
+                                s_tray.modify_fails != 2u || s_tray.add_calls != 4u || s_tray.last_uid != untag_uid)
+                            {
+                                fail("win32_notify_explorer_untagged_retry_add");
+                            }
+                            // Subsequent updates succeed via NIM_MODIFY again with the same shell IDs.
+                            if (!win32_notify_deliver_with(live_ctx, hwnd, d_tag, fake_notify) ||
+                                s_tray.add_calls != 4u || s_tray.last_uid != tag_uid)
+                            {
+                                fail("win32_notify_explorer_post_recovery_modify");
+                            }
+                            // Clear fake-tracked notify state before destroy_context calls real Shell_NotifyIconW.
+                            live_ctx->win32_notify_hwnd = nullptr;
+                            live_ctx->win32_notify_untagged_added = false;
+                            live_ctx->win32_notify_tag_count = 0u;
+                        }
+                    }
+
+                    // Wave 5A Finding 6: same-process SDL_SetClipboardText with IDENTICAL text (owner==true)
+                    // MUST invalidate multicursor chunk boundaries via private MIME payload absence!
+                    {
+                        set_current_context(live_ctx);
+                        TextBuffer lcb = {};
+                        if (!init_text_buffer(&lcb, str_lit("a\nb\n---\nc\nd\n===\nX\nY"))) {
+                            fail("live_multiclip_init");
+                        } else {
+                            const uint32_t lced = id("w5a_live_multiclip_ed");
+                            auto lc_step = [&](uint32_t key = 0u, uint16_t mods = 0u) noexcept {
+                                begin_frame(live_ctx, {.viewport_w = 320, .viewport_h = 200, .dt_seconds = 1.f/60.f,
+                                                       .key_mods = mods, .key_pressed_code = key});
+                                (void)code_editor({.id = lced, .buffer = &lcb, .width = Sizing::fixed(300.0f),
+                                                   .height = Sizing::fixed(160.0f)});
+                                end_frame(live_ctx);
+                            };
+                            lc_step();
+                            request_focus(lced);
+                            lc_step();
+                            code_editor_set_cursor(lced, 0u, 0u, false);
+                            (void)code_editor_add_cursor(lced, 8u);
+                            for (int k = 0; k < 3; ++k) lc_step(SDLK_RIGHT, Mod_Shift);
+                            lc_step(SDLK_C, Mod_Primary);
+                            char* plain = SDL_GetClipboardText();
+                            if (!plain || (std::strcmp(plain, "a\nb\nc\nd") != 0 && std::strcmp(plain, "a\r\nb\r\nc\r\nd") != 0)) {
+                                fail("live_multiclip_plain_text");
+                            }
+                            SDL_free(plain);
+                            // Untouched clipboard: 2-cursor paste preserves {3, 3} chunks.
+                            code_editor_clear_extra_cursors(lced);
+                            code_editor_set_cursor(lced, 16u, 16u, false);
+                            (void)code_editor_add_cursor(lced, 18u);
+                            lc_step(SDLK_RIGHT, Mod_Shift);
+                            lc_step(SDLK_V, Mod_Primary);
+                            char out1[96] = {};
+                            const uint32_t n1 = text_buffer_copy_range(&lcb, 0u, UINT32_MAX, out1, sizeof(out1) - 1u);
+                            out1[n1] = '\0';
+                            if (std::strcmp(out1, "a\nb\n---\nc\nd\n===\na\nb\nc\nd") != 0) {
+                                fail("live_multiclip_preserved_paste");
+                            }
+                            // Reset, re-copy {3, 3}, then overwrite directly via SDL_SetClipboardText("a\nb\nc\nd")!
+                            (void)text_buffer_set(&lcb, str_lit("a\nb\n---\nc\nd\n===\nX\nY"));
+                            code_editor_clear_extra_cursors(lced);
+                            code_editor_set_cursor(lced, 0u, 0u, false);
+                            (void)code_editor_add_cursor(lced, 8u);
+                            for (int k = 0; k < 3; ++k) lc_step(SDLK_RIGHT, Mod_Shift);
+                            lc_step(SDLK_C, Mod_Primary);
+                            if (!SDL_SetClipboardText("a\nb\nc\nd")) {
+                                fail("live_multiclip_sdl_overwrite");
+                            }
+                            SDL_Event own_ev = {};
+                            own_ev.type = SDL_EVENT_CLIPBOARD_UPDATE;
+                            own_ev.clipboard.owner = true;
+                            process_event(live_ctx, own_ev);
+                            code_editor_clear_extra_cursors(lced);
+                            code_editor_set_cursor(lced, 16u, 16u, false);
+                            (void)code_editor_add_cursor(lced, 18u);
+                            lc_step(SDLK_RIGHT, Mod_Shift);
+                            lc_step(SDLK_V, Mod_Primary);
+                            char out2[96] = {};
+                            const uint32_t n2 = text_buffer_copy_range(&lcb, 0u, UINT32_MAX, out2, sizeof(out2) - 1u);
+                            out2[n2] = '\0';
+                            if (std::strcmp(out2, "a\nb\n---\nc\nd\n===\na\nb\nc\nd\na\nb\nc\nd") != 0) {
+                                fail("live_multiclip_same_process_invalidate");
+                            }
+                            free_text_buffer(&lcb);
+                        }
+                        set_current_context(ctx);
                     }
                     if (menu_win_b) SDL_DestroyWindow(menu_win_b);
                     destroy_context(live_ctx);
@@ -1819,6 +2105,33 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
                     caret_with_hint.x >= ed_r.x + ed_r.w)
                 {
                     fail("wrap_inlay_caret_viewport", static_cast<uint32_t>(caret_with_hint.y));
+                }
+                // Wave 5A Finding 1: an ultra-wide inline hint (and stacked hints at the same col_byte)
+                // must NEVER push the attached character ('b' at col 6) outside the wrapped viewport!
+                const CodeInlayHint uw_hints[2] = {
+                    {
+                        .line_index = 0u, .col_byte = 6u,
+                        .text = str_lit(": UltraWideInlineHintExceedingTheEntireEditorViewportWidthByManyPixels"),
+                        .background = Color::rgba8(50, 60, 80, 180),
+                    },
+                    {
+                        .line_index = 0u, .col_byte = 6u,
+                        .text = str_lit(" /* second_stacked_hint_at_same_offset */"),
+                        .background = Color::rgba8(50, 60, 80, 180),
+                    },
+                };
+                code_editor_set_inlay_hints(iced, uw_hints);
+                code_editor_set_cursor(iced, 6u, 6u, false);
+                ic_step();
+                const Rect caret_attached = ctx->active_ui->ime_cursor_logical;
+                code_editor_set_cursor(iced, 7u, 7u, false);
+                ic_step();
+                const Rect caret_after_attached = ctx->active_ui->ime_cursor_logical;
+                if (caret_attached.x >= ed_r.x + ed_r.w - 8.0f ||
+                    caret_after_attached.x >= ed_r.x + ed_r.w ||
+                    caret_after_attached.x <= caret_attached.x)
+                {
+                    fail("wrap_inlay_attached_char_visible", static_cast<uint32_t>(caret_attached.x));
                 }
                 code_editor_clear_inlay_hints(iced);
                 free_text_buffer(&icb);

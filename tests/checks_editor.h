@@ -2488,7 +2488,132 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                         wh_step();
                         const Rect r_cleared = element_bounds(whed);
                         check(std::fabs(r_cleared.h - r_no_hint.h) < 1.0f, __LINE__);
+
+                        // Wave 5A Finding 1: an ultra-wide inline hint must cap its measured/rendered width so
+                        // its attached character remains visible and hit-testable inside the wrapped viewport!
+                        check(text_buffer_set(&whb, str_lit("foo(x)")), __LINE__);
+                        const CodeInlayHint ultra_wide[2] = {
+                            {
+                                .line_index = 0u,
+                                .col_byte = 4u,
+                                .text = str_lit(": ExtremelyLongInlineParameterTypeAnnotationExceedingViewportWidth"),
+                                .background = Color::rgba8(50, 60, 80, 180),
+                            },
+                            {
+                                .line_index = 0u,
+                                .col_byte = 4u,
+                                .text = str_lit(" /* second_wide_stacked_hint_also_capped */"),
+                                .background = Color::rgba8(50, 60, 80, 180),
+                            },
+                        };
+                        check(code_editor_set_inlay_hints(whed, ultra_wide), __LINE__);
+                        wh_step();
+                        wh_step();
+                        const Rect r_uw = element_bounds(whed);
+                        check(r_uw.h >= r_no_hint.h + kStride - 1.0f, __LINE__);
+                        // Clicking near the right edge inside the viewport on subline 1 must hit 'x' / ')' (col >= 4)!
+                        const float uw_sub1_y = r_uw.y + 8.0f + kStride + kStride * 0.5f;
+                        wh_step({r_uw.x + r_uw.w - 6.0f, uw_sub1_y}, true);
+                        wh_step({r_uw.x + r_uw.w - 6.0f, uw_sub1_y}, false);
+                        check(whr.cursor_col_byte >= 5u && whr.cursor_col_byte <= 6u, __LINE__);
+                        code_editor_clear_inlay_hints(whed);
                         free_text_buffer(&whb);
+                    }
+
+                    // 10. Wave 5A Finding 2: resizing a wrapped editor in <= 0.5px increments must invalidate
+                    //     cached wrap row heights instead of silently accumulating stale heights!
+                    {
+                        TextBuffer incb = {};
+                        check(init_text_buffer(&incb, str_lit("alpha beta gamma delta epsilon zeta")), __LINE__);
+                        const uint32_t inced = id("w5a_inc_wrap_ed");
+                        const float kStride = 20.0f;
+                        auto inc_step = [&](float w) noexcept {
+                            begin_frame(test, {.viewport_w = 400, .viewport_h = 300, .dt_seconds = 1.f/60.f});
+                            (void)code_editor({.id = inced, .buffer = &incb, .width = Sizing::fixed(w),
+                                               .line_height_px = kStride, .show_line_numbers = false,
+                                               .show_scrollbar = false, .word_wrap = true, .auto_height = true});
+                            end_frame(test);
+                        };
+                        inc_step(260.0f);
+                        inc_step(260.0f);
+                        const float h_wide = element_bounds(inced).h;
+                        // Shrink in 0.25px steps (each <= 0.5px!) from 260 down to 120.
+                        for (int s = 1; s <= 560; ++s) {
+                            inc_step(260.0f - 0.25f * static_cast<float>(s));
+                        }
+                        inc_step(120.0f);
+                        const float h_narrow_inc = element_bounds(inced).h;
+                        // Compare against a fresh editor initialized directly at width 120.
+                        const uint32_t refed = id("w5a_inc_wrap_ref");
+                        for (int k = 0; k < 2; ++k) {
+                            begin_frame(test, {.viewport_w = 400, .viewport_h = 300, .dt_seconds = 1.f/60.f});
+                            (void)code_editor({.id = refed, .buffer = &incb, .width = Sizing::fixed(120.0f),
+                                               .line_height_px = kStride, .show_line_numbers = false,
+                                               .show_scrollbar = false, .word_wrap = true, .auto_height = true});
+                            end_frame(test);
+                        }
+                        const float h_narrow_ref = element_bounds(refed).h;
+                        check(h_narrow_ref >= h_wide + kStride - 1.0f &&
+                              std::fabs(h_narrow_inc - h_narrow_ref) < 1.0f, __LINE__);
+                        free_text_buffer(&incb);
+                    }
+
+                    // 11. Wave 5A Finding 5: middle-button press outside terminal + release inside terminal
+                    //     before the next frame must NOT route press or release to the terminal; press in T1 +
+                    //     release in T2 must route both edges strictly to T1!
+                    {
+                        TerminalCell mid_cells[16] = {};
+                        for (uint32_t ci = 0u; ci < 16u; ++ci) mid_cells[ci].codepoint = ' ';
+                        const uint32_t tid1 = id("w5a_term_mid_1");
+                        const uint32_t tid2 = id("w5a_term_mid_2");
+                        TerminalGridResult tr1 = {}, tr2 = {};
+                        auto run_terms = [&]() noexcept {
+                            begin_frame(test, {.viewport_w = 320, .viewport_h = 160, .dt_seconds = 1.f/60.f});
+                            begin_box({.axis = Axis::Row, .width = Sizing::fixed(320.0f), .height = Sizing::fixed(160.0f), .gap = 40.0f});
+                            tr1 = terminal_grid({.id = tid1, .cells = mid_cells, .columns = 8u, .rows = 2u,
+                                .cell_width_px = 10.0f, .line_height_px = 20.0f, .mouse_reporting = true});
+                            tr2 = terminal_grid({.id = tid2, .cells = mid_cells, .columns = 8u, .rows = 2u,
+                                .cell_width_px = 10.0f, .line_height_px = 20.0f, .mouse_reporting = true});
+                            end_box();
+                            end_frame(test);
+                        };
+                        auto send_mid = [&](uint32_t ev_type, float x, float y) noexcept {
+                            SDL_Event ev = {};
+                            ev.type = ev_type;
+                            ev.button.button = SDL_BUTTON_MIDDLE;
+                            ev.button.x = x;
+                            ev.button.y = y;
+                            ev.button.clicks = 1u;
+                            process_event(test, ev);
+                        };
+                        run_terms();
+                        const Rect r1 = element_bounds(tid1);
+                        const Rect r2 = element_bounds(tid2);
+                        check(r1.w >= 79.0f && r2.x >= r1.x + r1.w + 39.0f, __LINE__);
+
+                        // (a) Middle-down OUTSIDE both terminals, middle-up INSIDE T1 before next frame -> ZERO events!
+                        send_mid(SDL_EVENT_MOUSE_BUTTON_DOWN, r2.x + r2.w + 20.0f, r1.y + 80.0f);
+                        send_mid(SDL_EVENT_MOUSE_BUTTON_UP, r1.x + 20.0f, r1.y + 10.0f);
+                        run_terms();
+                        check(!tr1.mouse_down && !tr1.mouse_released && tr1.mouse_button == 0u &&
+                              !tr2.mouse_down && !tr2.mouse_released && tr2.mouse_button == 0u, __LINE__);
+
+                        // (b) Middle-down INSIDE T1, middle-up INSIDE T2 before next frame -> routed ONLY to T1!
+                        send_mid(SDL_EVENT_MOUSE_BUTTON_DOWN, r1.x + 20.0f, r1.y + 10.0f);
+                        send_mid(SDL_EVENT_MOUSE_BUTTON_UP, r2.x + 20.0f, r2.y + 10.0f);
+                        run_terms();
+                        check(tr1.mouse_down && tr1.mouse_released && tr1.mouse_button == 2u &&
+                              !tr2.mouse_down && !tr2.mouse_released && tr2.mouse_button == 0u, __LINE__);
+
+                        // (c) Cross-frame: middle-down in T1 on frame N, release in T2 on frame N+1 -> release ONLY on T1!
+                        send_mid(SDL_EVENT_MOUSE_BUTTON_DOWN, r1.x + 20.0f, r1.y + 10.0f);
+                        run_terms();
+                        check(tr1.mouse_down && !tr1.mouse_released && tr1.mouse_button == 2u &&
+                              !tr2.mouse_down && !tr2.mouse_released, __LINE__);
+                        send_mid(SDL_EVENT_MOUSE_BUTTON_UP, r2.x + 20.0f, r2.y + 10.0f);
+                        run_terms();
+                        check(!tr1.mouse_down && tr1.mouse_released && tr1.mouse_button == 2u &&
+                              !tr2.mouse_down && !tr2.mouse_released && tr2.mouse_button == 0u, __LINE__);
                     }
 
                     // 9. Audit regression (Finding 9): external SDL_EVENT_CLIPBOARD_UPDATE (owner == false)
