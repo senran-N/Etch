@@ -43,6 +43,7 @@ void wake_up(Context* ctx_arg) noexcept {
 }
 
 bool wait_events(Context* ctx, SDL_Event* first_event_out, int32_t timeout_ms) noexcept {
+    constexpr int kLinuxAtSpiPollSliceMs = 50;
     if (!first_event_out) {
         return false;
     }
@@ -129,8 +130,8 @@ bool wait_events(Context* ctx, SDL_Event* first_event_out, int32_t timeout_ms) n
             return received;
         }
 
-        // Linux AT-SPI2 pump: poll AT-SPI every <=50 ms without cutting the caller's real deadline short.
-        const int32_t slice_ms = (eff_timeout < 0 || eff_timeout > 50) ? 50 : eff_timeout;
+        const int32_t slice_ms = (eff_timeout < 0 || eff_timeout > kLinuxAtSpiPollSliceMs)
+            ? kLinuxAtSpiPollSliceMs : eff_timeout;
         const bool received = (slice_ms == 0)
             ? SDL_PollEvent(first_event_out)
             : SDL_WaitEventTimeout(first_event_out, slice_ms);
@@ -258,6 +259,14 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
         return;
     }
 
+    const auto track_left_motion = [](WindowUiState& ui) noexcept {
+        if (!ui.event_pointer_down) return;
+        const Vec2 origin = ui.has_event_left_press_pos ? ui.event_left_press_pos : ui.left_press_origin;
+        const Vec2 delta = ui.event_pointer_pos - origin;
+        ui.event_left_max_drag_dist_sq = std::max(ui.event_left_max_drag_dist_sq,
+                                                 delta.x * delta.x + delta.y * delta.y);
+    };
+
     const auto clear_forwarded_drag_pointers = [&](const WindowUiState* keep_ui) noexcept {
         for (uint32_t i = 0u; i < ctx->claimed_window_cap; ++i) {
             ClaimedWindowSlot* slot = ctx->claimed_windows[i];
@@ -283,7 +292,6 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
 
         const bool src_visible = (SDL_GetWindowFlags(src_win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0u;
         if (!src_visible) {
-            // Hidden-window headless/test path: route hover & release cleanly via per-window event history.
             if (!is_release) {
                 if (ctx->drag.hover_ui && ctx->drag.hover_ui != ctx->active_ui) {
                     ctx->drag.hover_ui->has_event_pointer = false;
@@ -383,7 +391,6 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             ? window_to_logical_pos_for(ctx, winner->window, winner_lx, winner_ly)
             : Vec2{-1.0f, -1.0f};
 
-        // Update only the single topmost matching window and clear stale pointers on all non-winners.
         for (uint32_t i = 0u; i < ctx->claimed_window_cap; ++i) {
             ClaimedWindowSlot* slot = ctx->claimed_windows[i];
             if (!slot || !slot->window || slot->window == src_win) continue;
@@ -422,6 +429,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
                 ctx, SDL_GetWindowFromID(event.motion.windowID), event.motion.x, event.motion.y);
             ctx->active_ui->has_event_pointer = true;
+            track_left_motion(*ctx->active_ui);
             pointer_vel_push(ctx->active_ui, ctx->active_ui->event_pointer_pos,
                              sdl_event_time_sec(event.common.timestamp), true);
             if (event.motion.which != SDL_PEN_MOUSEID && event.motion.which != SDL_TOUCH_MOUSEID) {
@@ -458,6 +466,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                     ctx->active_ui->event_left_pressed_edge = true;
                     ctx->active_ui->event_left_press_pos = pos;
                     ctx->active_ui->has_event_left_press_pos = true;
+                    ctx->active_ui->event_left_max_drag_dist_sq = 0.0f;
                 } else {
                     ctx->active_ui->event_left_released_edge = true;
                     ctx->active_ui->event_left_release_pos = pos;
@@ -488,6 +497,9 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                     ctx->active_ui->event_middle_pressed_edge = true;
                     ctx->active_ui->event_middle_press_pos = pos;
                     ctx->active_ui->has_event_middle_press_pos = true;
+                    ctx->active_ui->middle_press_left_owner =
+                        ctx->active_ui->event_left_released_edge && !ctx->active_ui->event_pointer_down
+                        ? 0u : ctx->active_ui->active_id;
                 } else {
                     ctx->active_ui->event_middle_released_edge = true;
                 }
@@ -568,6 +580,9 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                 pointer_vel_reset(ctx->active_ui, ctx->active_ui->event_pointer_pos,
                                   sdl_event_time_sec(event.common.timestamp), true);
                 ctx->active_ui->event_left_pressed_edge = true;
+                ctx->active_ui->event_left_press_pos = ctx->active_ui->event_pointer_pos;
+                ctx->active_ui->has_event_left_press_pos = true;
+                ctx->active_ui->event_left_max_drag_dist_sq = 0.0f;
                 ctx->active_ui->last_mouse_clicks = 1u;
                 ctx->active_ui->caret_blink_on = true;
                 ctx->active_ui->caret_blink_cycles = 0u;
@@ -590,6 +605,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             ctx->active_ui->event_pointer_pos = window_to_logical_pos_for(
                 ctx, SDL_GetWindowFromID(event.pmotion.windowID), event.pmotion.x, event.pmotion.y);
             ctx->active_ui->has_event_pointer = true;
+            track_left_motion(*ctx->active_ui);
             pointer_vel_push(ctx->active_ui, ctx->active_ui->event_pointer_pos,
                              sdl_event_time_sec(event.common.timestamp), true);
             request_redraw(ctx);
@@ -890,7 +906,9 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             ctx->active_ui->event_middle_down = false;
             ctx->active_ui->event_right_down = false;
             ctx->active_ui->has_event_left_press_pos = false;
+            ctx->active_ui->event_left_max_drag_dist_sq = 0.0f;
             ctx->active_ui->has_event_middle_press_pos = false;
+            ctx->active_ui->middle_press_left_owner = 0u;
             ctx->active_ui->has_event_right_press_pos = false;
             ctx->active_ui->middle_active_id = 0u;
             ctx->active_ui->event_key_mods = 0u;

@@ -2733,9 +2733,13 @@ TextInputMenuResult text_input_menu(const TextInputDesc& d, uint32_t length, boo
     const Context* ctx = current_context();
     const uint32_t popup=id_index(d.id,0xED1700u);
     if (right_clicked(d.id)) { request_focus(d.id);open_popup(popup); }
+    if (!is_popup_open(popup)) return {};
     TextInputMenuResult result = {};
-    const float max_height = std::fmax(1.0f, ctx->active_ui->layout->viewport.y - 2.0f * kLayoutViewportInset);
-    if (begin_popup({.id=popup,.trigger_id=d.id,.height=Sizing::fit(0.0f, max_height)}, &result.enter_consumed)) {
+    const float viewport_h = ctx->active_ui->layout->viewport.y;
+    const float max_height = viewport_h - 2.0f * layout_viewport_inset_y(viewport_h);
+    const bool enter = key_pressed(SDLK_RETURN);
+    const bool keypad_enter = key_pressed(SDLK_KP_ENTER);
+    if (begin_popup({.id=popup,.trigger_id=d.id,.height=Sizing::fit(0.0f, max_height)})) {
 #if defined(__APPLE__)
         constexpr Str kUndoKey = str_lit("\xE2\x8C\x98" "Z");
         constexpr Str kRedoKey = str_lit("\xE2\x87\xA7\xE2\x8C\x98" "Z");
@@ -2764,6 +2768,8 @@ TextInputMenuResult text_input_menu(const TextInputDesc& d, uint32_t length, boo
         if (menu_item({.id=id_index(popup,3),.label=paste_lbl,.shortcut_hint=kPasteKey,.disabled=d.read_only})) result.key=SDLK_V;
         if (menu_item({.id=id_index(popup,4),.label=select_all_lbl,.shortcut_hint=kSelectAllKey,.disabled=length==0})) result.key=SDLK_A;
         end_popup();
+        result.enter_consumed = (enter && !key_pressed(SDLK_RETURN)) ||
+                                (keypad_enter && !key_pressed(SDLK_KP_ENTER));
     }
     if (result.key) request_focus(d.id);
     return result;

@@ -1629,7 +1629,8 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
         const uint32_t loc_hash_before = ctx->active_ui->applied_locale_hash;
         set_locale(ctx, str_lit("ja-JP"));
         if (ctx->active_ui->layout->text_cache_count != 0u ||
-            !ctx->active_ui->layout->text_cache_full ||
+            ctx->active_ui->layout->text_cache_full ||
+            !ctx->active_ui->layout->cached_words_reclaim_pending ||
             ctx->active_ui->applied_locale_hash == loc_hash_before ||
             ctx->active_ui->applied_locale_hash != ctx->active_locale_hash)
         {
@@ -1649,9 +1650,8 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
         if (mwa.w <= 0.0f || mwa.h <= 0.0f || mwb.w <= 0.0f || mwb.h <= 0.0f) {
             fail("mid_frame_wrapped_text_preserved");
         }
-        // Next frame layout_begin() reclaims text_cache_full cleanly.
         begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 200u});
-        if (ctx->active_ui->layout->text_cache_full) {
+        if (ctx->active_ui->layout->cached_words_reclaim_pending || ctx->active_ui->layout->cached_words.count != 0u) {
             fail("mid_frame_next_begin_reclaims");
         }
         end_frame(ctx);

@@ -209,14 +209,9 @@ void layout_engine_reset_text_cache(LayoutEngine* le) noexcept {
         std::fill_n(le->text_cache, le->text_cache_cap, LayoutTextCacheEntry{});
     }
     le->text_cache_count = 0;
-    if (le->open_stack.count > 0u) {
-        // Mid-frame reset: preserve cached_words referenced by already-emitted text_data
-        // until the next layout_begin() reclaims them.
-        le->text_cache_full = true;
-    } else {
-        le->text_cache_full = false;
-        le->cached_words.clear();
-    }
+    le->text_cache_full = false;
+    le->cached_words_reclaim_pending = le->open_stack.count > 0u;
+    if (!le->cached_words_reclaim_pending) le->cached_words.clear();
 }
 
 LayoutEngine* layout_engine_create(LayoutMeasureTextFn measure_fn, void* user_data) noexcept {
@@ -778,12 +773,12 @@ inline void layout_compute_grid_columns(LayoutEngine* le, LayoutNode& p, float* 
 
 void layout_begin(LayoutEngine* le, float viewport_w, float viewport_h) noexcept {
     if (!le) return;
-    if (le->text_cache_full) layout_engine_reset_text_cache(le);
     layout_engine_set_viewport(le, viewport_w, viewport_h);
     le->nodes.clear();
     le->cold_nodes.clear();
     le->text_data.clear();
     le->open_stack.clear();
+    if (le->text_cache_full || le->cached_words_reclaim_pending) layout_engine_reset_text_cache(le);
     le->roots.clear();
     le->wrapped_lines.clear();
     le->cmds.clear();
@@ -3354,9 +3349,10 @@ std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept {
         }
         if (clamp_to_viewport) {
             const float max_x = layout_maxf(kLayoutViewportInset, le->viewport.x - rn.width - kLayoutViewportInset);
-            const float max_y = layout_maxf(kLayoutViewportInset, le->viewport.y - rn.height - kLayoutViewportInset);
+            const float inset_y = layout_viewport_inset_y(le->viewport.y);
+            const float max_y = layout_maxf(inset_y, le->viewport.y - rn.height - inset_y);
             pos.x = layout_clampf(pos.x, kLayoutViewportInset, max_x);
-            pos.y = layout_clampf(pos.y, kLayoutViewportInset, max_y);
+            pos.y = layout_clampf(pos.y, inset_y, max_y);
         }
         layout_position_subtree(le, r.node_idx, pos);
     }

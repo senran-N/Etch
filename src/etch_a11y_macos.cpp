@@ -525,7 +525,6 @@ void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
         const SEL sel_init = sel_registerName("init");
         const SEL sel_rel = sel_registerName("release");
 
-        // Pass 1: reuse existing wrappers for persistent element_ids, create only newly seen IDs.
         for (uint32_t i = 1u; i < count; ++i) {
             const A11yNode& an = span[i];
             if (an.id == 0u || (an.role == A11yRole::Group && an.first_child_idx == 0xFFFFFFFFu &&
@@ -568,7 +567,6 @@ void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
             macos_insert_id_hash(mac, an.id, new_idx);
         }
 
-        // Pass 2: release removed wrappers and compact surviving entries in-place.
         uint32_t write = 0u;
         bool any_removed = false;
         for (uint32_t i = 0u; i < mac->item_count; ++i) {
@@ -658,8 +656,10 @@ void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
                 Class ns_dict = objc_getClass("NSDictionary");
                 using NumLongFn = ::id (*)(Class, SEL, long);
                 using DictFn = ::id (*)(Class, SEL, const ::id*, const ::id*, unsigned long);
-                // NSAccessibilityPriorityHigh = 90 (Assertive), NSAccessibilityPriorityMedium = 50 (Polite).
-                const long prio = (slot->ui.a11y_announce_priority == A11yLiveMode::Assertive) ? 90L : 50L;
+                constexpr long kNSAccessibilityPriorityHigh = 90L;
+                constexpr long kNSAccessibilityPriorityMedium = 50L;
+                const long prio = (slot->ui.a11y_announce_priority == A11yLiveMode::Assertive)
+                    ? kNSAccessibilityPriorityHigh : kNSAccessibilityPriorityMedium;
                 ::id prio_num = ns_num ? reinterpret_cast<NumLongFn>(objc_msgSend)(ns_num, sel_registerName("numberWithLong:"), prio) : nullptr;
                 if (msg_str && prio_num && ns_dict) {
                     const ::id keys[2] = { g_macos_a11y.key_announcement, g_macos_a11y.key_priority };

@@ -1859,7 +1859,6 @@ void maybe_gc_slug_cache(Context* ctx) noexcept {
     uint32_t new_curve_count = 0u, new_curve_cap = kInitialSlugCurveCap;
     uint32_t new_band_count = 0u, new_band_cap = kInitialSlugBandCap;
 
-    // 1. Preserve all loaded vector icons losslessly (staged until Step 2 commits).
     bool ok = true;
     for (uint32_t ii = 0u; ii < a.icon_cap && ok; ++ii) {
         const auto& ic = a.icons[ii];
@@ -2612,14 +2611,20 @@ bool linux_fontconfig_find_family(
         return false;
     }
     fc.pat_add_str(pat, "family", reinterpret_cast<const unsigned char*>(fam_cstr));
-    // Standard Fontconfig constants: FC_WEIGHT_REGULAR=80, MEDIUM=100, DEMIBOLD=180, BOLD=200; FC_SLANT_ITALIC=100; FC_MONO=100.
-    int fc_weight = 80;
-    int fc_slant = 0;
-    if (weight == FontWeight::Medium) fc_weight = 100;
-    else if (weight == FontWeight::SemiBold) fc_weight = 180;
-    else if (weight == FontWeight::Bold) fc_weight = 200;
-    else if (weight == FontWeight::Italic) fc_slant = 100;
-    else if (weight == FontWeight::Mono) fc.pat_add_int(pat, "spacing", 100);
+    constexpr int kFcWeightRegular = 80;
+    constexpr int kFcWeightMedium = 100;
+    constexpr int kFcWeightDemibold = 180;
+    constexpr int kFcWeightBold = 200;
+    constexpr int kFcSlantRoman = 0;
+    constexpr int kFcSlantItalic = 100;
+    constexpr int kFcMono = 100;
+    int fc_weight = kFcWeightRegular;
+    int fc_slant = kFcSlantRoman;
+    if (weight == FontWeight::Medium) fc_weight = kFcWeightMedium;
+    else if (weight == FontWeight::SemiBold) fc_weight = kFcWeightDemibold;
+    else if (weight == FontWeight::Bold) fc_weight = kFcWeightBold;
+    else if (weight == FontWeight::Italic) fc_slant = kFcSlantItalic;
+    else if (weight == FontWeight::Mono) fc.pat_add_int(pat, "spacing", kFcMono);
     fc.pat_add_int(pat, "weight", fc_weight);
     fc.pat_add_int(pat, "slant", fc_slant);
     fc.cfg_subst(fc.cfg, pat, 0);
@@ -4555,7 +4560,6 @@ bool eo_segs_intersect(const EoSeg& a, const EoSeg& b, double eps, double* out_t
     const double qpx = b.x0 - a.x0, qpy = b.y0 - a.y0;
     const bool adj = eo_segs_adjacent(a, b);
     if (std::fabs(denom) <= 1e-10 * std::sqrt(la2 * lb2)) {
-        // Parallel / collinear check: distance from b.0 to line a must be <= eps.
         const double cross_qp = qpx * day - qpy * dax;
         if (cross_qp * cross_qp > eps * eps * la2) return false;
         const double t0 = (qpx * dax + qpy * day) / la2;
@@ -4564,7 +4568,6 @@ bool eo_segs_intersect(const EoSeg& a, const EoSeg& b, double eps, double* out_t
         const double teps = eps / std::sqrt(la2);
         if (thi < -teps || tlo > 1.0 + teps) return false;
         if (adj) {
-            // Consecutive collinear segments only self-intersect if they fold back over each other.
             if (dax * dbx + day * dby >= 0.0) return false;
         }
         *out_collinear = true;
@@ -4577,7 +4580,6 @@ bool eo_segs_intersect(const EoSeg& a, const EoSeg& b, double eps, double* out_t
     const double tb_eps = eps / std::sqrt(lb2);
     if (ta < -ta_eps || ta > 1.0 + ta_eps || tb < -tb_eps || tb > 1.0 + tb_eps) return false;
     if (adj) {
-        // Adjacent edges naturally meet at their shared endpoint; ignore that shared endpoint only.
         const bool a_end = (ta <= ta_eps || ta >= 1.0 - ta_eps);
         const bool b_end = (tb <= tb_eps || tb >= 1.0 - tb_eps);
         if (a_end && b_end) return false;
@@ -4629,7 +4631,6 @@ bool decompose_evenodd_planar(
         face_fill.destroy();
     };
 
-    // 1. Collect all split parameters along every segment.
     for (uint32_t i = 0u; i < seg_count; ++i) {
         if (!splits.push({i, 0.0}) || !splits.push({i, 1.0})) { cleanup(); return false; }
     }
@@ -4665,7 +4666,6 @@ bool decompose_evenodd_planar(
         return a.seg_idx < b.seg_idx || (a.seg_idx == b.seg_idx && a.t < b.t);
     });
 
-    // 2. Weld vertices within eps and collect deduplicated undirected elementary edges.
     const double eps2 = eps * eps;
     auto weld_vertex = [&](double x, double y) noexcept -> uint32_t {
         for (uint32_t k = 0u; k < verts.count; ++k) {
@@ -4723,7 +4723,6 @@ bool decompose_evenodd_planar(
     }
     uedges.count = unique_e;
 
-    // 3. Build planar half-edge graph with CCW angle-sorted outgoing lists per vertex.
     const uint32_t n_verts = verts.count;
     const uint32_t n_he = unique_e * 2u;
     if (!hedges.reserve(n_he) || !adj_head.reserve(n_verts) || !adj_cnt.reserve(n_verts) || !adj_list.reserve(n_he)) {
@@ -4761,8 +4760,6 @@ bool decompose_evenodd_planar(
             return hedges.data[a].angle < hedges.data[b].angle;
         });
     }
-    // For each incoming half-edge e = (u -> v), find twin (v -> u) in v's CCW list;
-    // the next half-edge around the face to the LEFT of e is the clockwise-next outgoing edge at v.
     for (uint32_t v = 0u; v < n_verts; ++v) {
         const uint32_t* list = adj_list.data + adj_head.data[v];
         const uint32_t deg = adj_cnt.data[v];
@@ -4774,14 +4771,12 @@ bool decompose_evenodd_planar(
         }
     }
 
-    // 4. Trace every planar face cycle and evaluate its exact EvenOdd parity against raw[0..raw_count).
     int32_t face_count = 0;
     for (uint32_t h0 = 0u; h0 < n_he; ++h0) {
         if (hedges.data[h0].face >= 0) continue;
         const int32_t fid = face_count++;
         uint32_t cur = h0;
         uint32_t guard = 0u;
-        // Choose the half-edge on this face with maximum clearance to all other edges of G.
         double best_clear_sq = -1.0;
         double best_qx = 0.0, best_qy = 0.0;
         while (cur < n_he && hedges.data[cur].face < 0 && guard <= n_he) {
@@ -4816,7 +4811,6 @@ bool decompose_evenodd_planar(
         if (!face_fill.push(filled)) { cleanup(); return false; }
     }
 
-    // 5. Emit every boundary half-edge separating a filled face (LEFT=1) from an unfilled face (RIGHT=0).
     uint32_t emit_cnt = 0u;
     for (uint32_t h = 0u; h < n_he; ++h) {
         const int32_t fl = hedges.data[h].face;
@@ -4928,7 +4922,6 @@ const SlugRawCurve* normalize_evenodd_contours(SlugRawCurve* raw, uint32_t* io_c
     }
     if (!push_span(c_start, count)) { arena->rewind(mark); return raw; }
 
-    // Detect any self-intersection within a contour or cross-intersection between contours.
     const double span_dim = std::fmax(double(all_maxx - all_minx), double(all_maxy - all_miny));
     const double eps = std::fmax(1e-5, span_dim * 1e-5);
     const double tol = std::fmax(1e-4, span_dim * 5e-4);

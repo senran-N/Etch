@@ -428,7 +428,7 @@ inline bool verify_i18n_checks() noexcept {
         {
             fail("ui_strings_ti_undo_enabled_state");
         }
-        (void)run_ti({-10.0f, -10.0f}, false, false, SDLK_HOME);
+        (void)run_ti({-10.0f, -10.0f}, false, false, SDLK_TAB);
         const TextInputResult after_undo = run_ti({-10.0f, -10.0f}, false, false, SDLK_RETURN);
         if (!after_undo.changed || after_undo.submitted || std::strcmp(buf, "Hello") != 0) {
             fail("ui_strings_ti_menu_undo_exec");
@@ -464,19 +464,35 @@ inline bool verify_i18n_checks() noexcept {
             fail("ui_strings_ti_short_menu_nodes");
         } else {
             const Rect menu_r = element_bounds(menu_node.id);
+            (void)run_ti(menu_anchor, false, false, SDLK_END);
+            const Rect end_r = element_bounds(select_all_node.id);
+            if (!focused(select_all_node.id) || end_r.y < menu_r.y || end_r.y + end_r.h > menu_r.y + menu_r.h) {
+                fail("ui_strings_ti_short_menu_keyboard_scroll");
+            }
+            (void)run_ti(menu_anchor, false, false, SDLK_HOME);
             (void)run_ti({menu_r.x + menu_r.w * 0.5f, menu_r.y + 40.0f}, false, false, 0u, -4.0f);
             const Rect select_r = element_bounds(select_all_node.id);
             const Vec2 select_pos = {select_r.x + select_r.w * 0.5f, select_r.y + select_r.h * 0.5f};
             (void)run_ti(select_pos, true);
             const TextInputResult selected = run_ti(select_pos);
             if (menu_r.y < 0.0f || menu_r.y + menu_r.h > static_cast<float>(menu_viewport_h) ||
-                select_pos.y >= static_cast<float>(menu_viewport_h) ||
+                select_r.y < menu_r.y || select_r.y + select_r.h > menu_r.y + menu_r.h ||
                 selected.selection_anchor_byte != 0u || selected.cursor_byte != selected.byte_length)
             {
                 fail("ui_strings_ti_short_menu_scroll_select_all");
             }
         }
         close_popup();
+
+        menu_viewport_h = 4u;
+        open_popup(menu_node.id, {20.0f, 20.0f});
+        (void)run_ti({-10.0f, -10.0f});
+        const Rect tiny_menu = element_bounds(menu_node.id);
+        if (tiny_menu.h <= 0.0f || tiny_menu.y < 0.0f || tiny_menu.y + tiny_menu.h > float(menu_viewport_h)) {
+            fail("ui_strings_ti_tiny_menu_fits");
+        }
+        close_popup();
+        menu_viewport_h = 320u;
 
         // Password fields must keep Undo and Redo disabled even after typing.
         const uint32_t pwd_ti = id("i18n_pwd_menu");
@@ -530,12 +546,13 @@ inline bool verify_i18n_checks() noexcept {
             (void)run_ce({cer.x + 40.0f, cer.y + 16.0f}, false, true);
             (void)run_ce({cer.x + 40.0f, cer.y + 16.0f}, false, false);
             (void)run_ce({cer.x + 40.0f, cer.y + 16.0f}, false, false);
-            if (!automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Annuler"), .forbidden_states = A11yState_Disabled}) ||
+            A11yNode undo_node = {};
+            if (!automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Annuler"), .forbidden_states = A11yState_Disabled}, &undo_node) ||
                 !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("R\xC3\xA9tablir"), .required_states = A11yState_Disabled}))
             {
                 fail("ui_strings_ce_undo_enabled_state");
             }
-            (void)run_ce({-10.0f, -10.0f}, false, false, SDLK_HOME);
+            request_focus(undo_node.id);
             const CodeEditorResult ce_after_undo = run_ce({-10.0f, -10.0f}, false, false, SDLK_RETURN);
             if (!ce_after_undo.changed || text_buffer_byte_length(&ce_menu_tb) != 5u) {
                 fail("ui_strings_ce_menu_undo_exec");

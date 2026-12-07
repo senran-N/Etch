@@ -312,11 +312,17 @@ void macos_remove_visual_effect_view(ClaimedWindowSlot* slot) noexcept {
         }
     }
 }
-} // namespace
+}
 #endif
 
 void macos_apply_window_backdrop(ClaimedWindowSlot* slot, WindowBackdrop backdrop, bool dark) noexcept {
 #if defined(__APPLE__) && !TARGET_OS_IPHONE
+    constexpr unsigned long kNSViewWidthAndHeightSizable = 18UL;
+    constexpr long kNSVisualEffectBlendingModeBehindWindow = 0L;
+    constexpr long kNSVisualEffectStateFollowsWindowActiveState = 0L;
+    constexpr long kNSWindowBelow = -1L;
+    constexpr long kNSVisualEffectMaterialUnderWindowBackground = 21L;
+    constexpr long kNSVisualEffectMaterialHUDWindow = 13L;
     if (!slot || !slot->window) return;
     void* nswin = SDL_GetPointerProperty(SDL_GetWindowProperties(slot->window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
     if (!nswin) return;
@@ -359,14 +365,12 @@ void macos_apply_window_backdrop(ClaimedWindowSlot* slot, WindowBackdrop backdro
         if (!vev) return;
         vev = reinterpret_cast<InitFrameFn>(objc_msgSend)(vev, sel_registerName("initWithFrame:"), bounds);
         if (!vev) return;
-        // NSViewWidthSizable (2) | NSViewHeightSizable (16) = 18
-        reinterpret_cast<SetMaskFn>(objc_msgSend)(vev, sel_registerName("setAutoresizingMask:"), 18UL);
+        reinterpret_cast<SetMaskFn>(objc_msgSend)(vev, sel_registerName("setAutoresizingMask:"), kNSViewWidthAndHeightSizable);
         reinterpret_cast<SetBoolFn>(objc_msgSend)(vev, sel_registerName("setWantsLayer:"), static_cast<signed char>(1));
-        // NSVisualEffectBlendingModeBehindWindow = 0, NSVisualEffectStateFollowsWindowActiveState = 0
-        reinterpret_cast<SetLongFn>(objc_msgSend)(vev, sel_registerName("setBlendingMode:"), 0L);
-        reinterpret_cast<SetLongFn>(objc_msgSend)(vev, sel_registerName("setState:"), 0L);
-        // NSWindowBelow = -1
-        reinterpret_cast<AddSubFn>(objc_msgSend)(content_view, sel_registerName("addSubview:positioned:relativeTo:"), vev, -1L, nullptr);
+        reinterpret_cast<SetLongFn>(objc_msgSend)(vev, sel_registerName("setBlendingMode:"), kNSVisualEffectBlendingModeBehindWindow);
+        reinterpret_cast<SetLongFn>(objc_msgSend)(vev, sel_registerName("setState:"), kNSVisualEffectStateFollowsWindowActiveState);
+        reinterpret_cast<AddSubFn>(objc_msgSend)(content_view, sel_registerName("addSubview:positioned:relativeTo:"),
+            vev, kNSWindowBelow, nullptr);
         reinterpret_cast<SetBoolFn>(objc_msgSend)(win_obj, sel_registerName("setOpaque:"), static_cast<signed char>(0));
         if (Class ns_color = objc_getClass("NSColor")) {
             ::id clear_col = reinterpret_cast<AllocFn>(objc_msgSend)(ns_color, sel_registerName("clearColor"));
@@ -377,8 +381,8 @@ void macos_apply_window_backdrop(ClaimedWindowSlot* slot, WindowBackdrop backdro
         slot->macos_visual_effect_view = vev;
     }
 
-    // NSVisualEffectMaterialUnderWindowBackground = 21 (Mica), NSVisualEffectMaterialHUDWindow = 13 (Acrylic)
-    const long material = (backdrop == WindowBackdrop::SystemMica) ? 21L : 13L;
+    const long material = (backdrop == WindowBackdrop::SystemMica)
+        ? kNSVisualEffectMaterialUnderWindowBackground : kNSVisualEffectMaterialHUDWindow;
     reinterpret_cast<SetLongFn>(objc_msgSend)(vev, sel_registerName("setMaterial:"), material);
     Class ns_app_cls = objc_getClass("NSAppearance");
     Class ns_str = objc_getClass("NSString");

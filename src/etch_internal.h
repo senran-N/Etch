@@ -200,6 +200,10 @@ inline constexpr uint32_t kLayoutInvalidNode = UINT32_MAX;
 inline constexpr float kLayoutMaxFloat = 1.0e20f;
 inline constexpr float kLayoutEpsilon = 0.01f;
 inline constexpr float kLayoutViewportInset = 6.0f;
+inline constexpr float layout_viewport_inset_y(float height) noexcept {
+    const float quarter_height = height * 0.25f;
+    return quarter_height < kLayoutViewportInset ? quarter_height : kLayoutViewportInset;
+}
 inline constexpr uint32_t kLayoutTextCacheEntries = 16384u;
 inline constexpr uint32_t kLayoutTextCacheWords = 131072u;
 inline constexpr uint32_t kGeometryIndexMinHitboxes = 64u;
@@ -634,6 +638,7 @@ struct LayoutEngine {
     PodBuf<LayoutMeasuredWord> cached_words = {};
     PodBuf<LayoutMeasuredWord> frame_words = {};
     bool text_cache_full = false;
+    bool cached_words_reclaim_pending = false;
     bool has_baseline_usage = false;
     bool has_rows_container = false;
     bool has_active_subtree_capture = false;
@@ -2163,10 +2168,12 @@ struct WindowUiState {
     bool       event_right_released_edge = false;
     Vec2       event_left_press_pos = {-1.0f, -1.0f};
     bool       has_event_left_press_pos = false;
+    float      event_left_max_drag_dist_sq = 0.0f;
     Vec2       event_left_release_pos = {-1.0f, -1.0f};
     bool       has_event_left_release_pos = false;
     Vec2       event_middle_press_pos = {-1.0f, -1.0f};
     bool       has_event_middle_press_pos = false;
+    uint32_t   middle_press_left_owner = 0u;
     Vec2       event_right_press_pos = {-1.0f, -1.0f};
     bool       has_event_right_press_pos = false;
     Vec2       event_right_release_pos = {-1.0f, -1.0f};
@@ -2326,7 +2333,6 @@ struct WindowUiState {
     PodBuf<uint32_t> pending_chrome_drag_ids = {};
     PodBuf<Rect>     pending_chrome_client_rects = {};
 
-    // Per-window tracking for Context-level cross-window drag drop delivery
     uint64_t         seen_drag_drop_epoch = 0u;
     bool             drag_forwarded_pointer = false;
 
@@ -2382,7 +2388,6 @@ struct WindowUiState {
     char                 dock_tear_off_title[128] = {};
     bool                 has_dock_tear_off = false;
 
-    // Lazy side table for editor extensions
     EditorExtEntry*      editor_exts = nullptr;
     uint32_t             editor_ext_count = 0u;
     uint32_t             editor_ext_cap = 0u;
@@ -2707,7 +2712,6 @@ struct Context {
     uint32_t      native_menu_count = 0u;
     uint64_t      next_window_z_order = 1u;
 
-    // Context-level cross-window in-app Drag-and-Drop state
     struct DragPayloadState {
         bool             active = false;
         bool             drop_pending = false;
@@ -2832,7 +2836,6 @@ struct Context {
     uint32_t trace_filter_passes = 0u;
     uint32_t trace_ui_draw_calls = 0u;
 
-    // Application command registry
     CommandRegistry* commands = nullptr;
 };
 
@@ -3550,7 +3553,6 @@ void trace_record_frame(Context* ctx) noexcept;
 
 // Cross-TU internals (etch_widgets.cpp)
 bool desktop_frame(uint32_t id) noexcept;
-bool begin_popup(const PopupDesc& desc, bool* enter_consumed) noexcept;
 
 // Cross-TU internals (etch_window.cpp)
 void sync_desktop_window(SDL_Window* window, Context* ctx = nullptr) noexcept;

@@ -817,9 +817,6 @@ uint32_t text_buffer_find_all(const TextBuffer* buf, Str needle, bool case_sensi
 }
 
 namespace {
-// Lightweight bounded-backtrack zero-STL UTF-8 codepoint-safe regex matcher supporting:
-// . * + ? {m} {m,} {m,n} *? +? ?? {m,n}? ^ $ \b \B [...] [^...] \d \D \w \W \s \S \t \n \r
-// non-capturing (?:...) and capturing (...) groups (up to 9 captures with backtrack rollback).
 struct TbRegexCtx {
     static constexpr uint32_t kMaxSteps = 65536u;
     static constexpr uint32_t kMaxRepeat = 4096u;
@@ -1249,7 +1246,6 @@ bool tb_re_finish(TbRegexCtx& r, const char* pat, uint32_t pos, uint32_t* out_en
         r.capture_count = saved_cap_count;
         return false;
     }
-    // GroupRep continuation: prevent zero-width infinite loop once min_rep is met.
     if (cont->count >= cont->min_rep && pos == cont->prev_pos) {
         return tb_re_match_seq(r, pat, cont->p, cont->pend, pos, out_end, cont->outer_group_depth, call_depth + 1u, cont->next);
     }
@@ -1428,7 +1424,6 @@ bool tb_re_match_seq(TbRegexCtx& r, const char* pat, uint32_t p, uint32_t pend, 
     if (group_depth > kTbReMaxGroupDepth || call_depth > kTbReMaxCallDepth) return false;
     while (p < pend) {
         if (++r.steps > TbRegexCtx::kMaxSteps) return false;
-        // Zero-width assertions
         if (pat[p] == '^') {
             if (pos != 0u && tb_re_byte(r, pos - 1u) != '\n') return false;
             ++p;
@@ -1445,7 +1440,6 @@ bool tb_re_match_seq(TbRegexCtx& r, const char* pat, uint32_t p, uint32_t pend, 
             p += 2u;
             continue;
         }
-        // Parse one UTF-8 atom [p .. atom_end)
         uint32_t atom_end = p + 1u;
         uint32_t atom_cp = 0u;
         bool is_group = false;
@@ -1538,7 +1532,6 @@ bool tb_re_match_seq(TbRegexCtx& r, const char* pat, uint32_t p, uint32_t pend, 
             }
         }
 
-        // Greedy single-codepoint quantifier: match forward up to max_rep, backtrack 1 UTF-8 codepoint at a time.
         uint32_t cur = pos;
         uint32_t matched = 0u;
         while (matched < max_rep && cur < r.total) {
@@ -1603,7 +1596,7 @@ bool tb_find_regex_with_captures(
     }
     return false;
 }
-} // namespace
+}
 
 bool text_buffer_find_ex(
     const TextBuffer* buf,

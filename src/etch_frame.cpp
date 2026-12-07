@@ -333,7 +333,6 @@ bool locale_is_rtl(const char* locale) noexcept {
     // Leading 1-char BCP-47 singleton/private-use tag (e.g. "x-arab") carries no language or script subtags.
     if (pos <= 1u) return false;
 
-    // Explicit BCP-47 4-letter ISO 15924 script subtag overrides the primary language default.
     while (locale[pos] == '-' || locale[pos] == '_') {
         ++pos;
         const uint32_t start = pos;

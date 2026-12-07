@@ -869,7 +869,7 @@ bool system_beep() noexcept {
 
 #if defined(_WIN32)
 namespace {
-constexpr UINT_PTR kWin32NativeMenuSubclassId = 0x45544D4Eu; // 'ETMN'
+constexpr UINT_PTR kWin32NativeMenuSubclassId = 0x45544D4Eu;
 
 void utf8_to_wide_trunc(Str src, wchar_t* dst, size_t dst_cap) noexcept {
     if (!dst || dst_cap == 0u) return;
@@ -884,7 +884,6 @@ void utf8_to_wide_trunc(Str src, wchar_t* dst, size_t dst_cap) noexcept {
         return;
     }
     if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-        // Binary search longest UTF-8 prefix that fits cleanly without splitting a UTF-8 or UTF-16 surrogate pair.
         uint32_t lo = 0u, hi = src.length;
         uint32_t best = 0u;
         while (lo <= hi) {
@@ -1102,9 +1101,9 @@ HMENU build_win32_menu_recursive(
     }
     return menu;
 }
-constexpr uint32_t kWin32NotifyUntaggedId = 0x45544348u; // 'ETCH'
+constexpr uint32_t kWin32NotifyUntaggedId = 0x45544348u;
 constexpr uint32_t kWin32NotifyFirstTaggedId = 0x45544349u;
-} // namespace
+}
 
 bool win32_notify_resolve_slot(Context* ctx, uint32_t tag, uint32_t* out_shell_id, bool* out_already_added) noexcept {
     if (!ctx || !out_shell_id || !out_already_added) return false;
@@ -1169,7 +1168,7 @@ namespace {
 int win32_shell_notify_icon_thunk(uint32_t message, void* nid) noexcept {
     return Shell_NotifyIconW(static_cast<DWORD>(message), static_cast<PNOTIFYICONDATAW>(nid)) != FALSE ? 1 : 0;
 }
-} // namespace
+}
 
 bool win32_notify_deliver_with(
     Context* target, void* hwnd_ptr, const DesktopNotificationDesc& desc, Win32NotifyIconFn notify_fn) noexcept
@@ -1277,6 +1276,10 @@ Class ensure_macos_menu_target_class() noexcept {
 }
 
 void parse_macos_menu_shortcut(Str shortcut, char (&out_key)[8], unsigned long* out_mods) noexcept {
+    constexpr unsigned long kNSEventModifierFlagShift = 1UL << 17;
+    constexpr unsigned long kNSEventModifierFlagControl = 1UL << 18;
+    constexpr unsigned long kNSEventModifierFlagOption = 1UL << 19;
+    constexpr unsigned long kNSEventModifierFlagCommand = 1UL << 20;
     out_key[0] = '\0';
     *out_mods = 0UL;
     if (!shortcut.chars || shortcut.length == 0u) return;
@@ -1306,13 +1309,13 @@ void parse_macos_menu_shortcut(Str shortcut, char (&out_key)[8], unsigned long* 
             if (tok_ieq(tok, tlen, "cmd") || tok_ieq(tok, tlen, "command") ||
                 tok_ieq(tok, tlen, "super") || tok_ieq(tok, tlen, "meta") || tok_ieq(tok, tlen, "primary"))
             {
-                *out_mods |= (1UL << 20); // NSEventModifierFlagCommand
+                *out_mods |= kNSEventModifierFlagCommand;
             } else if (tok_ieq(tok, tlen, "ctrl") || tok_ieq(tok, tlen, "control")) {
-                *out_mods |= (1UL << 18); // NSEventModifierFlagControl
+                *out_mods |= kNSEventModifierFlagControl;
             } else if (tok_ieq(tok, tlen, "alt") || tok_ieq(tok, tlen, "opt") || tok_ieq(tok, tlen, "option")) {
-                *out_mods |= (1UL << 19); // NSEventModifierFlagOption
+                *out_mods |= kNSEventModifierFlagOption;
             } else if (tok_ieq(tok, tlen, "shift")) {
-                *out_mods |= (1UL << 17); // NSEventModifierFlagShift
+                *out_mods |= kNSEventModifierFlagShift;
             }
             pos = end + 1u;
         } else {

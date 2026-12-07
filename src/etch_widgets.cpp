@@ -6,11 +6,23 @@ namespace etch {
 bool desktop_frame(uint32_t id) noexcept { Context* c = current_context(); return c && c->in_frame && id; }
 
 namespace {
-bool desktop_activate(uint32_t id, bool disabled) noexcept {
+bool consume_menu_enter() noexcept {
+    auto& ui = *current_context()->active_ui;
+    bool consumed = false;
+    for (KeyEventEntry& key : std::span(ui.frame_keys, ui.frame_key_count)) {
+        if (!key.consumed && !key.repeat && (key.key == SDLK_RETURN || key.key == SDLK_KP_ENTER)) {
+            key.consumed = true;
+            consumed = true;
+        }
+    }
+    return consumed;
+}
+bool desktop_activate(uint32_t id, bool disabled, bool consume_enter = false) noexcept {
     auto& ui = *current_context()->active_ui;
     if (!disabled && hovered(id)) set_cursor(Cursor::Hand);
     return !disabled && (clicked(id) || (focused(id) && ui.ime_comp_len == 0u && !ui.frame_escape_consumed_by_ime &&
-        (key_pressed(SDLK_RETURN) || key_pressed(SDLK_KP_ENTER) || key_pressed(SDLK_SPACE))));
+        ((consume_enter ? consume_menu_enter() : (key_pressed(SDLK_RETURN) || key_pressed(SDLK_KP_ENTER))) ||
+         key_pressed(SDLK_SPACE))));
 }
 Color desktop_bg(uint32_t id, Color bg, bool disabled) noexcept {
     const Theme& thm = active_theme(current_context());
@@ -523,7 +535,7 @@ void close_popup_chain_from(WindowUiState& ui, uint32_t pop_id) noexcept {
     close_popup(root);
 }
 bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Anchor attach_elem_anchor,
-                          Vec2 attach_offset, bool* enter_consumed = nullptr) noexcept {
+                          Vec2 attach_offset) noexcept {
     if (!desktop_frame(d.id) || !is_popup_open(d.id) || current_context()->active_ui->popup_depth >= 16u) return false;
     if (a11y_take(d.id, A11yAction::Dismiss)) { close_popup(d.id); return false; }
     Context* ctx = current_context();
@@ -533,7 +545,6 @@ bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Ancho
     const bool is_top_popup = (ui.popup_count > 0u && ui.popups[ui.popup_count - 1u].id == d.id);
     if (is_top_popup && consume_back_button()) { close_popup(d.id); return false; }
     const bool ime_active = ui.ime_comp_len != 0u || ui.frame_escape_consumed_by_ime;
-    // Escape closes ONLY the topmost popup (restoring focus to parent submenu trigger when applicable).
     if (is_top_popup && pop->opened_frame != ui.frame_index && !ime_active && consume_key_pressed(SDLK_ESCAPE)) {
         if (pop->is_sub_menu && pop->parent_id != 0u && pop->trigger_id != 0u) {
             if (DesktopPopup* par = find_popup(ui, pop->parent_id)) {
@@ -579,9 +590,7 @@ bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Ancho
     pop->activate_highlighted = false;
     pop->open_highlighted_sub = false;
     if (is_top_popup && !pop->is_combo && pop->opened_frame != ui.frame_index && !ime_active && pop->highlighted_id != 0u) {
-        const bool consumed_enter = consume_key_pressed(SDLK_RETURN) || consume_key_pressed(SDLK_KP_ENTER);
-        if (enter_consumed) *enter_consumed = consumed_enter;
-        pop->activate_highlighted = consumed_enter || consume_key_pressed(SDLK_SPACE);
+        pop->activate_highlighted = consume_menu_enter() || consume_key_pressed(SDLK_SPACE);
         if (!pop->activate_highlighted && key_pressed(open_sub_key)) {
             pop->open_highlighted_sub = true;
         }
@@ -621,7 +630,7 @@ bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Ancho
     ui.popup_build_ids[ui.popup_depth++] = d.id;
     return true;
 }
-} // namespace
+}
 
 void open_popup(uint32_t id, Vec2 anchor) noexcept {
     if(!current_context() || !id) return;
@@ -662,9 +671,6 @@ bool is_popup_open(uint32_t id) noexcept {
 }
 bool begin_popup(const PopupDesc& d) noexcept {
     return begin_popup_internal(d, Anchor::BottomLeft, Anchor::TopLeft, Vec2{});
-}
-bool begin_popup(const PopupDesc& d, bool* enter_consumed) noexcept {
-    return begin_popup_internal(d, Anchor::BottomLeft, Anchor::TopLeft, Vec2{}, enter_consumed);
 }
 void end_popup() noexcept {
     Context* ctx = current_context();
@@ -710,6 +716,15 @@ void end_popup() noexcept {
             }
             if (nav) {
                 const uint32_t target_id = ui.popup_menu_items.data[start + static_cast<uint32_t>(next_idx)];
+                if (target_id != pop->highlighted_id) {
+                    LayoutEngine* layout = ui.layout;
+                    const LayoutNode& node = layout->nodes.data[layout->open_stack.data[layout->open_stack.count - 1u]];
+                    if (LayoutNodeCold* cold = node.scroll_y ? layout_cold_mut(layout, node) : nullptr) {
+                        const float before = scroll_offset(pop_id).y;
+                        scroll_into_view(pop_id, target_id, 0.0f);
+                        cold->child_offset.y += before - scroll_offset(pop_id).y;
+                    }
+                }
                 pop->highlighted_id = target_id;
                 pop->selection = next_idx;
                 pop->kbd_active = true;
@@ -763,7 +778,7 @@ bool menu_item(const MenuItemDesc& d) noexcept {
         }
     }
     const bool kbd_hit = track_menu && cur_pop->activate_highlighted && cur_pop->highlighted_id == d.id;
-    const bool hit = kbd_hit || desktop_activate(d.id, d.disabled);
+    const bool hit = kbd_hit || desktop_activate(d.id, d.disabled, track_menu);
     const bool is_hl = track_menu && cur_pop->highlighted_id == d.id;
     const Theme& thm = active_theme(ctx);
     const Color fg = d.disabled ? thm.text_disabled : thm.text_primary;

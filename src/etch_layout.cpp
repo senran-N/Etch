@@ -1797,6 +1797,9 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         ctx->frame_arena.rewind(press_mark);
     }
 
+    ctx->active_ui->left_max_drag_dist_sq = std::max(ctx->active_ui->left_max_drag_dist_sq,
+                                                    ctx->active_ui->event_left_max_drag_dist_sq);
+    ctx->active_ui->event_left_max_drag_dist_sq = 0.0f;
     if (pointer_down && ctx->active_ui->active_id != 0u) {
         if (ctx->active_ui->has_pointer) {
             const float dx = pointer_pos.x - ctx->active_ui->left_press_origin.x;
@@ -1944,7 +1947,6 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         ctx->active_ui->active_id = 0u;
         ctx->active_ui->left_max_drag_dist_sq = 0.0f;
     } else if (ctx->drag.active && had_left_release && !pointer_down) {
-        // Cross-window drop: mouse button released directly over a window that never received the initial press.
         ctx->drag.active = false;
         ctx->drag.drop_pending = true;
         ctx->drag.accepted_this_frame = false;

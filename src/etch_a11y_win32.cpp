@@ -3472,9 +3472,9 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
         if (clients_active && uia->root && slot->ui.a11y_announce_len > 0u) {
             auto* root_simple = reinterpret_cast<IRawElementProviderSimple*>(&uia->root->simple);
             if (g_win_uia.raise_notification) {
-                constexpr int kNotifKindOther = 4;               // NotificationKind_Other
-                constexpr int kNotifProcImportantMostRecent = 1; // NotificationProcessing_ImportantMostRecent
-                constexpr int kNotifProcMostRecent = 3;          // NotificationProcessing_MostRecent
+                constexpr int kNotifKindOther = 4;
+                constexpr int kNotifProcImportantMostRecent = 1;
+                constexpr int kNotifProcMostRecent = 3;
                 const int proc = (slot->ui.a11y_announce_priority == A11yLiveMode::Assertive)
                     ? kNotifProcImportantMostRecent
                     : kNotifProcMostRecent;

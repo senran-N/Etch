@@ -161,7 +161,7 @@ void emoji_reprobe_table(FontAtlas* a) noexcept {
         }
     }
 }
-} // namespace
+}
 
 void evict_font_slot_emoji_bitmaps(FontAtlas* a, uint16_t slot_idx) noexcept {
     if (!a || !a->emoji_bitmaps || !a->emoji_cap || !a->emoji_count)

@@ -364,11 +364,11 @@ uint32_t utf8_cp_offset_to_byte(Str s, int32_t cp_idx) noexcept {
 }
 
 void linux_atspi_drain_conn(DBusConnection* conn) noexcept {
+    constexpr int kDBusDispatchDataRemains = 0;
     if (!conn || !g_linux_dbus.ok) return;
     (void)g_linux_dbus.conn_read_write(conn, 0);
-    // DBUS_DISPATCH_DATA_REMAINS == 0, DBUS_DISPATCH_COMPLETE == 1
     for (int iter = 0; iter < 32; ++iter) {
-        if (g_linux_dbus.conn_dispatch_msg(conn) != 0) break;
+        if (g_linux_dbus.conn_dispatch_msg(conn) != kDBusDispatchDataRemains) break;
     }
     g_linux_dbus.conn_flush(conn);
 }
@@ -1033,7 +1033,7 @@ bool linux_atspi_pump_events(Context* ctx) noexcept {
     return any_attached;
 }
 
-} // namespace etch
+}
 #else
 namespace etch {
 bool linux_atspi_pump_events(Context*) noexcept { return false; }

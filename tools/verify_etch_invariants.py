@@ -513,7 +513,6 @@ def verify_emoji_reprobe_exhaustive(use_fixed_loop: bool, update_moved: bool = T
                 )
         return None
 
-    # Explicit cap=8 audit counterexample: slots 0 and 6 evicted; key 1 (A) at slot 1 (home=7), key 2 (B) at slot 7 (home=6).
     audit_tbl: list[int | None] = [None, 1, None, None, None, None, None, 2]
     audit_homes = {1: 7, 2: 6}
     err = check_table(audit_tbl, reprobe(audit_tbl, audit_homes), audit_homes, "cap=8 audit")

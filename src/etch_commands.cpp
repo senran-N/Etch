@@ -282,22 +282,29 @@ uint32_t poll_triggered_command(Context* ctx) noexcept {
                                 focus_scope_contains(*ui, ui->modal_scope) ||
                                 (focused_ws != nullptr && focused_ws->focus_scope == ui->modal_scope);
 
-    // Specificity rank: -1 = no match, 0 = global, 1..N = outer-to-inner command/focus scope, INT32_MAX = direct focus_id match.
+    constexpr int32_t kUnmatchedScopeRank = -1;
+    constexpr int32_t kGlobalScopeRank = 0;
+    constexpr int32_t kFocusedWidgetScopeRank = 10;
+    constexpr int32_t kFocusScopeRankBase = 50;
+    constexpr int32_t kCommandScopeRankBase = 100;
+    constexpr int32_t kDirectFocusRank = INT32_MAX;
+    constexpr int32_t kMaxCommandScopeRank = kDirectFocusRank - 1;
     const auto scope_rank = [&](uint32_t scope_id) noexcept -> int32_t {
-        if (scope_id == 0u) return modal_in_scope ? 0 : -1;
-        if (ui->modal_scope != 0u && scope_id != ui->modal_scope && !modal_in_scope) return -1;
-        if (ui->focus_id == scope_id) return INT32_MAX;
+        if (scope_id == 0u) return modal_in_scope ? kGlobalScopeRank : kUnmatchedScopeRank;
+        if (ui->modal_scope != 0u && scope_id != ui->modal_scope && !modal_in_scope) return kUnmatchedScopeRank;
+        if (ui->focus_id == scope_id) return kDirectFocusRank;
         for (int32_t d = static_cast<int32_t>(ui->command_scopes.count) - 1; d >= 0; --d) {
             if (ui->command_scopes.data[d] == scope_id) {
-                return (d < (INT32_MAX - 101)) ? (100 + d) : (INT32_MAX - 1);
+                return (d < kMaxCommandScopeRank - kCommandScopeRankBase)
+                    ? kCommandScopeRankBase + d : kMaxCommandScopeRank;
             }
         }
-        if (ui->focus_scope == scope_id) return 50 + static_cast<int32_t>(ui->focus_scope_depth);
+        if (ui->focus_scope == scope_id) return kFocusScopeRankBase + static_cast<int32_t>(ui->focus_scope_depth);
         for (int32_t d = static_cast<int32_t>(ui->focus_scope_depth) - 1; d >= 0; --d) {
-            if (ui->focus_scopes[d] == scope_id) return 50 + d;
+            if (ui->focus_scopes[d] == scope_id) return kFocusScopeRankBase + d;
         }
-        if (focused_ws != nullptr && focused_ws->focus_scope == scope_id) return 10;
-        return -1;
+        if (focused_ws != nullptr && focused_ws->focus_scope == scope_id) return kFocusedWidgetScopeRank;
+        return kUnmatchedScopeRank;
     };
 
     for (uint32_t ki = 0u; ki < ui->frame_key_count; ++ki) {
@@ -307,13 +314,13 @@ uint32_t poll_triggered_command(Context* ctx) noexcept {
 
         if (reg->pending_chord_keycode != 0u) {
             uint32_t best_chord_id = 0u;
-            int32_t best_chord_rank = -1;
+            int32_t best_chord_rank = kUnmatchedScopeRank;
             for (uint32_t i = 0u; i < reg->count; ++i) {
                 const CommandRecord& r = reg->records[i];
                 if (!r.enabled || r.chord_keycode == 0u) continue;
                 if (typing && !r.allow_when_typing) continue;
                 const int32_t rk = scope_rank(r.scope_id);
-                if (rk < 0) continue;
+                if (rk < kGlobalScopeRank) continue;
                 if (r.shortcut_mods == reg->pending_chord_mods &&
                     r.shortcut_keycode == reg->pending_chord_keycode &&
                     r.chord_mods == ev_mods &&
@@ -333,15 +340,15 @@ uint32_t poll_triggered_command(Context* ctx) noexcept {
         }
 
         uint32_t best_single_id = 0u;
-        int32_t best_single_rank = -1;
-        int32_t best_prefix_rank = -1;
+        int32_t best_single_rank = kUnmatchedScopeRank;
+        int32_t best_prefix_rank = kUnmatchedScopeRank;
 
         for (uint32_t i = 0u; i < reg->count; ++i) {
             const CommandRecord& r = reg->records[i];
             if (!r.enabled || r.shortcut_keycode == 0u) continue;
             if (typing && !r.allow_when_typing) continue;
             const int32_t rk = scope_rank(r.scope_id);
-            if (rk < 0) continue;
+            if (rk < kGlobalScopeRank) continue;
             if (r.shortcut_mods != ev_mods || r.shortcut_keycode != ev.key) continue;
 
             if (r.chord_keycode != 0u) {
@@ -354,7 +361,7 @@ uint32_t poll_triggered_command(Context* ctx) noexcept {
             }
         }
 
-        if (best_prefix_rank >= 0 && best_prefix_rank >= best_single_rank) {
+        if (best_prefix_rank >= kGlobalScopeRank && best_prefix_rank >= best_single_rank) {
             reg->pending_chord_mods = ev_mods;
             reg->pending_chord_keycode = ev.key;
             reg->pending_chord_tick = now_ms;

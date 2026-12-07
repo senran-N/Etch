@@ -3468,7 +3468,6 @@ struct FuzzyMatchResult {
 };
 FuzzyMatchResult fuzzy_match(Str pattern, Str candidate, uint32_t* out_positions = nullptr, uint32_t max_positions = 0u) noexcept;
 
-// Pixel-free semantic UI automation and deterministic clock scaling
 struct AutomationQuery {
     A11yRole role = A11yRole::None;
     Str label_contains = {};

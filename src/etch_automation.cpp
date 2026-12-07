@@ -1,5 +1,3 @@
-// Semantic UI automation queries and deterministic clock scaling.
-
 #include "etch_internal.h"
 
 namespace etch {

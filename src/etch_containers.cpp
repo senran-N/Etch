@@ -2898,8 +2898,9 @@ uint32_t next_dock_pane() noexcept {
             const uint32_t tab_id = id_index(t.id, 0xD300u), close_id = id_index(t.id, 0xD301u);
             if (clicked(tab_id) && !clicked(close_id)) { n.active = t.id; s->focused_leaf = leaf; }
             if (right_clicked(tab_id)) { t.right_clicked_frame = ctx->active_ui->frame_index; s->focused_leaf = leaf; }
+            const uint32_t middle_press_left_owner = ctx->active_ui->middle_press_left_owner;
             if (t.closable && !t.pinned && ctx->active_ui->middle_pressed_this_frame &&
-                (ctx->active_ui->active_id == 0u || ctx->active_ui->active_id == tab_id) &&
+                (middle_press_left_owner == 0u || middle_press_left_owner == tab_id) &&
                 (ctx->active_ui->has_middle_press_pos
                     ? hitbox_point_reaches_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, tab_id, ctx->active_ui->middle_press_pos)
                     : hovered(tab_id)))
@@ -3079,7 +3080,6 @@ void end_dock_space() noexcept {
             ? hitbox_point_reaches_id(ui.hitboxes.data, ui.hitboxes.count, id, ctx->drag.drop_logical_pos)
             : (hovered(id) || (ui.has_pointer && pointer_over_id(&ui, id))));
         if (inside_dock && dock_tab(s, ctx->drag.u32) == nullptr) {
-            // Allow dropping a cross-window / cross-dock pane into an empty DockSpace.
             DragPayloadView empty_payload = {};
             if (accept_drag_payload(id, kInternalDockDragKind, &empty_payload)) {
                 const uint32_t src_dk = static_cast<uint32_t>(empty_payload.u64);
