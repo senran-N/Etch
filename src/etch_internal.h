@@ -199,6 +199,7 @@ struct JsonWriter {
 inline constexpr uint32_t kLayoutInvalidNode = UINT32_MAX;
 inline constexpr float kLayoutMaxFloat = 1.0e20f;
 inline constexpr float kLayoutEpsilon = 0.01f;
+inline constexpr float kLayoutViewportInset = 6.0f;
 inline constexpr uint32_t kLayoutTextCacheEntries = 16384u;
 inline constexpr uint32_t kLayoutTextCacheWords = 131072u;
 inline constexpr uint32_t kGeometryIndexMinHitboxes = 64u;
@@ -3535,7 +3536,11 @@ WidgetState* find_topmost_user_element( Context* ctx, std::span<const uint32_t> 
 bool is_single_nonbreak_utf8_codepoint(Str ins) noexcept;
 bool line_is_base_rtl(const char* line, uint32_t line_len, LayoutDirection fallback_dir = LayoutDirection::Ltr) noexcept;
 BidiVisualStep bidi_visual_step_line( Context* ctx, const char* line, uint32_t line_len, uint32_t col_byte, bool move_right, bool word_mod) noexcept;
-uint32_t text_input_menu(const TextInputDesc& d, uint32_t length, bool selection, bool can_undo = false, bool can_redo = false) noexcept;
+struct TextInputMenuResult {
+    uint32_t key = 0u;
+    bool enter_consumed = false;
+};
+TextInputMenuResult text_input_menu(const TextInputDesc& d, uint32_t length, bool selection, bool can_undo, bool can_redo) noexcept;
 
 // Cross-TU internals (etch_theme.cpp)
 const Theme& active_theme(const Context* ctx) noexcept;
@@ -3545,6 +3550,7 @@ void trace_record_frame(Context* ctx) noexcept;
 
 // Cross-TU internals (etch_widgets.cpp)
 bool desktop_frame(uint32_t id) noexcept;
+bool begin_popup(const PopupDesc& desc, bool* enter_consumed) noexcept;
 
 // Cross-TU internals (etch_window.cpp)
 void sync_desktop_window(SDL_Window* window, Context* ctx = nullptr) noexcept;

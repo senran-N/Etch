@@ -444,6 +444,59 @@ inline bool verify_layout_core_cpu() noexcept {
             run_lclick_frame();
             check(clicked(lclick_btn), __LINE__);
 
+            // Count a drag that reaches its furthest point on release, before the next frame.
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, bx, by);
+            run_lclick_frame();
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, bx + 24.0f, by);
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, bx + 24.0f, by);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, bx, by);
+            run_lclick_frame();
+            check(clicked(lclick_btn) && !clicked_without_drag(lclick_btn, 4.0f), __LINE__);
+
+            // Native pen release should reach the button even if the pen moves away before the frame.
+            SDL_Event pen = {};
+            pen.type = SDL_EVENT_PEN_DOWN;
+            pen.ptouch.x = bx;
+            pen.ptouch.y = by;
+            process_event(ctx, pen);
+            run_lclick_frame();
+            pen.type = SDL_EVENT_PEN_UP;
+            process_event(ctx, pen);
+            SDL_Event pen_motion = {};
+            pen_motion.type = SDL_EVENT_PEN_MOTION;
+            pen_motion.pmotion.x = out_x;
+            pen_motion.pmotion.y = out_y;
+            process_event(ctx, pen_motion);
+            run_lclick_frame();
+            check(clicked(lclick_btn), __LINE__);
+
+            const uint32_t canvas_id = id("marquee_release_canvas");
+            const auto run_marquee = [&]() noexcept {
+                begin_frame(ctx, {.viewport_w = 320, .viewport_h = 160});
+                const CanvasState state = begin_canvas({.id = canvas_id, .width = Sizing::fixed(180.0f),
+                    .height = Sizing::fixed(100.0f), .marquee_select = true});
+                end_canvas();
+                end_frame(ctx);
+                return state;
+            };
+            (void)run_marquee();
+            const Rect canvas = element_bounds(canvas_id);
+            const Vec2 start = {canvas.x + 20.0f, canvas.y + 20.0f};
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, start.x, start.y);
+            check(run_marquee().marquee_active, __LINE__);
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, start.x, start.y);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, start.x + 30.0f, start.y + 20.0f);
+            check(!run_marquee().marquee_finished && clicked(canvas_id), __LINE__);
+
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, start.x, start.y);
+            (void)run_marquee();
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, start.x + 30.0f, start.y + 20.0f);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, start.x, start.y);
+            const CanvasState marquee = run_marquee();
+            check(marquee.marquee_finished && std::fabs(marquee.marquee_world.w - 30.0f) < 0.01f &&
+                std::fabs(marquee.marquee_world.h - 20.0f) < 0.01f && !clicked(canvas_id), __LINE__);
+
+            run_lclick_frame();
             // (f) Widget: press inside -> drag outside + release outside + motion back inside MUST NOT fire clicked().
             send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, bx, by);
             run_lclick_frame();

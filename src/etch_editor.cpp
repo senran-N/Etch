@@ -3748,7 +3748,8 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     if (c != cold->edit_cursor) cold->edit_wrap_affinity = false;
     const bool can_undo = !d.read_only && b->undo_cursor > 0u && b->undo_cursor <= b->undo_count;
     const bool can_redo = !d.read_only && b->undo_cursor < b->undo_count;
-    const uint32_t menu_key=text_input_menu({.id=d.id,.read_only=d.read_only},tb_len(b),c!=a,can_undo,can_redo);
+    const TextInputMenuResult menu = text_input_menu({.id=d.id,.read_only=d.read_only},tb_len(b),c!=a,can_undo,can_redo);
+    const uint32_t menu_key = menu.key;
     ws=state_map_find(&ui.states,d.id);
     cold = ensure_widget_cold(ws);
     if (!cold) return {};
@@ -5207,7 +5208,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                     a = c;
                     cold->edit_wrap_affinity = false;
                 }
-            } else if (!d.read_only && (op.key == SDLK_RETURN || op.key == SDLK_KP_ENTER)) {
+            } else if (!d.read_only && (op.key == SDLK_RETURN || op.key == SDLK_KP_ENTER) && !menu.enter_consumed) {
                 if (ext && ext->extra_cursor_count > 0u) {
                     apply_multi_edit(lo, hi, str_lit("\n"));
                 } else {

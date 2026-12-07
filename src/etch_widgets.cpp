@@ -522,7 +522,8 @@ void close_popup_chain_from(WindowUiState& ui, uint32_t pop_id) noexcept {
     }
     close_popup(root);
 }
-bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Anchor attach_elem_anchor, Vec2 attach_offset) noexcept {
+bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Anchor attach_elem_anchor,
+                          Vec2 attach_offset, bool* enter_consumed = nullptr) noexcept {
     if (!desktop_frame(d.id) || !is_popup_open(d.id) || current_context()->active_ui->popup_depth >= 16u) return false;
     if (a11y_take(d.id, A11yAction::Dismiss)) { close_popup(d.id); return false; }
     Context* ctx = current_context();
@@ -577,12 +578,11 @@ bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Ancho
     }
     pop->activate_highlighted = false;
     pop->open_highlighted_sub = false;
-    if (is_top_popup && !pop->is_combo && pop->opened_frame != ui.frame_index && !ime_active) {
-        if (pop->highlighted_id != 0u &&
-            (consume_key_pressed(SDLK_RETURN) || consume_key_pressed(SDLK_KP_ENTER) || consume_key_pressed(SDLK_SPACE)))
-        {
-            pop->activate_highlighted = true;
-        } else if (pop->highlighted_id != 0u && key_pressed(open_sub_key)) {
+    if (is_top_popup && !pop->is_combo && pop->opened_frame != ui.frame_index && !ime_active && pop->highlighted_id != 0u) {
+        const bool consumed_enter = consume_key_pressed(SDLK_RETURN) || consume_key_pressed(SDLK_KP_ENTER);
+        if (enter_consumed) *enter_consumed = consumed_enter;
+        pop->activate_highlighted = consumed_enter || consume_key_pressed(SDLK_SPACE);
+        if (!pop->activate_highlighted && key_pressed(open_sub_key)) {
             pop->open_highlighted_sub = true;
         }
     }
@@ -599,7 +599,8 @@ bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Ancho
         .background = resolve_theme_color(d.background, thm.bg_popup),
         .border_color = resolve_theme_color(d.border_color, thm.border_control), .border_width = 1,
         .radius = resolve_theme_corners(d.radius, Corners::all(thm.radius_control_px)),
-        .scroll_y = d.scroll_y && d.height.kind == SizingKind::Fixed,
+        .scroll_y = d.scroll_y && (d.height.kind == SizingKind::Fixed ||
+                                  (d.height.kind == SizingKind::Fit && d.height.max > 0.0f)),
         .attach_to = attached ? AttachTo::Element : AttachTo::Root,
         .attach_element_id = d.trigger_id,
         .anchor_element = attached ? attach_elem_anchor : Anchor::TopLeft,
@@ -661,6 +662,9 @@ bool is_popup_open(uint32_t id) noexcept {
 }
 bool begin_popup(const PopupDesc& d) noexcept {
     return begin_popup_internal(d, Anchor::BottomLeft, Anchor::TopLeft, Vec2{});
+}
+bool begin_popup(const PopupDesc& d, bool* enter_consumed) noexcept {
+    return begin_popup_internal(d, Anchor::BottomLeft, Anchor::TopLeft, Vec2{}, enter_consumed);
 }
 void end_popup() noexcept {
     Context* ctx = current_context();

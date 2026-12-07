@@ -576,6 +576,8 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                 pointer_vel_push(ctx->active_ui, ctx->active_ui->event_pointer_pos,
                                  sdl_event_time_sec(event.common.timestamp), true);
                 ctx->active_ui->event_left_released_edge = true;
+                ctx->active_ui->event_left_release_pos = ctx->active_ui->event_pointer_pos;
+                ctx->active_ui->has_event_left_release_pos = true;
             }
             request_redraw(ctx);
             break;

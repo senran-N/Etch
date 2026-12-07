@@ -2899,6 +2899,7 @@ uint32_t next_dock_pane() noexcept {
             if (clicked(tab_id) && !clicked(close_id)) { n.active = t.id; s->focused_leaf = leaf; }
             if (right_clicked(tab_id)) { t.right_clicked_frame = ctx->active_ui->frame_index; s->focused_leaf = leaf; }
             if (t.closable && !t.pinned && ctx->active_ui->middle_pressed_this_frame &&
+                (ctx->active_ui->active_id == 0u || ctx->active_ui->active_id == tab_id) &&
                 (ctx->active_ui->has_middle_press_pos
                     ? hitbox_point_reaches_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, tab_id, ctx->active_ui->middle_press_pos)
                     : hovered(tab_id)))

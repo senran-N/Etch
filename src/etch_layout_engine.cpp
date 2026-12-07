@@ -3353,11 +3353,10 @@ std::span<const LayoutCmd> layout_end(LayoutEngine* le) noexcept {
             }
         }
         if (clamp_to_viewport) {
-            constexpr float kMargin = 6.0f;
-            const float max_x = layout_maxf(kMargin, le->viewport.x - rn.width - kMargin);
-            const float max_y = layout_maxf(kMargin, le->viewport.y - rn.height - kMargin);
-            pos.x = layout_clampf(pos.x, kMargin, max_x);
-            pos.y = layout_clampf(pos.y, kMargin, max_y);
+            const float max_x = layout_maxf(kLayoutViewportInset, le->viewport.x - rn.width - kLayoutViewportInset);
+            const float max_y = layout_maxf(kLayoutViewportInset, le->viewport.y - rn.height - kLayoutViewportInset);
+            pos.x = layout_clampf(pos.x, kLayoutViewportInset, max_x);
+            pos.y = layout_clampf(pos.y, kLayoutViewportInset, max_y);
         }
         layout_position_subtree(le, r.node_idx, pos);
     }

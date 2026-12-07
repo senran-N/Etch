@@ -1834,6 +1834,14 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
             ctx->active_ui->desired_cursor = Cursor::Hand;
         }
     } else if (released_this_frame) {
+        if (ctx->active_ui->has_left_release_pos) {
+            const float dx = ctx->active_ui->left_release_pos.x - ctx->active_ui->left_press_origin.x;
+            const float dy = ctx->active_ui->left_release_pos.y - ctx->active_ui->left_press_origin.y;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 > ctx->active_ui->left_max_drag_dist_sq) {
+                ctx->active_ui->left_max_drag_dist_sq = d2;
+            }
+        }
         if (ctx->active_ui->mouse_captured && ctx->active_ui->pan_canvas_id == 0u) {
             if (ctx->mouse_capture_window == ctx->active_window) { SDL_CaptureMouse(false); ctx->mouse_capture_window = nullptr; }
             ctx->active_ui->mouse_captured = false;
@@ -1841,9 +1849,9 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         if (ctx->active_ui->marquee_canvas_id != 0u) {
             if (WidgetState* mws = state_map_find(&ctx->active_ui->states, ctx->active_ui->marquee_canvas_id); mws && mws->cold) {
                 WidgetCold* mc = mws->cold;
-                if (ctx->active_ui->has_pointer) {
+                if (ctx->active_ui->has_left_release_pos) {
                     const Vec2 p0 = mc->canvas_marquee_start_world;
-                    const Vec2 p1 = canvas_screen_to_world(mws, pointer_pos);
+                    const Vec2 p1 = canvas_screen_to_world(mws, ctx->active_ui->left_release_pos);
                     const float x0 = (p0.x < p1.x) ? p0.x : p1.x;
                     const float y0 = (p0.y < p1.y) ? p0.y : p1.y;
                     const float x1 = (p0.x > p1.x) ? p0.x : p1.x;

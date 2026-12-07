@@ -1292,6 +1292,21 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
             send_mbtn(SDL_EVENT_MOUSE_BUTTON_UP, mc_out_x, mc_out_y);
             run_mc_dock();
             check(dock_is_pane_open(mc_dk, mc_pin), __LINE__);
+
+            // An active left-button tab drag blocks a middle-press on another tab.
+            const Vec2 drag_start = {r_mc_pin_after.x + 8.0f, r_mc_pin_after.y + 8.0f};
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, drag_start.x, drag_start.y);
+            run_mc_dock();
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, drag_start.x + 8.0f, drag_start.y);
+            run_mc_dock();
+            check(dragging(id_index(mc_pin, 0xD300u), 4.0f), __LINE__);
+            const Vec2 middle_target = {r_mc_t2_after.x + r_mc_t2_after.w * 0.5f, r_mc_t2_after.y + r_mc_t2_after.h * 0.5f};
+            send_mbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, middle_target.x, middle_target.y);
+            send_mbtn(SDL_EVENT_MOUSE_BUTTON_UP, middle_target.x, middle_target.y);
+            run_mc_dock();
+            check(dock_is_pane_open(mc_dk, mc_p2), __LINE__);
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, drag_start.x, drag_start.y);
+            run_mc_dock();
         }
 
         // Desktop reduced-motion sync honors set_system_preferences_override when respect_reduced_motion = true,
