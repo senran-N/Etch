@@ -53,16 +53,21 @@ jobs:
       - name: Install SDL3 and HarfBuzz via vcpkg
         shell: pwsh
         run: |
+          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sdl3 harfbuzz `
+            --vcpkg-root "$env:VCPKG_INSTALLATION_ROOT" `
             --triplet x64-windows `
             --x-install-root=C:\vcpkg_installed
 
       - name: Configure (Release)
         shell: pwsh
         run: |
+          $vcpkgRoot = ($env:VCPKG_INSTALLATION_ROOT -replace '\\', '/')
           cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_PREFIX_PATH="C:/vcpkg_installed/x64-windows" `
+            -DCMAKE_TOOLCHAIN_FILE="$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_INSTALLED_DIR="C:/vcpkg_installed" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
             -DETCH_UNITY_BUILD=${{ matrix.unity }} `
             -DETCH_BUILD_EXAMPLES=ON `
             -DETCH_BUILD_TESTS=ON `
@@ -121,7 +126,7 @@ jobs:
             fonts-dejavu-core fonts-noto-core \
             libvulkan-dev mesa-vulkan-drivers vulkan-tools \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
-            libxi-dev libxfixes-dev libxss-dev libwayland-dev \
+            libxi-dev libxfixes-dev libxss-dev libxtst-dev libwayland-dev \
             libxkbcommon-dev libdbus-1-dev libudev-dev \
             libasound2-dev libpulse-dev libdrm-dev libgbm-dev
 
@@ -169,8 +174,8 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   macos:
-    name: macOS 14 (Apple Silicon + Clang + Metal)
-    runs-on: macos-14
+    name: macOS 15 (Apple Silicon + Clang + Metal)
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -199,7 +204,7 @@ jobs:
 
   ios:
     name: Apple iOS Simulator (arm64, Metal, ${{ matrix.build_name }})
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       SDL_RELEASE: release-3.4.22
       HB_RELEASE: "10.4.0"
@@ -223,7 +228,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/ios-sim-deps
-          key: ios-sim-arm64-${{ env.SDL_RELEASE }}-${{ env.HB_RELEASE }}-v1
+          key: ios-sim-arm64-${{ env.SDL_RELEASE }}-${{ env.HB_RELEASE }}-v2
 
       - name: Cross-compile SDL3 and HarfBuzz for iOS Simulator (arm64)
         if: steps.cache-ios-deps.outputs.cache-hit != 'true'
@@ -250,6 +255,7 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="${{ runner.temp }}/ios-sim-deps" \
+            -DCMAKE_INSTALL_INCLUDEDIR=include -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=OFF -DHB_HAVE_FREETYPE=OFF -DHB_HAVE_GLIB=OFF -DHB_HAVE_ICU=OFF \
             -DHB_HAVE_GRAPHITE2=OFF -DHB_BUILD_SUBSET=OFF -DHB_BUILD_UTILS=OFF
           cmake --build "${{ runner.temp }}/hb-ios-build" --parallel
@@ -304,7 +310,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/android-deps-${{ matrix.abi }}
-          key: android-${{ matrix.abi }}-r29-${{ env.SDL_RELEASE }}-${{ env.HB_RELEASE }}-v1
+          key: android-${{ matrix.abi }}-r29-${{ env.SDL_RELEASE }}-${{ env.HB_RELEASE }}-v2
 
       - name: Cross-compile SDL3 and HarfBuzz for Android (${{ matrix.abi }})
         if: steps.cache-android-deps.outputs.cache-hit != 'true'
@@ -330,6 +336,7 @@ jobs:
             -DANDROID_PLATFORM=android-24 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+            -DCMAKE_INSTALL_INCLUDEDIR=include -DCMAKE_INSTALL_LIBDIR=lib \
             -DBUILD_SHARED_LIBS=OFF -DHB_HAVE_FREETYPE=OFF -DHB_HAVE_GLIB=OFF -DHB_HAVE_ICU=OFF \
             -DHB_HAVE_GRAPHITE2=OFF -DHB_BUILD_SUBSET=OFF -DHB_BUILD_UTILS=OFF
           cmake --build "${{ runner.temp }}/hb-build" --parallel
