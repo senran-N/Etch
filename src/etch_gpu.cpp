@@ -3606,9 +3606,9 @@ Context* create_context(const ContextDesc& desc) noexcept {
     }
 #elif defined(_WIN32)
     BOOL animation_enabled=TRUE;
-    if(desc.respect_reduced_motion && SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animation_enabled,0)) ctx->reduced_motion=!animation_enabled;
+    if(desc.respect_reduced_motion && !desc.headless && SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animation_enabled,0)) ctx->reduced_motion=!animation_enabled;
 #elif defined(__APPLE__) && defined(__MACH__)
-    if (desc.respect_reduced_motion) {
+    if (desc.respect_reduced_motion && !desc.headless) {
         if (Class ws_cls = objc_getClass("NSWorkspace")) {
             using SharedFn = ::id (*)(Class, SEL);
             using BoolFn = signed char (*)(::id, SEL);
@@ -3623,7 +3623,7 @@ Context* create_context(const ContextDesc& desc) noexcept {
         }
     }
 #elif defined(__linux__)
-    if (desc.respect_reduced_motion) {
+    if (desc.respect_reduced_motion && !desc.headless) {
         const char* gtk_anim = SDL_getenv("GTK_ENABLE_ANIMATIONS");
         const char* etch_rm = SDL_getenv("ETCH_REDUCED_MOTION");
         if ((gtk_anim && gtk_anim[0] == '0' && gtk_anim[1] == '\0') ||

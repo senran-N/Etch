@@ -208,14 +208,18 @@ static bool verify_a11y_checks(etch::Context* restore) noexcept {
         begin_window_frame(ctx,w,0.f);button({.id=id("other_window"),.label=str_lit("other")});end_frame(ctx);
         check(prior[0].id==prior_id && prior[1].id==group,__LINE__);
         check(find_a11y_node(id("other_window"),ctx,w)!=nullptr && find_a11y_node(bid,ctx,w)==nullptr,__LINE__);
-        const auto first_window=frame_a11y_nodes(ctx,w);const uint32_t first_root=first_window[0].id;
-        SDL_Window* second=SDL_CreateWindow("a11y second",240,120,SDL_WINDOW_HIDDEN);
-        if(second) {
-            begin_window_frame(ctx,second,0.f);
-            check(first_window[0].id==first_root && find_a11y_node(id("other_window"),ctx,w)!=nullptr,__LINE__);
-            button({.id=id("second_window"),.label=str_lit("second")});end_frame(ctx);
-            check(frame_a11y_nodes(ctx,second)[0].id!=first_root && first_window[0].id==first_root,__LINE__);
-            check(find_a11y_node(id("second_window"),ctx,w)==nullptr,__LINE__);release_window(ctx,second);SDL_DestroyWindow(second);
+        const auto first_window=frame_a11y_nodes(ctx,w);
+        if(!first_window.empty()) {
+            const uint32_t first_root=first_window[0].id;
+            SDL_Window* second=SDL_CreateWindow("a11y second",240,120,SDL_WINDOW_HIDDEN);
+            if(second) {
+                begin_window_frame(ctx,second,0.f);
+                check(first_window[0].id==first_root && find_a11y_node(id("other_window"),ctx,w)!=nullptr,__LINE__);
+                button({.id=id("second_window"),.label=str_lit("second")});end_frame(ctx);
+                const auto second_window=frame_a11y_nodes(ctx,second);
+                check(!second_window.empty() && second_window[0].id!=first_root && first_window[0].id==first_root,__LINE__);
+                check(find_a11y_node(id("second_window"),ctx,w)==nullptr,__LINE__);release_window(ctx,second);SDL_DestroyWindow(second);
+            }else check(false,__LINE__);
         }else check(false,__LINE__);
         release_window(ctx,w);
     }else check(false,__LINE__);

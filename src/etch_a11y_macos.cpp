@@ -136,7 +136,7 @@ const char* etch_to_ns_a11y_role(A11yRole role) noexcept {
 }
 
 MacOsA11yItem* macos_a11y_get_item(::id self) noexcept {
-    return static_cast<MacOsA11yItem*>(objc_getAssociatedObject(self, &kMacOsA11yAssocKey));
+    return reinterpret_cast<MacOsA11yItem*>(objc_getAssociatedObject(self, &kMacOsA11yAssocKey));
 }
 
 const A11yNode* macos_a11y_live_node(MacOsA11yItem* item) noexcept {

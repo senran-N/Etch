@@ -660,6 +660,7 @@ if (ETCH_BUILD_TESTS)
             "set(ETCH_TEST_CXX_COMPILER [=[${CMAKE_CXX_COMPILER}]=])\n"
             "set(ETCH_TEST_TOOLCHAIN_FILE [=[${CMAKE_TOOLCHAIN_FILE}]=])\n"
             "set(ETCH_TEST_VCPKG_TRIPLET [=[${VCPKG_TARGET_TRIPLET}]=])\n"
+            "set(ETCH_TEST_VCPKG_INSTALLED_DIR [=[${VCPKG_INSTALLED_DIR}]=])\n"
             "set(ETCH_TEST_PREFIX_PATH [=[${CMAKE_PREFIX_PATH}]=])\n"
             "set(ETCH_TEST_DXC_EXE [=[${ETCH_DXC_EXE}]=])\n"
             "set(ETCH_TEST_SHADERCROSS_EXE [=[${ETCH_SHADERCROSS_EXE}]=])\n"
