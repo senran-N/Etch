@@ -1580,6 +1580,11 @@ void dock_collapse(DockSpaceSlot* s, uint32_t leaf) noexcept {
     for (auto& t : std::span(s->tabs, s->tab_cap)) if (t.leaf == leaf) t.leaf = destination;
     p = s->nodes[sibling - 1u]; p.parent = grand;
     dock_reparent(s, sibling, parent);
+    if (s->focused_leaf == sibling) {
+        s->focused_leaf = parent;
+    } else if (s->focused_leaf == leaf) {
+        s->focused_leaf = (destination == sibling) ? parent : destination;
+    }
     s->nodes[sibling - 1u] = {}; n = {};
 }
 bool dock_detach_from_slot(DockSpaceSlot* s, uint32_t pane_id) noexcept {
@@ -1616,7 +1621,7 @@ uint32_t dock_reset_root(uint32_t id) noexcept {
     }
     for (auto& tab : std::span(s->tabs, s->tab_cap)) { std::free(tab.title_heap); tab = {}; }
     for (auto& n : std::span(s->nodes, s->node_cap)) n = {};
-    s->id = id; s->root = 1; s->split_seq = 0; s->nodes[0].used = true; return 1;
+    s->id = id; s->root = 1; s->split_seq = 0; s->focused_leaf = 0u; s->nodes[0].used = true; return 1;
 }
 bool dock_split_node(uint32_t id, uint32_t node, Axis axis, float ratio,
     uint32_t* out_a, uint32_t* out_b, uint32_t split_id, float min_a, float min_b) noexcept {
@@ -1634,6 +1639,7 @@ bool dock_split_node(uint32_t id, uint32_t node, Axis axis, float ratio,
     s->nodes[a - 1u] = n; s->nodes[a - 1u].parent = node;
     s->nodes[b - 1u] = {}; s->nodes[b - 1u].used = true; s->nodes[b - 1u].parent = node;
     dock_reparent(s, node, a);
+    if (s->focused_leaf == node) s->focused_leaf = a;
     n.first = a; n.second = b; n.axis = axis; n.active = 0;
     n.split_id = split_id ? split_id : id_index(id, kDockSplitTagBase + s->split_seq++);
     n.min_first = min_a; n.min_second = min_b;
@@ -1728,13 +1734,22 @@ bool dock_dock_pane(uint32_t id, uint32_t pane, uint32_t target, DockZone zone, 
     const uint32_t source = t->leaf;
     if (zone == DockZone::Center) { t->leaf = dst->leaf; t->open = true; s->nodes[t->leaf - 1u].active = pane; }
     else {
+        const uint32_t dst_leaf = dst->leaf;
+        const uint32_t orig_active = s->nodes[dst_leaf - 1u].active;
         uint32_t a = 0, b = 0;
         const bool before = zone == DockZone::Left || zone == DockZone::Top;
-        if (!dock_split_node(id, dst->leaf, (zone == DockZone::Left || zone == DockZone::Right) ? Axis::Row : Axis::Col,
+        if (!dock_split_node(id, dst_leaf, (zone == DockZone::Left || zone == DockZone::Right) ? Axis::Row : Axis::Col,
             ratio, &a, &b)) return false;
         // Existing tabs were moved into first; swap leaf contents for a leading insertion.
-        if (before) { for (auto& tab : std::span(s->tabs, s->tab_cap)) if (tab.leaf == a) tab.leaf = b; s->nodes[b - 1u].active = target; }
+        if (before) {
+            for (auto& tab : std::span(s->tabs, s->tab_cap)) if (tab.leaf == a) tab.leaf = b;
+            s->nodes[b - 1u].active = orig_active;
+            s->nodes[a - 1u].active = 0u;
+            if (s->focused_leaf == a) s->focused_leaf = b;
+        }
         t->leaf = before ? a : b; t->open = true; s->nodes[t->leaf - 1u].active = pane;
+        const uint32_t existing_leaf = before ? b : a;
+        s->nodes[existing_leaf - 1u].active = dock_visible(s, existing_leaf);
     }
     // The source may have become an internal split if docking within its own leaf.
     dock_collapse(s, source); request_redraw(ctx); return true;
@@ -1868,6 +1883,7 @@ bool dock_transfer_pane(
                             }
                             dst_slot->nodes[b - 1u].active = orig_active;
                             dst_slot->nodes[a - 1u].active = 0u;
+                            if (dst_slot->focused_leaf == a) dst_slot->focused_leaf = b;
                         }
                         const uint32_t new_leaf = before ? a : b;
                         if (dock_add_pane(dst_dock_id, new_leaf, pane_desc)) {
@@ -2863,8 +2879,13 @@ uint32_t next_dock_pane() noexcept {
         }
         const uint32_t leaf = e.node_idx; --c.depth; n.active = dock_visible(s, leaf); if (!n.active) continue;
         const uint32_t leaf_id = id_index(d.id, 0xD200u + leaf);
-        if (s->focused_leaf == 0u) s->focused_leaf = leaf;
-        if (pointer_over_id(ctx->active_ui, leaf_id) && ctx->active_ui->left_pressed_this_frame) {
+        if (s->focused_leaf == 0u || s->focused_leaf > s->node_cap || !s->nodes[s->focused_leaf - 1u].used || s->nodes[s->focused_leaf - 1u].first) {
+            s->focused_leaf = leaf;
+        }
+        if (ctx->active_ui->left_pressed_this_frame &&
+            (ctx->active_ui->has_left_press_pos
+                ? hitbox_point_reaches_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, leaf_id, ctx->active_ui->left_press_pos)
+                : pointer_over_id(ctx->active_ui, leaf_id))) {
             s->focused_leaf = leaf;
         }
         const bool leaf_focused = (s->focused_leaf == leaf);
@@ -2920,12 +2941,23 @@ uint32_t next_dock_pane() noexcept {
                 if (clicked(close_id)) { t.open = false; c.move_pane = t.id; c.target = 0; }
             }
             DragPayloadView tab_payload = {};
-            if (peek_drag_payload(&tab_payload,kInternalDockDragKind) && hovered(tab_id)) {
+            const bool tab_drop_here = ctx->drag.drop_pending && !ctx->drag.accepted_this_frame &&
+                !ctx->drag.drop_outside_windows &&
+                (ctx->drag.drop_owner_ui == nullptr || ctx->drag.drop_owner_ui == ctx->active_ui);
+            const bool use_tab_drop_pos = tab_drop_here && ctx->drag.has_drop_logical_pos;
+            const Vec2 tab_pt = use_tab_drop_pos ? ctx->drag.drop_logical_pos : ctx->active_ui->pointer_pos;
+            const bool over_tab = use_tab_drop_pos
+                ? hitbox_point_reaches_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, tab_id, tab_pt)
+                : hovered(tab_id);
+            if (peek_drag_payload(&tab_payload,kInternalDockDragKind) && over_tab) {
                 const uint32_t src_dk = static_cast<uint32_t>(tab_payload.u64);
                 const bool local_drag = (ctx->drag.source_window == ctx->active_window) && (src_dk == 0u || src_dk == d.id);
                 const bool allowed = local_drag ? (tab_payload.u32 != t.id) : (dock_tab(s, tab_payload.u32) == nullptr);
                 if (allowed) {
-                    const Rect tr = element_bounds(tab_id); const bool after = pointer_pos().x > tr.x+tr.w*.5f;
+                    const Rect tr = element_bounds(tab_id);
+                    Vec2 tab_local = { tab_pt.x - tr.x, tab_pt.y - tr.y };
+                    (void)screen_to_element_local(tab_id, tab_pt, &tab_local);
+                    const bool after = tab_local.x > tr.w * .5f;
                     const float ix = after ? tr.w-1 : 1;
                     draw_line({.from={ix,2},.to={ix,d.tab_bar_height_px-2},.color=d.tab_accent,.thickness=2,.foreground=true});
                     if (accept_drag_payload(tab_id,kInternalDockDragKind,&tab_payload)) {
@@ -2939,14 +2971,24 @@ uint32_t next_dock_pane() noexcept {
         }
         end_box(); n.active = dock_visible(s, leaf);
         DragPayloadView payload = {};
-        const Rect r = element_bounds(leaf_id); const Vec2 p = ctx->active_ui->pointer_pos;
-        if (!c.reorder && peek_drag_payload(&payload, kInternalDockDragKind) &&
-            pointer_over_id(ctx->active_ui, leaf_id) && p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h) {
+        const Rect r = element_bounds(leaf_id);
+        const bool leaf_drop_here = ctx->drag.drop_pending && !ctx->drag.accepted_this_frame &&
+            !ctx->drag.drop_outside_windows &&
+            (ctx->drag.drop_owner_ui == nullptr || ctx->drag.drop_owner_ui == ctx->active_ui);
+        const bool use_leaf_drop_pos = leaf_drop_here && ctx->drag.has_drop_logical_pos;
+        const Vec2 p = use_leaf_drop_pos ? ctx->drag.drop_logical_pos : ctx->active_ui->pointer_pos;
+        const bool over_leaf = use_leaf_drop_pos
+            ? hitbox_point_reaches_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, leaf_id, p)
+            : pointer_over_id(ctx->active_ui, leaf_id);
+        Vec2 local_p = {};
+        if (!c.reorder && r.w > 0.0f && r.h > 0.0f && peek_drag_payload(&payload, kInternalDockDragKind) &&
+            over_leaf && screen_to_element_local(leaf_id, p, &local_p) &&
+            local_p.x >= 0.0f && local_p.y >= 0.0f && local_p.x < r.w && local_p.y < r.h) {
             const uint32_t src_dk = static_cast<uint32_t>(payload.u64);
             const bool local_drag = (ctx->drag.source_window == ctx->active_window) && (src_dk == 0u || src_dk == d.id);
             const bool collision = !local_drag && (dock_tab(s, payload.u32) != nullptr);
             if (!collision) {
-                const float x = (p.x - r.x) / r.w, y = (p.y - r.y) / r.h;
+                const float x = local_p.x / r.w, y = local_p.y / r.h;
                 DockZone z = DockZone::Center;
                 if (x < .28f || x > .72f || y < .28f || y > .72f) {
                     const float dx = x < .5f ? x : 1-x, dy = y < .5f ? y : 1-y;
@@ -2965,7 +3007,7 @@ uint32_t next_dock_pane() noexcept {
                 for (uint32_t j=0;j<5;++j) {
                     if (j && !target) continue;
                     const Rect hit={centers[j].x-13,centers[j].y-13,26,26};
-                    if (hit.contains({p.x-r.x,p.y-r.y})) z=zones[j];
+                    if (hit.contains(local_p)) z=zones[j];
                 }
                 Rect hi = {0,0,r.w,r.h};
                 if (z == DockZone::Left || z == DockZone::Right) { hi.w *= .5f; if (z == DockZone::Right) hi.x = hi.w; }
@@ -3030,8 +3072,9 @@ void end_dock_space() noexcept {
                ctx->drag.kind_hash == kInternalDockDragKind && ctx->drag.u32 != 0u) {
         const bool drop_in_this_window = !ctx->drag.drop_outside_windows &&
             (ctx->drag.drop_owner_ui == nullptr || ctx->drag.drop_owner_ui == ctx->active_ui);
-        const bool inside_dock = drop_in_this_window && (hovered(id) ||
-            (ui.has_pointer && pointer_over_id(&ui, id)));
+        const bool inside_dock = drop_in_this_window && (ctx->drag.has_drop_logical_pos
+            ? hitbox_point_reaches_id(ui.hitboxes.data, ui.hitboxes.count, id, ctx->drag.drop_logical_pos)
+            : (hovered(id) || (ui.has_pointer && pointer_over_id(&ui, id))));
         if (inside_dock && dock_tab(s, ctx->drag.u32) == nullptr) {
             // Allow dropping a cross-window / cross-dock pane into an empty DockSpace.
             DragPayloadView empty_payload = {};
@@ -3047,8 +3090,10 @@ void end_dock_space() noexcept {
             bool targets_other_dock = false;
             if (ctx->drag.drop_owner_ui != nullptr && ctx->drag.drop_owner_ui != ctx->active_ui) {
                 const WindowUiState* dst_ui = ctx->drag.drop_owner_ui;
-                const bool dst_has_ptr = dst_ui->has_event_pointer || dst_ui->has_pointer;
-                const Vec2 dst_ptr = dst_ui->has_event_pointer ? dst_ui->event_pointer_pos : dst_ui->pointer_pos;
+                const bool dst_has_ptr = ctx->drag.has_drop_logical_pos || dst_ui->has_event_pointer || dst_ui->has_pointer;
+                const Vec2 dst_ptr = ctx->drag.has_drop_logical_pos
+                    ? ctx->drag.drop_logical_pos
+                    : (dst_ui->has_event_pointer ? dst_ui->event_pointer_pos : dst_ui->pointer_pos);
                 if (dst_has_ptr) {
                     for (const auto& ds : std::span(dst_ui->dock_spaces, dst_ui->dock_space_count)) {
                         if (ds.id == 0u) continue;
@@ -3058,10 +3103,13 @@ void end_dock_space() noexcept {
                         }
                     }
                 }
-            } else if (!ctx->drag.drop_outside_windows && ui.has_pointer) {
+            } else if (!ctx->drag.drop_outside_windows && (ctx->drag.has_drop_logical_pos || ui.has_pointer)) {
                 for (const auto& ds : std::span(ui.dock_spaces, ui.dock_space_count)) {
                     if (ds.id == 0u || ds.id == id) continue;
-                    if (pointer_over_id(&ui, ds.id)) {
+                    const bool over_other = ctx->drag.has_drop_logical_pos
+                        ? hitbox_point_reaches_id(ui.hitboxes.data, ui.hitboxes.count, ds.id, ctx->drag.drop_logical_pos)
+                        : pointer_over_id(&ui, ds.id);
+                    if (over_other) {
                         targets_other_dock = true;
                         break;
                     }
@@ -3076,7 +3124,10 @@ void end_dock_space() noexcept {
                     const uint32_t copy_len = raw_cap > 0u ? utf8_clamp_boundary(title.chars, title.length, raw_cap) : 0u;
                     if (copy_len > 0u) std::memcpy(ui.dock_tear_off_title, title.chars, copy_len);
                     ui.dock_tear_off_title[copy_len] = '\0';
-                    Vec2 screen_pos = ui.pointer_pos;
+                    const Vec2 tear_logical = ctx->drag.has_drop_logical_pos
+                        ? ctx->drag.drop_logical_pos
+                        : (ui.has_left_release_pos ? ui.left_release_pos : ui.pointer_pos);
+                    Vec2 screen_pos = tear_logical;
                     if (ctx->drag.has_drop_screen_pos) {
                         screen_pos = ctx->drag.drop_screen_pos;
                     } else if (ctx->active_window) {
@@ -3084,8 +3135,8 @@ void end_dock_space() noexcept {
                         if (SDL_GetWindowPosition(ctx->active_window, &wx, &wy)) {
                             const float scale = logical_to_window_scale(ctx);
                             screen_pos = Vec2{
-                                static_cast<float>(wx) + ui.pointer_pos.x * scale,
-                                static_cast<float>(wy) + ui.pointer_pos.y * scale,
+                                static_cast<float>(wx) + tear_logical.x * scale,
+                                static_cast<float>(wy) + tear_logical.y * scale,
                             };
                         }
                     }
@@ -3096,12 +3147,8 @@ void end_dock_space() noexcept {
                         .title = copy_len > 0u ? Str{ui.dock_tear_off_title, copy_len, false} : Str{},
                     };
                     ui.has_dock_tear_off = true;
+                    ctx->drag.clear_drop();
                     ctx->drag.accepted_this_frame = true;
-                    ctx->drag.drop_pending = false;
-                    ctx->drag.drop_owner_ui = nullptr;
-                    ctx->drag.drop_owner_resolved = false;
-                    ctx->drag.drop_outside_windows = false;
-                    ctx->drag.has_drop_screen_pos = false;
                     dock_detach_from_slot(s, ctx->drag.u32);
                     request_redraw(ctx);
                 }

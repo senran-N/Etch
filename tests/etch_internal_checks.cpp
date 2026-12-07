@@ -1861,6 +1861,36 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
                                 fail("win32_native_menu_owned_hwnd_clear");
                             }
                         }
+
+                        // Wave 6A Finding 10: after installing a Win32 menu on secondary window menu_win_b,
+                        // explicit wrong-window clear (menu_win) must leave it intact, while context-wide
+                        // null-window clear (set_native_menu_bar(live_ctx, nullptr, {})) must clear menu_win_b!
+                        if (!set_native_menu_bar(live_ctx, menu_win_b, top_a)) {
+                            fail("win32_native_menu_install_secondary_w6a");
+                        } else {
+                            HWND hwnd_b = static_cast<HWND>(SDL_GetPointerProperty(
+                                SDL_GetWindowProperties(menu_win_b), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+                            HMENU sec_hbar = hwnd_b ? GetMenu(hwnd_b) : nullptr;
+                            if (!sec_hbar || live_ctx->native_menu_hwnd != hwnd_b) {
+                                fail("win32_native_menu_secondary_attached_w6a");
+                            } else {
+                                // Explicit wrong-window clear on primary menu_win MUST NOT detach menu_win_b.
+                                if (!set_native_menu_bar(live_ctx, menu_win, {}) ||
+                                    GetMenu(hwnd_b) != sec_hbar ||
+                                    live_ctx->native_menu_hwnd != hwnd_b)
+                                {
+                                    fail("win32_native_menu_explicit_wrong_win_detached_sec");
+                                }
+                                // Context-wide null-window clear MUST detach menu_win_b cleanly.
+                                if (!set_native_menu_bar(live_ctx, nullptr, {}) ||
+                                    GetMenu(hwnd_b) != nullptr ||
+                                    live_ctx->native_menu_hwnd != nullptr ||
+                                    live_ctx->native_menu_item_count != 0u)
+                                {
+                                    fail("win32_native_menu_null_win_did_not_clear_sec");
+                                }
+                            }
+                        }
                         destroy_context(ctx_b);
                     }
 
@@ -2132,6 +2162,73 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
                     caret_after_attached.x <= caret_attached.x)
                 {
                     fail("wrap_inlay_attached_char_visible", static_cast<uint32_t>(caret_attached.x));
+                }
+
+                // Wave 6A Finding 1:
+                // (a) Two ultra-wide hints on different code points of one grapheme ('e' at col 6 and
+                //     combining acute U+0301 at col 7) must share ONE grapheme-level budget!
+                if (!text_buffer_set(&icb, str_lit("alpha e\xCC\x81x"))) {
+                    fail("wrap_inlay_comb_set");
+                } else {
+                    const CodeInlayHint comb_uw[2] = {
+                        {
+                            .line_index = 0u, .col_byte = 6u,
+                            .text = str_lit(": UltraWideGraphemeBaseHintExceedingEditorWidthByManyPixels"),
+                            .background = Color::rgba8(50, 60, 80, 180),
+                        },
+                        {
+                            .line_index = 0u, .col_byte = 7u,
+                            .text = str_lit(" /* second_ultra_wide_hint_on_combining_mark */"),
+                            .background = Color::rgba8(50, 60, 80, 180),
+                        },
+                    };
+                    code_editor_set_inlay_hints(iced, comb_uw);
+                    code_editor_set_cursor(iced, 6u, 6u, false);
+                    ic_step();
+                    const Rect caret_comb_before = ctx->active_ui->ime_cursor_logical;
+                    code_editor_set_cursor(iced, 9u, 9u, false); // right after "e\xCC\x81", before 'x'
+                    ic_step();
+                    const Rect caret_comb_after = ctx->active_ui->ime_cursor_logical;
+                    if (caret_comb_before.x >= ed_r.x + ed_r.w - 8.0f ||
+                        caret_comb_after.x >= ed_r.x + ed_r.w ||
+                        caret_comb_after.x <= caret_comb_before.x)
+                    {
+                        fail("wrap_inlay_combining_grapheme_budget", static_cast<uint32_t>(caret_comb_after.x));
+                    }
+                }
+
+                // (b) A wide tab (tab_width = 12, wider than the fixed 2*font_size reserve) with an
+                //     ultra-wide inline hint must subtract the measured tab advance so the caret after
+                //     the tab stays strictly within the wrapped viewport!
+                if (!text_buffer_set(&icb, str_lit("alpha \t"))) {
+                    fail("wrap_inlay_tab_set");
+                } else {
+                    const CodeInlayHint tab_uw[1] = {{
+                        .line_index = 0u, .col_byte = 6u,
+                        .text = str_lit(": UltraWideTabInlineHintExceedingViewportWidth"),
+                        .background = Color::rgba8(50, 60, 80, 180),
+                    }};
+                    code_editor_set_inlay_hints(iced, tab_uw);
+                    auto tab_step = [&]() noexcept {
+                        begin_frame(ctx, {.viewport_w = 320, .viewport_h = 200, .dt_seconds = 1.f/60.f});
+                        (void)code_editor({.id = iced, .buffer = &icb, .width = Sizing::fixed(160.0f),
+                                           .height = Sizing::fixed(120.0f), .line_height_px = kStride,
+                                           .show_line_numbers = false, .tab_width = 12u,
+                                           .show_scrollbar = false, .word_wrap = true});
+                        end_frame(ctx);
+                    };
+                    code_editor_set_cursor(iced, 6u, 6u, false);
+                    tab_step();
+                    const Rect caret_tab_before = ctx->active_ui->ime_cursor_logical;
+                    code_editor_set_cursor(iced, 7u, 7u, false);
+                    tab_step();
+                    const Rect caret_tab_after = ctx->active_ui->ime_cursor_logical;
+                    if (caret_tab_before.x >= ed_r.x + ed_r.w ||
+                        caret_tab_after.x >= ed_r.x + ed_r.w ||
+                        caret_tab_after.x <= caret_tab_before.x)
+                    {
+                        fail("wrap_inlay_wide_tab_caret_visible", static_cast<uint32_t>(caret_tab_after.x));
+                    }
                 }
                 code_editor_clear_inlay_hints(iced);
                 free_text_buffer(&icb);

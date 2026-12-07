@@ -1755,6 +1755,13 @@ struct ClipEntry {
 uint32_t utf8_clamp_boundary(const char*, uint32_t, uint32_t) noexcept;
 uint32_t utf8_prev_grapheme(const char*, uint32_t, uint32_t) noexcept;
 uint32_t utf8_next_grapheme(const char*, uint32_t, uint32_t) noexcept;
+inline uint32_t utf8_grapheme_start_at(const char* s, uint32_t len, uint32_t off) noexcept {
+    if (!s || len == 0u || off == 0u) return 0u;
+    const uint32_t clamped = utf8_clamp_boundary(s, len, off);
+    if (clamped == 0u || clamped >= len) return clamped;
+    const uint32_t prev = utf8_prev_grapheme(s, len, clamped);
+    return (utf8_next_grapheme(s, len, prev) > clamped) ? prev : clamped;
+}
 uint32_t utf8_word_left(const char*, uint32_t, uint32_t) noexcept;
 uint32_t utf8_word_right(const char*, uint32_t, uint32_t) noexcept;
 void utf8_word_bounds_at(const char*, uint32_t, uint32_t, uint32_t*, uint32_t*) noexcept;
@@ -2155,10 +2162,14 @@ struct WindowUiState {
     bool       event_right_released_edge = false;
     Vec2       event_left_press_pos = {-1.0f, -1.0f};
     bool       has_event_left_press_pos = false;
+    Vec2       event_left_release_pos = {-1.0f, -1.0f};
+    bool       has_event_left_release_pos = false;
     Vec2       event_middle_press_pos = {-1.0f, -1.0f};
     bool       has_event_middle_press_pos = false;
     Vec2       event_right_press_pos = {-1.0f, -1.0f};
     bool       has_event_right_press_pos = false;
+    Vec2       event_right_release_pos = {-1.0f, -1.0f};
+    bool       has_event_right_release_pos = false;
     Vec2       event_scroll_delta = {};
     Vec2       frame_scroll_delta = {};
     bool       prev_pointer_down = false;
@@ -2193,11 +2204,15 @@ struct WindowUiState {
     bool        middle_released_this_frame = false;
     Vec2        left_press_pos = {-1.0f, -1.0f};
     bool        has_left_press_pos = false;
+    Vec2        left_release_pos = {-1.0f, -1.0f};
+    bool        has_left_release_pos = false;
     Vec2        middle_press_pos = {-1.0f, -1.0f};
     bool        has_middle_press_pos = false;
     uint32_t    middle_active_id = 0u;
     Vec2        right_press_pos = {-1.0f, -1.0f};
     bool        has_right_press_pos = false;
+    Vec2        right_release_pos = {-1.0f, -1.0f};
+    bool        has_right_release_pos = false;
     Vec2        left_press_origin = {-1.0f, -1.0f};
     float       left_max_drag_dist_sq = 0.0f;
     bool        right_pressed_this_frame = false;
@@ -2699,12 +2714,14 @@ struct Context {
         bool             drop_owner_resolved = false;
         bool             drop_outside_windows = false;
         bool             has_drop_screen_pos = false;
+        bool             has_drop_logical_pos = false;
         uint32_t         source_id = 0u;
         SDL_Window*      source_window = nullptr;
         WindowUiState*   hover_ui = nullptr;
         WindowUiState*   drop_owner_ui = nullptr;
         uint64_t         drop_epoch = 0u;
         Vec2             drop_screen_pos = {};
+        Vec2             drop_logical_pos = {};
         uint32_t         kind_hash = 0u;
         uint64_t         u64 = 0u;
         uint32_t         u32 = 0u;
@@ -2714,6 +2731,16 @@ struct Context {
         uint32_t         heap_cap = 0u;
         uint32_t         label_len = 0u;
         char             label[kMaxDragLabelBytes] = {};
+
+        void clear_drop() noexcept {
+            drop_pending = false;
+            accepted_this_frame = false;
+            drop_owner_ui = nullptr;
+            drop_owner_resolved = false;
+            drop_outside_windows = false;
+            has_drop_screen_pos = false;
+            has_drop_logical_pos = false;
+        }
     };
     DragPayloadState drag = {};
     MimeDragStorage* mime_drag = nullptr;
@@ -3386,6 +3413,9 @@ bool hitbox_rounded_contains(Rect r, float radius, Vec2 pt) noexcept;
 bool hitbox_contains_point(const HitboxEntry& h, Vec2 pointer_pos) noexcept;
 void hitbox_run_hit_test( const HitboxEntry* hitboxes, uint32_t count, Vec2 pointer_pos, bool has_pointer, PodBuf<uint32_t>* out_over_ids, uint32_t* out_topmost_id, uint32_t* out_hovered_span_id) noexcept;
 bool hitbox_point_reaches_id( const HitboxEntry* hitboxes, uint32_t count, uint32_t id, Vec2 pos) noexcept;
+uint32_t hitbox_winning_span_id( const HitboxEntry* hitboxes, uint32_t count, Vec2 pos) noexcept;
+uint32_t hitbox_count_chain_at_point( const HitboxEntry* hitboxes, uint32_t count, Vec2 pos, uint32_t* out_span_id) noexcept;
+uint32_t hitbox_fill_chain_at_point( const HitboxEntry* hitboxes, uint32_t count, Vec2 pos, uint32_t* out_ids, uint32_t out_cap, uint32_t* out_span_id) noexcept;
 SubtreeCacheEntry* subtree_cache_find(SubtreeCache& cache, uint32_t id) noexcept;
 void subtree_cache_evict(SubtreeCache& cache, SubtreeCacheEntry& entry) noexcept;
 void subtree_cache_unaccount(SubtreeCache& cache, SubtreeCacheEntry& entry) noexcept;
@@ -3479,11 +3509,12 @@ struct WrappedInlineInset {
     uint32_t byte_offset = 0u;
     float    width_px = 0.0f;
 };
-inline float wrapped_inline_inset_max_w(float wrap_w, float font_size_px) noexcept {
+inline float wrapped_inline_inset_max_w(float wrap_w, float font_size_px, float grapheme_adv_px) noexcept {
     if (wrap_w <= 0.0f) return 0.0f;
     const float base_px = (font_size_px > 0.0f) ? font_size_px : 14.0f;
-    const float char_reserve = std::fmax(base_px * 2.0f, 16.0f);
-    return std::fmax(0.0f, wrap_w - char_reserve);
+    const float min_reserve = std::fmax(base_px * 2.0f, 16.0f);
+    const float reserve = (grapheme_adv_px > min_reserve) ? grapheme_adv_px : min_reserve;
+    return std::fmax(0.0f, wrap_w - reserve);
 }
 using WrappedSublineVisitor = bool (*)(void* user_data, const WrappedSubline& sub) noexcept;
 void for_each_wrapped_subline_cb(Context* ctx, uint16_t font_id, const char* s, uint32_t len, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w, WrappedSublineVisitor emit, void* user_data, std::span<const WrappedInlineInset> insets = {}) noexcept;

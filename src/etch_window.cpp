@@ -620,18 +620,30 @@ bool set_clipboard_mime(std::span<const MimeDragEntry> entries) noexcept {
         if (plain_entry && plain_entry->bytes && plain_entry->size > 0u) {
             const void* nul = std::memchr(plain_entry->bytes, '\0', plain_entry->size);
             const size_t text_len = nul ? static_cast<size_t>(static_cast<const uint8_t*>(nul) - plain_entry->bytes) : size_t(plain_entry->size);
-            const uint32_t need = static_cast<uint32_t>(text_len + 1u);
-            if (need > ctx->clipboard_fallback_cap) {
-                uint32_t new_cap = (ctx->clipboard_fallback_cap > 0u) ? ctx->clipboard_fallback_cap : 128u;
-                while (new_cap < need) new_cap *= 2u;
-                if (char* new_buf = static_cast<char*>(std::realloc(ctx->clipboard_fallback, new_cap))) {
-                    ctx->clipboard_fallback = new_buf;
-                    ctx->clipboard_fallback_cap = new_cap;
+            if (text_len < static_cast<size_t>(UINT32_MAX)) {
+                const uint32_t need = static_cast<uint32_t>(text_len) + 1u;
+                if (need > ctx->clipboard_fallback_cap) {
+                    uint32_t new_cap = (ctx->clipboard_fallback_cap > 0u) ? ctx->clipboard_fallback_cap : 128u;
+                    while (new_cap < need) {
+                        if (new_cap > (UINT32_MAX / 2u)) {
+                            new_cap = need;
+                            break;
+                        }
+                        new_cap *= 2u;
+                    }
+                    if (char* new_buf = static_cast<char*>(std::realloc(ctx->clipboard_fallback, size_t(new_cap)))) {
+                        ctx->clipboard_fallback = new_buf;
+                        ctx->clipboard_fallback_cap = new_cap;
+                    }
                 }
-            }
-            if (ctx->clipboard_fallback && ctx->clipboard_fallback_cap >= need) {
-                if (text_len > 0u) std::memcpy(ctx->clipboard_fallback, plain_entry->bytes, text_len);
-                ctx->clipboard_fallback[text_len] = '\0';
+                if (ctx->clipboard_fallback && ctx->clipboard_fallback_cap >= need) {
+                    if (text_len > 0u) std::memcpy(ctx->clipboard_fallback, plain_entry->bytes, text_len);
+                    ctx->clipboard_fallback[text_len] = '\0';
+                } else if (ctx->clipboard_fallback && ctx->clipboard_fallback_cap > 0u) {
+                    ctx->clipboard_fallback[0] = '\0';
+                }
+            } else if (ctx->clipboard_fallback && ctx->clipboard_fallback_cap > 0u) {
+                ctx->clipboard_fallback[0] = '\0';
             }
         } else if (ctx->clipboard_fallback && ctx->clipboard_fallback_cap > 0u) {
             ctx->clipboard_fallback[0] = '\0';
@@ -1429,10 +1441,13 @@ bool macos_install_native_menu(Context* ctx, ::id app, ::id main_menu, ::id tgt)
 
     ::id cur_live = reinterpret_cast<GetIdFn>(objc_msgSend)(app, sel_registerName("mainMenu"));
     uint32_t existing_idx = UINT32_MAX;
+    bool cur_is_live_etch_menu = false;
     for (uint32_t i = 0u; i < g_macos_menu_stack.count; ++i) {
         if (g_macos_menu_stack.entries[i].ctx == ctx) {
             existing_idx = i;
-            break;
+        }
+        if (cur_live != nullptr && g_macos_menu_stack.entries[i].menu == cur_live) {
+            cur_is_live_etch_menu = true;
         }
     }
     if (existing_idx == UINT32_MAX) {
@@ -1452,7 +1467,7 @@ bool macos_install_native_menu(Context* ctx, ::id app, ::id main_menu, ::id tgt)
                     : nullptr;
                 g_macos_menu_stack.has_original = true;
             }
-        } else if (cur_live != g_macos_menu_stack.entries[g_macos_menu_stack.count - 1u].menu) {
+        } else if (!cur_is_live_etch_menu) {
             has_restore_host = true;
             restore_host_menu = cur_live
                 ? reinterpret_cast<RetainFn>(objc_msgSend)(cur_live, sel_registerName("retain"))
@@ -1468,7 +1483,7 @@ bool macos_install_native_menu(Context* ctx, ::id app, ::id main_menu, ::id tgt)
     }
 
     const MacOsMenuOwnerEntry prev_entry = g_macos_menu_stack.entries[existing_idx];
-    const bool host_replaced = (cur_live != g_macos_menu_stack.entries[g_macos_menu_stack.count - 1u].menu);
+    const bool host_replaced = !cur_is_live_etch_menu;
     bool new_has_restore_host = false;
     ::id new_restore_host_menu = nullptr;
     ::id release_old_host_menu = nullptr;
@@ -1712,13 +1727,16 @@ bool notify_desktop(Context* ctx, const DesktopNotificationDesc& desc) noexcept 
                 do {
                     waited = waitpid(pid1, &status, 0);
                 } while (waited < 0 && errno == EINTR);
+                const int wait_errno = (waited < 0) ? errno : 0;
                 int exec_err = 0;
                 ssize_t nread = -1;
                 do {
                     nread = read(exec_pipe[0], &exec_err, sizeof(exec_err));
                 } while (nread < 0 && errno == EINTR);
                 close(exec_pipe[0]);
-                spawn_ok = (waited == pid1 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && nread == 0);
+                const bool child_ok = (waited == pid1 && WIFEXITED(status) && WEXITSTATUS(status) == 0) ||
+                                      (waited < 0 && wait_errno == ECHILD);
+                spawn_ok = child_ok && (nread == 0);
             } else {
                 close(exec_pipe[0]);
                 close(exec_pipe[1]);
@@ -2012,20 +2030,6 @@ bool set_native_menu_bar(Context* ctx, SDL_Window* window, std::span<const MenuB
                 win32_menu_owner_get(hwnd) == target &&
                 target->native_menu_hwnd == hwnd)
             {
-                win32_detach_native_menu(target, true);
-                target->native_menu_item_count = 0u;
-                target->native_menu_head = 0u;
-                target->native_menu_count = 0u;
-            }
-        } else if (hwnd != nullptr) {
-            if (win32_menu_owner_get(hwnd) == target &&
-                target->native_menu_hwnd == hwnd)
-            {
-                win32_detach_native_menu(target, true);
-                target->native_menu_item_count = 0u;
-                target->native_menu_head = 0u;
-                target->native_menu_count = 0u;
-            } else if (target->native_menu_hwnd == nullptr) {
                 win32_detach_native_menu(target, true);
                 target->native_menu_item_count = 0u;
                 target->native_menu_head = 0u;

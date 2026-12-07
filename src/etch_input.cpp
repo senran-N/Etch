@@ -273,6 +273,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
 
     const auto forward_drag_pointer_to_other_windows = [&](SDL_Window* src_win, float local_x, float local_y, bool is_release) noexcept {
         if (!ctx->drag.active || !src_win) return;
+        if (!is_release && ctx->drag.drop_owner_resolved) return;
         int sx = 0, sy = 0;
         const bool have_src_pos = SDL_GetWindowPosition(src_win, &sx, &sy);
         if (is_release && have_src_pos) {
@@ -297,6 +298,21 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                 } else {
                     ctx->drag.hover_ui = ctx->active_ui;
                     ctx->drag.drop_owner_ui = ctx->active_ui;
+                }
+                if (ctx->drag.drop_owner_ui == ctx->active_ui) {
+                    ctx->drag.drop_logical_pos = ctx->active_ui->event_left_release_pos;
+                    ctx->drag.has_drop_logical_pos = ctx->active_ui->has_event_left_release_pos;
+                } else if (ctx->drag.drop_owner_ui->has_event_left_release_pos) {
+                    ctx->drag.drop_logical_pos = ctx->drag.drop_owner_ui->event_left_release_pos;
+                    ctx->drag.has_drop_logical_pos = true;
+                } else if (ctx->drag.drop_owner_ui->has_event_pointer) {
+                    ctx->drag.drop_logical_pos = ctx->drag.drop_owner_ui->event_pointer_pos;
+                    ctx->drag.has_drop_logical_pos = true;
+                } else if (ctx->drag.drop_owner_ui->has_pointer) {
+                    ctx->drag.drop_logical_pos = ctx->drag.drop_owner_ui->pointer_pos;
+                    ctx->drag.has_drop_logical_pos = true;
+                } else {
+                    ctx->drag.has_drop_logical_pos = false;
                 }
                 ctx->drag.drop_owner_resolved = true;
                 ctx->drag.drop_outside_windows = false;
@@ -363,17 +379,23 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             }
         }
 
+        const Vec2 winner_logical = winner
+            ? window_to_logical_pos_for(ctx, winner->window, winner_lx, winner_ly)
+            : Vec2{-1.0f, -1.0f};
+
         // Update only the single topmost matching window and clear stale pointers on all non-winners.
         for (uint32_t i = 0u; i < ctx->claimed_window_cap; ++i) {
             ClaimedWindowSlot* slot = ctx->claimed_windows[i];
             if (!slot || !slot->window || slot->window == src_win) continue;
             if (slot == winner) {
-                slot->ui.event_pointer_pos = window_to_logical_pos_for(ctx, slot->window, winner_lx, winner_ly);
+                slot->ui.event_pointer_pos = winner_logical;
                 slot->ui.has_event_pointer = true;
                 slot->ui.drag_forwarded_pointer = true;
                 if (is_release) {
                     slot->ui.event_pointer_down = false;
                     slot->ui.event_left_released_edge = true;
+                    slot->ui.event_left_release_pos = winner_logical;
+                    slot->ui.has_event_left_release_pos = true;
                 }
                 if (slot->ui.redraw_budget < 2u) slot->ui.redraw_budget = 2u;
             } else if (slot->ui.drag_forwarded_pointer || slot->ui.has_event_pointer) {
@@ -389,6 +411,8 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             ctx->drag.drop_owner_ui = winner ? &winner->ui : nullptr;
             ctx->drag.drop_owner_resolved = true;
             ctx->drag.drop_outside_windows = (winner == nullptr);
+            ctx->drag.drop_logical_pos = winner_logical;
+            ctx->drag.has_drop_logical_pos = (winner != nullptr);
         }
     };
 
@@ -436,6 +460,8 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                     ctx->active_ui->has_event_left_press_pos = true;
                 } else {
                     ctx->active_ui->event_left_released_edge = true;
+                    ctx->active_ui->event_left_release_pos = pos;
+                    ctx->active_ui->has_event_left_release_pos = true;
                 }
                 ctx->active_ui->has_event_pointer = true;
                 if (down) {
@@ -479,6 +505,8 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                     ctx->active_ui->has_event_right_press_pos = true;
                 } else {
                     ctx->active_ui->event_right_released_edge = true;
+                    ctx->active_ui->event_right_release_pos = pos;
+                    ctx->active_ui->has_event_right_release_pos = true;
                 }
                 request_redraw(ctx);
             }
@@ -766,13 +794,8 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                 if (ctx->drag.active || ctx->drag.drop_pending) {
                     clear_forwarded_drag_pointers(ctx->active_ui);
                     ctx->drag.active = false;
-                    ctx->drag.drop_pending = false;
-                    ctx->drag.accepted_this_frame = false;
-                    ctx->drag.drop_owner_resolved = false;
-                    ctx->drag.drop_outside_windows = false;
-                    ctx->drag.has_drop_screen_pos = false;
+                    ctx->drag.clear_drop();
                     ctx->drag.hover_ui = nullptr;
-                    ctx->drag.drop_owner_ui = nullptr;
                 }
                 if (ctx->active_ui->marquee_canvas_id != 0u) {
                     if (WidgetState* mws = state_map_find(&ctx->active_ui->states, ctx->active_ui->marquee_canvas_id)) {
@@ -884,9 +907,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                                            find_claimed_slot(ctx, kbd_focus) != nullptr);
                 if (!focus_in_ctx) {
                     ctx->drag.active = false;
-                    ctx->drag.drop_pending = false;
-                    ctx->drag.accepted_this_frame = false;
-                    ctx->drag.drop_owner_ui = nullptr;
+                    ctx->drag.clear_drop();
                 }
             }
             ctx->active_ui->space_down = false;
@@ -1003,11 +1024,9 @@ bool begin_drag_payload(
     if (!same_active_drag) {
         drag.hover_ui = ctx->active_ui;
     }
-    drag.drop_owner_ui = nullptr;
-    drag.drop_owner_resolved = false;
-    drag.drop_outside_windows = false;
-    drag.has_drop_screen_pos = false;
+    drag.clear_drop();
     drag.drop_screen_pos = {};
+    drag.drop_logical_pos = {};
     drag.kind_hash = kind_hash;
     drag.u64 = u64;
     drag.u32 = u32;
@@ -1076,8 +1095,12 @@ bool accept_drag_payload(uint32_t target_id, uint32_t kind_hash, DragPayloadView
         return false;
     }
     if (target_id != 0u) {
-        const bool over_target = hovered(target_id) ||
-            (ctx->active_ui->has_pointer && pointer_over_id(ctx->active_ui, target_id));
+        const bool over_target = ctx->drag.has_drop_logical_pos
+            ? hitbox_point_reaches_id(
+                  ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count,
+                  target_id, ctx->drag.drop_logical_pos)
+            : (hovered(target_id) ||
+               (ctx->active_ui->has_pointer && pointer_over_id(ctx->active_ui, target_id)));
         if (!over_target) {
             return false;
         }
@@ -1092,12 +1115,8 @@ bool accept_drag_payload(uint32_t target_id, uint32_t kind_hash, DragPayloadView
             .size = ctx->drag.size,
         };
     }
+    ctx->drag.clear_drop();
     ctx->drag.accepted_this_frame = true;
-    ctx->drag.drop_pending = false;
-    ctx->drag.drop_owner_ui = nullptr;
-    ctx->drag.drop_owner_resolved = false;
-    ctx->drag.drop_outside_windows = false;
-    ctx->drag.has_drop_screen_pos = false;
     return true;
 }
 
@@ -1108,25 +1127,33 @@ bool set_clipboard_text(const char* utf8_text) noexcept {
     bool fallback_ok = true;
     if (ctx) {
         const size_t len = std::strlen(src);
-        const uint32_t need = static_cast<uint32_t>(len + 1u);
-        if (need > ctx->clipboard_fallback_cap) {
-            uint32_t new_cap = (ctx->clipboard_fallback_cap > 0u) ? ctx->clipboard_fallback_cap : 128u;
-            while (new_cap < need) {
-                new_cap *= 2u;
+        if (len >= static_cast<size_t>(UINT32_MAX)) {
+            fallback_ok = false;
+        } else {
+            const uint32_t need = static_cast<uint32_t>(len) + 1u;
+            if (need > ctx->clipboard_fallback_cap) {
+                uint32_t new_cap = (ctx->clipboard_fallback_cap > 0u) ? ctx->clipboard_fallback_cap : 128u;
+                while (new_cap < need) {
+                    if (new_cap > (UINT32_MAX / 2u)) {
+                        new_cap = need;
+                        break;
+                    }
+                    new_cap *= 2u;
+                }
+                char* new_buf = static_cast<char*>(std::realloc(ctx->clipboard_fallback, size_t(new_cap)));
+                if (new_buf) {
+                    ctx->clipboard_fallback = new_buf;
+                    ctx->clipboard_fallback_cap = new_cap;
+                } else {
+                    fallback_ok = false;
+                }
             }
-            char* new_buf = static_cast<char*>(std::realloc(ctx->clipboard_fallback, new_cap));
-            if (new_buf) {
-                ctx->clipboard_fallback = new_buf;
-                ctx->clipboard_fallback_cap = new_cap;
-            } else {
-                fallback_ok = false;
+            if (ctx->clipboard_fallback && ctx->clipboard_fallback_cap >= need) {
+                if (len > 0u) {
+                    std::memcpy(ctx->clipboard_fallback, src, len);
+                }
+                ctx->clipboard_fallback[len] = '\0';
             }
-        }
-        if (ctx->clipboard_fallback && ctx->clipboard_fallback_cap >= need) {
-            if (len > 0u) {
-                std::memcpy(ctx->clipboard_fallback, src, len);
-            }
-            ctx->clipboard_fallback[len] = '\0';
         }
     }
     if (!ctx || !ctx->headless) {

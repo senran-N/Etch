@@ -4437,14 +4437,9 @@ void release_window_impl(Context* ctx, SDL_Window* window, bool destroying) noex
         }
         if (ctx->drag.source_window == window || ctx->drag.drop_owner_ui == &slot.ui) {
             ctx->drag.active = false;
-            ctx->drag.drop_pending = false;
-            ctx->drag.accepted_this_frame = false;
-            ctx->drag.drop_owner_resolved = false;
-            ctx->drag.drop_outside_windows = false;
-            ctx->drag.has_drop_screen_pos = false;
+            ctx->drag.clear_drop();
             ctx->drag.source_window = nullptr;
             ctx->drag.hover_ui = nullptr;
-            ctx->drag.drop_owner_ui = nullptr;
         }
         WindowUiState* saved = ctx->active_ui;
         const bool was_active_ui = (saved == &slot.ui);

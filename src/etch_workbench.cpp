@@ -252,10 +252,22 @@ TerminalGridResult terminal_grid_run(const TerminalGridDesc& d,const void* cells
     int32_t auto_url_row = -1;
     uint32_t auto_url_col0 = 0u;
     uint32_t auto_url_col1 = 0u;
-    if (res.hovered && prev_bounds.w > 0.0f && prev_bounds.h > 0.0f && ui.has_pointer) {
-        const int32_t hc = static_cast<int32_t>(std::floor((ui.pointer_pos.x - prev_bounds.x) / d.cell_width_px));
-        const int32_t hr = static_cast<int32_t>(std::floor((ui.pointer_pos.y - prev_bounds.y) / d.line_height_px));
+    auto cell_at_screen_pos = [&](Vec2 pt, int32_t* out_col, int32_t* out_row) noexcept -> bool {
+        if (prev_bounds.w <= 0.0f || prev_bounds.h <= 0.0f) return false;
+        Vec2 local = { pt.x - prev_bounds.x, pt.y - prev_bounds.y };
+        (void)screen_to_element_local(d.id, pt, &local);
+        const int32_t hc = static_cast<int32_t>(std::floor(local.x / d.cell_width_px));
+        const int32_t hr = static_cast<int32_t>(std::floor(local.y / d.line_height_px));
         if (hc >= 0 && uint32_t(hc) < d.columns && hr >= 0 && uint32_t(hr) < d.rows) {
+            *out_col = hc;
+            *out_row = hr;
+            return true;
+        }
+        return false;
+    };
+    if (res.hovered && prev_bounds.w > 0.0f && prev_bounds.h > 0.0f && ui.has_pointer) {
+        int32_t hc = -1, hr = -1;
+        if (cell_at_screen_pos(ui.pointer_pos, &hc, &hr)) {
             res.hovered_col = hc;
             res.hovered_row = hr;
             const size_t row_off = ((size_t(d.first_row) + size_t(hr)) % ring_rows) * d.columns;
@@ -429,6 +441,16 @@ TerminalGridResult terminal_grid_run(const TerminalGridDesc& d,const void* cells
             (term_cold->term_mouse_btn == 2u && mdown && ui.middle_active_id == d.id) ||
             (term_cold->term_mouse_btn == 3u && rdown);
         if (pressed_btn != 0u) {
+            const Vec2 press_pt = (pressed_btn == 1u)
+                ? (ui.has_left_press_pos ? ui.left_press_pos : ui.pointer_pos)
+                : ((pressed_btn == 2u) ? ui.middle_press_pos : ui.right_press_pos);
+            int32_t pc = -1, pr = -1;
+            if (cell_at_screen_pos(press_pt, &pc, &pr)) {
+                res.hovered_col = pc;
+                res.hovered_row = pr;
+                term_cold->term_last_col = pc;
+                term_cold->term_last_row = pr;
+            }
             res.mouse_down = true;
             res.mouse_button = pressed_btn;
             const bool released_same_frame =

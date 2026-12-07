@@ -1368,20 +1368,10 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
             ? ctx->drag.drop_owner_ui
             : (ctx->drag.source_window ? window_ui(ctx, ctx->drag.source_window) : ctx->active_ui);
         if (ctx->drag.accepted_this_frame) {
-            ctx->drag.drop_pending = false;
-            ctx->drag.accepted_this_frame = false;
-            ctx->drag.drop_owner_ui = nullptr;
-            ctx->drag.drop_owner_resolved = false;
-            ctx->drag.drop_outside_windows = false;
-            ctx->drag.has_drop_screen_pos = false;
+            ctx->drag.clear_drop();
         } else if (!expiry_owner || ctx->active_ui == expiry_owner) {
             if (ctx->active_ui->seen_drag_drop_epoch == ctx->drag.drop_epoch) {
-                ctx->drag.drop_pending = false;
-                ctx->drag.accepted_this_frame = false;
-                ctx->drag.drop_owner_ui = nullptr;
-                ctx->drag.drop_owner_resolved = false;
-                ctx->drag.drop_outside_windows = false;
-                ctx->drag.has_drop_screen_pos = false;
+                ctx->drag.clear_drop();
             } else {
                 ctx->active_ui->seen_drag_drop_epoch = ctx->drag.drop_epoch;
             }
@@ -1478,6 +1468,11 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->has_left_press_pos = pressed_this_frame &&
         (ctx->active_ui->has_event_left_press_pos || ctx->active_ui->has_pointer);
     ctx->active_ui->has_event_left_press_pos = false;
+    ctx->active_ui->left_release_pos = ctx->active_ui->has_event_left_release_pos
+        ? ctx->active_ui->event_left_release_pos : pointer_pos;
+    ctx->active_ui->has_left_release_pos = (released_this_frame || had_left_release) &&
+        (ctx->active_ui->has_event_left_release_pos || ctx->active_ui->has_pointer);
+    ctx->active_ui->has_event_left_release_pos = false;
 
     const bool had_middle_press = ctx->active_ui->event_middle_pressed_edge;
     const bool had_middle_release = ctx->active_ui->event_middle_released_edge;
@@ -1513,6 +1508,11 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->has_right_press_pos = right_pressed_this_frame &&
         (ctx->active_ui->has_event_right_press_pos || ctx->active_ui->has_pointer);
     ctx->active_ui->has_event_right_press_pos = false;
+    ctx->active_ui->right_release_pos = ctx->active_ui->has_event_right_release_pos
+        ? ctx->active_ui->event_right_release_pos : pointer_pos;
+    ctx->active_ui->has_right_release_pos = (right_released_this_frame || had_right_release) &&
+        (ctx->active_ui->has_event_right_release_pos || ctx->active_ui->has_pointer);
+    ctx->active_ui->has_event_right_release_pos = false;
     if (right_pressed_this_frame || middle_pressed_this_frame) ctx->active_ui->keyboard_focus_active = false;
     ctx->active_ui->right_clicked_any_this_frame = false;
 
@@ -1569,10 +1569,11 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     };
     const uint32_t hovered_span_id = (ctx->active_ui->has_pointer && pointer_pos.x >= 0.0f && pointer_pos.y >= 0.0f)
         ? ctx->active_ui->hovered_span_id : 0u;
-    if (hovered_span_id != 0u) {
-        WidgetState* sws = state_map_find(&ctx->active_ui->states, hovered_span_id);
+    auto ensure_span_widget = [&](uint32_t span_id) noexcept -> WidgetState* {
+        if (span_id == 0u) return nullptr;
+        WidgetState* sws = state_map_find(&ctx->active_ui->states, span_id);
         if (!sws && ctx->active_ui->has_lazy_selectable) {
-            sws = state_map_get_or_insert(*ctx->active_ui, hovered_span_id);
+            sws = state_map_get_or_insert(*ctx->active_ui, span_id);
             if (sws) {
                 sws->is_user_element = true;
                 sws->is_text_span = true;
@@ -1580,7 +1581,30 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                 sws->is_focusable = true;
             }
         }
-        if (sws) {
+        return sws;
+    };
+    auto hit_test_point = [&](Vec2 pt, uint32_t* out_span_id) noexcept -> std::span<const uint32_t> {
+        if (ctx->active_ui->has_pointer && pt.x == pointer_pos.x && pt.y == pointer_pos.y) {
+            *out_span_id = hovered_span_id;
+            return over;
+        }
+        *out_span_id = 0u;
+        const HitboxEntry* hbs = ctx->active_ui->hitboxes.data;
+        const uint32_t hb_count = ctx->active_ui->hitboxes.count;
+        if (!hbs || hb_count == 0u) return {};
+        uint32_t span_hit = 0u;
+        const uint32_t depth = hitbox_count_chain_at_point(hbs, hb_count, pt, &span_hit);
+        if (pt.x >= 0.0f && pt.y >= 0.0f) {
+            *out_span_id = span_hit;
+        }
+        if (depth == 0u) return {};
+        uint32_t* ids = ctx->frame_arena.alloc_uninit<uint32_t>(depth);
+        if (!ids) return {};
+        const uint32_t written = hitbox_fill_chain_at_point(hbs, hb_count, pt, ids, depth, &span_hit);
+        return { ids, written };
+    };
+    if (hovered_span_id != 0u) {
+        if (WidgetState* sws = ensure_span_widget(hovered_span_id)) {
             sws->span_hovered = true;
             track_widget_input_edges(*ctx->active_ui, *sws);
         }
@@ -1588,25 +1612,34 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     bool pan_started_this_frame = false;
 
     if (middle_pressed_this_frame && middle_down) {
-        if (WidgetState* cws = resolve_canvas_owner(ctx, over)) {
+        const Vec2 mid_pt = ctx->active_ui->has_middle_press_pos ? ctx->active_ui->middle_press_pos : pointer_pos;
+        const size_t mid_mark = ctx->frame_arena.mark();
+        uint32_t mid_span = 0u;
+        const std::span<const uint32_t> mid_over = hit_test_point(mid_pt, &mid_span);
+        if (WidgetState* cws = resolve_canvas_owner(ctx, mid_over)) {
             ctx->active_ui->pan_canvas_id = cws->key;
             pan_started_this_frame = true;
             request_redraw(ctx);
         }
+        ctx->frame_arena.rewind(mid_mark);
     }
 
     if (right_pressed_this_frame) {
-        ctx->active_ui->right_press_origin = ctx->active_ui->has_right_press_pos
+        const Vec2 right_pt = ctx->active_ui->has_right_press_pos
             ? ctx->active_ui->right_press_pos : pointer_pos;
+        ctx->active_ui->right_press_origin = right_pt;
         ctx->active_ui->right_drag_exceeded = false;
         ctx->active_ui->right_active_id = 0u;
-        if (WidgetState* rws = find_topmost_user_element(ctx, over, hovered_span_id)) {
-            if (!ctx->active_ui->has_right_press_pos ||
-                hitbox_point_reaches_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, rws->key, ctx->active_ui->right_press_pos))
-            {
-                ctx->active_ui->right_active_id = rws->key;
-            }
+        const size_t rpress_mark = ctx->frame_arena.mark();
+        uint32_t right_span_id = 0u;
+        const std::span<const uint32_t> right_over = hit_test_point(right_pt, &right_span_id);
+        if (right_span_id != 0u) {
+            (void)ensure_span_widget(right_span_id);
         }
+        if (WidgetState* rws = find_topmost_user_element(ctx, right_over, right_span_id)) {
+            ctx->active_ui->right_active_id = rws->key;
+        }
+        ctx->frame_arena.rewind(rpress_mark);
     }
     if (right_down && !ctx->active_ui->right_drag_exceeded &&
         ctx->active_ui->has_pointer)
@@ -1624,19 +1657,27 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
             }
         }
     } else if (right_released_this_frame) {
+        const bool use_rrel = ctx->active_ui->has_right_release_pos;
+        const Vec2 rrel_pt = use_rrel ? ctx->active_ui->right_release_pos : pointer_pos;
         bool drag_exceeded = ctx->active_ui->right_drag_exceeded;
-        if (!drag_exceeded && ctx->active_ui->has_pointer) {
-            const float dx = pointer_pos.x - ctx->active_ui->right_press_origin.x;
-            const float dy = pointer_pos.y - ctx->active_ui->right_press_origin.y;
+        if (!drag_exceeded && (use_rrel || ctx->active_ui->has_pointer)) {
+            const float dx = rrel_pt.x - ctx->active_ui->right_press_origin.x;
+            const float dy = rrel_pt.y - ctx->active_ui->right_press_origin.y;
             drag_exceeded = (dx * dx + dy * dy > 16.0f);
         }
         if (!drag_exceeded) {
             ctx->active_ui->right_clicked_any_this_frame = true;
             if (ctx->active_ui->right_active_id != 0u) {
                 if (WidgetState* ws = state_map_find(&ctx->active_ui->states, ctx->active_ui->right_active_id)) {
-                    const bool over_right = ws->is_text_span
-                        ? ws->span_hovered
-                        : pointer_over_id(ctx->active_ui, ctx->active_ui->right_active_id);
+                    const bool moved_after_release = use_rrel &&
+                        (!ctx->active_ui->has_pointer || rrel_pt.x != pointer_pos.x || rrel_pt.y != pointer_pos.y);
+                    const bool over_right = moved_after_release
+                        ? (ws->is_text_span
+                            ? (hitbox_winning_span_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, rrel_pt) == ws->key)
+                            : hitbox_point_reaches_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, ws->key, rrel_pt))
+                        : (ws->is_text_span
+                            ? ws->span_hovered
+                            : pointer_over_id(ctx->active_ui, ctx->active_ui->right_active_id));
                     if (ws->is_user_element && over_right) {
                         ws->right_clicked_this_frame = true;
                         track_widget_input_edges(*ctx->active_ui, *ws);
@@ -1649,28 +1690,33 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     }
 
     if (pressed_this_frame) {
-        ctx->active_ui->left_press_origin = pointer_pos;
+        const Vec2 left_pt = ctx->active_ui->has_left_press_pos
+            ? ctx->active_ui->left_press_pos : pointer_pos;
+        ctx->active_ui->left_press_origin = left_pt;
         ctx->active_ui->left_max_drag_dist_sq = 0.0f;
         clear_pressed_widget(*ctx->active_ui);
-        WidgetState* space_pan_canvas = (ctx->active_ui->space_down && ctx->active_ui->focus_id == 0u) ? resolve_canvas_owner(ctx, over) : nullptr;
+        const size_t press_mark = ctx->frame_arena.mark();
+        uint32_t press_span_id = 0u;
+        const std::span<const uint32_t> press_over = hit_test_point(left_pt, &press_span_id);
+        WidgetState* space_pan_canvas = (ctx->active_ui->space_down && ctx->active_ui->focus_id == 0u) ? resolve_canvas_owner(ctx, press_over) : nullptr;
         if (space_pan_canvas) {
             ctx->active_ui->pan_canvas_id = space_pan_canvas->key;
             pan_started_this_frame = true;
             request_redraw(ctx);
         } else {
             bool handled_scrollbar = false;
-            for (int32_t i = static_cast<int32_t>(over.size()) - 1; i >= 0; --i) {
-                WidgetState* ws = state_map_find(&ctx->active_ui->states, over[static_cast<size_t>(i)]);
+            for (int32_t i = static_cast<int32_t>(press_over.size()) - 1; i >= 0; --i) {
+                WidgetState* ws = state_map_find(&ctx->active_ui->states, press_over[static_cast<size_t>(i)]);
                 if (!ws || !ws->is_user_element) continue;
                 for(uint32_t axis=0;axis<2;++axis) {
                     const bool horizontal=axis==1;
                     const ScrollbarGeom sb = horizontal
                         ? compute_hscrollbar_geom(ws)
                         : compute_vscrollbar_geom(ws, ctx->effective_layout_direction == LayoutDirection::Rtl);
-                    if(!sb.visible || !sb.hit_track.contains(pointer_pos)) continue;
+                    if(!sb.visible || !sb.hit_track.contains(left_pt)) continue;
                     ctx->active_ui->active_id=id_index(ws->key,horizontal ? kScrollbarXTag : kScrollbarYTag);
                     ws->scroll_vel={};if (ws->cold) ws->cold->vscroll_vel_y=0;
-                    const float pointer=horizontal ? pointer_pos.x : pointer_pos.y;
+                    const float pointer=horizontal ? left_pt.x : left_pt.y;
                     const float start=horizontal ? sb.thumb.x : sb.thumb.y,length=horizontal ? sb.thumb.w : sb.thumb.h;
                     ctx->active_ui->scrollbar_drag_grab_offset=clamp_range(pointer-start,0,length);
                     if(pointer<start || pointer>start+length) {
@@ -1684,11 +1730,11 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
             if (!handled_scrollbar) {
                 uint32_t top_hit = 0u;
                 uint32_t top_focus = 0u;
-                if (hovered_span_id != 0u) {
-                    if (WidgetState* sws = state_map_find(&ctx->active_ui->states, hovered_span_id)) {
+                if (press_span_id != 0u) {
+                    if (WidgetState* sws = ensure_span_widget(press_span_id)) {
                         if (sws->is_user_element) {
-                            top_hit = hovered_span_id;
-                            if (sws->is_focusable) top_focus = hovered_span_id;
+                            top_hit = press_span_id;
+                            if (sws->is_focusable) top_focus = press_span_id;
                             sws->pressed_down = true;
                             sws->pressed_this_frame = true;
                             ctx->active_ui->pressed_state_id = sws->key;
@@ -1699,8 +1745,8 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                         }
                     }
                 }
-                for (int32_t i = static_cast<int32_t>(over.size()) - 1; i >= 0; --i) {
-                    const uint32_t oid = over[static_cast<size_t>(i)];
+                for (int32_t i = static_cast<int32_t>(press_over.size()) - 1; i >= 0; --i) {
+                    const uint32_t oid = press_over[static_cast<size_t>(i)];
                     WidgetState* ws = state_map_find(&ctx->active_ui->states, oid);
                     if (ws && ws->is_user_element) {
                         if (top_hit == 0u) {
@@ -1717,7 +1763,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                                 if (cc->canvas_marquee_enabled) {
                                     if (ctx->active_ui->marquee_canvas_id == 0u) {
                                         ctx->active_ui->marquee_canvas_id = oid;
-                                        const Vec2 start_w = canvas_screen_to_world(ws, pointer_pos);
+                                        const Vec2 start_w = canvas_screen_to_world(ws, left_pt);
                                         cc->canvas_marquee_start_world = start_w;
                                         cc->canvas_marquee_world = Rect{ start_w.x, start_w.y, 0.0f, 0.0f };
                                         cc->canvas_marquee_active = true;
@@ -1748,6 +1794,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                 }
             }
         }
+        ctx->frame_arena.rewind(press_mark);
     }
 
     if (pointer_down && ctx->active_ui->active_id != 0u) {
@@ -1823,6 +1870,29 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                 ctx->drag.drop_owner_resolved = true;
                 ctx->drag.drop_outside_windows = false;
             }
+            if (!ctx->drag.has_drop_logical_pos && !ctx->drag.drop_outside_windows) {
+                const WindowUiState* owner = ctx->drag.drop_owner_ui ? ctx->drag.drop_owner_ui : ctx->active_ui;
+                if (owner == ctx->active_ui) {
+                    if (ctx->active_ui->has_left_release_pos) {
+                        ctx->drag.drop_logical_pos = ctx->active_ui->left_release_pos;
+                        ctx->drag.has_drop_logical_pos = true;
+                    } else if (ctx->active_ui->has_pointer) {
+                        ctx->drag.drop_logical_pos = pointer_pos;
+                        ctx->drag.has_drop_logical_pos = true;
+                    }
+                } else if (owner) {
+                    if (owner->has_event_left_release_pos) {
+                        ctx->drag.drop_logical_pos = owner->event_left_release_pos;
+                        ctx->drag.has_drop_logical_pos = true;
+                    } else if (owner->has_event_pointer) {
+                        ctx->drag.drop_logical_pos = owner->event_pointer_pos;
+                        ctx->drag.has_drop_logical_pos = true;
+                    } else if (owner->has_pointer) {
+                        ctx->drag.drop_logical_pos = owner->pointer_pos;
+                        ctx->drag.has_drop_logical_pos = true;
+                    }
+                }
+            }
             ++ctx->drag.drop_epoch;
             if (ctx->drag.drop_owner_ui == ctx->active_ui ||
                 (ctx->drag.drop_owner_ui == nullptr &&
@@ -1866,6 +1936,15 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
             ctx->drag.drop_owner_ui = ctx->active_ui;
             ctx->drag.drop_owner_resolved = true;
             ctx->drag.drop_outside_windows = false;
+        }
+        if (!ctx->drag.has_drop_logical_pos && !ctx->drag.drop_outside_windows) {
+            if (ctx->active_ui->has_left_release_pos) {
+                ctx->drag.drop_logical_pos = ctx->active_ui->left_release_pos;
+                ctx->drag.has_drop_logical_pos = true;
+            } else if (ctx->active_ui->has_pointer) {
+                ctx->drag.drop_logical_pos = pointer_pos;
+                ctx->drag.has_drop_logical_pos = true;
+            }
         }
         ++ctx->drag.drop_epoch;
         if (ctx->drag.drop_owner_ui == ctx->active_ui) {

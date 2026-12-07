@@ -3548,6 +3548,78 @@ bool hitbox_point_reaches_id(
     return false;
 }
 
+uint32_t hitbox_winning_span_id(
+    const HitboxEntry* hitboxes,
+    uint32_t count,
+    Vec2 pos) noexcept
+{
+    if (!hitboxes || count == 0u) return 0u;
+    const uint32_t winner_idx = hitbox_find_topmost(hitboxes, count, pos);
+    if (winner_idx == UINT32_MAX) return 0u;
+    const HitboxEntry& winner = hitboxes[winner_idx];
+    return winner.is_text_span ? winner.id : 0u;
+}
+
+uint32_t hitbox_count_chain_at_point(
+    const HitboxEntry* hitboxes,
+    uint32_t count,
+    Vec2 pos,
+    uint32_t* out_span_id) noexcept
+{
+    if (out_span_id) *out_span_id = 0u;
+    if (!hitboxes || count == 0u) return 0u;
+    const uint32_t winner_idx = hitbox_find_topmost(hitboxes, count, pos);
+    if (winner_idx == UINT32_MAX) return 0u;
+    const HitboxEntry& winner = hitboxes[winner_idx];
+    if (winner.is_text_span && out_span_id) *out_span_id = winner.id;
+    uint32_t n = 0u;
+    uint32_t cur = winner_idx;
+    for (;;) {
+        const HitboxEntry& h = hitboxes[cur];
+        if (h.behavior != HitboxBehavior::Passthrough) {
+            if (h.id != 0u && !h.is_text_span) ++n;
+            if (h.is_floating_root) break;
+        }
+        if (h.parent_idx >= cur) break;
+        cur = h.parent_idx;
+    }
+    return n;
+}
+
+uint32_t hitbox_fill_chain_at_point(
+    const HitboxEntry* hitboxes,
+    uint32_t count,
+    Vec2 pos,
+    uint32_t* out_ids,
+    uint32_t out_cap,
+    uint32_t* out_span_id) noexcept
+{
+    if (out_span_id) *out_span_id = 0u;
+    if (!hitboxes || count == 0u) return 0u;
+    const uint32_t winner_idx = hitbox_find_topmost(hitboxes, count, pos);
+    if (winner_idx == UINT32_MAX) return 0u;
+    const HitboxEntry& winner = hitboxes[winner_idx];
+    if (winner.is_text_span && out_span_id) *out_span_id = winner.id;
+    uint32_t n = 0u;
+    uint32_t cur = winner_idx;
+    for (;;) {
+        const HitboxEntry& h = hitboxes[cur];
+        if (h.behavior != HitboxBehavior::Passthrough) {
+            if (h.id != 0u && !h.is_text_span) {
+                if (out_ids && n < out_cap) out_ids[n++] = h.id;
+                else break;
+            }
+            if (h.is_floating_root) break;
+        }
+        if (h.parent_idx >= cur) break;
+        cur = h.parent_idx;
+    }
+    if (n > 1u && out_ids) {
+        std::reverse(out_ids, out_ids + n);
+    }
+    return n;
+}
+
 // ============================================================================
 // Dirty Subtree Cache Helpers
 // ============================================================================

@@ -1012,7 +1012,206 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
             check(surv_leaf2 != 0u && surv_leaf2 == dock_find_pane_leaf(lt_dst, lt_inact) &&
                   dock_active_pane(lt_dst, surv_leaf2) == lt_act, __LINE__);
         }
+
+        // Wave 6A Findings 2 & 3:
+        // (a) Same-DockSpace Left/Top transfer onto an inactive tab preserves the destination's original active tab!
+        // (b) Splitting the currently focused destination leaf (via dock_transfer_pane or dock_dock_pane) moves
+        //     dock_focused_leaf() to the surviving child leaf containing the original tabs (never an internal split)!
+        {
+            const uint32_t sd = id("w6a_same_dk");
+            const uint32_t sd_root = dock_reset_root(sd);
+            uint32_t sd_l = 0u, sd_r = 0u;
+            check(sd_root != 0u && dock_split_node(sd, sd_root, Axis::Row, 0.5f, &sd_l, &sd_r), __LINE__);
+            const uint32_t p_act = id("w6a_sd_act"), p_inact = id("w6a_sd_inact");
+            const uint32_t p_mv_l = id("w6a_sd_mv_l"), p_mv_t = id("w6a_sd_mv_t");
+            check(dock_add_pane(sd, sd_r, {.id = p_act, .title = str_lit("Act")}) &&
+                  dock_add_pane(sd, sd_r, {.id = p_inact, .title = str_lit("Inact")}) &&
+                  dock_add_pane(sd, sd_l, {.id = p_mv_l, .title = str_lit("MvL")}) &&
+                  dock_add_pane(sd, sd_l, {.id = p_mv_t, .title = str_lit("MvT")}), __LINE__);
+            dock_activate_pane(sd, p_act);
+            check(dock_active_pane(sd, sd_r) == p_act, __LINE__);
+            // Same-DockSpace Left transfer onto inactive tab: original active tab p_act must stay active!
+            check(dock_transfer_pane(sd, sd, p_mv_l, p_inact, DockZone::Left), __LINE__);
+            const uint32_t surv_l = dock_find_pane_leaf(sd, p_act);
+            check(surv_l != 0u && surv_l == dock_find_pane_leaf(sd, p_inact) &&
+                  dock_active_pane(sd, surv_l) == p_act, __LINE__);
+            // Same-DockSpace Top transfer onto inactive tab: original active tab p_act must stay active!
+            check(dock_transfer_pane(sd, sd, p_mv_t, p_inact, DockZone::Top), __LINE__);
+            const uint32_t surv_t = dock_find_pane_leaf(sd, p_act);
+            check(surv_t != 0u && surv_t == dock_find_pane_leaf(sd, p_inact) &&
+                  dock_active_pane(sd, surv_t) == p_act, __LINE__);
+        }
         end_frame(test);
+
+        // Wave 6A Finding 3: dock_focused_leaf() must remain a valid leaf holding the original tabs
+        // after splitting a focused destination leaf via cross-dock transfer (Left & Right).
+        {
+            const uint32_t fd_src = id("w6a_foc_src");
+            const uint32_t fd_dst = id("w6a_foc_dst");
+            const uint32_t fd_rs = dock_reset_root(fd_src);
+            const uint32_t fd_rd = dock_reset_root(fd_dst);
+            const uint32_t fp_orig = id("w6a_foc_orig");
+            const uint32_t fp_in1 = id("w6a_foc_in1");
+            const uint32_t fp_in2 = id("w6a_foc_in2");
+            check(fd_rs != 0u && fd_rd != 0u &&
+                  dock_add_pane(fd_dst, fd_rd, {.id = fp_orig, .title = str_lit("Orig")}) &&
+                  dock_add_pane(fd_src, fd_rs, {.id = fp_in1, .title = str_lit("In1")}) &&
+                  dock_add_pane(fd_src, fd_rs, {.id = fp_in2, .title = str_lit("In2")}), __LINE__);
+            // Render one frame so dock_focused_leaf(fd_dst) initializes to fd_rd.
+            begin_frame(test, {.viewport_w = 400, .viewport_h = 200, .dt_seconds = 1.f/60.f});
+            begin_dock_space({.id = fd_dst, .width = Sizing::fixed(360.0f), .height = Sizing::fixed(180.0f)});
+            while (next_dock_pane() != 0u) {}
+            end_dock_space();
+            end_frame(test);
+            check(dock_focused_leaf(fd_dst) == fd_rd, __LINE__);
+
+            // Split focused leaf Left: focused leaf must follow fp_orig (NOT stay on internal split fd_rd!).
+            check(dock_transfer_pane(fd_src, fd_dst, fp_in1, fp_orig, DockZone::Left), __LINE__);
+            const uint32_t orig_leaf_1 = dock_find_pane_leaf(fd_dst, fp_orig);
+            check(orig_leaf_1 != 0u && orig_leaf_1 != fd_rd &&
+                  dock_focused_leaf(fd_dst) == orig_leaf_1 &&
+                  dock_active_pane(fd_dst, dock_focused_leaf(fd_dst)) == fp_orig, __LINE__);
+
+            // Split focused leaf Right: focused leaf must follow fp_orig again (never an internal split!).
+            check(dock_transfer_pane(fd_src, fd_dst, fp_in2, fp_orig, DockZone::Right), __LINE__);
+            const uint32_t orig_leaf_2 = dock_find_pane_leaf(fd_dst, fp_orig);
+            check(orig_leaf_2 != 0u && orig_leaf_2 != orig_leaf_1 &&
+                  dock_focused_leaf(fd_dst) == orig_leaf_2 &&
+                  dock_active_pane(fd_dst, dock_focused_leaf(fd_dst)) == fp_orig, __LINE__);
+        }
+
+        // Wave 6A Finding 4: translated dock leaf drop zone must inverse-transform pointer into leaf-local coords!
+        {
+            const uint32_t tx_dk = id("w6a_tx_dk");
+            const uint32_t tx_root = dock_reset_root(tx_dk);
+            const uint32_t tx_p1 = id("w6a_tx_p1");
+            const uint32_t tx_p2 = id("w6a_tx_p2");
+            check(tx_root != 0u &&
+                  dock_add_pane(tx_dk, tx_root, {.id = tx_p1, .title = str_lit("One")}) &&
+                  dock_add_pane(tx_dk, tx_root, {.id = tx_p2, .title = str_lit("Two")}), __LINE__);
+            auto run_tx_dock = [&](Vec2 ptr = {-1.0f, -1.0f}, bool down = false) noexcept {
+                begin_frame(test, {.viewport_w = 500, .viewport_h = 320, .dt_seconds = 1.f/60.f,
+                                   .pointer_pos = ptr, .pointer_down = down});
+                push_layer({.translate = {180.0f, 80.0f}});
+                begin_dock_space({.id = tx_dk, .width = Sizing::fixed(240.0f), .height = Sizing::fixed(160.0f)});
+                while (next_dock_pane() != 0u) {}
+                end_dock_space();
+                pop_layer();
+                end_frame(test);
+            };
+            run_tx_dock();
+            // Visual leaf bounds are translated by (+180, +80) -> screen [180..420, 80..240].
+            // Untransformed element_bounds(leaf) is [0..240, 0..160].
+            // Drop at screen (400, 180) which is local (220, 100) -> Right zone, OUTSIDE untransformed x < 240!
+            ElementGeometry tab1_geo = {};
+            const uint32_t tx_tab1 = id_index(tx_p1, 0xD300u);
+            check(element_geometry(tx_tab1, &tab1_geo), __LINE__);
+            const Vec2 t1_pt = {tab1_geo.bounds.x + 8.0f, tab1_geo.bounds.y + 8.0f};
+            run_tx_dock(t1_pt, true);
+            run_tx_dock({t1_pt.x + 20.0f, t1_pt.y + 40.0f}, true); // drag past 4px threshold
+            run_tx_dock({400.0f, 180.0f}, true);                   // hover translated Right zone
+            run_tx_dock({400.0f, 180.0f}, false);                  // drop in translated Right zone
+            check(dock_find_pane_leaf(tx_dk, tx_p1) != 0u &&
+                  dock_find_pane_leaf(tx_dk, tx_p2) != 0u &&
+                  dock_find_pane_leaf(tx_dk, tx_p1) != dock_find_pane_leaf(tx_dk, tx_p2), __LINE__);
+        }
+
+        // Wave 6A Finding 5: mouse motion queued AFTER SDL_EVENT_MOUSE_BUTTON_UP before begin_frame
+        // must NOT change accept_drag_payload target, dock drop-zone selection, or dock tear-off!
+        {
+            // (a) Widget accept_drag_payload: release over target A, then move over target B before frame.
+            const uint32_t d_src = id("w6a_rel_drag_src");
+            const uint32_t d_a = id("w6a_rel_drop_a");
+            const uint32_t d_b = id("w6a_rel_drop_b");
+            constexpr uint32_t kRelKind = 0x57364101u;
+            bool accepted_a = false, accepted_b = false;
+            auto run_dnd = [&]() noexcept {
+                begin_frame(test, {.viewport_w = 400, .viewport_h = 160, .dt_seconds = 1.f/60.f});
+                begin_box({.axis = Axis::Row, .width = Sizing::fixed(360.0f), .height = Sizing::fixed(80.0f), .gap = 20.0f});
+                box({.id = d_src, .width = Sizing::fixed(80.0f), .height = Sizing::fixed(60.0f), .background = Color::rgb_hex(0x334155)});
+                if (dragging(d_src, 4.0f) && !is_dragging_payload(kRelKind)) {
+                    (void)begin_drag_payload(d_src, kRelKind, str_lit("Item"), nullptr, 0u, 7u, 99u);
+                }
+                box({.id = d_a, .width = Sizing::fixed(80.0f), .height = Sizing::fixed(60.0f), .background = Color::rgb_hex(0x1E293B)});
+                if (accept_drag_payload(d_a, kRelKind, nullptr)) accepted_a = true;
+                box({.id = d_b, .width = Sizing::fixed(80.0f), .height = Sizing::fixed(60.0f), .background = Color::rgb_hex(0x0F172A)});
+                if (accept_drag_payload(d_b, kRelKind, nullptr)) accepted_b = true;
+                end_box();
+                end_frame(test);
+            };
+            auto send_lbtn = [&](uint32_t type, float x, float y) noexcept {
+                SDL_Event ev = {};
+                ev.type = type;
+                if (type == SDL_EVENT_MOUSE_MOTION) {
+                    ev.motion.x = x;
+                    ev.motion.y = y;
+                } else {
+                    ev.button.button = SDL_BUTTON_LEFT;
+                    ev.button.x = x;
+                    ev.button.y = y;
+                    ev.button.clicks = 1u;
+                }
+                process_event(test, ev);
+            };
+            run_dnd();
+            const Rect r_src = element_bounds(d_src);
+            const Rect r_a = element_bounds(d_a);
+            const Rect r_b = element_bounds(d_b);
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, r_src.x + 20.0f, r_src.y + 20.0f);
+            run_dnd();
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, r_a.x + 20.0f, r_a.y + 20.0f);
+            run_dnd();
+            check(is_dragging_payload(kRelKind), __LINE__);
+            // Release over A, then move over B before begin_frame!
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, r_a.x + 20.0f, r_a.y + 20.0f);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, r_b.x + 20.0f, r_b.y + 20.0f);
+            run_dnd();
+            check(accepted_a && !accepted_b, __LINE__);
+
+            // (b) Dock drop-zone & tear-off latch release pos across post-release motion:
+            const uint32_t rd_dk = id("w6a_rel_dock");
+            const uint32_t rd_root = dock_reset_root(rd_dk);
+            const uint32_t rd_p1 = id("w6a_rel_p1");
+            const uint32_t rd_p2 = id("w6a_rel_p2");
+            check(rd_root != 0u &&
+                  dock_add_pane(rd_dk, rd_root, {.id = rd_p1, .title = str_lit("P1")}) &&
+                  dock_add_pane(rd_dk, rd_root, {.id = rd_p2, .title = str_lit("P2")}), __LINE__);
+            auto run_rd_dock = [&]() noexcept {
+                begin_frame(test, {.viewport_w = 500, .viewport_h = 300, .dt_seconds = 1.f/60.f});
+                begin_dock_space({.id = rd_dk, .width = Sizing::fixed(240.0f), .height = Sizing::fixed(160.0f)});
+                while (next_dock_pane() != 0u) {}
+                end_dock_space();
+                end_frame(test);
+            };
+            run_rd_dock();
+            const Rect r_dk = element_bounds(rd_dk);
+            const Rect r_t1 = element_bounds(id_index(rd_p1, 0xD300u));
+            // Drag P1, release in Left drop zone of dock, then move OUTSIDE dock before begin_frame!
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, r_t1.x + 8.0f, r_t1.y + 8.0f);
+            run_rd_dock();
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, r_dk.x + 16.0f, r_dk.y + 90.0f);
+            run_rd_dock();
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, r_dk.x + 16.0f, r_dk.y + 90.0f);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, r_dk.x + r_dk.w + 120.0f, r_dk.y + r_dk.h + 80.0f);
+            run_rd_dock();
+            DockTearOffEvent tear = {};
+            check(!dock_poll_tear_off(&tear) &&
+                  dock_find_pane_leaf(rd_dk, rd_p1) != 0u &&
+                  dock_find_pane_leaf(rd_dk, rd_p2) != 0u &&
+                  dock_find_pane_leaf(rd_dk, rd_p1) != dock_find_pane_leaf(rd_dk, rd_p2), __LINE__);
+
+            // Drag P1, release OUTSIDE dock, then move BACK INSIDE dock before begin_frame -> MUST tear off!
+            run_rd_dock();
+            const Rect r_t1_split = element_bounds(id_index(rd_p1, 0xD300u));
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, r_t1_split.x + 8.0f, r_t1_split.y + 8.0f);
+            run_rd_dock();
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, r_dk.x + r_dk.w + 120.0f, r_dk.y + 90.0f);
+            run_rd_dock();
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, r_dk.x + r_dk.w + 120.0f, r_dk.y + 90.0f);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, r_dk.x + 40.0f, r_dk.y + 90.0f);
+            run_rd_dock();
+            check(dock_poll_tear_off(&tear) && tear.pane_id == rd_p1 && tear.dock_id == rd_dk, __LINE__);
+        }
 
         // Desktop reduced-motion sync honors set_system_preferences_override when respect_reduced_motion = true,
         // and ignores it when respect_reduced_motion = false.

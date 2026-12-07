@@ -327,6 +327,72 @@ inline bool verify_layout_core_cpu() noexcept {
             check(clicked(occluded_sib), __LINE__);
         }
         set_window_chrome({.enabled = false});
+
+        // Wave 6A Finding 7: right-clicking an interactive text span must succeed both stationary
+        // and with same-frame movement, while pressing outside and moving onto the span must not fire!
+        {
+            const uint32_t span_host = id("w6a_rclick_span_host");
+            const uint32_t span_target = id("w6a_rclick_span_target");
+            auto run_span_frame = [&]() noexcept {
+                begin_frame(ctx, {.viewport_w = 320, .viewport_h = 120, .dt_seconds = 1.f/60.f});
+                begin_box({.id = span_host, .width = Sizing::fixed(240.0f), .height = Sizing::fixed(60.0f),
+                           .padding = Padding::all(10.0f)});
+                text_spans({
+                    {.text = str_lit("prefix ")},
+                    {.text = str_lit("clickable_link"), .padding_x = 4.0f, .id = span_target, .padding_y = 2.0f},
+                    {.text = str_lit(" suffix")},
+                });
+                end_box();
+                end_frame(ctx);
+            };
+            auto send_rbtn = [&](uint32_t ev_type, float x, float y) noexcept {
+                SDL_Event ev = {};
+                ev.type = ev_type;
+                if (ev_type == SDL_EVENT_MOUSE_MOTION) {
+                    ev.motion.x = x;
+                    ev.motion.y = y;
+                } else {
+                    ev.button.button = SDL_BUTTON_RIGHT;
+                    ev.button.x = x;
+                    ev.button.y = y;
+                    ev.button.clicks = 1u;
+                }
+                process_event(ctx, ev);
+            };
+            run_span_frame();
+            const Rect sr = element_bounds(span_target);
+            check(sr.w > 12.0f && sr.h > 8.0f, __LINE__);
+            const float sx = sr.x + sr.w * 0.5f;
+            const float sy = sr.y + sr.h * 0.5f;
+
+            // (a) Stationary multi-frame right-click on span.
+            send_rbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, sx, sy);
+            run_span_frame();
+            send_rbtn(SDL_EVENT_MOUSE_BUTTON_UP, sx, sy);
+            run_span_frame();
+            check(right_clicked(span_target) && !right_clicked(span_host), __LINE__);
+
+            // (b) Same-frame right-down on span + small motion (2px, still on span) + right-up on span.
+            send_rbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, sx, sy);
+            send_rbtn(SDL_EVENT_MOUSE_MOTION, sx + 2.0f, sy);
+            send_rbtn(SDL_EVENT_MOUSE_BUTTON_UP, sx + 2.0f, sy);
+            run_span_frame();
+            check(right_clicked(span_target) && !right_clicked(span_host), __LINE__);
+
+            // (c) Same-frame right-down on span + right-up on span + post-release motion off span.
+            send_rbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, sx, sy);
+            send_rbtn(SDL_EVENT_MOUSE_BUTTON_UP, sx, sy);
+            send_rbtn(SDL_EVENT_MOUSE_MOTION, sr.x + sr.w + 40.0f, sy + 20.0f);
+            run_span_frame();
+            check(right_clicked(span_target) && !right_clicked(span_host), __LINE__);
+
+            // (d) Right-down OUTSIDE span + motion onto span + right-up on span MUST NOT right-click span.
+            send_rbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, sr.x - 2.0f, sy);
+            send_rbtn(SDL_EVENT_MOUSE_MOTION, sx, sy);
+            send_rbtn(SDL_EVENT_MOUSE_BUTTON_UP, sx, sy);
+            run_span_frame();
+            check(!right_clicked(span_target), __LINE__);
+        }
     }
 
     // Pointer and OS drag hover follow the same ancestry through a deep layout.

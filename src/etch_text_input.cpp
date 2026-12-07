@@ -507,7 +507,6 @@ void for_each_wrapped_subline_cb(
         ? (static_cast<float>(tab_width) * ctx->atlas.slots[slot_idx].space_advance_em * base_px + letter_spacing)
         : (static_cast<float>(tab_width) * cp_adv + letter_spacing);
 
-    const float max_inset_w = wrapped_inline_inset_max_w(wrap_w, base_px);
     uint32_t sub_start = 0u;
     uint32_t sub_idx = 0u;
     uint32_t sub_ins_start = 0u;
@@ -517,7 +516,7 @@ void for_each_wrapped_subline_cb(
             ++sub_ins_start;
         }
         uint32_t ins_idx = sub_ins_start;
-        auto consume_insets = [&](uint32_t g_start, uint32_t g_end) noexcept -> float {
+        auto consume_insets = [&](uint32_t g_start, uint32_t g_end, float grapheme_adv) noexcept -> float {
             float extra = 0.0f;
             while (ins_idx < inset_count && insets[ins_idx].byte_offset < g_end) {
                 if (insets[ins_idx].byte_offset >= g_start && insets[ins_idx].width_px > 0.0f) {
@@ -525,6 +524,7 @@ void for_each_wrapped_subline_cb(
                 }
                 ++ins_idx;
             }
+            const float max_inset_w = wrapped_inline_inset_max_w(wrap_w, base_px, grapheme_adv);
             return (extra > max_inset_w) ? max_inset_w : extra;
         };
 
@@ -538,7 +538,7 @@ void for_each_wrapped_subline_cb(
         while (pos < len) {
             if (s[pos] == '\t') {
                 const uint32_t g_end = pos + 1u;
-                const float ins_adv = consume_insets(pos, g_end);
+                const float ins_adv = consume_insets(pos, g_end, tab_w_px);
                 const float step_w = ins_adv + tab_w_px;
                 if (pos > sub_start && pen_x + step_w > wrap_w + 0.01f) {
                     if (ins_adv == 0.0f && !prev_was_ws && pen_x <= wrap_w + 0.01f) {
@@ -570,8 +570,9 @@ void for_each_wrapped_subline_cb(
                 const uint32_t g_end = password
                     ? utf8_next_boundary(s, len, pos)
                     : utf8_next_grapheme(s, len, pos);
-                const float ins_adv = consume_insets(pos, g_end);
-                const float g_adv = cp_adv + letter_spacing;
+                const uint32_t g_cps = password ? 1u : std::max(1u, count_utf8_cps(s + pos, g_end - pos));
+                const float g_adv = static_cast<float>(g_cps) * cp_adv + letter_spacing;
+                const float ins_adv = consume_insets(pos, g_end, g_adv);
                 const float step_w = ins_adv + g_adv;
                 const uint32_t cp = utf8_decode_at(s, len, pos);
                 const bool is_ws = (cp == ' ');
@@ -708,8 +709,8 @@ void for_each_wrapped_subline_cb(
             for (uint32_t k = 0u; k < ng; ++k) {
                 const uint32_t g_start = pos + ((k > 0u) ? grp_end[k - 1u] : 0u);
                 const uint32_t g_end = pos + grp_end[k];
-                const float ins_adv = consume_insets(g_start, g_end);
                 const float g_adv = grp_adv[k];
+                const float ins_adv = consume_insets(g_start, g_end, g_adv);
                 const float step_w = ins_adv + g_adv;
                 const uint32_t cp = utf8_decode_at(s, len, g_start);
                 const bool is_ws = (cp == ' ');

@@ -2516,6 +2516,34 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                         wh_step({r_uw.x + r_uw.w - 6.0f, uw_sub1_y}, true);
                         wh_step({r_uw.x + r_uw.w - 6.0f, uw_sub1_y}, false);
                         check(whr.cursor_col_byte >= 5u && whr.cursor_col_byte <= 6u, __LINE__);
+
+                        // Wave 6A Finding 1: two wide hints on different code points of one grapheme
+                        // ('e' at col 4 + combining acute U+0301 at col 5) must share ONE grapheme budget!
+                        check(text_buffer_set(&whb, str_lit("foo(e\xCC\x81)")), __LINE__);
+                        const CodeInlayHint comb_hints[2] = {
+                            {
+                                .line_index = 0u,
+                                .col_byte = 4u,
+                                .text = str_lit(": VeryWideHintAttachedToBaseCodepointExceedingViewport"),
+                                .background = Color::rgba8(50, 60, 80, 180),
+                            },
+                            {
+                                .line_index = 0u,
+                                .col_byte = 5u,
+                                .text = str_lit(" /* second_wide_hint_on_combining_accent */"),
+                                .background = Color::rgba8(50, 60, 80, 180),
+                            },
+                        };
+                        check(code_editor_set_inlay_hints(whed, comb_hints), __LINE__);
+                        wh_step();
+                        wh_step();
+                        const Rect r_comb = element_bounds(whed);
+                        check(r_comb.h >= r_no_hint.h + kStride - 1.0f, __LINE__);
+                        // Clicking near right edge on subline 1 must hit after 'e\xCC\x81' (col >= 7)!
+                        const float comb_sub1_y = r_comb.y + 8.0f + kStride + kStride * 0.5f;
+                        wh_step({r_comb.x + r_comb.w - 6.0f, comb_sub1_y}, true);
+                        wh_step({r_comb.x + r_comb.w - 6.0f, comb_sub1_y}, false);
+                        check(whr.cursor_col_byte >= 7u && whr.cursor_col_byte <= 8u, __LINE__);
                         code_editor_clear_inlay_hints(whed);
                         free_text_buffer(&whb);
                     }
@@ -2614,6 +2642,44 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                         run_terms();
                         check(!tr1.mouse_down && tr1.mouse_released && tr1.mouse_button == 2u &&
                               !tr2.mouse_down && !tr2.mouse_released && tr2.mouse_button == 0u, __LINE__);
+
+                        // (d) Wave 6A Finding 6: press inside T1 at cell (2, 1) and move outside (onto T2)
+                        //     before the frame for EVERY button (left, middle, right) -> T1 receives the press
+                        //     with valid cell (2, 1), sustains hold while outside, and releases cleanly!
+                        const uint8_t btns[3] = {SDL_BUTTON_LEFT, SDL_BUTTON_MIDDLE, SDL_BUTTON_RIGHT};
+                        for (uint32_t bi = 0u; bi < 3u; ++bi) {
+                            const uint8_t sdl_btn = btns[bi];
+                            const uint8_t expected_btn = static_cast<uint8_t>(bi + 1u);
+                            SDL_Event dn = {};
+                            dn.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+                            dn.button.button = sdl_btn;
+                            dn.button.x = r1.x + 25.0f; // col 2 (10px cells)
+                            dn.button.y = r1.y + 25.0f; // row 1 (20px rows)
+                            dn.button.clicks = 1u;
+                            process_event(test, dn);
+                            SDL_Event mv = {};
+                            mv.type = SDL_EVENT_MOUSE_MOTION;
+                            mv.motion.x = r2.x + 15.0f; // outside T1, over T2
+                            mv.motion.y = r2.y + 10.0f;
+                            process_event(test, mv);
+                            run_terms();
+                            check(tr1.mouse_down && !tr1.mouse_released && tr1.mouse_button == expected_btn &&
+                                  tr1.hovered_col == 2 && tr1.hovered_row == 1 &&
+                                  !tr2.mouse_down && !tr2.mouse_released && tr2.mouse_button == 0u, __LINE__);
+                            // Sustained hold outside T1 must NOT spuriously emit release.
+                            run_terms();
+                            check(!tr1.mouse_down && !tr1.mouse_released && !tr2.mouse_down, __LINE__);
+                            SDL_Event up = {};
+                            up.type = SDL_EVENT_MOUSE_BUTTON_UP;
+                            up.button.button = sdl_btn;
+                            up.button.x = r2.x + 15.0f;
+                            up.button.y = r2.y + 10.0f;
+                            up.button.clicks = 1u;
+                            process_event(test, up);
+                            run_terms();
+                            check(!tr1.mouse_down && tr1.mouse_released && tr1.mouse_button == expected_btn &&
+                                  !tr2.mouse_down && !tr2.mouse_released && tr2.mouse_button == 0u, __LINE__);
+                        }
                     }
 
                     // 9. Audit regression (Finding 9): external SDL_EVENT_CLIPBOARD_UPDATE (owner == false)
@@ -2673,6 +2739,27 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                         const uint32_t mc_n2 = text_buffer_copy_range(&ext_mcb, 0u, UINT32_MAX, mc_out2, sizeof(mc_out2) - 1u);
                         mc_out2[mc_n2] = '\0';
                         check(std::strcmp(mc_out2, "a\nb\n---\nc\nd\n===\na\nb\nc\nd\na\nb\nc\nd") == 0, __LINE__);
+
+                        // Wave 6A Finding 8: multicursor copy/paste of chunks "A\r" and "B!" produces raw "A\r\nB!";
+                        // paste must match the raw clipboard bytes first and preserve the literal '\r' losslessly!
+                        check(text_buffer_set(&ext_mcb, str_lit("A|B!|X|Y")), __LINE__);
+                        check(text_buffer_replace(&ext_mcb, 1u, 1u, str_lit("\r")), __LINE__);
+                        // Buffer is "A\r|B!|X|Y": "A\r"=0..2, "B!"=3..5, "X"=6..7, "Y"=8..9.
+                        code_editor_clear_extra_cursors(mced);
+                        code_editor_set_cursor(mced, 0u, 0u, false);
+                        check(code_editor_add_cursor(mced, 3u), __LINE__);
+                        ext_mc_step(SDLK_RIGHT, Mod_Shift);
+                        ext_mc_step(SDLK_RIGHT, Mod_Shift);
+                        ext_mc_step(SDLK_C, Mod_Primary);
+                        code_editor_clear_extra_cursors(mced);
+                        code_editor_set_cursor(mced, 6u, 6u, false);
+                        check(code_editor_add_cursor(mced, 8u), __LINE__);
+                        ext_mc_step(SDLK_RIGHT, Mod_Shift);
+                        ext_mc_step(SDLK_V, Mod_Primary);
+                        char mc_out_cr[32] = {};
+                        const uint32_t mc_ncr = text_buffer_copy_range(&ext_mcb, 0u, UINT32_MAX, mc_out_cr, sizeof(mc_out_cr) - 1u);
+                        mc_out_cr[mc_ncr] = '\0';
+                        check(mc_ncr == 11u && std::memcmp(mc_out_cr, "A\r|B!|A\r|B!", 11u) == 0, __LINE__);
                         free_text_buffer(&ext_mcb);
                     }
 

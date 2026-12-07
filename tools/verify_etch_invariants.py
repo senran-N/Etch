@@ -595,6 +595,8 @@ def reprobe_body_matches_fixed_loop(body: str) -> bool:
     m_while = re.search(r"\bwhile\s*\(\s*moved\s*\)\s*\{", code)
     if not m_init or not m_while or m_init.end() > m_while.start():
         return False
+    if re.search(r"\bmoved\b", code[m_init.end() : m_while.start()]) is not None:
+        return False
     while_blk = extract_braced_block(code, m_while.end() - 1)
     if while_blk is None:
         return False
@@ -612,22 +614,33 @@ def reprobe_body_matches_fixed_loop(body: str) -> bool:
     before_for = while_body[: m_for.start()]
     after_for = while_body[for_close + 1 :]
 
-    if re.search(r"\bmoved\s*=\s*false\s*;", before_for) is None:
+    m_reset = re.search(r"\bmoved\s*=\s*false\s*;", before_for)
+    if m_reset is None:
+        return False
+    before_for_rest = before_for[: m_reset.start()] + before_for[m_reset.end() :]
+    if re.search(r"\bmoved\b", before_for_rest) is not None:
         return False
     if re.search(r"\b(?:break|return|goto)\b", before_for) is not None:
         return False
-    has_moved_update = (
-        re.search(r"\bif\s*\(\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)\s*\{?\s*moved\s*=\s*true\s*;", for_body) is not None
-        or re.search(r"\bmoved\s*\|=\s*\(?\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)?\s*;", for_body) is not None
-        or re.search(r"\bmoved\s*=\s*moved\s*\|\|\s*\(?\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)?\s*;", for_body) is not None
+
+    moved_update_patterns = (
+        r"\bif\s*\(\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)\s*(?:\{\s*moved\s*=\s*true\s*;\s*\}|moved\s*=\s*true\s*;)",
+        r"\bmoved\s*\|=\s*\(?\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)?\s*;",
+        r"\bmoved\s*=\s*moved\s*\|\|\s*\(?\s*(?:j\s*!=\s*k|k\s*!=\s*j)\s*\)?\s*;",
     )
-    if not has_moved_update:
+    m_update = None
+    for pat in moved_update_patterns:
+        m_update = re.search(pat, for_body)
+        if m_update is not None:
+            break
+    if m_update is None:
         return False
-    if re.search(r"\bmoved\s*(?:=\s*false|&=|\^=)", for_body) is not None:
+    for_body_rest = for_body[: m_update.start()] + for_body[m_update.end() :]
+    if re.search(r"\bmoved\b", for_body_rest) is not None:
         return False
     if re.search(r"\b(?:break|return|goto)\b", for_body) is not None:
         return False
-    if re.search(r"\bmoved\s*(?:=|&=|\|=|\^=)", after_for) is not None:
+    if re.search(r"\bmoved\b", after_for) is not None:
         return False
     if re.search(r"\b(?:break|return|goto)\b", after_for) is not None:
         return False
@@ -693,6 +706,22 @@ def main() -> int:
         ok10 = (hinted_post_false == hinted_body) or reprobe_body_matches_fixed_loop(hinted_post_false)
         emoji_post_break = inject_after_for_loop(emoji_body, "break;")
         ok11 = (emoji_post_break == emoji_body) or reprobe_body_matches_fixed_loop(emoji_post_break)
+        emoji_inner_zero = re.sub(
+            r"(\bif\s*\(\s*j\s*!=\s*k\s*\)\s*moved\s*=\s*true\s*;)",
+            r"\1 moved = 0;",
+            emoji_body,
+            count=1,
+        )
+        ok12 = (emoji_inner_zero == emoji_body) or reprobe_body_matches_fixed_loop(emoji_inner_zero)
+        hinted_inner_zero = re.sub(
+            r"(\bif\s*\(\s*j\s*!=\s*k\s*\)\s*moved\s*=\s*true\s*;)",
+            r"\1 moved = 0;",
+            hinted_body,
+            count=1,
+        )
+        ok13 = (hinted_inner_zero == hinted_body) or reprobe_body_matches_fixed_loop(hinted_inner_zero)
+        emoji_post_zero = inject_after_for_loop(emoji_body, "moved = 0;")
+        ok14 = (emoji_post_zero == emoji_body) or reprobe_body_matches_fixed_loop(emoji_post_zero)
         print(f"  [splice-bug]                  caught={not ok1} :: {msg1}")
         print(f"  [reprobe-bug]                 caught={not ok2} :: {msg2}")
         print(f"  [statemap-bug]                caught={not ok3} :: {msg3}")
@@ -704,7 +733,10 @@ def main() -> int:
         print(f"  [emoji-reprobe-post-false]    caught={not ok9} :: post-loop 'moved = false;' rejected by control-flow gate")
         print(f"  [hinted-reprobe-post-false]   caught={not ok10} :: post-loop 'moved = false;' rejected by control-flow gate")
         print(f"  [emoji-reprobe-post-break]    caught={not ok11} :: post-loop 'break;' rejected by control-flow gate")
-        return 0 if (not ok1 and not ok2 and not ok3 and not ok4 and not ok5 and not ok6 and not ok7 and not ok8 and not ok9 and not ok10 and not ok11) else 1
+        print(f"  [emoji-reprobe-inner-zero]    caught={not ok12} :: in-loop 'moved = 0;' rejected by control-flow gate")
+        print(f"  [hinted-reprobe-inner-zero]   caught={not ok13} :: in-loop 'moved = 0;' rejected by control-flow gate")
+        print(f"  [emoji-reprobe-post-zero]     caught={not ok14} :: post-loop 'moved = 0;' rejected by control-flow gate")
+        return 0 if (not ok1 and not ok2 and not ok3 and not ok4 and not ok5 and not ok6 and not ok7 and not ok8 and not ok9 and not ok10 and not ok11 and not ok12 and not ok13 and not ok14) else 1
 
     splice_fixed = check_source_matches_fixed_splice(repo_root)
     reprobe_fixed = check_source_matches_fixed_reprobe(repo_root)
