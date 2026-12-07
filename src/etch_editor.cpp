@@ -3746,7 +3746,9 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     uint32_t c = tb_clamp(b, cold->edit_cursor);
     uint32_t a = tb_clamp(b, cold->edit_sel_anchor);
     if (c != cold->edit_cursor) cold->edit_wrap_affinity = false;
-    const uint32_t menu_key=text_input_menu({.id=d.id,.read_only=d.read_only},tb_len(b),c!=a);
+    const bool can_undo = !d.read_only && b->undo_cursor > 0u && b->undo_cursor <= b->undo_count;
+    const bool can_redo = !d.read_only && b->undo_cursor < b->undo_count;
+    const uint32_t menu_key=text_input_menu({.id=d.id,.read_only=d.read_only},tb_len(b),c!=a,can_undo,can_redo);
     ws=state_map_find(&ui.states,d.id);
     cold = ensure_widget_cold(ws);
     if (!cold) return {};

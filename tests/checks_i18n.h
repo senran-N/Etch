@@ -351,54 +351,196 @@ inline bool verify_i18n_checks() noexcept {
         reset_layout_direction(ctx);
     }
 
-    // 5. set_ui_strings deep-copy & localized text_input context menu labels.
+    // 5. set_ui_strings deep-copy & localized text_input / code_editor context menu labels + Undo/Redo execution.
     {
         char cut_tmp[32] = "Couper";
         char copy_tmp[32] = "Copier";
         char paste_tmp[32] = "Coller";
         char sel_tmp[32] = "Tout s\xC3\xA9lectionner";
+        char undo_tmp[32] = "Annuler";
+        char redo_tmp[32] = "R\xC3\xA9tablir";
         set_ui_strings(ctx, {
             .cut = str_cstr(cut_tmp),
             .copy = str_cstr(copy_tmp),
             .paste = str_cstr(paste_tmp),
             .select_all = str_cstr(sel_tmp),
+            .undo = str_cstr(undo_tmp),
+            .redo = str_cstr(redo_tmp),
         });
         // Clobber caller stack buffers to prove deep copy into Context.
         std::memset(cut_tmp, 'X', sizeof(cut_tmp) - 1u);
         std::memset(copy_tmp, 'Y', sizeof(copy_tmp) - 1u);
         std::memset(paste_tmp, 'Z', sizeof(paste_tmp) - 1u);
         std::memset(sel_tmp, 'W', sizeof(sel_tmp) - 1u);
+        std::memset(undo_tmp, 'U', sizeof(undo_tmp) - 1u);
+        std::memset(redo_tmp, 'R', sizeof(redo_tmp) - 1u);
 
         const uint32_t ti = id("i18n_ti_menu");
         char buf[64] = "Hello";
-        const auto run_ti = [&](Vec2 ptr, bool rdown) noexcept {
+        const auto run_ti = [&](Vec2 ptr, bool ldown = false, bool rdown = false) noexcept -> TextInputResult {
             begin_frame(ctx, {
                 .viewport_w = 400u,
-                .viewport_h = 200u,
+                .viewport_h = 320u,
                 .pointer_pos = ptr,
+                .pointer_down = ldown,
                 .right_pointer_down = rdown,
             });
-            text_input({.id = ti, .buffer = buf, .capacity = sizeof(buf), .width = Sizing::fixed(200.0f)});
+            const TextInputResult res = text_input({.id = ti, .buffer = buf, .capacity = sizeof(buf), .width = Sizing::fixed(200.0f)});
             end_frame(ctx);
+            return res;
         };
-        run_ti({-10.0f, -10.0f}, false);
+        (void)run_ti({-10.0f, -10.0f});
         const Rect tir = element_bounds(ti);
-        run_ti({tir.x + 20.0f, tir.y + 10.0f}, true);
-        run_ti({tir.x + 20.0f, tir.y + 10.0f}, false);
-        run_ti({tir.x + 20.0f, tir.y + 10.0f}, false);
+        (void)run_ti({tir.x + 20.0f, tir.y + 10.0f}, false, true);
+        (void)run_ti({tir.x + 20.0f, tir.y + 10.0f}, false, false);
+        (void)run_ti({tir.x + 20.0f, tir.y + 10.0f}, false, false);
 
-        if (!automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Couper")}) ||
+        if (!automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Annuler"), .required_states = A11yState_Disabled}) ||
+            !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("R\xC3\xA9tablir"), .required_states = A11yState_Disabled}) ||
+            !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Couper")}) ||
             !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Copier")}) ||
             !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Coller")}) ||
             !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Tout s\xC3\xA9lectionner")}))
         {
             fail("ui_strings_localized_context_menu");
         }
+        close_popup();
+
+        // Type text to push an undo snapshot, then execute localized Undo and Redo via the context menu.
+        request_focus(ti);
+        SDL_Event txt_ev = {};
+        txt_ev.type = SDL_EVENT_TEXT_INPUT;
+        txt_ev.text.text = " World";
+        process_event(ctx, txt_ev);
+        (void)run_ti({-10.0f, -10.0f});
+        if (std::strcmp(buf, "Hello World") != 0) {
+            fail("ui_strings_ti_type_before_undo");
+        }
+        (void)run_ti({tir.x + 20.0f, tir.y + 10.0f}, false, true);
+        (void)run_ti({tir.x + 20.0f, tir.y + 10.0f}, false, false);
+        (void)run_ti({tir.x + 20.0f, tir.y + 10.0f}, false, false);
+        A11yNode undo_node = {};
+        if (!automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Annuler"), .forbidden_states = A11yState_Disabled}, &undo_node) ||
+            !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("R\xC3\xA9tablir"), .required_states = A11yState_Disabled}))
+        {
+            fail("ui_strings_ti_undo_enabled_state");
+        }
+        const Rect undo_r = element_bounds(undo_node.id);
+        (void)run_ti({undo_r.x + undo_r.w * 0.5f, undo_r.y + undo_r.h * 0.5f}, true, false);
+        const TextInputResult after_undo = run_ti({undo_r.x + undo_r.w * 0.5f, undo_r.y + undo_r.h * 0.5f}, false, false);
+        if (!after_undo.changed || std::strcmp(buf, "Hello") != 0) {
+            fail("ui_strings_ti_menu_undo_exec");
+        }
+        (void)run_ti({-10.0f, -10.0f});
+
+        // Re-open menu: Undo is now disabled and Redo is enabled; clicking Redo restores "Hello World".
+        (void)run_ti({tir.x + 20.0f, tir.y + 10.0f}, false, true);
+        (void)run_ti({tir.x + 20.0f, tir.y + 10.0f}, false, false);
+        (void)run_ti({tir.x + 20.0f, tir.y + 10.0f}, false, false);
+        A11yNode redo_node = {};
+        if (!automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Annuler"), .required_states = A11yState_Disabled}) ||
+            !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("R\xC3\xA9tablir"), .forbidden_states = A11yState_Disabled}, &redo_node))
+        {
+            fail("ui_strings_ti_redo_enabled_state");
+        }
+        const Rect redo_r = element_bounds(redo_node.id);
+        (void)run_ti({redo_r.x + redo_r.w * 0.5f, redo_r.y + redo_r.h * 0.5f}, true, false);
+        const TextInputResult after_redo = run_ti({redo_r.x + redo_r.w * 0.5f, redo_r.y + redo_r.h * 0.5f}, false, false);
+        if (!after_redo.changed || std::strcmp(buf, "Hello World") != 0) {
+            fail("ui_strings_ti_menu_redo_exec");
+        }
+
+        // Password fields must keep Undo and Redo disabled even after typing.
+        const uint32_t pwd_ti = id("i18n_pwd_menu");
+        char pwd_buf[32] = "sec";
+        const auto run_pwd = [&](Vec2 ptr, bool rdown = false) noexcept {
+            begin_frame(ctx, {.viewport_w = 400u, .viewport_h = 320u, .pointer_pos = ptr, .right_pointer_down = rdown});
+            text_input({.id = pwd_ti, .buffer = pwd_buf, .capacity = sizeof(pwd_buf), .width = Sizing::fixed(200.0f), .password = true});
+            end_frame(ctx);
+        };
+        run_pwd({-10.0f, -10.0f});
+        const Rect pwdr = element_bounds(pwd_ti);
+        request_focus(pwd_ti);
+        txt_ev.text.text = "ret";
+        process_event(ctx, txt_ev);
+        run_pwd({-10.0f, -10.0f});
+        run_pwd({pwdr.x + 20.0f, pwdr.y + 10.0f}, true);
+        run_pwd({pwdr.x + 20.0f, pwdr.y + 10.0f}, false);
+        run_pwd({pwdr.x + 20.0f, pwdr.y + 10.0f}, false);
+        if (!automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Annuler"), .required_states = A11yState_Disabled}) ||
+            !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("R\xC3\xA9tablir"), .required_states = A11yState_Disabled}))
+        {
+            fail("ui_strings_password_undo_redo_disabled");
+        }
+        close_popup();
+
+        // code_editor context menu also surfaces localized Undo / Redo and executes them on TextBuffer.
+        const uint32_t ce_menu_id = id("i18n_ce_menu");
+        TextBuffer ce_menu_tb = {};
+        if (!init_text_buffer(&ce_menu_tb, str_lit("alpha")) ||
+            !text_buffer_replace(&ce_menu_tb, 5u, 5u, str_lit("\nbeta")))
+        {
+            fail("ui_strings_ce_tb_init");
+        } else {
+            const auto run_ce = [&](Vec2 ptr, bool ldown = false, bool rdown = false) noexcept -> CodeEditorResult {
+                begin_frame(ctx, {
+                    .viewport_w = 400u,
+                    .viewport_h = 320u,
+                    .pointer_pos = ptr,
+                    .pointer_down = ldown,
+                    .right_pointer_down = rdown,
+                });
+                const CodeEditorResult cr = code_editor({.id = ce_menu_id, .buffer = &ce_menu_tb,
+                                                         .width = Sizing::fixed(240.0f), .height = Sizing::fixed(60.0f)});
+                end_frame(ctx);
+                return cr;
+            };
+            (void)run_ce({-10.0f, -10.0f});
+            const Rect cer = element_bounds(ce_menu_id);
+            (void)run_ce({cer.x + 40.0f, cer.y + 16.0f}, false, true);
+            (void)run_ce({cer.x + 40.0f, cer.y + 16.0f}, false, false);
+            (void)run_ce({cer.x + 40.0f, cer.y + 16.0f}, false, false);
+            A11yNode ce_undo = {};
+            if (!automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Annuler"), .forbidden_states = A11yState_Disabled}, &ce_undo) ||
+                !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("R\xC3\xA9tablir"), .required_states = A11yState_Disabled}))
+            {
+                fail("ui_strings_ce_undo_enabled_state");
+            }
+            const Rect ce_ur = element_bounds(ce_undo.id);
+            (void)run_ce({ce_ur.x + ce_ur.w * 0.5f, ce_ur.y + ce_ur.h * 0.5f}, true, false);
+            const CodeEditorResult ce_after_undo = run_ce({ce_ur.x + ce_ur.w * 0.5f, ce_ur.y + ce_ur.h * 0.5f}, false, false);
+            if (!ce_after_undo.changed || text_buffer_byte_length(&ce_menu_tb) != 5u) {
+                fail("ui_strings_ce_menu_undo_exec");
+            }
+            (void)run_ce({-10.0f, -10.0f});
+
+            (void)run_ce({cer.x + 40.0f, cer.y + 16.0f}, false, true);
+            (void)run_ce({cer.x + 40.0f, cer.y + 16.0f}, false, false);
+            (void)run_ce({cer.x + 40.0f, cer.y + 16.0f}, false, false);
+            A11yNode ce_redo = {};
+            if (!automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Annuler"), .required_states = A11yState_Disabled}) ||
+                !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("R\xC3\xA9tablir"), .forbidden_states = A11yState_Disabled}, &ce_redo))
+            {
+                fail("ui_strings_ce_redo_enabled_state");
+            }
+            const Rect ce_rr = element_bounds(ce_redo.id);
+            (void)run_ce({ce_rr.x + ce_rr.w * 0.5f, ce_rr.y + ce_rr.h * 0.5f}, true, false);
+            const CodeEditorResult ce_after_redo = run_ce({ce_rr.x + ce_rr.w * 0.5f, ce_rr.y + ce_rr.h * 0.5f}, false, false);
+            if (!ce_after_redo.changed || text_buffer_byte_length(&ce_menu_tb) != 10u) {
+                fail("ui_strings_ce_menu_redo_exec");
+            }
+            free_text_buffer(&ce_menu_tb);
+        }
 
         // Empty UiStringsDesc reverts to default English labels.
         set_ui_strings(ctx, {});
-        run_ti({tir.x + 20.0f, tir.y + 10.0f}, false);
-        if (!automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Cut")}) ||
+        (void)run_ti({-10.0f, -10.0f});
+        (void)run_ti({tir.x + 20.0f, tir.y + 10.0f}, false, true);
+        (void)run_ti({tir.x + 20.0f, tir.y + 10.0f}, false, false);
+        (void)run_ti({tir.x + 20.0f, tir.y + 10.0f}, false, false);
+        if (!automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Undo")}) ||
+            !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Redo")}) ||
+            !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Cut")}) ||
             !automation_assert_node(ctx, {.role = A11yRole::MenuItem, .label_contains = str_lit("Select all")}))
         {
             fail("ui_strings_revert_default_english");

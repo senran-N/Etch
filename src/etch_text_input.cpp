@@ -2728,7 +2728,7 @@ Str typed_text(uint32_t element_id) noexcept {
     return ctx->frame_arena.push_str(ctx->active_ui->frame_text_utf8, ctx->active_ui->frame_text_utf8_len);
 }
 
-uint32_t text_input_menu(const TextInputDesc& d, uint32_t length, bool selection) noexcept {
+uint32_t text_input_menu(const TextInputDesc& d, uint32_t length, bool selection, bool can_undo, bool can_redo) noexcept {
     if (!d.context_menu || !d.id) return 0;
     const Context* ctx = current_context();
     const uint32_t popup=id_index(d.id,0xED1700u);
@@ -2736,20 +2736,28 @@ uint32_t text_input_menu(const TextInputDesc& d, uint32_t length, bool selection
     uint32_t key=0;
     if (begin_popup({.id=popup,.trigger_id=d.id})) {
 #if defined(__APPLE__)
+        constexpr Str kUndoKey = str_lit("\xE2\x8C\x98" "Z");
+        constexpr Str kRedoKey = str_lit("\xE2\x87\xA7\xE2\x8C\x98" "Z");
         constexpr Str kCutKey = str_lit("\xE2\x8C\x98" "X");
         constexpr Str kCopyKey = str_lit("\xE2\x8C\x98" "C");
         constexpr Str kPasteKey = str_lit("\xE2\x8C\x98" "V");
         constexpr Str kSelectAllKey = str_lit("\xE2\x8C\x98" "A");
 #else
+        constexpr Str kUndoKey = str_lit("Ctrl+Z");
+        constexpr Str kRedoKey = str_lit("Ctrl+Y");
         constexpr Str kCutKey = str_lit("Ctrl+X");
         constexpr Str kCopyKey = str_lit("Ctrl+C");
         constexpr Str kPasteKey = str_lit("Ctrl+V");
         constexpr Str kSelectAllKey = str_lit("Ctrl+A");
 #endif
+        const Str undo_lbl = ctx ? resolve_ui_string(ctx->ui_strings.undo, str_lit("Undo")) : str_lit("Undo");
+        const Str redo_lbl = ctx ? resolve_ui_string(ctx->ui_strings.redo, str_lit("Redo")) : str_lit("Redo");
         const Str cut_lbl = ctx ? resolve_ui_string(ctx->ui_strings.cut, str_lit("Cut")) : str_lit("Cut");
         const Str copy_lbl = ctx ? resolve_ui_string(ctx->ui_strings.copy, str_lit("Copy")) : str_lit("Copy");
         const Str paste_lbl = ctx ? resolve_ui_string(ctx->ui_strings.paste, str_lit("Paste")) : str_lit("Paste");
         const Str select_all_lbl = ctx ? resolve_ui_string(ctx->ui_strings.select_all, str_lit("Select all")) : str_lit("Select all");
+        if (menu_item({.id=id_index(popup,5),.label=undo_lbl,.shortcut_hint=kUndoKey,.disabled=d.read_only || d.password || !can_undo})) key=SDLK_Z;
+        if (menu_item({.id=id_index(popup,6),.label=redo_lbl,.shortcut_hint=kRedoKey,.disabled=d.read_only || d.password || !can_redo,.separator_after=true})) key=SDLK_Y;
         if (menu_item({.id=id_index(popup,1),.label=cut_lbl,.shortcut_hint=kCutKey,.disabled=d.read_only || d.password || !selection})) key=SDLK_X;
         if (menu_item({.id=id_index(popup,2),.label=copy_lbl,.shortcut_hint=kCopyKey,.disabled=d.password || !selection})) key=SDLK_C;
         if (menu_item({.id=id_index(popup,3),.label=paste_lbl,.shortcut_hint=kPasteKey,.disabled=d.read_only})) key=SDLK_V;
@@ -2878,7 +2886,9 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
 
     const uint32_t clear_id=id_index(desc.id,0xED1701u);
     const bool show_clear=desc.clear_button && writable && len>0;
-    uint32_t menu_key=desc.disabled ? 0u : text_input_menu(desc,len,cursor!=anchor);
+    const bool can_undo = writable && !desc.password && undo_slot && undo_slot->count > 0u && undo_slot->cur > 0u;
+    const bool can_redo = writable && !desc.password && undo_slot && (undo_slot->cur + 1u) < undo_slot->count;
+    uint32_t menu_key=desc.disabled ? 0u : text_input_menu(desc,len,cursor!=anchor,can_undo,can_redo);
     ws=desc.id ? state_map_find(&ctx->active_ui->states,desc.id) : nullptr;
     cold = ensure_widget_cold(ws);
     if (show_clear && (clicked(clear_id) || a11y_take(clear_id,A11yAction::Press))) { request_focus(desc.id);anchor=0;cursor=len;menu_key=SDLK_DELETE; }

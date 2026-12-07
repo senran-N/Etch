@@ -2754,6 +2754,7 @@ bool dock_load_layout_json(uint32_t dock_id, Str json) noexcept {
     slot->id = dock_id;
     slot->root = root_idx + 1u;
     slot->split_seq = split_seq;
+    slot->focused_leaf = 0u;
     slot->nodes = new_nodes;
     slot->node_cap = new_node_cap;
     slot->tabs = new_tabs;
@@ -2897,9 +2898,10 @@ uint32_t next_dock_pane() noexcept {
             const uint32_t tab_id = id_index(t.id, 0xD300u), close_id = id_index(t.id, 0xD301u);
             if (clicked(tab_id) && !clicked(close_id)) { n.active = t.id; s->focused_leaf = leaf; }
             if (right_clicked(tab_id)) { t.right_clicked_frame = ctx->active_ui->frame_index; s->focused_leaf = leaf; }
-            if (t.closable && !t.pinned && hovered(tab_id) && ctx->active_ui->middle_pressed_this_frame &&
-                (!ctx->active_ui->has_middle_press_pos ||
-                 hitbox_point_reaches_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, tab_id, ctx->active_ui->middle_press_pos)))
+            if (t.closable && !t.pinned && ctx->active_ui->middle_pressed_this_frame &&
+                (ctx->active_ui->has_middle_press_pos
+                    ? hitbox_point_reaches_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, tab_id, ctx->active_ui->middle_press_pos)
+                    : hovered(tab_id)))
             {
                 t.open = false; c.move_pane = t.id; c.target = 0;
             }

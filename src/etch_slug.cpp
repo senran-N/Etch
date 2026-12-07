@@ -1956,7 +1956,7 @@ bool wants_emoji(const char* utf8, uint32_t len) noexcept {
     }
     return emoji;
 }
-#if defined(_WIN32) || (!defined(__APPLE__) && !defined(__ANDROID__))
+#if defined(_WIN32) || !defined(__APPLE__)
 bool fallback_miss_contains(const FontAtlas* atlas, uint32_t cp) noexcept {
     if (cp == 0u || atlas->fallback_miss_count == 0u) return false;
     constexpr uint32_t mask = FontAtlas::kFallbackMissCap - 1u;

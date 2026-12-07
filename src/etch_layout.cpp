@@ -1913,9 +1913,17 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                 (ctx->active_ui->marquee_finished_canvas_id != 0u && ctx->active_ui->active_id == ctx->active_ui->marquee_finished_canvas_id);
             if (!suppress_click) {
                 if (WidgetState* ws = state_map_find(&ctx->active_ui->states, ctx->active_ui->active_id)) {
-                    const bool over_active = ws->is_text_span
-                        ? ws->span_hovered
-                        : pointer_over_id(ctx->active_ui, ctx->active_ui->active_id);
+                    const bool use_lrel = ctx->active_ui->has_left_release_pos;
+                    const Vec2 lrel_pt = use_lrel ? ctx->active_ui->left_release_pos : pointer_pos;
+                    const bool moved_after_release = use_lrel &&
+                        (!ctx->active_ui->has_pointer || lrel_pt.x != pointer_pos.x || lrel_pt.y != pointer_pos.y);
+                    const bool over_active = moved_after_release
+                        ? (ws->is_text_span
+                            ? (hitbox_winning_span_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, lrel_pt) == ws->key)
+                            : hitbox_point_reaches_id(ctx->active_ui->hitboxes.data, ctx->active_ui->hitboxes.count, ws->key, lrel_pt))
+                        : (ws->is_text_span
+                            ? ws->span_hovered
+                            : pointer_over_id(ctx->active_ui, ctx->active_ui->active_id));
                     if (ws->is_user_element && over_active) {
                         ws->clicked_this_frame = true;
                         track_widget_input_edges(*ctx->active_ui, *ws);

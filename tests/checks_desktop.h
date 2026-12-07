@@ -1078,6 +1078,24 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
             check(orig_leaf_2 != 0u && orig_leaf_2 != orig_leaf_1 &&
                   dock_focused_leaf(fd_dst) == orig_leaf_2 &&
                   dock_active_pane(fd_dst, dock_focused_leaf(fd_dst)) == fp_orig, __LINE__);
+
+            // Loading a new JSON layout must reset dock_focused_leaf() to 0 immediately (never stale leaf index!).
+            const uint32_t fd_solo = id("final_foc_solo");
+            const uint32_t solo_root = dock_reset_root(fd_solo);
+            check(solo_root != 0u &&
+                  dock_add_pane(fd_solo, solo_root, {.id = fp_orig, .title = str_lit("Solo")}), __LINE__);
+            char solo_json[1024] = {};
+            const uint32_t solo_len = dock_save_layout_json(fd_solo, solo_json, sizeof(solo_json));
+            check(solo_len > 0u && solo_len < sizeof(solo_json), __LINE__);
+            check(orig_leaf_2 > 1u && dock_load_layout_json(fd_dst, Str{solo_json, solo_len}), __LINE__);
+            check(dock_focused_leaf(fd_dst) == 0u, __LINE__);
+            begin_frame(test, {.viewport_w = 400, .viewport_h = 200, .dt_seconds = 1.f/60.f});
+            begin_dock_space({.id = fd_dst, .width = Sizing::fixed(360.0f), .height = Sizing::fixed(180.0f)});
+            while (next_dock_pane() != 0u) {}
+            end_dock_space();
+            end_frame(test);
+            check(dock_focused_leaf(fd_dst) != 0u &&
+                  dock_focused_leaf(fd_dst) == dock_find_pane_leaf(fd_dst, fp_orig), __LINE__);
         }
 
         // Wave 6A Finding 4: translated dock leaf drop zone must inverse-transform pointer into leaf-local coords!
@@ -1211,6 +1229,69 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
             send_lbtn(SDL_EVENT_MOUSE_MOTION, r_dk.x + 40.0f, r_dk.y + 90.0f);
             run_rd_dock();
             check(dock_poll_tear_off(&tear) && tear.pane_id == rd_p1 && tear.dock_id == rd_dk, __LINE__);
+
+            // (c) Dock tab middle-click close uses latched middle_press_pos across same-frame motion!
+            const uint32_t mc_dk = id("final_mclick_dock");
+            const uint32_t mc_root = dock_reset_root(mc_dk);
+            const uint32_t mc_p1 = id("final_mclick_p1");
+            const uint32_t mc_p2 = id("final_mclick_p2");
+            const uint32_t mc_pin = id("final_mclick_pin");
+            check(mc_root != 0u &&
+                  dock_add_pane(mc_dk, mc_root, {.id = mc_p1, .title = str_lit("CloseMe"), .closable = true}) &&
+                  dock_add_pane(mc_dk, mc_root, {.id = mc_p2, .title = str_lit("KeepMe"), .closable = true}) &&
+                  dock_add_pane(mc_dk, mc_root, {.id = mc_pin, .title = str_lit("Pinned"), .closable = true, .pinned = true}), __LINE__);
+            auto run_mc_dock = [&]() noexcept {
+                begin_frame(test, {.viewport_w = 500, .viewport_h = 300, .dt_seconds = 1.f/60.f});
+                begin_dock_space({.id = mc_dk, .width = Sizing::fixed(320.0f), .height = Sizing::fixed(180.0f)});
+                while (next_dock_pane() != 0u) {}
+                end_dock_space();
+                end_frame(test);
+            };
+            auto send_mbtn = [&](uint32_t ev_type, float x, float y) noexcept {
+                SDL_Event ev = {};
+                ev.type = ev_type;
+                if (ev_type == SDL_EVENT_MOUSE_MOTION) {
+                    ev.motion.x = x;
+                    ev.motion.y = y;
+                } else {
+                    ev.button.button = SDL_BUTTON_MIDDLE;
+                    ev.button.x = x;
+                    ev.button.y = y;
+                    ev.button.clicks = 1u;
+                }
+                process_event(test, ev);
+            };
+            run_mc_dock();
+            const Rect r_mc_dk = element_bounds(mc_dk);
+            const Rect r_mc_t1 = element_bounds(id_index(mc_p1, 0xD300u));
+            const Rect r_mc_t2 = element_bounds(id_index(mc_p2, 0xD300u));
+            const Rect r_mc_pin = element_bounds(id_index(mc_pin, 0xD300u));
+            check(r_mc_t1.w > 8.0f && r_mc_t2.w > 8.0f && r_mc_pin.w > 8.0f, __LINE__);
+            const float mc_out_x = r_mc_dk.x + r_mc_dk.w + 80.0f;
+            const float mc_out_y = r_mc_dk.y + 80.0f;
+
+            // Middle-press on closable tab + same-frame motion off tab -> MUST close mc_p1.
+            send_mbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, r_mc_t1.x + r_mc_t1.w * 0.5f, r_mc_t1.y + r_mc_t1.h * 0.5f);
+            send_mbtn(SDL_EVENT_MOUSE_MOTION, mc_out_x, mc_out_y);
+            send_mbtn(SDL_EVENT_MOUSE_BUTTON_UP, mc_out_x, mc_out_y);
+            run_mc_dock();
+            check(!dock_is_pane_open(mc_dk, mc_p1) && dock_is_pane_open(mc_dk, mc_p2) && dock_is_pane_open(mc_dk, mc_pin), __LINE__);
+
+            // Middle-press OUTSIDE mc_p2 + same-frame motion ONTO mc_p2 -> MUST NOT close mc_p2.
+            const Rect r_mc_t2_after = element_bounds(id_index(mc_p2, 0xD300u));
+            send_mbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, mc_out_x, mc_out_y);
+            send_mbtn(SDL_EVENT_MOUSE_MOTION, r_mc_t2_after.x + r_mc_t2_after.w * 0.5f, r_mc_t2_after.y + r_mc_t2_after.h * 0.5f);
+            send_mbtn(SDL_EVENT_MOUSE_BUTTON_UP, r_mc_t2_after.x + r_mc_t2_after.w * 0.5f, r_mc_t2_after.y + r_mc_t2_after.h * 0.5f);
+            run_mc_dock();
+            check(dock_is_pane_open(mc_dk, mc_p2), __LINE__);
+
+            // Middle-press on pinned tab + same-frame motion off tab -> MUST NOT close pinned tab.
+            const Rect r_mc_pin_after = element_bounds(id_index(mc_pin, 0xD300u));
+            send_mbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, r_mc_pin_after.x + r_mc_pin_after.w * 0.5f, r_mc_pin_after.y + r_mc_pin_after.h * 0.5f);
+            send_mbtn(SDL_EVENT_MOUSE_MOTION, mc_out_x, mc_out_y);
+            send_mbtn(SDL_EVENT_MOUSE_BUTTON_UP, mc_out_x, mc_out_y);
+            run_mc_dock();
+            check(dock_is_pane_open(mc_dk, mc_pin), __LINE__);
         }
 
         // Desktop reduced-motion sync honors set_system_preferences_override when respect_reduced_motion = true,

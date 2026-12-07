@@ -392,6 +392,98 @@ inline bool verify_layout_core_cpu() noexcept {
             send_rbtn(SDL_EVENT_MOUSE_BUTTON_UP, sx, sy);
             run_span_frame();
             check(!right_clicked(span_target), __LINE__);
+
+            // Final convergence: left-click release position latching for widgets and interactive text spans.
+            const uint32_t lclick_btn = id("final_lclick_rel_btn");
+            auto run_lclick_frame = [&]() noexcept {
+                begin_frame(ctx, {.viewport_w = 320, .viewport_h = 160, .dt_seconds = 1.f/60.f});
+                begin_box({.axis = Axis::Col, .width = Sizing::fixed(260.0f), .height = Sizing::fixed(140.0f),
+                           .padding = Padding::all(10.0f), .gap = 12.0f});
+                box({.id = lclick_btn, .width = Sizing::fixed(100.0f), .height = Sizing::fixed(32.0f),
+                     .background = Color::rgb_hex(0x334155)});
+                begin_box({.id = span_host, .width = Sizing::fixed(240.0f), .height = Sizing::fixed(60.0f),
+                           .padding = Padding::all(10.0f)});
+                text_spans({
+                    {.text = str_lit("prefix ")},
+                    {.text = str_lit("clickable_link"), .padding_x = 4.0f, .id = span_target, .padding_y = 2.0f},
+                    {.text = str_lit(" suffix")},
+                });
+                end_box();
+                end_box();
+                end_frame(ctx);
+            };
+            auto send_lbtn = [&](uint32_t ev_type, float x, float y) noexcept {
+                SDL_Event ev = {};
+                ev.type = ev_type;
+                if (ev_type == SDL_EVENT_MOUSE_MOTION) {
+                    ev.motion.x = x;
+                    ev.motion.y = y;
+                } else {
+                    ev.button.button = SDL_BUTTON_LEFT;
+                    ev.button.x = x;
+                    ev.button.y = y;
+                    ev.button.clicks = 1u;
+                }
+                process_event(ctx, ev);
+            };
+            run_lclick_frame();
+            const Rect br = element_bounds(lclick_btn);
+            const Rect lsr = element_bounds(span_target);
+            check(br.w == 100.0f && br.h == 32.0f && lsr.w > 12.0f && lsr.h > 8.0f, __LINE__);
+            const float bx = br.x + br.w * 0.5f;
+            const float by = br.y + br.h * 0.5f;
+            const float lsx = lsr.x + lsr.w * 0.5f;
+            const float lsy = lsr.y + lsr.h * 0.5f;
+            const float out_x = 290.0f;
+            const float out_y = 140.0f;
+
+            // (e) Widget: same-frame press inside + release inside + motion outside MUST fire clicked().
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, bx, by);
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, bx, by);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, out_x, out_y);
+            run_lclick_frame();
+            check(clicked(lclick_btn), __LINE__);
+
+            // (f) Widget: press inside -> drag outside + release outside + motion back inside MUST NOT fire clicked().
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, bx, by);
+            run_lclick_frame();
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, out_x, out_y);
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, out_x, out_y);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, bx, by);
+            run_lclick_frame();
+            check(!clicked(lclick_btn), __LINE__);
+
+            // (g) Widget: same-frame press inside + motion outside + release outside + motion back inside MUST NOT fire clicked().
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, bx, by);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, out_x, out_y);
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, out_x, out_y);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, bx, by);
+            run_lclick_frame();
+            check(!clicked(lclick_btn), __LINE__);
+
+            // (h) Text span: same-frame press inside + release inside + motion outside MUST fire clicked(span).
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, lsx, lsy);
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, lsx, lsy);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, out_x, out_y);
+            run_lclick_frame();
+            check(clicked(span_target) && !clicked(span_host), __LINE__);
+
+            // (i) Text span: press inside -> release outside + motion back inside MUST NOT fire clicked(span).
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, lsx, lsy);
+            run_lclick_frame();
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, out_x, out_y);
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, out_x, out_y);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, lsx, lsy);
+            run_lclick_frame();
+            check(!clicked(span_target), __LINE__);
+
+            // (j) Text span: same-frame press inside + release outside + motion back inside MUST NOT fire clicked(span).
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_DOWN, lsx, lsy);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, out_x, out_y);
+            send_lbtn(SDL_EVENT_MOUSE_BUTTON_UP, out_x, out_y);
+            send_lbtn(SDL_EVENT_MOUSE_MOTION, lsx, lsy);
+            run_lclick_frame();
+            check(!clicked(span_target), __LINE__);
         }
     }
 

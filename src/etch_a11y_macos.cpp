@@ -678,24 +678,6 @@ void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
     }
 }
 
-uint64_t macos_a11y_value_hash(const A11yNode& an) noexcept {
-    uint64_t h = 14695981039346656037ULL;
-    auto mix_u32 = [&](uint32_t v) noexcept {
-        h ^= v;
-        h *= 1099511628211ULL;
-    };
-    uint32_t num_bits = 0u;
-    std::memcpy(&num_bits, &an.value_num, sizeof(num_bits));
-    mix_u32(num_bits);
-    mix_u32(an.state_flags & A11yState_Checked);
-    mix_u32(an.value_text.length);
-    if (an.value_text.chars && an.value_text.length > 0u) {
-        h ^= fnv1a_64(an.value_text.chars, an.value_text.length);
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 } // namespace etch
 #    endif
 #endif

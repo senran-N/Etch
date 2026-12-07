@@ -3535,7 +3535,7 @@ WidgetState* find_topmost_user_element( Context* ctx, std::span<const uint32_t> 
 bool is_single_nonbreak_utf8_codepoint(Str ins) noexcept;
 bool line_is_base_rtl(const char* line, uint32_t line_len, LayoutDirection fallback_dir = LayoutDirection::Ltr) noexcept;
 BidiVisualStep bidi_visual_step_line( Context* ctx, const char* line, uint32_t line_len, uint32_t col_byte, bool move_right, bool word_mod) noexcept;
-uint32_t text_input_menu(const TextInputDesc& d, uint32_t length, bool selection) noexcept;
+uint32_t text_input_menu(const TextInputDesc& d, uint32_t length, bool selection, bool can_undo = false, bool can_redo = false) noexcept;
 
 // Cross-TU internals (etch_theme.cpp)
 const Theme& active_theme(const Context* ctx) noexcept;
