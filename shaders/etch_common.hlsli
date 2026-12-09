@@ -61,6 +61,13 @@ struct ClipShapeGpu
 // Bitwise IEEE-754 binary16 -> float32 decode for portable SM 6.0 DXIL & Vulkan 1.0 SPIR-V.
 float unpack_f16_bits(uint h)
 {
+#if defined(ETCH_WGSL_NATIVE_HALF)
+    // Native WebGPU unpack plus an exact fallback for NaN sign and payload.
+    uint bits = h & 0xFFFFu;
+    uint native = asuint(f16tof32(bits));
+    uint nan_bits = ((bits & 0x8000u) << 16u) | 0x7F800000u | ((bits & 0x03FFu) << 13u);
+    return asfloat((bits & 0x7FFFu) > 0x7C00u ? nan_bits : native);
+#else
     uint sign_bit = (h & 0x8000u) << 16;
     uint exp_bits = (h >> 10) & 0x1Fu;
     uint mant_bits = h & 0x03FFu;
@@ -75,6 +82,7 @@ float unpack_f16_bits(uint h)
         return asfloat(sign_bit | 0x7F800000u | (mant_bits << 13));
     }
     return asfloat(sign_bit | ((exp_bits + 112u) << 23) | (mant_bits << 13));
+#endif
 }
 
 float2 unpack_f16x2_custom(uint packed)

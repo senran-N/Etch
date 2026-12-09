@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as scratch:
         input_file.write_text(content, encoding="utf-8")
         for stage in shader_stages:
             base = f"etch_{name}_{stage}"
-            subprocess.run([args.dxc, "-spirv", "-T", f"{stage}_6_0", "-E", f"{stage}_main",
+            subprocess.run([args.dxc, "-DETCH_WGSL_NATIVE_HALF=1", "-spirv", "-T", f"{stage}_6_0", "-E", f"{stage}_main",
                             "-Fo", f"{base}.spv", input_file.name], cwd=workspace, check=True)
             subprocess.run([args.naga, "--keep-coordinate-space", f"{base}.spv", f"{base}.wgsl"],
                            cwd=workspace, check=True)
