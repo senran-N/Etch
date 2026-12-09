@@ -60,6 +60,14 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
     const auto click=[&](uint32_t id) noexcept {Vec2 p=center(id);step(p,true);step(p,false);};
     step();step();click(id_index(id("desktop_test"),100));check(hits==1,__LINE__);
     request_focus(id_index(id("desktop_test"),100));step({},false,SDLK_SPACE);check(hits==2,__LINE__);
+    // A disabled button relinquishes its own focus without choosing a replacement.
+    const uint32_t action=id_index(id("desktop_test"),100), other=id_index(id("desktop_test"),101);
+    check(focused(action),__LINE__);
+    disabled=true;step();check(focused_id()==0,__LINE__);
+    disabled=false;step();check(focused_id()==0,__LINE__);
+    request_focus(other);step();check(focused(other),__LINE__);
+    disabled=true;step();check(focused(other),__LINE__);
+    disabled=false;step();check(focused(other),__LINE__);
     disabled=true;click(id_index(id("desktop_test"),100));request_focus(id_index(id("desktop_test"),100));step({},false,SDLK_SPACE);check(hits==2,__LINE__);disabled=false;
     click(id_index(id("desktop_test"),101));click(id_index(id("desktop_test"),104));check(checked && toggled,__LINE__);
     click(id_index(id("desktop_test"),103));check(tab==id_index(id("desktop_test"),103),__LINE__);click(id_index(id_index(id("desktop_test"),103),0x2302));check(closed,__LINE__);
