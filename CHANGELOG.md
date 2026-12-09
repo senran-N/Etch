@@ -13,6 +13,8 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- A button that becomes disabled now releases keyboard focus without moving focus away from another control. Re-enabling it does not restore focus.
+
 - Windows UI Automation content navigation now exposes a named button once, while its matching caption remains visible to raw and control-view clients.
 
 - Installed SDKs now include the full files linked from the third-party notice index. CMake consumers can stage the same files using `Etch_NOTICE_DIR` and `Etch_NOTICE_FILES`.

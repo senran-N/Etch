@@ -292,6 +292,7 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
 }
 bool button(const ButtonDesc& d) noexcept {
     if (!desktop_frame(d.id)) return false;
+    if (d.disabled && focused(d.id)) request_focus(0);
     const Theme& thm = active_theme(current_context());
     const Color bg = d.variant == ButtonVariant::Primary ? thm.accent_primary
         : d.variant == ButtonVariant::Danger ? thm.danger
