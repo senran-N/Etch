@@ -1,6 +1,23 @@
 // SDL3_GPU device lifecycle, pipeline cache, batched Prim submission, and PNG readback.
 
 #include "etch_internal.h"
+#if defined(__EMSCRIPTEN__)
+#if !defined(SDL_GPU_SHADERFORMAT_WGSL) || !defined(SDL_PROP_GPU_DEVICE_CREATE_SHADERS_WGSL_BOOLEAN)
+#error "Etch WebGPU requires a wasm32 SDL3 build with WGSL shader support"
+#endif
+#include "etch_quad_vs_wgsl.h"
+#include "etch_quad_ps_wgsl.h"
+#include "etch_slug_vs_wgsl.h"
+#include "etch_slug_ps_wgsl.h"
+#include "etch_subpixel_vs_wgsl.h"
+#include "etch_subpixel_ps_wgsl.h"
+#include "etch_image_vs_wgsl.h"
+#include "etch_image_ps_wgsl.h"
+#include "etch_fx_vs_wgsl.h"
+#include "etch_fx_ps_wgsl.h"
+#include "etch_kawase_vs_wgsl.h"
+#include "etch_kawase_ps_wgsl.h"
+#endif
 
 #include <cmath>
 
@@ -213,7 +230,11 @@ bool create_shader_pair_from_blobs(
     return *out_vs != nullptr && *out_ps != nullptr;
 }
 
-#if defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+#    define ETCH_SELECT_SHADER_PAIR(name, vs_code, vs_size, ps_code, ps_size) \
+        vs_code = g_##name##_vs_wgsl; vs_size = sizeof(g_##name##_vs_wgsl) - 1u; \
+        ps_code = g_##name##_ps_wgsl; ps_size = sizeof(g_##name##_ps_wgsl) - 1u;
+#elif defined(_WIN32)
 #    define ETCH_SELECT_SHADER_PAIR(name, vs_code, vs_size, ps_code, ps_size)                                       \
         if (ctx->gpu_shader_fmt == SDL_GPU_SHADERFORMAT_DXIL) {                                                     \
             vs_code = g_##name##_vs_dxil; vs_size = sizeof(g_##name##_vs_dxil);                                     \
@@ -815,7 +836,9 @@ void emit_gpu_batches(
     SDL_SetGPUScissor(render_pass, scissor_override ? scissor_override : &full_scissor);
 
     SDL_GPUBuffer* vertex_bufs[2] = { ctx->prim_gpu_buf, ctx->prim_depth_gpu_buf };
+#if !defined(__EMSCRIPTEN__)
     SDL_BindGPUVertexStorageBuffers(render_pass, 0u, vertex_bufs, 2u);
+#endif
 
     SDL_GPUBuffer* quad_frag_bufs[2] = { ctx->clip_shape_gpu, ctx->grad_stop_gpu };
     SDL_GPUBuffer* clip_only_buf[1] = { ctx->clip_shape_gpu };
@@ -865,6 +888,14 @@ void emit_gpu_batches(
         if (!pipe) continue;
         if (pipe != bound_pipe) {
             SDL_BindGPUGraphicsPipeline(render_pass, pipe);
+#if defined(__EMSCRIPTEN__)
+            // SDL WebGPU resets per-pass resource bindings when the pipeline changes.
+            SDL_BindGPUVertexStorageBuffers(render_pass, 0u, vertex_bufs, 2u);
+            bound_frag_layout = 0u;
+            bound_sampler_mode = 0u;
+            bound_mask_tex = nullptr;
+            bound_blend_rgb = 0xffffffffu;
+#endif
             bound_pipe = pipe;
         }
 
@@ -2213,7 +2244,9 @@ bool ensure_gpu_device(Context* ctx) noexcept {
     };
 
     // Request only shader formats embedded on this platform, preferring low-power iGPU unless opted out.
-#if defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+    const SDL_GPUShaderFormat want_formats = SDL_GPU_SHADERFORMAT_WGSL;
+#elif defined(_WIN32)
     const SDL_GPUShaderFormat want_formats = SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_SPIRV;
 #elif defined(__APPLE__)
     const SDL_GPUShaderFormat want_formats = SDL_GPU_SHADERFORMAT_MSL;
@@ -2225,7 +2258,9 @@ bool ensure_gpu_device(Context* ctx) noexcept {
         if (!props) {
             return SDL_CreateGPUDevice(want_formats, ctx->enable_gpu_debug, driver);
         }
-#if defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_WGSL_BOOLEAN, true);
+#elif defined(_WIN32)
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
 #elif defined(__APPLE__)
@@ -2259,7 +2294,9 @@ bool ensure_gpu_device(Context* ctx) noexcept {
 
     const SDL_GPUShaderFormat supported = SDL_GetGPUShaderFormats(ctx->device);
     SDL_GPUShaderFormat chosen_fmt = SDL_GPU_SHADERFORMAT_INVALID;
-#if defined(_WIN32)
+#if defined(__EMSCRIPTEN__)
+    if ((supported & SDL_GPU_SHADERFORMAT_WGSL) != 0u) chosen_fmt = SDL_GPU_SHADERFORMAT_WGSL;
+#elif defined(_WIN32)
     if ((supported & SDL_GPU_SHADERFORMAT_DXIL) != 0u) {
         chosen_fmt = SDL_GPU_SHADERFORMAT_DXIL;
     } else if ((supported & SDL_GPU_SHADERFORMAT_SPIRV) != 0u) {

@@ -1,0 +1,29 @@
+<!doctype html><meta charset="utf-8"><title>Etch WebGPU first frame</title>
+<style>html,body{margin:0}canvas{display:block}</style>
+<canvas id="canvas"></canvas>
+<script>
+const receipt = globalThis.etchReceipt = { submits: 0, done: 0, errors: [], adapter: null };
+addEventListener("error", e => receipt.errors.push(e.message));
+addEventListener("unhandledrejection", e => receipt.errors.push(String(e.reason)));
+if (globalThis.GPUDevice) {
+    const original = GPUAdapter.prototype.requestDevice;
+    GPUAdapter.prototype.requestDevice = async function(...args) {
+        receipt.adapter = { vendor: this.info.vendor, architecture: this.info.architecture,
+            fallback: this.info.isFallbackAdapter };
+        const device = await original.apply(this, args);
+        device.addEventListener("uncapturederror", e => receipt.errors.push(e.error.message));
+        return device;
+    };
+    let acquired = false;
+    const get = GPUCanvasContext.prototype.getCurrentTexture, submit = GPUQueue.prototype.submit;
+    GPUCanvasContext.prototype.getCurrentTexture = function(...args) {
+        const texture = get.apply(this, args); acquired = true; return texture;
+    };
+    GPUQueue.prototype.submit = function(...args) {
+        const result = submit.apply(this, args);
+        if (acquired) { acquired = false; ++receipt.submits; this.onSubmittedWorkDone().then(() => ++receipt.done); }
+        return result;
+    };
+}
+var Module = { canvas: document.querySelector("canvas"), printErr: message => receipt.errors.push(String(message)) };
+</script><script src="first_frame.js"></script>

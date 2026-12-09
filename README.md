@@ -5,6 +5,7 @@
 For declarative TypeScript/TSX authoring with instant hot reload, streaming Markdown, native LaTeX math, and Mermaid diagrams on top of Etch's public C99 ABI, see the companion [**Inlay**](../Inlay) library.
 
 - **New here?** Start with the [**5-Minute Quickstart**](docs/QUICKSTART.md).
+- **Browser renderer:** [experimental WebGPU host requirements and boundaries](docs/WEB_RENDERER.md).
 - **Explore built-in apps**: `etch_showcase` (materials, vibrancy blur, audio console), `etch_studio` (docking, node graph, code editor, million-row trace table), and `sandbox` (controls & regression harness).
 
 ---

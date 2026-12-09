@@ -11,6 +11,8 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+- Experimental wasm32 WebGPU rendering for the built-in Etch pipelines, with an installed-SDK first-frame check. The native showcase and Inlay Web packaging are not part of this change.
+
 ### Fixed
 
 - Incoming drags no longer highlight the top-left control before SDL supplies a position. File and text events update the highlighted target.
