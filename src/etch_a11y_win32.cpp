@@ -958,10 +958,19 @@ HRESULT STDMETHODCALLTYPE uia_get_property_value(IRawElementProviderSimple* This
                 pRetVal->vt = VT_BOOL;
                 pRetVal->boolVal = uia_is_control_element(span, idx) ? VARIANT_TRUE : VARIANT_FALSE;
                 break;
-            case UIA_IsContentElementPropertyId:
+            case UIA_IsContentElementPropertyId: {
                 pRetVal->vt = VT_BOOL;
                 pRetVal->boolVal = uia_is_control_element(span, idx) ? VARIANT_TRUE : VARIANT_FALSE;
+                if (an->role == A11yRole::StaticText && an->label.length && !an->actions_mask) {
+                    const uint32_t parent = uia_window_ui(n->slot)->a11y_parent_indices[idx];
+                    if (parent < span.size() && span[parent].role == A11yRole::Button &&
+                        span[parent].label.length == an->label.length &&
+                        std::memcmp(span[parent].label.chars, an->label.chars, an->label.length) == 0) {
+                        pRetVal->boolVal = VARIANT_FALSE;
+                    }
+                }
                 break;
+            }
             case UIA_LiveSettingPropertyId:
                 pRetVal->vt = VT_I4;
                 if ((an->state_flags & A11yState_LiveAssertive) != 0u ||

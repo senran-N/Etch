@@ -13,6 +13,8 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Windows UI Automation content navigation now exposes a named button once, while its matching caption remains visible to raw and control-view clients.
+
 - Installed SDKs now include the full files linked from the third-party notice index. CMake consumers can stage the same files using `Etch_NOTICE_DIR` and `Etch_NOTICE_FILES`.
 
 - Text fields and the code editor preserve long IME preedit strings instead of cutting off the candidate area at 1023 UTF-8 bytes.
