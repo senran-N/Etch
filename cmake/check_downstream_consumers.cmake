@@ -153,6 +153,7 @@ set(_find_prelude [=[
 cmake_minimum_required(VERSION 3.24)
 project(EtchFindConsumer LANGUAGES C CXX)
 find_package(Etch @ETCH_TEST_VERSION_MM@ CONFIG REQUIRED)
+include("@ETCH_TEST_REPO_ROOT@/cmake/check_installed_notices.cmake")
 ]=])
 set(_sub_prelude [=[
 cmake_minimum_required(VERSION 3.24)
