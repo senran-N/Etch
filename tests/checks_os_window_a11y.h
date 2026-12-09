@@ -644,12 +644,20 @@ inline DWORD WINAPI uia_worker_proc(LPVOID param) noexcept {
         BOOL layout_ctrl = TRUE, layout_content = TRUE, btn_ctrl = FALSE, btn_content = FALSE;
         IUIAutomationElement* ctrl_btn = find_uia_by_id(root, ctrl_walker, d->btn_id);
         IUIAutomationElement* ctrl_layout = find_uia_by_id(root, ctrl_walker, d->layout_id);
+        IUIAutomationElement* btn_label = nullptr;
+        BSTR label_name = nullptr;
+        BOOL label_content = TRUE;
         const bool ctrl_tree_ok =
+            SUCCEEDED(ctrl_walker->GetFirstChildElement(e_btn, &btn_label)) && btn_label &&
+            SUCCEEDED(btn_label->get_CurrentName(&label_name)) && bstr_equals_w(label_name, L"Run Action") &&
+            SUCCEEDED(btn_label->get_CurrentIsContentElement(&label_content)) && label_content == FALSE &&
             SUCCEEDED(e_layout->get_CurrentIsControlElement(&layout_ctrl)) && layout_ctrl == FALSE &&
             SUCCEEDED(e_layout->get_CurrentIsContentElement(&layout_content)) && layout_content == FALSE &&
             SUCCEEDED(e_btn->get_CurrentIsControlElement(&btn_ctrl)) && btn_ctrl == TRUE &&
             SUCCEEDED(e_btn->get_CurrentIsContentElement(&btn_content)) && btn_content == TRUE &&
             ctrl_btn != nullptr && ctrl_layout == nullptr;
+        if (label_name) SysFreeString(label_name);
+        if (btn_label) btn_label->Release();
         if (ctrl_layout) ctrl_layout->Release();
         if (ctrl_btn) ctrl_btn->Release();
         if (!ctrl_tree_ok) {
