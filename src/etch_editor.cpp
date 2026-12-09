@@ -3836,12 +3836,12 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     uint32_t preedit_row = UINT32_MAX;
     double preedit_delta_h = 0.0;
     float comp_active_h = stride;
-    if (vc && focus && !d.read_only && ui.ime_comp_len > 0u) {
+    if (vc && focus && !d.read_only && ui.ime_preedit.count > 0u) {
         const TextLineCol pos = text_buffer_line_col(b, c);
         if (!ed_is_line_folded(ext, pos.line)) {
             preedit_row = ed_visible_row(ext, pos.line);
             preedit_delta_h = measure_preedit_delta_h(ctx, d, b, vc, preedit_row, pos.line, pos.col_byte,
-                {ui.ime_comp_utf8, ui.ime_comp_len}, stride, wrap_w, &comp_active_h);
+                {ui.ime_preedit.data, ui.ime_preedit.count}, stride, wrap_w, &comp_active_h);
         }
     }
     const auto text_top = [&](uint32_t row, uint32_t line) noexcept {
@@ -4098,7 +4098,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
             cold->edit_wrap_affinity = (wrap_w > 0.0f) && hit_aff;
         }
         cold->edit_preferred_x = -1.0f;
-        if (ws->pressed_this_frame && focus && ui.ime_comp_len > 0u) {
+        if (ws->pressed_this_frame && focus && ui.ime_preedit.count > 0u) {
             cancel_ime_composition(ctx);
         }
     }
@@ -5337,7 +5337,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     sanitize_extra_cursors();
     const auto lc = text_buffer_line_col(b, c);
 
-    const bool composing = focus && !d.read_only && ui.ime_comp_len > 0u;
+    const bool composing = focus && !d.read_only && ui.ime_preedit.count > 0u;
     const uint32_t post_lines = tb_lines(b);
 
     const uint32_t visible_line_count = ed_visible_row(ext, post_lines);
@@ -5383,7 +5383,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     {
         const size_t mk_cur = ctx->frame_arena.mark();
         const Str cur_line_str = text_buffer_line(b, lc.line, &ctx->frame_arena);
-        const Str comp_str = composing ? Str{ ui.ime_comp_utf8, ui.ime_comp_len } : Str{};
+        const Str comp_str = composing ? Str{ ui.ime_preedit.data, ui.ime_preedit.count } : Str{};
         const Str eval_str = composing ? splice_editor_line(&ctx->frame_arena, cur_line_str, lc.col_byte, comp_str) : cur_line_str;
         const uint32_t eval_col = composing ? (lc.col_byte + ui.ime_comp_cursor_byte) : lc.col_byte;
         const bool eval_aff = composing ? false : cold->edit_wrap_affinity;
@@ -5883,7 +5883,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     }
 
     if (composing) {
-        e->composition = ctx->frame_arena.push_str(ui.ime_comp_utf8, ui.ime_comp_len);
+        e->composition = ctx->frame_arena.push_str(ui.ime_preedit.data, ui.ime_preedit.count);
         e->comp_cursor = ui.ime_comp_cursor_byte;
         e->comp_selection = ui.ime_comp_sel_len_byte;
     }

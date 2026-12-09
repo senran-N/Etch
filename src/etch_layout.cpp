@@ -1174,7 +1174,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     auto& input_ui = *ctx->active_ui;
     input_ui.frame_back_pressed = input_ui.pending_back_pressed;
     input_ui.pending_back_pressed = false;
-    if (input_ui.frame_back_pressed && (input_ui.prev_ime_focused_id != 0u || input_ui.ime_comp_len != 0u)) {
+    if (input_ui.frame_back_pressed && (input_ui.prev_ime_focused_id != 0u || input_ui.ime_preedit.count != 0u)) {
         cancel_ime_composition(ctx);
         request_focus(0u);
         input_ui.frame_back_pressed = false;
@@ -1216,7 +1216,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                 .repeat = false,
             };
         }
-        if (ctx->active_ui->ime_comp_len == 0u) {
+        if (ctx->active_ui->ime_preedit.count == 0u) {
             const WidgetState* tab_ws=state_map_find(&ctx->active_ui->states,ctx->active_ui->focus_id);
             const bool tab_shift = (ctx->active_ui->frame_key_mods & Mod_Shift) != 0u;
             const bool tab_other_mods = (ctx->active_ui->frame_key_mods & (Mod_Ctrl | Mod_Alt | Mod_Super)) != 0u;

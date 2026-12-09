@@ -744,23 +744,20 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             break;
         case SDL_EVENT_TEXT_EDITING: {
             const char* src = event.edit.text ? event.edit.text : "";
-            const uint32_t raw_len = static_cast<uint32_t>(std::strlen(src));
-            const uint32_t max_copy = (raw_len < (kMaxImeCompBytes - 1u)) ? raw_len : (kMaxImeCompBytes - 1u);
-            const uint32_t clamped = utf8_clamp_boundary(src, raw_len, max_copy);
-            if (clamped > 0u) {
-                std::memcpy(ctx->active_ui->ime_comp_utf8, src, clamped);
+            auto& ui = *ctx->active_ui;
+            const size_t bytes = std::strlen(src);
+            if (!bytes || bytes > kMaxPendingTextBytes || ui.ime_properties.kind == TextInputKind::Password ||
+                !ui.ime_preedit.reserve(static_cast<uint32_t>(bytes) + 1u)) {
+                clear_ime_composition(ctx);
+            } else {
+                std::memcpy(ui.ime_preedit.data, src, bytes + 1u);
+                ui.ime_preedit.count = static_cast<uint32_t>(bytes);
+                ui.ime_comp_cursor_byte = event.edit.start < 0 ? ui.ime_preedit.count :
+                    utf8_codepoint_to_byte_offset(src, ui.ime_preedit.count, event.edit.start);
+                ui.ime_comp_sel_len_byte = event.edit.length <= 0 ? 0u :
+                    utf8_codepoint_to_byte_offset(src + ui.ime_comp_cursor_byte,
+                                                  ui.ime_preedit.count - ui.ime_comp_cursor_byte, event.edit.length);
             }
-            ctx->active_ui->ime_comp_utf8[clamped] = '\0';
-            ctx->active_ui->ime_comp_len = clamped;
-            ctx->active_ui->ime_comp_cursor_byte = (event.edit.start < 0)
-                ? clamped
-                : utf8_codepoint_to_byte_offset(ctx->active_ui->ime_comp_utf8, clamped, event.edit.start);
-            ctx->active_ui->ime_comp_sel_len_byte = (event.edit.length <= 0)
-                ? 0u
-                : utf8_codepoint_to_byte_offset(
-                    ctx->active_ui->ime_comp_utf8 + ctx->active_ui->ime_comp_cursor_byte,
-                    clamped - ctx->active_ui->ime_comp_cursor_byte,
-                    event.edit.length);
             ctx->active_ui->caret_blink_on = true;
             ctx->active_ui->caret_blink_cycles = 0u;
             ctx->active_ui->caret_blink_tick = SDL_GetTicks();
@@ -832,7 +829,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             ctx->active_ui->caret_blink_on = true;
             ctx->active_ui->caret_blink_cycles = 0u;
             ctx->active_ui->caret_blink_tick = SDL_GetTicks();
-            if (ctx->active_ui->ime_comp_len > 0u) {
+            if (ctx->active_ui->ime_preedit.count > 0u) {
                 if (event.key.key == SDLK_ESCAPE) {
                     clear_ime_composition(ctx);
                     ctx->active_ui->pending_escape_consumed_by_ime = true;
@@ -1398,7 +1395,7 @@ static bool match_shortcut(uint16_t required_mods, uint32_t keycode, bool allow_
     }
     if (ctx->active_ui->modal_scope && !focus_scope_contains(*ctx->active_ui, ctx->active_ui->modal_scope)) return false;
     if (!allow_when_typing) {
-        if (ctx->active_ui->ime_comp_len > 0u) {
+        if (ctx->active_ui->ime_preedit.count > 0u) {
             return false;
         }
         if (ctx->active_ui->focus_id != 0u) {

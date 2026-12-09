@@ -1333,7 +1333,7 @@ void end_frame(Context* ctx_arg) noexcept {
     ctx->active_ui->frame_back_pressed = false;
     ctx->active_ui->last_mouse_clicks = 1u;
 
-    if (ctx->active_ui->ime_focused_id == 0u && ctx->active_ui->ime_comp_len > 0u) {
+    if (ctx->active_ui->ime_focused_id == 0u && ctx->active_ui->ime_preedit.count > 0u) {
         clear_ime_composition(ctx);
     }
 

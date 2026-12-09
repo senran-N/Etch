@@ -20,7 +20,7 @@ bool consume_menu_enter() noexcept {
 bool desktop_activate(uint32_t id, bool disabled, bool consume_enter = false) noexcept {
     auto& ui = *current_context()->active_ui;
     if (!disabled && hovered(id)) set_cursor(Cursor::Hand);
-    return !disabled && (clicked(id) || (focused(id) && ui.ime_comp_len == 0u && !ui.frame_escape_consumed_by_ime &&
+    return !disabled && (clicked(id) || (focused(id) && ui.ime_preedit.count == 0u && !ui.frame_escape_consumed_by_ime &&
         ((consume_enter ? consume_menu_enter() : (key_pressed(SDLK_RETURN) || key_pressed(SDLK_KP_ENTER))) ||
          key_pressed(SDLK_SPACE))));
 }
@@ -82,7 +82,7 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
     }
     bool started = false;
     if (!disabled && (!ui.drag_edit_id || !focused(ui.drag_edit_id)) && (double_clicked(id) ||
-        (focused(id) && ui.ime_comp_len == 0u && !ui.frame_escape_consumed_by_ime && (key_pressed(SDLK_RETURN) || key_pressed(SDLK_KP_ENTER))))) {
+        (focused(id) && ui.ime_preedit.count == 0u && !ui.frame_escape_consumed_by_ime && (key_pressed(SDLK_RETURN) || key_pressed(SDLK_KP_ENTER))))) {
         if (ui.drag_edit_id != 0u && ui.drag_edit_id != id) {
             ui.drag_edit_pending_id = ui.drag_edit_id;
             std::memcpy(ui.drag_edit_pending_buf, ui.drag_edit_buf, sizeof(ui.drag_edit_buf));
@@ -455,7 +455,7 @@ void end_tab_bar() noexcept {
     const TabBarDesc bar = ui.tab_bars[depth];
     const uint32_t start = ui.tab_bar_item_starts[depth];
     const uint32_t count = ui.tab_bar_items.count - start;
-    if (count > 0u && bar.active_tab && ui.focus_id != 0u && ui.ime_comp_len == 0u && !ui.frame_escape_consumed_by_ime) {
+    if (count > 0u && bar.active_tab && ui.focus_id != 0u && ui.ime_preedit.count == 0u && !ui.frame_escape_consumed_by_ime) {
         uint32_t focused_idx = count;
         for (uint32_t i = 0u; i < count; ++i) {
             if (ui.tab_bar_items.data[start + i] == ui.focus_id) {
@@ -544,7 +544,7 @@ bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Ancho
     if (!pop) return false;
     const bool is_top_popup = (ui.popup_count > 0u && ui.popups[ui.popup_count - 1u].id == d.id);
     if (is_top_popup && consume_back_button()) { close_popup(d.id); return false; }
-    const bool ime_active = ui.ime_comp_len != 0u || ui.frame_escape_consumed_by_ime;
+    const bool ime_active = ui.ime_preedit.count != 0u || ui.frame_escape_consumed_by_ime;
     if (is_top_popup && pop->opened_frame != ui.frame_index && !ime_active && consume_key_pressed(SDLK_ESCAPE)) {
         if (pop->is_sub_menu && pop->parent_id != 0u && pop->trigger_id != 0u) {
             if (DesktopPopup* par = find_popup(ui, pop->parent_id)) {
@@ -691,7 +691,7 @@ void end_popup() noexcept {
             ui.keyboard_focus_active = true;
             request_redraw(ctx);
         }
-        if (is_top && ui.ime_comp_len == 0u && !ui.frame_escape_consumed_by_ime) {
+        if (is_top && ui.ime_preedit.count == 0u && !ui.frame_escape_consumed_by_ime) {
             int cur_idx = -1;
             for (uint32_t i = 0u; i < count; ++i) {
                 if (ui.popup_menu_items.data[start + i] == pop->highlighted_id) {
@@ -943,7 +943,7 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
     const WidgetState* focus=state_map_find(&current_context()->active_ui->states,ui.focus_id);
     const bool combo_owns_focus=focused(d.id) || (focus && focus->popup_owner==pop);
     bool reveal=false;
-    const bool ime_active=ui.ime_comp_len != 0u || ui.frame_escape_consumed_by_ime;
+    const bool ime_active=ui.ime_preedit.count != 0u || ui.frame_escape_consumed_by_ime;
     if(is_popup_open(pop)) {
         for(uint32_t i=0;i<ui.popup_count;++i) if(ui.popups[i].id==pop) {
             auto& p=ui.popups[i];
@@ -1271,7 +1271,7 @@ WindowCaptionButtonsResult window_caption_buttons(const WindowCaptionButtonsDesc
 
     const auto caption_activated = [&](uint32_t btn_id) noexcept -> bool {
         auto& ui = *ctx->active_ui;
-        return clicked(btn_id) || (focused(btn_id) && ui.ime_comp_len == 0u && !ui.frame_escape_consumed_by_ime &&
+        return clicked(btn_id) || (focused(btn_id) && ui.ime_preedit.count == 0u && !ui.frame_escape_consumed_by_ime &&
             (key_pressed(SDLK_RETURN) || key_pressed(SDLK_KP_ENTER) || key_pressed(SDLK_SPACE)));
     };
 

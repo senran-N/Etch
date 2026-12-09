@@ -478,8 +478,7 @@ void clear_ime_composition(Context* ctx) noexcept {
     if (!ctx) {
         return;
     }
-    ctx->active_ui->ime_comp_len = 0u;
-    ctx->active_ui->ime_comp_utf8[0] = '\0';
+    ctx->active_ui->ime_preedit.clear();
     ctx->active_ui->ime_comp_cursor_byte = 0u;
     ctx->active_ui->ime_comp_sel_len_byte = 0u;
 }
@@ -1324,10 +1323,10 @@ void measure_text_content_and_ime(
     float cw = 0.0f;
     float caret_dx = 0.0f;
 
-    if (composing && ctx && ctx->active_ui->ime_comp_len > 0u) {
+    if (composing && ctx && ctx->active_ui->ime_preedit.count > 0u) {
         if (wrap_w > 0.0f && desc.multiline) {
-            const uint32_t comp_len = ctx->active_ui->ime_comp_len;
-            const uint32_t comp_cbyte = utf8_clamp_boundary(ctx->active_ui->ime_comp_utf8, comp_len, ctx->active_ui->ime_comp_cursor_byte);
+            const uint32_t comp_len = ctx->active_ui->ime_preedit.count;
+            const uint32_t comp_cbyte = utf8_clamp_boundary(ctx->active_ui->ime_preedit.data, comp_len, ctx->active_ui->ime_comp_cursor_byte);
             uint32_t line_start = 0u;
             bool any_line = false;
             for (;;) {
@@ -1348,7 +1347,7 @@ void measure_text_content_and_ime(
                         if (rel_c > 0u) {
                             std::memcpy(spliced, s + line_start, rel_c);
                         }
-                        std::memcpy(spliced + rel_c, ctx->active_ui->ime_comp_utf8, comp_len);
+                        std::memcpy(spliced + rel_c, ctx->active_ui->ime_preedit.data, comp_len);
                         if (line_len > rel_c) {
                             std::memcpy(spliced + rel_c + comp_len, s + line_start + rel_c, line_len - rel_c);
                         }
@@ -1444,7 +1443,7 @@ void measure_text_content_and_ime(
             cx = pen_x;
             cy = pen_y;
             measure_line_segment_x(
-                ctx, desc.font_id, ctx->active_ui->ime_comp_utf8, ctx->active_ui->ime_comp_len, ctx->active_ui->ime_comp_cursor_byte, 0u,
+                ctx, desc.font_id, ctx->active_ui->ime_preedit.data, ctx->active_ui->ime_preedit.count, ctx->active_ui->ime_comp_cursor_byte, 0u,
                 base_px, desc.letter_spacing, false, false, &caret_dx, nullptr, &cw);
             pen_x += cw;
             if (pen_x > max_w) {
@@ -1835,7 +1834,7 @@ void emit_text_input_command(
     const TextInnerGeom geom = compute_text_inner_geom(ctx, box_logical, desc);
     const Corners rad_px = scale_corners(desc.radius, dpi);
     const bool is_focused = ti->is_focused;
-    const bool composing = is_focused && !desc.read_only && !desc.password && ctx->active_ui->ime_comp_len > 0u;
+    const bool composing = is_focused && !desc.read_only && !desc.password && ctx->active_ui->ime_preedit.count > 0u;
 
     if (is_focused && desc.focus_border_color.a > 0u && desc.focus_border_width > 0.0f && desc.focus_glow_blur > 0.0f) {
         const Color glow_col = Color::rgba8(desc.focus_border_color.r, desc.focus_border_color.g, desc.focus_border_color.b, 80u);
@@ -2060,8 +2059,8 @@ void emit_text_input_command(
             }
         }
     } else if (composing && wrap_w > 0.0f && desc.multiline) {
-        const uint32_t comp_len = ctx->active_ui->ime_comp_len;
-        const uint32_t comp_cbyte = utf8_clamp_boundary(ctx->active_ui->ime_comp_utf8, comp_len, ctx->active_ui->ime_comp_cursor_byte);
+        const uint32_t comp_len = ctx->active_ui->ime_preedit.count;
+        const uint32_t comp_cbyte = utf8_clamp_boundary(ctx->active_ui->ime_preedit.data, comp_len, ctx->active_ui->ime_comp_cursor_byte);
         uint32_t cl_end = comp_cbyte + ctx->active_ui->ime_comp_sel_len_byte;
         if (cl_end > comp_len) {
             cl_end = comp_len;
@@ -2082,7 +2081,7 @@ void emit_text_input_command(
                     if (rel_c > 0u) {
                         std::memcpy(spliced, s + ls, rel_c);
                     }
-                    std::memcpy(spliced + rel_c, ctx->active_ui->ime_comp_utf8, comp_len);
+                    std::memcpy(spliced + rel_c, ctx->active_ui->ime_preedit.data, comp_len);
                     if (line_len > rel_c) {
                         std::memcpy(spliced + rel_c + comp_len, s + ls + rel_c, line_len - rel_c);
                     }
@@ -2222,11 +2221,11 @@ void emit_text_input_command(
         float caret_dx = 0.0f;
         float clause_end_dx = 0.0f;
         uint32_t cl_end = ctx->active_ui->ime_comp_cursor_byte + ctx->active_ui->ime_comp_sel_len_byte;
-        if (cl_end > ctx->active_ui->ime_comp_len) {
-            cl_end = ctx->active_ui->ime_comp_len;
+        if (cl_end > ctx->active_ui->ime_preedit.count) {
+            cl_end = ctx->active_ui->ime_preedit.count;
         }
         measure_line_segment_x(
-            ctx, desc.font_id, ctx->active_ui->ime_comp_utf8, ctx->active_ui->ime_comp_len,
+            ctx, desc.font_id, ctx->active_ui->ime_preedit.data, ctx->active_ui->ime_preedit.count,
             ctx->active_ui->ime_comp_cursor_byte, cl_end,
             base_px, desc.letter_spacing, false, false,
             &caret_dx, &clause_end_dx, &comp_w);
@@ -2250,7 +2249,7 @@ void emit_text_input_command(
         }
 
         emit_utf8_glyph_run(
-            ctx, desc.font_id, ctx->active_ui->ime_comp_utf8, ctx->active_ui->ime_comp_len, base_px, desc.letter_spacing, ascender_px, geom.line_adv,
+            ctx, desc.font_id, ctx->active_ui->ime_preedit.data, ctx->active_ui->ime_preedit.count, base_px, desc.letter_spacing, ascender_px, geom.line_adv,
             desc.composition_color, geom.origin_x, geom.origin_y, scroll_x, scroll_y,
             inner_clip, dpi, false, false, &pen_x, &pen_y);
 
@@ -2960,7 +2959,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         if (ws->suppress_popup_keys) track_widget_input_edges(*ctx->active_ui, *ws);
         if (cold) {
             cold->edit_text_buffer = nullptr;
-            if (ws->pressed_this_frame || ctx->active_ui->frame_text_op_count || ctx->active_ui->ime_comp_len) cold->edit_reveal_caret = true;
+            if (ws->pressed_this_frame || ctx->active_ui->frame_text_op_count || ctx->active_ui->ime_preedit.count) cold->edit_reveal_caret = true;
         }
     }
     if (buf && cap > 0u) {
@@ -3045,7 +3044,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
             .autocorrect = !desc.disable_autocorrect && !desc.password,
             .multiline = desc.multiline,
         };
-        if (desc.password && ctx->active_ui->ime_comp_len > 0u) {
+        if (desc.password && ctx->active_ui->ime_preedit.count > 0u) {
             clear_ime_composition(ctx);
         }
     }
@@ -3641,7 +3640,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         cold->sel_text_static = false;
     }
     if (!is_focused && ctx->active_ui->ime_focused_id==desc.id) ctx->active_ui->ime_focused_id=0;
-    const bool composing = is_focused && !desc.read_only && !desc.password && ctx->active_ui->ime_comp_len > 0u;
+    const bool composing = is_focused && !desc.read_only && !desc.password && ctx->active_ui->ime_preedit.count > 0u;
     Rect caret_rect = {};
     if (is_focused && ws && ws->last_box_logical.w > 0.0f) {
         const TextInnerGeom pre_geom = compute_text_inner_geom(ctx, ws->last_box_logical, desc);

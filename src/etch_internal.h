@@ -951,7 +951,6 @@ inline constexpr uint32_t kHudHistorySamples = 64u;
 inline constexpr uint32_t kCursorCount = 10u;
 inline constexpr uint32_t kMaxTextOpsPerFrame = 16384u;
 inline constexpr uint32_t kMaxPendingTextBytes = 16u * 1024u * 1024u;
-inline constexpr uint32_t kMaxImeCompBytes = 1024u;
 inline constexpr uint32_t kMaxKeyEventsPerFrame = 32u;
 inline constexpr uint32_t kMaxChromeClientRects = 16384u;
 inline constexpr uint32_t kMaxDragLabelBytes = 64u;
@@ -2294,8 +2293,7 @@ struct WindowUiState {
     uint32_t      frame_text_utf8_capacity = 0;
     uint32_t      frame_text_utf8_len = 0;
 
-    char          ime_comp_utf8[kMaxImeCompBytes] = {};
-    uint32_t      ime_comp_len = 0;
+    PodBuf<char>  ime_preedit = {}; // count is UTF-8 bytes, excluding the terminator.
     uint32_t      ime_comp_cursor_byte = 0;
     uint32_t      ime_comp_sel_len_byte = 0;
     bool          pending_ime_comp_edited = false;

@@ -1053,6 +1053,7 @@ bool run_kawase_step(
 }
 
 void destroy_window_ui_state(Context*, WindowUiState* ui) noexcept {
+    ui->ime_preedit.destroy();
     free_window_ui_cold_arrays(ui);
     arena_destroy(&ui->a11y_arena);
     for (uint32_t i = 0; i < ui->vlist_count; ++i) free_vlist(&ui->vlists[i]);

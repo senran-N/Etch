@@ -23,6 +23,7 @@
 #include "checks_os_window_a11y.h"
 #include "checks_svg_c_abi.h"
 #include "checks_text_ime.h"
+#include "checks_ime_preedit.h"
 #include "checks_gpu_primitives.h"
 #include "checks_layout_core.h"
 #include "checks_craft_upgrades.h"
@@ -87,6 +88,7 @@ static bool arena_suite() noexcept {
 }
 static bool unicode_suite() noexcept {
     const bool corpus_ok = verify_grapheme_conformance();
+    const bool preedit_ok = verify_long_ime_preedit();
     Context* c=create_context({.headless=true});if(!c)return false;set_current_context(c);
     char data[64]="A\xCC\x81 \xD7\x90\xD7\x91 \xF0\x9F\x91\xA9";const uint32_t tid=id("unicode");
     begin_frame(c,{.viewport_w=400,.viewport_h=200});text_input({.id=tid,.buffer=data,.capacity=64});end_frame(c);
@@ -237,7 +239,7 @@ static bool unicode_suite() noexcept {
             ucheck((p.style.x & 0xFu) != static_cast<uint32_t>(PrimKind::Texture), __LINE__);
         }
     }
-    destroy_context(c);set_current_context(nullptr);return ok && corpus_ok;
+    destroy_context(c);set_current_context(nullptr);return ok && corpus_ok && preedit_ok;
 }
 static bool input_focus_ime_regression() noexcept {
     Context* c = create_context({.headless = true});

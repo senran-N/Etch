@@ -266,7 +266,7 @@ uint32_t poll_triggered_command(Context* ctx) noexcept {
     Context* c = ctx ? ctx : current_context();
     if (!c || !c->commands || !c->active_ui) return 0u;
     WindowUiState* ui = c->active_ui;
-    if (ui->ime_comp_len > 0u) return 0u;
+    if (ui->ime_preedit.count > 0u) return 0u;
 
     CommandRegistry* reg = c->commands;
     const uint64_t now_ms = SDL_GetTicks();
