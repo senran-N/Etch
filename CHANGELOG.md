@@ -13,6 +13,8 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Installed SDKs now include the full files linked from the third-party notice index. CMake consumers can stage the same files using `Etch_NOTICE_DIR` and `Etch_NOTICE_FILES`.
+
 - Text fields and the code editor preserve long IME preedit strings instead of cutting off the candidate area at 1023 UTF-8 bytes.
 
 - Text fields and the code editor now move and delete whole Indic conjuncts using Unicode 17 grapheme boundaries (UAX #29, GB9c). A programmatically placed caret snaps to the start of its grapheme; nonempty byte selections remain exact.

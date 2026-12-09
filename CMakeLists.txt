@@ -688,16 +688,20 @@ if (ETCH_INSTALL)
     endif ()
     configure_package_config_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/EtchConfig.cmake.in"
         "${CMAKE_CURRENT_BINARY_DIR}/EtchConfig.cmake"
-        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Etch")
+        INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Etch"
+        PATH_VARS CMAKE_INSTALL_DOCDIR)
     write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/EtchConfigVersion.cmake"
         VERSION ${PROJECT_VERSION} COMPATIBILITY SameMinorVersion)
     install(EXPORT EtchTargets FILE EtchTargets.cmake NAMESPACE Etch::
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Etch")
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/EtchConfig.cmake"
         "${CMAKE_CURRENT_BINARY_DIR}/EtchConfigVersion.cmake"
-        "cmake/EtchShaderTools.cmake" "cmake/embed_msl.cmake"
+        "cmake/EtchShaderTools.cmake" "cmake/embed_msl.cmake" "cmake/EtchNoticeFiles.cmake"
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/Etch")
-    install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
-        "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_NOTICES.md"
-        DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+    include(cmake/EtchNoticeFiles.cmake)
+    foreach(_notice IN LISTS Etch_NOTICE_FILES)
+        cmake_path(GET _notice PARENT_PATH _directory)
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/${_notice}"
+            DESTINATION "${CMAKE_INSTALL_DOCDIR}/${_directory}")
+    endforeach()
 endif ()

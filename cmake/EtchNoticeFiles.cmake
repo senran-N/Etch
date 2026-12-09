@@ -1,0 +1,20 @@
+# Paths relative to the source root or the installed Etch_NOTICE_DIR.
+set(Etch_NOTICE_FILES
+    LICENSE
+    THIRD_PARTY_NOTICES.md
+    third_party/SDL3/LICENSE.txt
+    third_party/harfbuzz/COPYING
+    third_party/stb_image.h
+    third_party/stb_truetype.h
+    third_party/stb_image_write.h
+    third_party/UNICODE-LICENSE.txt
+    third_party/slug/LICENSE
+    third_party/slug/LICENSE-MIT
+    third_party/slug/LICENSE-APACHE
+    third_party/slug/NOTICE
+    third_party/slug/README.md
+    third_party/plutovg/LICENSE
+    third_party/plutovg/source/FTL.TXT
+    third_party/lunasvg/LICENSE
+    third_party/simplewebp/LICENSE.md
+    third_party/simplewebp/PATENTS.md)

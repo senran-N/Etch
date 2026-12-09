@@ -5,6 +5,10 @@ and data retain their own licenses. The summaries below were checked against
 the bundled files; retain the applicable full licenses and notices when
 redistributing those components, including in binary packages.
 
+The SDK includes notices for the copies in the Etch source tree. SDL3 is
+resolved separately by the installed CMake package. HarfBuzz may also come
+from an external package instead of the vendored archive.
+
 ## SDL3
 
 [third_party/SDL3/LICENSE.txt](third_party/SDL3/LICENSE.txt) contains the zlib
@@ -13,7 +17,7 @@ Commercial use, modification, and redistribution are permitted. Do not
 misrepresent origin; mark altered source versions and preserve the notice in
 source distributions.
 
-The optional [Windows SDL3 build](tools/windows-sdl3) downloads SDL 3.4.22
+The optional Windows SDL3 build in the source tree (`tools/windows-sdl3`) downloads SDL 3.4.22
 and applies Etch's D3D12 adapter-probe, Vulkan memory-allocation, and Vulkan
 nonblocking swapchain acquisition patches.
 Its installed binaries are built from modified SDL source under the same zlib
@@ -43,8 +47,8 @@ Etch uses stb_truetype for font parsing and stb_image_write for image output.
 
 ## Unicode Character Database
 
-[src/etch_bidi_data.h](src/etch_bidi_data.h) and
-[src/etch_grapheme_data.h](src/etch_grapheme_data.h) contain tables derived
+The source files `src/etch_bidi_data.h` and `src/etch_grapheme_data.h`
+contain tables derived
 from Unicode 17.0.0 Character Database data (DerivedBidiClass,
 GraphemeBreakProperty, and emoji-data). The applicable
 [third_party/UNICODE-LICENSE.txt](third_party/UNICODE-LICENSE.txt) is

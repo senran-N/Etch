@@ -1,5 +1,8 @@
 @PACKAGE_INIT@
 
+set(Etch_NOTICE_DIR "@PACKAGE_CMAKE_INSTALL_DOCDIR@")
+include("${CMAKE_CURRENT_LIST_DIR}/EtchNoticeFiles.cmake")
+
 include(CMakeFindDependencyMacro)
 find_dependency(SDL3 CONFIG REQUIRED)
 if ("@ETCH_INSTALL_HB_MODE@" STREQUAL "CONFIG")

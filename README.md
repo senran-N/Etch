@@ -211,6 +211,6 @@ target_link_libraries(my_app PRIVATE Etch::etch)
 
 ## License & Attribution
 
-Etch is released under the [MIT License](LICENSE). Bundled third-party notices are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and installed alongside CMake packages.
+Etch is released under the [MIT License](LICENSE). Bundled third-party notices are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and installed alongside CMake packages. After `find_package(Etch CONFIG)`, `Etch_NOTICE_FILES` lists the SDK notice files relative to `Etch_NOTICE_DIR`. Preserve those paths when copying the notices.
 
 Slug curve evaluation is licensed under MIT or Apache-2.0 with public-domain patent dedication: **Slug shader code Copyright 2017 by Eric Lengyel.**
