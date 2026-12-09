@@ -30,3 +30,7 @@ node tests/web_first_frame/verify.mjs build-check /path/to/chrome report.json
 ~~~
 
 This test requires Node 22+ and a WebGPU-capable headless Chromium browser. It records the actual adapter, fails on GPU validation errors, waits for a completed canvas submission, and compares all 24,000 displayed pixels against the expected SDK-drawn tile and background. It is intentionally opt-in; native test runs do not require a browser.
+
+### Check the Web half-decoding change (no GPU)
+
+Run python tests/check_half_decode.py --cxx c++ (or --cxx cl in an MSVC developer shell) to exercise every half-bit pattern on the native and Web shader helper branches. The CPU stand-in deliberately canonicalizes NaNs; this tests our payload restoration, not a driver. With DXC and Naga available, python tools/generate_wgsl.py --check --dxc PATH --naga PATH compares all twelve generated modules without rewriting the checkout. Browser numeric, visual and timing checks remain separate.

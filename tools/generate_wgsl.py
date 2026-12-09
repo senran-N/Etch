@@ -9,10 +9,13 @@ import tempfile
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--dxc", default="dxc")
 parser.add_argument("--naga", default="naga")
+parser.add_argument("--check", action="store_true", help="compare the regenerated shaders without writing to the checkout")
 args = parser.parse_args()
 source = Path(__file__).resolve().parents[1] / "shaders"
 out = source / "wgsl"
-out.mkdir(exist_ok=True)
+if not args.check:
+    out.mkdir(exist_ok=True)
+stale = []
 stages = {
     name: ("vs", "ps") for name in ("quad", "slug", "subpixel", "image", "fx", "kawase")
 }
@@ -39,4 +42,12 @@ with tempfile.TemporaryDirectory() as scratch:
                            cwd=workspace, check=True)
             output = (workspace / f"{base}.wgsl").read_text(encoding="utf-8")
             lines = "\n".join(line.rstrip() for line in output.splitlines()).rstrip()
-            (out / f"{base}.wgsl").write_bytes(f"// HLSL source SHA-256 {digest}\n{lines}\n".encode("utf-8"))
+            target = out / f"{base}.wgsl"
+            generated = f"// HLSL source SHA-256 {digest}\n{lines}\n".encode("utf-8")
+            if args.check:
+                if not target.is_file() or target.read_bytes() != generated:
+                    stale.append(target.name)
+            else:
+                target.write_bytes(generated)
+if stale:
+    raise SystemExit("Stale generated WGSL: " + ", ".join(stale))
