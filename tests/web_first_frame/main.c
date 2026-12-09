@@ -3,7 +3,7 @@
 #include <etch/etch_c.h>
 #include <SDL3/SDL.h>
 #include <emscripten.h>
-#include <stdio.h>
+EM_JS(void, report_submitted, (void), { globalThis.etchFrameSubmitted = true; });
 
 int main(void) {
     if (!SDL_Init(SDL_INIT_VIDEO)) return 1;
@@ -31,7 +31,7 @@ int main(void) {
     etch_end_box();
     etch_end_window_frame(ctx);
     if (!etch_render_window(ctx, etch_rgba8(12, 12, 12, 255), window)) return 4;
-    EM_ASM({ globalThis.etchFrameSubmitted = true; });
+    report_submitted();
     /* Keep the SDL canvas/device alive while the browser presents this frame. */
     return 0;
 }
