@@ -363,7 +363,7 @@ inline bool layout_rects_overlap(Rect a, Rect b) noexcept {
     return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
 }
 
-struct LayoutNodeHotCfg {
+struct alignas(8) LayoutNodeHotCfg {
     void* user_data = nullptr;
     Sizing width = Sizing::fit();
     Sizing height = Sizing::fit();
