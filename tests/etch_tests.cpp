@@ -86,6 +86,7 @@ static bool arena_suite() noexcept {
     return ok && reset && ca_ok && retained && rewound && elastic;
 }
 static bool unicode_suite() noexcept {
+    const bool corpus_ok = verify_grapheme_conformance();
     Context* c=create_context({.headless=true});if(!c)return false;set_current_context(c);
     char data[64]="A\xCC\x81 \xD7\x90\xD7\x91 \xF0\x9F\x91\xA9";const uint32_t tid=id("unicode");
     begin_frame(c,{.viewport_w=400,.viewport_h=200});text_input({.id=tid,.buffer=data,.capacity=64});end_frame(c);
@@ -131,6 +132,35 @@ static bool unicode_suite() noexcept {
         set_text_selection(g_id, 0u, 0u); ti_step();
         ucheck(ti_step(SDLK_RIGHT).cursor_byte == 11u, __LINE__);
         ucheck(ti_step(SDLK_LEFT).cursor_byte == 0u, __LINE__);
+
+        // GB9c from GraphemeBreakTest: KA VIRAMA TA is one cluster; KA TA is two.
+        constexpr char conjunct[] = "\u0915\u094d\u0924";
+        std::strcpy(buf, conjunct);
+        set_text_selection(g_id, 0u, 0u); ti_step();
+        ucheck(ti_step(SDLK_RIGHT).cursor_byte == 9u, __LINE__);
+        ucheck(ti_step(SDLK_LEFT).cursor_byte == 0u, __LINE__);
+        ti_step(SDLK_DELETE);
+        ucheck(buf[0] == '\0', __LINE__);
+        ti_step(SDLK_Z, Mod_Ctrl);
+        ucheck(std::strcmp(buf, conjunct) == 0, __LINE__);
+        set_text_selection(g_id, 9u, 9u); ti_step(); ti_step(SDLK_BACKSPACE);
+        ucheck(buf[0] == '\0', __LINE__);
+        std::strcpy(buf, "\u0915\u0924");
+        set_text_selection(g_id, 6u, 6u); ti_step(); ti_step(SDLK_BACKSPACE);
+        ucheck(std::strcmp(buf, "\u0915") == 0, __LINE__);
+
+        for (uint32_t inside : {3u, 6u}) {
+            std::strcpy(buf, conjunct); ti_step();
+            set_text_selection(g_id, inside, inside);
+            ucheck(ti_step().cursor_byte == 0u, __LINE__);
+            ti_step(SDLK_DELETE); ucheck(buf[0] == '\0', __LINE__);
+            ti_step(SDLK_Z, Mod_Ctrl); ucheck(std::strcmp(buf, conjunct) == 0, __LINE__);
+        }
+        for (bool reverse : {false, true}) {
+            set_text_selection(g_id, reverse ? 6u : 3u, reverse ? 3u : 6u);
+            ti_step(SDLK_DELETE); ucheck(std::strcmp(buf, "\u0915\u0924") == 0, __LINE__);
+            ti_step(SDLK_Z, Mod_Ctrl); ucheck(std::strcmp(buf, conjunct) == 0, __LINE__);
+        }
 
         // Regional indicator pair parity forward & backward.
         std::strcpy(buf, "ab\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8z"); // 19B
@@ -207,7 +237,7 @@ static bool unicode_suite() noexcept {
             ucheck((p.style.x & 0xFu) != static_cast<uint32_t>(PrimKind::Texture), __LINE__);
         }
     }
-    destroy_context(c);set_current_context(nullptr);return ok;
+    destroy_context(c);set_current_context(nullptr);return ok && corpus_ok;
 }
 static bool input_focus_ime_regression() noexcept {
     Context* c = create_context({.headless = true});

@@ -7,6 +7,47 @@
 
 namespace etch {
 
+bool verify_grapheme_conformance() noexcept {
+    struct Case { Str text; const char* boundaries; };
+    static constexpr Case cases[] = {
+#include "data/grapheme_break_17.inc"
+    };
+    for (uint32_t i = 0; i < ETCH_COUNTOF(cases); ++i) {
+        const auto [text, boundaries] = cases[i];
+        uint32_t last = 0u;
+        for (uint32_t next = 1u; next <= text.length; ++next) {
+            if (boundaries[next] != '|') continue;
+            const uint32_t forward = utf8_next_grapheme(text.chars, text.length, last);
+            if (forward != next) {
+                std::fprintf(stderr, "GraphemeBreakTest case %u: next from %u should be %u, got %u\n",
+                             i + 1u, last, next, forward);
+                return false;
+            }
+            // A programmatically positioned caret can be on a scalar inside the cluster.
+            for (uint32_t pos = last; pos < next;) {
+                if (utf8_next_grapheme(text.chars, text.length, pos) != next) {
+                    std::fprintf(stderr, "GraphemeBreakTest case %u: incorrect next from interior byte %u\n", i + 1u, pos);
+                    return false;
+                }
+                pos = utf8_next_boundary(text.chars, text.length, pos);
+                const uint32_t snap = utf8_grapheme_start_at(text.chars, text.length, pos);
+                if (snap != (pos == next ? next : last)) {
+                    std::fprintf(stderr, "GraphemeBreakTest case %u: invalid caret from byte %u: %u\n", i + 1u, pos, snap);
+                    return false;
+                }
+                const uint32_t backward = utf8_prev_grapheme(text.chars, text.length, pos);
+                if (backward != last) {
+                    std::fprintf(stderr, "GraphemeBreakTest case %u: prev from %u should be %u, got %u\n",
+                                 i + 1u, pos, last, backward);
+                    return false;
+                }
+            }
+            last = next;
+        }
+    }
+    return true;
+}
+
 bool verify_mobile_trim_and_slug_gpu() noexcept {
     Context* ctx = create_context({.headless = true});
     if (!ctx) return false;

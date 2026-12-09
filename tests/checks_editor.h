@@ -377,6 +377,46 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
         std::free(boundary_source);
     }else check(false,__LINE__);
     free_text_buffer(&small);
+    // Both document navigation and edit transactions use the shared grapheme boundaries.
+    constexpr Str conjunct = str_lit("\u0915\u094d\u0924");
+    check(text_buffer_set(&b, conjunct), __LINE__);
+    code_editor_set_cursor(eid, 0u, 0u); step(); request_focus(eid); step();
+    step(SDLK_RIGHT); check(result.cursor_byte == 9u, __LINE__);
+    step(SDLK_LEFT); check(result.cursor_byte == 0u, __LINE__);
+    step(SDLK_DELETE);
+    check(text_buffer_byte_length(&b) == 0u, __LINE__);
+    step(SDLK_Z, Mod_Ctrl);
+    char restored[9];
+    check(text_buffer_copy_range(&b, 0u, 9u, restored, sizeof(restored)) == 9u &&
+          std::memcmp(restored, conjunct.chars, 9u) == 0, __LINE__);
+    code_editor_set_cursor(eid, 9u, 9u); step(); step(SDLK_BACKSPACE);
+    check(text_buffer_byte_length(&b) == 0u, __LINE__);
+    check(text_buffer_set(&b, str_lit("\u0915\u0924")), __LINE__);
+    code_editor_set_cursor(eid, 6u, 6u); step(); step(SDLK_BACKSPACE);
+    char remaining[3];
+    check(text_buffer_byte_length(&b) == 3u && text_buffer_copy_range(&b, 0u, 3u, remaining, sizeof(remaining)) == 3u &&
+          std::memcmp(remaining, "\u0915", 3u) == 0, __LINE__);
+    for (uint32_t inside : {3u, 6u}) {
+        check(text_buffer_set(&b, conjunct), __LINE__);
+        // Put the physical gap between the virama and the second consonant.
+        check(text_buffer_replace(&b, 6u, 6u, {}, false) && b.gap_start == 6u, __LINE__);
+        code_editor_set_cursor(eid, inside, inside); step();
+        check(result.cursor_byte == 0u, __LINE__);
+        step(SDLK_DELETE); check(text_buffer_byte_length(&b) == 0u, __LINE__);
+        step(SDLK_Z, Mod_Ctrl);
+        check(text_buffer_copy_range(&b, 0u, 9u, restored, sizeof(restored)) == 9u &&
+              std::memcmp(restored, conjunct.chars, 9u) == 0, __LINE__);
+    }
+    for (bool reverse : {false, true}) {
+        code_editor_set_cursor(eid, reverse ? 6u : 3u, reverse ? 3u : 6u); step();
+        step(SDLK_DELETE);
+        check(text_buffer_byte_length(&b) == 6u &&
+              text_buffer_copy_range(&b, 0u, 6u, restored, sizeof(restored)) == 6u &&
+              std::memcmp(restored, "\u0915\u0924", 6u) == 0, __LINE__);
+        step(SDLK_Z, Mod_Ctrl);
+        check(text_buffer_copy_range(&b, 0u, 9u, restored, sizeof(restored)) == 9u &&
+              std::memcmp(restored, conjunct.chars, 9u) == 0, __LINE__);
+    }
     // Long-line clicks and vertical motion must use bounded shaping scratch.
     char long_lines[8001];
     std::memset(long_lines,'a',4000);long_lines[4000]='\n';std::memset(long_lines+4001,'b',4000);

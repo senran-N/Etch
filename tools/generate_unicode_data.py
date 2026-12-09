@@ -1,9 +1,36 @@
 """Regenerate checked-in Unicode 17.0 text property tables from unicode.org. Run at repo root."""
 from pathlib import Path
+import argparse
+import hashlib
 import urllib.request
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--ucd-dir', type=Path, help='Read the official UCD files from this directory instead of the network.')
+args = parser.parse_args()
+base = 'https://www.unicode.org/Public/17.0.0/ucd/'
+# Digests of the versioned upstream inputs; do not silently mix Unicode releases.
+sha256 = {
+    'extracted/DerivedBidiClass.txt': '4867b4b7f0731ed1bfcd34cc6251211ff1542541fce0734b6fbda139ee80b3a4',
+    'BidiBrackets.txt': 'dadbaf38a0d0246e5b805bf8725cb81b7c621f93d030595635f5ba2c2f179428',
+    'auxiliary/GraphemeBreakProperty.txt': 'd6b51d1d2ae5c33b451b7ed994b48f1f4dc62b2272a5831e7fd418514a6bae89',
+    'emoji/emoji-data.txt': '2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b',
+    'DerivedCoreProperties.txt': '24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08',
+    'auxiliary/GraphemeBreakTest.txt': 'e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec',
+}
+
+def read_ucd(name):
+    if args.ucd_dir:
+        data = (args.ucd_dir / name).read_bytes()
+    else:
+        with urllib.request.urlopen(base + name, timeout=45) as response:
+            data = response.read()
+    if hashlib.sha256(data).hexdigest() != sha256[name]:
+        raise ValueError('Unexpected Unicode 17.0.0 data: ' + name)
+    return data.decode('utf-8')
+
 classes=['L','R','AL','EN','ES','ET','AN','CS','NSM','BN','B','S','WS','ON','LRE','LRO','RLE','RLO','PDF','LRI','RLI','FSI','PDI']
 names={'Left_To_Right':'L','Right_To_Left':'R','Arabic_Letter':'AL','European_Terminator':'ET'}
-text=urllib.request.urlopen('https://www.unicode.org/Public/17.0.0/ucd/extracted/DerivedBidiClass.txt').read().decode()
+text=read_ucd('extracted/DerivedBidiClass.txt')
 values=bytearray(0x110000)
 for missing in [True,False]:
  for line in text.splitlines():
@@ -21,26 +48,70 @@ for cp,c in enumerate(values):
  else:ranges.append([cp,cp,c])
 Path('src/etch_bidi_data.h').write_text('// Unicode 17.0.0 extracted/DerivedBidiClass.txt.\n// https://www.unicode.org/Public/17.0.0/ucd/\n// Unicode data license: https://www.unicode.org/license.txt\nstruct BidiRange { uint32_t first, last; uint8_t cls; };\nstatic constexpr BidiRange kBidiRanges[] = {\n'+''.join('{0x%Xu,0x%Xu,%du},\n'%(a,b,c) for a,b,c in ranges)+'};\n')
 
-from pathlib import Path
-import urllib.request
-base='https://www.unicode.org/Public/17.0.0/ucd/'
-props=['Other','CR','LF','Control','Extend','ZWJ','Regional_Indicator','Prepend','SpacingMark','L','V','T','LV','LVT']
-ranges=[]
-for line in urllib.request.urlopen(base+'auxiliary/GraphemeBreakProperty.txt').read().decode().splitlines():
- line=line.split('#')[0].strip()
- if not line:continue
- r,c=map(str.strip,line.split(';'));ends=r.split('..');ranges.append((int(ends[0],16),int(ends[-1],16),props.index(c)))
-for line in urllib.request.urlopen(base+'emoji/emoji-data.txt').read().decode().splitlines():
- line=line.split('#')[0].strip()
- if not line:continue
- r,c=map(str.strip,line.split(';'))
- if c!='Extended_Pictographic':continue
- ends=r.split('..');ranges.append((int(ends[0],16),int(ends[-1],16),14))
-gcb=sorted(r for r in ranges if r[2]!=14);ep=sorted(r for r in ranges if r[2]==14)
-Path('src/etch_grapheme_data.h').write_text('// Unicode 17.0.0 GraphemeBreakProperty.txt and emoji-data.txt.\n// https://www.unicode.org/Public/17.0.0/ucd/\n// Unicode data license: https://www.unicode.org/license.txt\nstruct GraphemeRange { uint32_t first, last; uint8_t prop; };\n'+''.join('static constexpr GraphemeRange '+name+'[] = {\n'+''.join('{0x%Xu,0x%Xu,%du},\n'%r for r in rows)+'};\n' for name,rows in [('kGraphemeRanges',gcb),('kPictographicRanges',ep)]))
+# Grapheme_Cluster_Break (low 4 bits), Extended_Pictographic (bit 4),
+# and Indic_Conjunct_Break (bits 5-6) describe independent properties.
+gcb = ['Other', 'CR', 'LF', 'Control', 'Extend', 'ZWJ', 'Regional_Indicator',
+       'Prepend', 'SpacingMark', 'L', 'V', 'T', 'LV', 'LVT']
+incb = {'Consonant': 1, 'Extend': 2, 'Linker': 3}
+properties = bytearray(0x110000)
+
+def records(text):
+    for line in text.splitlines():
+        fields = line.split('#', 1)[0].strip()
+        if fields:
+            yield [x.strip() for x in fields.split(';')]
+
+def set_bits(codepoints, bits):
+    ends = codepoints.split('..')
+    for cp in range(int(ends[0], 16), int(ends[-1], 16) + 1):
+        properties[cp] |= bits
+
+for codepoints, prop in records(read_ucd('auxiliary/GraphemeBreakProperty.txt')):
+    set_bits(codepoints, gcb.index(prop))
+for codepoints, prop in records(read_ucd('emoji/emoji-data.txt')):
+    if prop == 'Extended_Pictographic':
+        set_bits(codepoints, 0x10)
+for codepoints, prop, *value in records(read_ucd('DerivedCoreProperties.txt')):
+    if prop == 'InCB':
+        set_bits(codepoints, incb[value[0]] << 5)
+
+ranges = []
+for cp, bits in enumerate(properties):
+    if ranges and cp == ranges[-1][1] + 1 and ranges[-1][2] == bits:
+        ranges[-1][1] = cp
+    elif bits:
+        ranges.append([cp, cp, bits])
+
+header = ('// Generated by tools/generate_unicode_data.py from Unicode 17.0.0 GCB, emoji and InCB data.\n'
+          '// Unicode data license: https://www.unicode.org/license.txt\n'
+          'struct GraphemeRange { uint32_t first, last; uint8_t bits; };\n'
+          'static constexpr GraphemeRange kGraphemeRanges[] = {\n')
+Path('src/etch_grapheme_data.h').write_bytes((
+    header + ''.join('{0x%Xu,0x%Xu,%du},\n' % tuple(r) for r in ranges) + '};\n').encode())
+
+# Keep the complete official corpus executable offline. Markers are at UTF-8 byte offsets.
+cases = ['// Generated from Unicode 17.0.0 auxiliary/GraphemeBreakTest.txt; one row per test, in source order.\n',
+         '// At each byte offset, | is an expected break; . is not. See third_party/UNICODE-LICENSE.txt.\n']
+for line in read_ucd('auxiliary/GraphemeBreakTest.txt').splitlines():
+    tokens = line.partition('#')[0].split()
+    if not tokens:
+        continue
+    assert tokens[0] == tokens[-1] == '÷' and len(tokens) % 2 == 1
+    data = bytearray()
+    boundaries = '|'
+    for cp, marker in zip(tokens[1::2], tokens[2::2]):
+        encoded = chr(int(cp, 16)).encode('utf-8')
+        data += encoded
+        assert marker in ('÷', '×')
+        boundaries += '.' * (len(encoded) - 1) + ('|' if marker == '÷' else '.')
+    literal = ''.join('\\x%02x' % byte for byte in data)
+    cases.append('{str_lit("%s"), "%s"},\n' % (literal, boundaries))
+output = Path('tests/data/grapheme_break_17.inc')
+output.parent.mkdir(exist_ok=True)
+output.write_bytes(''.join(cases).encode())
 
 rows=[]
-for line in urllib.request.urlopen('https://www.unicode.org/Public/17.0.0/ucd/BidiBrackets.txt').read().decode().splitlines():
+for line in read_ucd('BidiBrackets.txt').splitlines():
  line=line.split('#')[0].strip()
  if not line:continue
  a,b,t=map(str.strip,line.split(';'));rows.append((int(a,16),int(b,16),t=='o'))

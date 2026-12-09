@@ -2236,6 +2236,8 @@ struct CodeOverviewMarker {
     uint8_t lane = 0u; // 0 = full track, 1 = left half, 2 = right half
 };
 CodeEditorResult code_editor(const CodeEditorDesc&) noexcept;
+// A collapsed byte offset denotes a caret and snaps to the start of its grapheme.
+// Nonempty ranges keep their UTF-8 scalar-aligned byte endpoints.
 void code_editor_set_cursor(uint32_t, uint32_t anchor_byte, uint32_t cursor_byte, bool scroll_into_view = true) noexcept;
 void code_editor_scroll_to_line(uint32_t, uint32_t, AlignY align = AlignY::Center) noexcept;
 Vec2 code_editor_scroll_offset(uint32_t editor_id) noexcept;
@@ -3249,6 +3251,8 @@ bool rasterize_svg_memory(const void* data, size_t size_bytes, const SvgRasterDe
 void free_decoded_image(DecodedImage* image) noexcept;
 
 TextInputResult text_input(const TextInputDesc& desc) noexcept;
+// A collapsed byte offset denotes a caret and snaps to the start of its grapheme.
+// Nonempty ranges keep their UTF-8 scalar-aligned byte endpoints.
 void set_text_selection(uint32_t element_id, uint32_t anchor_byte, uint32_t cursor_byte) noexcept;
 bool has_text_selection(uint32_t element_id = 0) noexcept;
 Str selected_text(uint32_t element_id = 0, Arena* arena = nullptr) noexcept;

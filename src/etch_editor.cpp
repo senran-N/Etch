@@ -3165,6 +3165,11 @@ float editor_gutter(const CodeEditorDesc& d, uint32_t lines, float eff_font_px) 
     return num_w + tag_w;
 }
 }
+// Only a collapsed UI caret snaps. Nonempty programmatic ranges and low-level
+// TextBuffer edits retain their explicit, scalar-aligned byte offsets.
+static void editor_snap_caret(const TextBuffer* b, uint32_t& cursor, uint32_t& anchor) noexcept {
+    if (cursor == anchor) cursor = anchor = buffer_grapheme_start_at(b, tb_len(b), cursor, tb_span);
+}
 void code_editor_set_cursor(uint32_t id, uint32_t a, uint32_t c, bool reveal) noexcept {
     auto* ctx = current_context();
     if (!ctx || !id) return;
@@ -3175,6 +3180,7 @@ void code_editor_set_cursor(uint32_t id, uint32_t a, uint32_t c, bool reveal) no
     cold->edit_initialized = true;
     cold->edit_cursor = valid_backing ? tb_clamp(cold->edit_text_buffer, c) : c;
     cold->edit_sel_anchor = valid_backing ? tb_clamp(cold->edit_text_buffer, a) : a;
+    if (valid_backing) editor_snap_caret(cold->edit_text_buffer, cold->edit_cursor, cold->edit_sel_anchor);
     cold->edit_wrap_affinity = false;
     cold->editor_reveal = reveal;
     cold->edit_preferred_x = -1.0f;
@@ -3333,6 +3339,7 @@ bool code_editor_add_cursor(uint32_t editor_id, uint32_t byte_offset) noexcept {
         const WidgetCold* cold = ws->cold;
         if (cold->edit_text_buffer && cold->sel_text_epoch == ctx->arena_epoch) {
             off = tb_clamp(cold->edit_text_buffer, off);
+            off = buffer_grapheme_start_at(cold->edit_text_buffer, tb_len(cold->edit_text_buffer), off, tb_span);
             primary_off = tb_clamp(cold->edit_text_buffer, cold->edit_cursor);
         } else if (cold->edit_initialized) {
             primary_off = cold->edit_cursor;
@@ -3738,6 +3745,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     TextBuffer* b = d.buffer;
     uint32_t c = tb_clamp(b, cold->edit_cursor);
     uint32_t a = tb_clamp(b, cold->edit_sel_anchor);
+    editor_snap_caret(b, c, a);
     if (c != cold->edit_cursor) cold->edit_wrap_affinity = false;
     const bool can_undo = !d.read_only && b->undo_cursor > 0u && b->undo_cursor <= b->undo_count;
     const bool can_redo = !d.read_only && b->undo_cursor < b->undo_count;
@@ -3758,6 +3766,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         auto* cursors = ext->extra_cursors;
         for (uint32_t i = 0u; i < ext->extra_cursor_count; ++i) {
             cursors[i] = {tb_clamp(b, cursors[i].byte), tb_clamp(b, cursors[i].anchor)};
+            editor_snap_caret(b, cursors[i].byte, cursors[i].anchor);
         }
         auto* end = cursors + ext->extra_cursor_count;
         const auto less = [](EditorCursor lhs, EditorCursor rhs) noexcept {

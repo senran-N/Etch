@@ -1761,13 +1761,10 @@ struct ClipEntry {
 uint32_t utf8_clamp_boundary(const char*, uint32_t, uint32_t) noexcept;
 uint32_t utf8_prev_grapheme(const char*, uint32_t, uint32_t) noexcept;
 uint32_t utf8_next_grapheme(const char*, uint32_t, uint32_t) noexcept;
-inline uint32_t utf8_grapheme_start_at(const char* s, uint32_t len, uint32_t off) noexcept {
-    if (!s || len == 0u || off == 0u) return 0u;
-    const uint32_t clamped = utf8_clamp_boundary(s, len, off);
-    if (clamped == 0u || clamped >= len) return clamped;
-    const uint32_t prev = utf8_prev_grapheme(s, len, clamped);
-    return (utf8_next_grapheme(s, len, prev) > clamped) ? prev : clamped;
-}
+// Locate a collapsed caret without expanding explicit, nonempty programmatic ranges.
+uint32_t utf8_grapheme_start_at(const char*, uint32_t, uint32_t) noexcept;
+using GraphemeSpanAt = Str (*)(const TextBuffer*, uint32_t) noexcept;
+uint32_t buffer_grapheme_start_at(const TextBuffer*, uint32_t length, uint32_t scalar_offset, GraphemeSpanAt) noexcept;
 uint32_t utf8_word_left(const char*, uint32_t, uint32_t) noexcept;
 uint32_t utf8_word_right(const char*, uint32_t, uint32_t) noexcept;
 void utf8_word_bounds_at(const char*, uint32_t, uint32_t, uint32_t*, uint32_t*) noexcept;

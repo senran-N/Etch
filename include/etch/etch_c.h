@@ -2847,6 +2847,7 @@ ETCH_API void etch_free_decoded_image(EtchDecodedImage* image);
  * ============================================================================ */
 
 ETCH_API EtchTextInputResult etch_text_input(const EtchTextInputDesc* desc);
+/* Collapsed offsets snap to grapheme start; nonempty UTF-8 scalar-aligned ranges stay exact. */
 ETCH_API void etch_set_text_selection(uint32_t element_id, uint32_t anchor_byte, uint32_t cursor_byte);
 ETCH_API bool etch_has_text_selection(uint32_t element_id);
 ETCH_API EtchStr etch_selected_text(uint32_t element_id, EtchArena* arena);
@@ -3035,6 +3036,7 @@ ETCH_API EtchCodeInlayHint etch_code_inlay_hint_default(void);
 ETCH_API EtchCodeInlineHighlight etch_code_inline_highlight_default(void);
 ETCH_API EtchCodeOverviewMarker etch_code_overview_marker_default(void);
 ETCH_API EtchCodeEditorResult etch_code_editor(const EtchCodeEditorDesc* desc);
+/* Collapsed offsets snap to grapheme start; nonempty UTF-8 scalar-aligned ranges stay exact. */
 ETCH_API void etch_code_editor_set_cursor(uint32_t element_id, uint32_t anchor_byte, uint32_t cursor_byte, bool scroll_into_view);
 ETCH_API void etch_code_editor_scroll_to_line(uint32_t element_id, uint32_t line_index, EtchAlignY align);
 ETCH_API EtchVec2 etch_code_editor_scroll_offset(uint32_t editor_id);

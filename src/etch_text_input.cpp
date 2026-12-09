@@ -5,55 +5,164 @@
 namespace etch {
 
 #include "etch_grapheme_data.h"
-uint8_t grapheme_property(uint32_t cp, const GraphemeRange* ranges, uint32_t count) noexcept {
-    uint32_t lo=0,hi=count;
-    while(lo<hi){const uint32_t m=(lo+hi)/2;if(ranges[m].last<cp)lo=m+1;else hi=m;}
-    return lo<count && ranges[lo].first<=cp ? ranges[lo].prop : 0;
+// Packed together by the Unicode generator: one lookup returns all properties used by UAX #29.
+enum class GraphemeBreak : uint8_t {
+    Other, CR, LF, Control, Extend, ZWJ, RI, Prepend, SpacingMark, L, V, T, LV, LVT
+};
+enum class IndicBreak : uint8_t { None, Consonant, Extend, Linker };
+
+struct GraphemeProps {
+    GraphemeBreak gcb;
+    IndicBreak incb;
+    bool pictographic;
+};
+
+static GraphemeProps grapheme_props(uint32_t cp) noexcept {
+    // Printable ASCII has no context-sensitive grapheme properties.
+    if (cp >= 0x20u && cp <= 0x7eu) return {};
+    uint32_t lo = 0u, hi = ETCH_COUNTOF(kGraphemeRanges);
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        if (kGraphemeRanges[mid].last < cp) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo == ETCH_COUNTOF(kGraphemeRanges) || kGraphemeRanges[lo].first > cp) return {};
+    const uint8_t bits = kGraphemeRanges[lo].bits;
+    return {static_cast<GraphemeBreak>(bits & 0x0fu), static_cast<IndicBreak>(bits >> 5u),
+            (bits & 0x10u) != 0u};
 }
-uint32_t utf8_next_grapheme(const char* s, uint32_t len, uint32_t pos) noexcept {
-    if(pos>=len)return len;
-    const uint32_t first=utf8_decode_at(s,len,pos);
-    uint8_t prev=grapheme_property(first,kGraphemeRanges,ETCH_COUNTOF(kGraphemeRanges));
-    uint32_t end=utf8_next_boundary(s,len,pos),ri=prev==6?1u:0u;
-    bool pict=grapheme_property(first,kPictographicRanges,ETCH_COUNTOF(kPictographicRanges))!=0,zwj_pict=false;
-    while(end<len) {
-        const uint32_t cp=utf8_decode_at(s,len,end);
-        const uint8_t cur=grapheme_property(cp,kGraphemeRanges,ETCH_COUNTOF(kGraphemeRanges));
-        const bool ep=grapheme_property(cp,kPictographicRanges,ETCH_COUNTOF(kPictographicRanges))!=0;
-        const bool control=(prev>=1&&prev<=3)||(cur>=1&&cur<=3);
-        const bool join=(prev==1&&cur==2)||(!control&&(
-            (prev==9&&(cur==9||cur==10||cur==12||cur==13))||
-            ((prev==10||prev==12)&&(cur==10||cur==11))||((prev==11||prev==13)&&cur==11)||
-            cur==4||cur==5||cur==8||prev==7||(prev==5&&zwj_pict&&ep)||(prev==6&&cur==6&&(ri&1u))));
-        if(!join)break;
-        if(cur==5){zwj_pict=pict;pict=false;}else if(cur!=4){pict=ep;zwj_pict=false;}
-        ri=cur==6?ri+1:0;prev=cur;end=utf8_next_boundary(s,len,end);
+
+// Boundary predicates are shared by forward segmentation and the reverse restart search.
+static bool grapheme_join(GraphemeBreak left, GraphemeProps right, bool linked_consonant,
+                          bool pict_zwj, bool odd_ri) noexcept {
+    using G = GraphemeBreak;
+    const G cur = right.gcb;
+    if (left == G::CR && cur == G::LF) return true;
+    if ((left >= G::CR && left <= G::Control) || (cur >= G::CR && cur <= G::Control)) return false;
+    return (left == G::L && (cur == G::L || cur == G::V || cur == G::LV || cur == G::LVT)) ||
+           ((left == G::V || left == G::LV) && (cur == G::V || cur == G::T)) ||
+           ((left == G::T || left == G::LVT) && cur == G::T) ||
+           cur == G::Extend || cur == G::ZWJ || cur == G::SpacingMark || left == G::Prepend ||
+           (linked_consonant && right.incb == IndicBreak::Consonant) ||
+           (left == G::ZWJ && pict_zwj && right.pictographic) ||
+           (left == G::RI && odd_ri && cur == G::RI);
+}
+
+// Span views never outlive a scalar read. Both gap buffers and chunked documents
+// can use exactly the same segmentation as a contiguous field, without copying a line.
+struct GraphemeSource {
+    const char* data;
+    uint32_t len;
+    const TextBuffer* buffer = nullptr;
+    GraphemeSpanAt span_at = nullptr;
+
+    Str span(uint32_t p) const noexcept {
+        return data ? Str{data + p, len - p} : span_at(buffer, p);
+    }
+    uint32_t previous(uint32_t p) const noexcept {
+        do { --p; } while (p && (uint8_t(span(p).chars[0]) & 0xc0u) == 0x80u);
+        return p;
+    }
+    GraphemeProps read(uint32_t p, uint32_t* end = nullptr) const noexcept {
+        const Str bytes = span(p);
+        // Document leaves/gaps end at UTF-8 scalar boundaries. Invalid input is
+        // consumed by the normal Etch decoder, exactly as for contiguous text.
+        const char* next = bytes.chars;
+        const uint32_t cp = next_utf8_codepoint(next, bytes.chars + bytes.length);
+        if (end) *end = p + uint32_t(next - bytes.chars);
+        return grapheme_props(cp);
+    }
+};
+
+static uint32_t grapheme_end_from_start(const GraphemeSource& text, uint32_t pos) noexcept {
+    if (pos >= text.len) return text.len;
+    uint32_t end = pos;
+    GraphemeProps prev = text.read(pos, &end);
+    bool consonant = prev.incb == IndicBreak::Consonant, linked = false;
+    bool pict_extend = prev.pictographic, pict_zwj = false;
+    bool odd_ri = prev.gcb == GraphemeBreak::RI;
+    while (end < text.len) {
+        uint32_t after;
+        const auto cur = text.read(end, &after);
+        if (!grapheme_join(prev.gcb, cur, linked, pict_zwj, odd_ri)) break;
+
+        // GB9c: Consonant (Extend|Linker)* with at least one Linker.
+        if (cur.incb == IndicBreak::Linker) {
+            linked = consonant;
+        } else if (cur.incb != IndicBreak::Extend) {
+            consonant = cur.incb == IndicBreak::Consonant;
+            linked = false;
+        }
+        pict_zwj = cur.gcb == GraphemeBreak::ZWJ && pict_extend;
+        pict_extend = cur.pictographic || (cur.gcb == GraphemeBreak::Extend && pict_extend);
+        odd_ri = cur.gcb == GraphemeBreak::RI && !odd_ri;
+        prev = cur;
+        end = after;
     }
     return end;
 }
-uint32_t utf8_prev_grapheme(const char* s, uint32_t len, uint32_t pos) noexcept {
-    if (!s || len == 0u || pos == 0u) return 0u;
-    if (pos > len) pos = len;
-    uint32_t anchor = utf8_prev_boundary(s, len, pos);
-    while (anchor > 0u) {
-        const uint32_t cp = utf8_decode_at(s, len, anchor);
-        if (grapheme_property(cp, kGraphemeRanges, ETCH_COUNTOF(kGraphemeRanges)) == 0u &&
-            grapheme_property(cp, kPictographicRanges, ETCH_COUNTOF(kPictographicRanges)) == 0u)
-        {
-            const uint32_t prev = utf8_prev_boundary(s, len, anchor);
-            if (grapheme_property(utf8_decode_at(s, len, prev), kGraphemeRanges, ETCH_COUNTOF(kGraphemeRanges)) != 7u) {
-                break;
-            }
+
+struct GraphemeBounds { uint32_t start, end; };
+
+static bool grapheme_may_join(GraphemeProps left, GraphemeProps right) noexcept {
+    const bool link = left.incb == IndicBreak::Linker || left.incb == IndicBreak::Extend;
+    return grapheme_join(left.gcb, right, link, true, true);
+}
+
+// Locate the cluster immediately before a nonzero scalar boundary (also works
+// when that scalar boundary lies inside a cluster).
+static GraphemeBounds grapheme_before(const GraphemeSource& text, uint32_t pos) noexcept {
+    uint32_t anchor = text.previous(pos);
+    auto right = text.read(anchor);
+    while (anchor) {
+        const uint32_t before = text.previous(anchor);
+        const auto left = text.read(before);
+        if (!grapheme_may_join(left, right)) break;
+        anchor = before;
+        right = left;
+    }
+    for (;;) {
+        const uint32_t next = grapheme_end_from_start(text, anchor);
+        if (next >= pos) return {anchor, next};
+        anchor = next;
+    }
+}
+
+static uint32_t grapheme_caret(const GraphemeSource& text, uint32_t pos) noexcept {
+    if (!pos || pos >= text.len) return pos;
+    const auto left = text.read(text.previous(pos));
+    if (!grapheme_may_join(left, text.read(pos))) return pos;
+    const auto before = grapheme_before(text, pos);
+    return before.end == pos ? pos : before.start;
+}
+
+uint32_t utf8_next_grapheme(const char* s, uint32_t len, uint32_t pos) noexcept {
+    const GraphemeSource text{s, len};
+    pos = utf8_clamp_boundary(s, len, pos);
+    if (pos && pos < len) {
+        // Only these suffixes can inherit GB9c, GB11 or RI parity from before pos.
+        const auto here = text.read(pos);
+        if ((here.incb == IndicBreak::Extend || here.incb == IndicBreak::Linker ||
+             here.gcb == GraphemeBreak::Extend || here.gcb == GraphemeBreak::ZWJ || here.gcb == GraphemeBreak::RI) &&
+            grapheme_may_join(text.read(text.previous(pos)), here)) {
+            const auto before = grapheme_before(text, pos);
+            if (before.end > pos) return before.end;
         }
-        anchor = utf8_prev_boundary(s, len, anchor);
     }
-    uint32_t cur = anchor;
-    while (cur < pos) {
-        const uint32_t next = utf8_next_grapheme(s, len, cur);
-        if (next >= pos) return cur;
-        cur = next;
-    }
-    return cur;
+    return grapheme_end_from_start(text, pos);
+}
+
+uint32_t utf8_prev_grapheme(const char* s, uint32_t len, uint32_t pos) noexcept {
+    const uint32_t clamped = utf8_clamp_boundary(s, len, pos);
+    return clamped ? grapheme_before({s, len}, clamped).start : 0u;
+}
+
+uint32_t utf8_grapheme_start_at(const char* s, uint32_t len, uint32_t pos) noexcept {
+    return grapheme_caret({s, len}, utf8_clamp_boundary(s, len, pos));
+}
+
+uint32_t buffer_grapheme_start_at(const TextBuffer* buffer, uint32_t len, uint32_t pos, GraphemeSpanAt span) noexcept {
+    return grapheme_caret({nullptr, len, buffer, span}, pos);
 }
 
 uint32_t utf8_codepoint_to_byte_offset(const char* s, uint32_t len, int32_t cp_count) noexcept {
@@ -145,20 +254,20 @@ uint32_t utf8_word_left(const char* s, uint32_t len, uint32_t pos) noexcept {
 }
 
 uint32_t utf8_word_right(const char* s, uint32_t len, uint32_t pos) noexcept {
-    pos = utf8_clamp_boundary(s, len, pos);
+    pos = utf8_grapheme_start_at(s, len, pos);
     if (pos >= len) {
         return len;
     }
     uint32_t cur = pos;
     while (cur < len && utf8_char_class(utf8_decode_at(s, len, cur)) == 0u) {
-        cur = utf8_next_grapheme(s, len, cur);
+        cur = grapheme_end_from_start({s, len}, cur);
     }
     if (cur >= len) {
         return len;
     }
     const uint8_t target_cls = utf8_char_class(utf8_decode_at(s, len, cur));
     while (cur < len && utf8_char_class(utf8_decode_at(s, len, cur)) == target_cls) {
-        cur = utf8_next_grapheme(s, len, cur);
+        cur = grapheme_end_from_start({s, len}, cur);
     }
     return cur;
 }
@@ -172,7 +281,7 @@ void utf8_word_bounds_at(const char* s, uint32_t len, uint32_t pos, uint32_t* ou
         *out_end = 0u;
         return;
     }
-    pos = utf8_clamp_boundary(s, len, pos);
+    pos = utf8_grapheme_start_at(s, len, pos);
     if (pos >= len && pos > 0u) {
         pos = utf8_prev_grapheme(s, len, pos);
     }
@@ -198,7 +307,7 @@ void utf8_word_bounds_at(const char* s, uint32_t len, uint32_t pos, uint32_t* ou
         if (ncp == '\n' || utf8_char_class(ncp) != cls) {
             break;
         }
-        b = utf8_next_grapheme(s, len, b);
+        b = grapheme_end_from_start({s, len}, b);
     }
     *out_start = a;
     *out_end = b;
@@ -213,7 +322,7 @@ void line_bounds_at(const char* s, uint32_t len, uint32_t pos, uint32_t* out_sta
         *out_end = 0u;
         return;
     }
-    pos = utf8_clamp_boundary(s, len, pos);
+    pos = utf8_grapheme_start_at(s, len, pos);
     uint32_t a = pos;
     while (a > 0u && s[a - 1u] != '\n') {
         --a;
@@ -622,7 +731,7 @@ void for_each_wrapped_subline_cb(
             uint32_t chunk_end = pos;
             uint32_t last_ws_end = 0u;
             while (chunk_end < run_limit && s[chunk_end] != '\t') {
-                const uint32_t g_next = utf8_next_grapheme(s, len, chunk_end);
+                const uint32_t g_next = grapheme_end_from_start({s, len}, chunk_end);
                 if (g_next <= chunk_end) {
                     ++chunk_end;
                     break;
@@ -654,7 +763,7 @@ void for_each_wrapped_subline_cb(
             const std::span<const ShapedGlyph> glyphs = shape_utf8_run(ctx, slot_idx, s + pos, run_len, &is_rtl);
 
             uint32_t ng = 0u;
-            for (uint32_t gp = 0u; gp < run_len; gp = utf8_next_grapheme(s + pos, run_len, gp)) {
+            for (uint32_t gp = 0u; gp < run_len; gp = grapheme_end_from_start({s + pos, run_len}, gp)) {
                 ++ng;
             }
             uint32_t* grp_end = (ng > 0u) ? ctx->frame_arena.alloc_uninit<uint32_t>(ng) : nullptr;
@@ -667,7 +776,7 @@ void for_each_wrapped_subline_cb(
             {
                 uint32_t k = 0u;
                 for (uint32_t gp = 0u; gp < run_len;) {
-                    const uint32_t gn = utf8_next_grapheme(s + pos, run_len, gp);
+                    const uint32_t gn = grapheme_end_from_start({s + pos, run_len}, gp);
                     grp_end[k] = gn;
                     for (uint32_t b = gp; b < gn; ++b) {
                         byte_to_grp[b] = k;
@@ -910,7 +1019,7 @@ uint32_t hit_line_segment_x(
                 const uint32_t start = pos + c0;
                 const uint32_t end = pos + c1;
                 uint32_t n_grp = 0u;
-                for (uint32_t p = start; p < end; p = utf8_next_grapheme(seg, end, p)) {
+                for (uint32_t p = start; p < end; p = grapheme_end_from_start({seg, end}, p)) {
                     ++n_grp;
                 }
                 uint32_t target = 0u;
@@ -923,7 +1032,7 @@ uint32_t hit_line_segment_x(
                 }
                 uint32_t hit = start;
                 for (uint32_t k = 0u; k < target; ++k) {
-                    hit = utf8_next_grapheme(seg, end, hit);
+                    hit = grapheme_end_from_start({seg, end}, hit);
                 }
                 ctx->frame_arena.rewind(run_mark);
                 return hit;
@@ -2585,7 +2694,7 @@ BidiVisualStep bidi_visual_step_line(
         uint32_t p = r.first;
         run_g[gn++] = p;
         while (p < r.end) {
-            uint32_t np = utf8_next_grapheme(line, line_len, p);
+            uint32_t np = p == r.first ? utf8_next_grapheme(line, line_len, p) : grapheme_end_from_start({line, line_len}, p);
             if (np > r.end) np = r.end;
             if (np <= p) break;
             p = np;
@@ -2655,6 +2764,8 @@ void set_text_selection(uint32_t element_id, uint32_t anchor_byte, uint32_t curs
     }
     c->edit_sel_anchor = valid_backing ? utf8_clamp_boundary(c->sel_text_ptr,c->sel_text_len,anchor_byte) : anchor_byte;
     c->edit_cursor = valid_backing ? utf8_clamp_boundary(c->sel_text_ptr,c->sel_text_len,cursor_byte) : cursor_byte;
+    if (valid_backing && c->edit_cursor == c->edit_sel_anchor)
+        c->edit_cursor = c->edit_sel_anchor = utf8_grapheme_start_at(c->sel_text_ptr, c->sel_text_len, c->edit_cursor);
     c->edit_preferred_x = -1.0f;
     request_redraw(ctx);
 }
@@ -2870,6 +2981,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         }
         cursor = utf8_clamp_boundary(buf, len, cold->edit_cursor);
         anchor = utf8_clamp_boundary(buf, len, cold->edit_sel_anchor);
+        if (cursor == anchor) cursor = anchor = utf8_grapheme_start_at(buf, len, cursor);
     }
 
     TextUndoSlot* undo_slot = nullptr;

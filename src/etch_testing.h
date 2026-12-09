@@ -4,6 +4,7 @@
 
 namespace etch {
 
+bool verify_grapheme_conformance() noexcept;
 bool verify_text_undo_ring() noexcept;
 bool verify_caret_deadline() noexcept;
 bool verify_arena_exhausted_glyph_pipeline_and_caches() noexcept;
