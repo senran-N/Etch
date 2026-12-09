@@ -13,6 +13,8 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Fixed-height controls now stay in their percentage and fractional Grid rows as the window resizes; pointer targets follow the displayed positions.
+
 - A button that becomes disabled now releases keyboard focus without moving focus away from another control. Re-enabling it does not restore focus.
 
 - Windows UI Automation content navigation now exposes a named button once, while its matching caption remains visible to raw and control-view clients.

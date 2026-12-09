@@ -131,6 +131,39 @@ inline bool verify_layout_core_cpu() noexcept {
         check(near_f(b2.x, 193.33f, 0.5f) && near_f(b2.y, 50.0f) && near_f(b2.w, 186.67f, 0.5f) && near_f(b2.h, 60.0f), __LINE__);
     }
 
+    // Resizing an inspector must move its fixed-size controls with their tracks,
+    // not collapse percentage/fractional rows to the controls' own heights.
+    {
+        const uint32_t body = id("grid_inspector_body"), apply = id("grid_inspector_apply");
+        const GridTrack rows[] = {GridTrack::percent(.25f), GridTrack::fr(), GridTrack::px(40)};
+        for (uint32_t h : {220u, 420u}) {
+            for (int frame = 0; frame < 2; ++frame) {
+                begin_frame(ctx, {.viewport_w = 240, .viewport_h = h, .pointer_pos = {12, float(h - 32)}});
+                begin_box({.width = Sizing::fixed(240), .height = Sizing::fixed(float(h)), .row_gap = 10,
+                    .grid_columns = 1, .grid_row_tracks = rows});
+                box({.width = Sizing::grow(), .height = Sizing::fixed(24)});
+                box({.id = body, .width = Sizing::grow(), .height = Sizing::fixed(32)});
+                button({.id = apply, .label = str_lit("Apply"), .width = Sizing::fixed(80), .height = Sizing::fixed(26)});
+                end_box();
+                end_frame(ctx);
+            }
+            check(near_f(element_bounds(body).y, float(h - 20) * .25f + 10), __LINE__);
+            check(near_f(element_bounds(apply).y, float(h - 40)) && hovered(apply), __LINE__);
+        }
+
+        // Rows not explicitly sized remain content-sized, even with spare grid height.
+        const GridTrack header[] = {GridTrack::px(30)};
+        begin_frame(ctx, {.viewport_w = 240, .viewport_h = 400});
+        begin_box({.width = Sizing::fixed(240), .height = Sizing::fixed(400), .row_gap = 5,
+            .grid_columns = 1, .grid_row_tracks = header});
+        box({.height = Sizing::fixed(10)});
+        box({.id = body, .height = Sizing::fixed(17)});
+        box({.id = apply, .height = Sizing::fixed(26)});
+        end_box();
+        end_frame(ctx);
+        check(near_f(element_bounds(body).y, 35) && near_f(element_bounds(apply).y, 57), __LINE__);
+    }
+
     // 3. > 16,384 elements in a single frame (proves zero Clay fixed element cap)
     {
         constexpr uint32_t kStressCount = 20000u;

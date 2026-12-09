@@ -669,6 +669,7 @@ inline void layout_solve_grid_tracks(
     uint32_t n,
     const LayoutGridTrack* tracks,
     uint32_t track_count,
+    SizingKind implicit_kind,
     float avail,
     bool intrinsic,
     float* out_sizes) noexcept
@@ -680,8 +681,7 @@ inline void layout_solve_grid_tracks(
     float* maxs    = mins + n;
     uint8_t* active = le->scratch_track_flags.data;
     for (uint32_t i = 0; i < n; ++i) {
-        LayoutGridTrack t = {};
-        if (i < track_count && tracks) t = tracks[i];
+        const LayoutGridTrack t = i < track_count && tracks ? tracks[i] : LayoutGridTrack{.kind = implicit_kind};
         mins[i] = t.min_px > 0.0f ? t.min_px : 0.0f;
         maxs[i] = t.max_px > 0.0f ? t.max_px : kLayoutMaxFloat;
         active[i] = ((t.kind == SizingKind::Grow) && !intrinsic) ? 1u : 0u;
@@ -768,7 +768,7 @@ inline void layout_compute_grid_columns(LayoutEngine* le, LayoutNode& p, float* 
             }
         }
     }
-    layout_solve_grid_tracks(le, n, col_tracks, col_track_count, avail, intrinsic, widths);
+    layout_solve_grid_tracks(le, n, col_tracks, col_track_count, SizingKind::Grow, avail, intrinsic, widths);
 }
 
 void layout_begin(LayoutEngine* le, float viewport_w, float viewport_h) noexcept {
@@ -1553,7 +1553,10 @@ inline void layout_size_rows_x(LayoutEngine* le, LayoutNode& p) noexcept {
     }
 }
 
-inline Vec2 layout_row_metrics(LayoutEngine* le, LayoutNode& p, bool stretch_y) noexcept {
+enum class LayoutRowPass { Measure, Size, Position };
+
+inline Vec2 layout_row_metrics(LayoutEngine* le, LayoutNode& p, LayoutRowPass pass) noexcept {
+    const bool stretch_y = pass == LayoutRowPass::Size;
     const LayoutNodeHotCfg& c = p.cfg;
     const float cross_gap = layout_cross_gap(le, p);
     const uint32_t col_count = layout_grid_col_count(le, p);
@@ -1586,14 +1589,15 @@ inline Vec2 layout_row_metrics(LayoutEngine* le, LayoutNode& p, bool stretch_y) 
                 const float outer_h = ch.height + my;
                 const bool fit_row = (r >= row_track_count) ||
                     (row_tracks[r].kind == SizingKind::Fit) ||
-                    (!stretch_y && row_tracks[r].kind == SizingKind::Grow);
+                    (pass == LayoutRowPass::Measure && row_tracks[r].kind == SizingKind::Grow);
                 if (fit_row && outer_h > row_h[r]) row_h[r] = outer_h;
             }
         }
         // Solve explicit row tracks if provided (supporting px/fr/percent/fit + min/max).
         if (row_track_count > 0u) {
             const float avail_h = layout_maxf(0.0f, p.height - c.padding.top - c.padding.bottom - float(max_row_end > 1u ? max_row_end - 1u : 0u) * cross_gap);
-            layout_solve_grid_tracks(le, max_row_end, row_tracks, row_track_count, avail_h, !stretch_y, row_h);
+            layout_solve_grid_tracks(le, max_row_end, row_tracks, row_track_count, SizingKind::Fit,
+                                     avail_h, pass == LayoutRowPass::Measure, row_h);
         }
         // Expand auto rows if a multi-row spanning item is taller than its spanned tracks.
         for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
@@ -1810,7 +1814,7 @@ inline void layout_size_axis_tree(LayoutEngine* le, uint32_t root_idx, bool x_ax
                         layout_update_aspect_box(le, ch);
                     }
                 }
-                (void)layout_row_metrics(le, p, true);
+                (void)layout_row_metrics(le, p, LayoutRowPass::Size);
             }
             for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
                 maybe_enqueue(ci);
@@ -2268,7 +2272,7 @@ inline void layout_propagate_y_up(LayoutEngine* le) noexcept {
         const float hi = layout_sizing_max(c.height);
 
         if (layout_is_rows(n)) {
-            const Vec2 content = layout_row_metrics(le, n, false);
+            const Vec2 content = layout_row_metrics(le, n, LayoutRowPass::Measure);
             n.height = layout_clampf(content.y + pad_y, lo, hi);
             if (!n.clip_y && !n.shrink_height) n.min_h = n.height;
         } else if (c.axis == Axis::Row) {
@@ -2530,7 +2534,7 @@ inline void layout_position_subtree(LayoutEngine* le, uint32_t root_idx, Vec2 ro
         Vec2 node_content_size = {n.width, n.height};
         if (!n.is_text && n.child_count > 0u) {
             if (layout_is_rows(n)) {
-                const Vec2 content = layout_row_metrics(le, n, false);
+                const Vec2 content = layout_row_metrics(le, n, LayoutRowPass::Position);
                 node_content_size = {content.x + c.padding.left + c.padding.right, content.y + c.padding.top + c.padding.bottom};
                 uint32_t max_row_idx = 0u;
                 bool any_row_bl = false;
