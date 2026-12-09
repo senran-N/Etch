@@ -865,32 +865,40 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             }
             request_redraw(ctx);
             break;
-        case SDL_EVENT_DROP_BEGIN:
+        case SDL_EVENT_DROP_BEGIN: {
+            WindowUiState& ui = *ctx->active_ui;
+            ui.pending_drop_count = 0;
+            ui.pending_text_drop_count = 0;
+            ui.pending_drop_bytes = 0;
+            ui.has_delivered_drop_pos = false;
+            ui.os_dragging = true;
+            // SDL supplies no coordinates on BEGIN; (0,0) is a real drop location.
+            ui.has_os_drop_pos = false;
+            ui.os_drop_pos = {};
+            request_redraw(ctx);
+            break;
+        }
         case SDL_EVENT_DROP_POSITION:
+        case SDL_EVENT_DROP_FILE:
+        case SDL_EVENT_DROP_TEXT:
         case SDL_EVENT_DROP_COMPLETE: {
-            const Vec2 pos = window_to_logical_pos_for(ctx, ctx->active_window, event.drop.x, event.drop.y);
-            if (event.type == SDL_EVENT_DROP_BEGIN) {
-                ctx->active_ui->pending_drop_count = 0;
-                ctx->active_ui->pending_text_drop_count = 0;
-                ctx->active_ui->pending_drop_bytes = 0;
-                ctx->active_ui->has_delivered_drop_pos = false;
-            }
-            ctx->active_ui->os_drop_pos = pos;
-            ctx->active_ui->has_os_drop_pos = true;
-            ctx->active_ui->os_dragging = event.type != SDL_EVENT_DROP_COMPLETE;
+            WindowUiState& ui = *ctx->active_ui;
+            ui.os_drop_pos = window_to_logical_pos_for(ctx, ctx->active_window, event.drop.x, event.drop.y);
+            ui.has_os_drop_pos = true;
             if (event.type == SDL_EVENT_DROP_COMPLETE) {
-                ctx->active_ui->delivered_drop_pos = pos;
-                ctx->active_ui->has_delivered_drop_pos = true;
+                ui.os_dragging = false;
+                ui.delivered_drop_pos = ui.os_drop_pos;
+                ui.has_delivered_drop_pos = true;
+            } else if (event.type == SDL_EVENT_DROP_POSITION) {
+                ui.os_dragging = true;
+            } else if (event.drop.data) {
+                const Str value = str_cstr(event.drop.data);
+                if (event.type == SDL_EVENT_DROP_FILE) inject_drop_file(ctx, value, ctx->active_window);
+                else inject_drop_text(ctx, value, ctx->active_window);
             }
             request_redraw(ctx);
             break;
         }
-        case SDL_EVENT_DROP_FILE:
-            if (event.drop.data) inject_drop_file(ctx, str_cstr(event.drop.data), ctx->active_window);
-            break;
-        case SDL_EVENT_DROP_TEXT:
-            if (event.drop.data) inject_drop_text(ctx, str_cstr(event.drop.data), ctx->active_window);
-            break;
         case SDL_EVENT_WINDOW_MOUSE_LEAVE:
             if (!ctx->active_ui->mouse_captured) {
                 ctx->active_ui->event_pointer_pos = Vec2{-1.0f, -1.0f};

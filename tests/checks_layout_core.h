@@ -612,6 +612,9 @@ inline bool verify_layout_core_cpu() noexcept {
 
         SDL_Event drop = {};
         drop.type = SDL_EVENT_DROP_BEGIN;
+        process_event(ctx, drop);
+        check(is_os_dragging() && !os_drag_hovering(outer_id) && !os_drag_hovering(leaf_id), __LINE__);
+        drop.type = SDL_EVENT_DROP_POSITION;
         drop.drop.x = 10.0f;
         drop.drop.y = 10.0f;
         process_event(ctx, drop);
@@ -620,6 +623,15 @@ inline bool verify_layout_core_cpu() noexcept {
         drop.drop.x = 50.0f;
         process_event(ctx, drop);
         check(!os_drag_hovering(outer_id) && !os_drag_hovering(leaf_id), __LINE__);
+        drop.type = SDL_EVENT_DROP_TEXT;
+        drop.drop.x = 10.0f;
+        drop.drop.data = "note";
+        process_event(ctx, drop);
+        check(os_drag_hovering(leaf_id), __LINE__);
+        drop.type = SDL_EVENT_DROP_COMPLETE;
+        drop.drop.data = nullptr;
+        process_event(ctx, drop);
+        check(!is_os_dragging() && !os_drag_hovering(leaf_id), __LINE__);
     }
 
     {

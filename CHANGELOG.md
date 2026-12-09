@@ -13,6 +13,8 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Incoming drags no longer highlight the top-left control before SDL supplies a position. File and text events update the highlighted target.
+
 - Fixed-height controls now stay in their percentage and fractional Grid rows as the window resizes; pointer targets follow the displayed positions.
 
 - A button that becomes disabled now releases keyboard focus without moving focus away from another control. Re-enabling it does not restore focus.
