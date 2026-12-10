@@ -203,6 +203,12 @@ Concrete initial capacities, high-water marks, and hysteresis frame counts live 
 2. **Unified Occlusion Hitbox Tree**: Removed legacy `span_hits`/`drop_hits`; OS drop target occlusion, custom titlebar drag exclusion, `element_geometry()`, `screen_to_element_local()`, and text-span `element_bounds()` all query `HitboxEntry` with full 2×3 inverse affine transforms.
 3. **True Multi-TU Modular Build**: Extracted `src/etch_internal.h`, split layout/input/chrome/platform-a11y monoliths into 33 independent translation units compiled natively when `-DETCH_UNITY_BUILD=OFF`, and moved embedded internal test functions out of production `etch.lib` into `tests/etch_internal_checks.cpp`.
 
+### 8.4 Unreleased Kernel Additions (`[Unreleased]`)
+1. **Explicit 2D Grid Placement & Grid Accessibility**: `BoxDesc` / `EtchBoxDesc` support explicit `col_start` / `row_start`, `z_index`-ordered overlapping cells, and dense auto-placement while preserving `etch_box_desc_default` binary compatibility; accessibility adds `A11yRole::Grid`/`GridCell`, `emit_a11y_range_node`, and `take_a11y_action`.
+2. **Native Animated Images & Silent Video**: Animated GIF and WebP images decode from memory or file with native frame deadlines, reduced-motion first-frame freeze, and hidden-surface suspension; video renders through same-device `VideoSurface` textures or opt-in native decoders (`ETCH_ENABLE_NATIVE_VIDEO=ON`: Media Foundation, AVFoundation, GStreamer) via GPU import or `CpuUpload`.
+3. **Native OS Drag-Out Sources & Isolated File-Dialog Inboxes**: `start_os_drag_text`, `start_os_drag_files`, and `start_os_drag_image_png` (and `etch_start_os_drag_*`) initiate outbound OS drags on Windows and macOS; `FileDialogInbox` (`etch_create_file_dialog_inbox`) isolates per-client file-dialog completions so retiring a private inbox discards pending/late native completions cleanly.
+4. **Full IME Clauses, GB9c Graphemes & 5-Platform Accessibility**: Text inputs and code editors expose UTF-8 IME composition clauses, active target disambiguation, surrounding text, and Unicode 17 GB9c Indic conjunct grapheme navigation; platform accessibility bridges cover Windows UIA, macOS NSAccessibility, Linux AT-SPI2, Android `AccessibilityNodeProvider`, iOS `UIAccessibility` (data tables + native UTF-16 text editing), AccessKit C 0.24, and an O(1) snapshot node-ID index.
+
 ---
 
 ## 9. Verification Requirements
