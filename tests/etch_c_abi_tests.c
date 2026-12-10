@@ -885,6 +885,43 @@ static bool test_kernel_audit_c_abi(EtchContext* ctx) {
         etch_set_time_scale(ctx, 1.0f);
     }
 
+    {
+        EtchFrameDesc frame = etch_frame_desc_default();
+        const uint32_t grid = etch_id("accessible_grid");
+        const uint32_t cell = etch_id("accessible_day");
+        char input[1201];
+        memset(input, 'a', sizeof(input) - 1u);
+        input[sizeof(input) - 1u] = 0;
+        const EtchStr sent = {input, (uint32_t)sizeof(input) - 1u, false};
+        const uint32_t actions = etch_a11y_action_bit(ETCH_A11Y_ACT_PRESS) |
+                                 etch_a11y_action_bit(ETCH_A11Y_ACT_SET_VALUE);
+        frame.viewport_w = 200u;
+        frame.viewport_h = 100u;
+        etch_begin_frame(ctx, &frame);
+        etch_emit_a11y_node(grid, ETCH_A11Y_GRID, ETCH_STR_LIT("Calendar"), ETCH_STR_LIT(""),
+                            0u, 0u, 0.0f, etch_rect(0,0,100,60));
+        etch_emit_a11y_node(cell, ETCH_A11Y_GRID_CELL, ETCH_STR_LIT("Day"), ETCH_STR_LIT(""),
+                            0u, actions, 0.0f, etch_rect(0,0,20,20));
+        etch_end_frame(ctx);
+        EtchA11yNode node;
+        ok = ok && strcmp(etch_a11y_role_name(ETCH_A11Y_GRID), "grid") == 0 &&
+             strcmp(etch_a11y_role_name(ETCH_A11Y_GRID_CELL), "gridcell") == 0 &&
+             etch_find_a11y_node(cell, &node, ctx, NULL) && node.role == ETCH_A11Y_GRID_CELL;
+        ok = ok && etch_perform_a11y_action(cell, ETCH_A11Y_ACT_SET_VALUE, 42.0f, sent, ctx, NULL) &&
+             etch_perform_a11y_action(cell, ETCH_A11Y_ACT_PRESS, 0.0f, ETCH_STR_LIT(""), ctx, NULL);
+        ok = ok && !etch_take_a11y_action(cell, ETCH_A11Y_ACT_PRESS, NULL, NULL);
+        etch_begin_frame(ctx, &frame);
+        float number = 0;
+        EtchStr received = {0};
+        ok = ok && !etch_take_a11y_action(grid, ETCH_A11Y_ACT_PRESS, NULL, NULL) &&
+             etch_take_a11y_action(cell, ETCH_A11Y_ACT_SET_VALUE, &number, &received) &&
+             number == 42.0f && received.length == sent.length &&
+             etch_take_a11y_action(cell, ETCH_A11Y_ACT_PRESS, NULL, NULL) &&
+             !etch_take_a11y_action(cell, ETCH_A11Y_ACT_PRESS, NULL, NULL) &&
+             memcmp(received.chars, input, sent.length) == 0;
+        etch_end_frame(ctx);
+    }
+
     /* Dock detach/transfer/tear-off & Multi-MIME drag */
     {
         const uint32_t da = etch_id("c_dock_tr_a");
@@ -1013,6 +1050,33 @@ static bool test_release_api(EtchContext* ctx) {
 }
 
 static bool test_versioned_c_abi(EtchContext* ctx) {
+    {
+        EtchFrameDesc frame = etch_frame_desc_default();
+        frame.viewport_w = 100; frame.viewport_h = 80;
+        etch_begin_frame(ctx, &frame);
+        const EtchGridTrack tracks[] = {etch_grid_px(30), etch_grid_px(30)};
+        EtchBoxDesc grid = etch_box_desc_default();
+        grid.width = etch_sizing_fixed(60);
+        grid.grid_tracks = tracks;
+        grid.grid_track_count = 2;
+        grid.grid_auto_dense = true;
+        etch_begin_box(&grid);
+        EtchBoxDesc cell = etch_box_desc_default();
+        cell.width = etch_sizing_fixed(30);
+        cell.height = etch_sizing_fixed(12);
+        cell.id = etch_id("explicit_c_grid_cell");
+        cell.grid_col_start = -1;
+        cell.grid_row_start = 2;
+        etch_box(&cell);
+        cell.id = etch_id("legacy_c_grid_cell");
+        cell.struct_size = (uint32_t)offsetof(EtchBoxDesc, grid_col_start);
+        etch_box(&cell);
+        etch_end_box();
+        etch_end_frame(ctx);
+        const EtchRect placed = etch_element_bounds(etch_id("explicit_c_grid_cell"));
+        const EtchRect legacy = etch_element_bounds(etch_id("legacy_c_grid_cell"));
+        if (placed.x != 30 || placed.y != 12 || legacy.x != 0 || legacy.y != 0 || legacy.h != 12) return false;
+    }
     if (etch_abi_version() != ETCH_ABI_VERSION || ETCH_ABI_VERSION != 1u) {
         return false;
     }

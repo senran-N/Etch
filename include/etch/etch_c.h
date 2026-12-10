@@ -165,7 +165,9 @@ typedef enum EtchA11yRole {
     ETCH_A11Y_MATH,
     ETCH_A11Y_FIGURE,
     ETCH_A11Y_ALERT,
-    ETCH_A11Y_STATUS
+    ETCH_A11Y_STATUS,
+    ETCH_A11Y_GRID,
+    ETCH_A11Y_GRID_CELL
 } EtchA11yRole;
 
 typedef enum EtchA11yStateFlags {
@@ -1185,6 +1187,12 @@ typedef struct EtchBoxDesc {
     EtchInsets insets;
     bool animate_children;
     bool absolute_scrolls_with_parent;
+    /* The new fields require struct_size. A zero size denotes the original layout. */
+    /* Preserve the previous descriptor's tail padding after its two trailing bools. */
+    uint8_t reserved_grid_padding[sizeof(void*) - 2u];
+    int16_t grid_col_start;
+    int16_t grid_row_start;
+    bool grid_auto_dense;
 } EtchBoxDesc;
 
 typedef struct EtchTextDesc {
@@ -2279,7 +2287,14 @@ typedef struct EtchCanvasNodeResult {
 ETCH_API EtchContextDesc etch_context_desc_default(void);
 ETCH_API EtchFrameDesc etch_frame_desc_default(void);
 ETCH_API EtchWindowFrameDesc etch_window_frame_desc_default(void);
-ETCH_API EtchBoxDesc etch_box_desc_default(void);
+/* FFI callers pass their descriptor size. C and C++ callers can use etch_box_desc_default(). */
+ETCH_API void etch_box_desc_init(EtchBoxDesc* out, uint32_t size);
+static ETCH_C_INLINE EtchBoxDesc etch_box_desc_default_inline(void) {
+    EtchBoxDesc d;
+    etch_box_desc_init(&d, (uint32_t)sizeof(d));
+    return d;
+}
+#define etch_box_desc_default etch_box_desc_default_inline
 ETCH_API EtchTextDesc etch_text_desc_default(void);
 ETCH_API EtchTextSpan etch_text_span_default(void);
 ETCH_API EtchRichTextDesc etch_rich_text_desc_default(void);
@@ -2760,12 +2775,16 @@ ETCH_API EtchWindowCaptionButtonsResult etch_window_caption_buttons(const EtchWi
 ETCH_API void etch_set_a11y_override(const EtchA11yOverrideDesc* desc);
 ETCH_API void etch_emit_a11y_node(uint32_t element_id, EtchA11yRole role, EtchStr label, EtchStr value_text,
     uint32_t state_flags, uint32_t actions_mask, float value_num, EtchRect bounds);
+ETCH_API void etch_emit_a11y_range_node(uint32_t element_id, EtchA11yRole role, EtchStr label, EtchStr value_text,
+    uint32_t state_flags, uint32_t actions_mask, float value_num, float min_value, float max_value, EtchRect bounds);
 ETCH_API void etch_a11y_announce(EtchStr message, EtchA11yLiveMode priority, EtchContext* ctx, struct SDL_Window* window);
 ETCH_API EtchStr etch_last_a11y_announcement(EtchA11yLiveMode* out_priority, uint64_t* out_seq, const EtchContext* ctx, struct SDL_Window* window);
 ETCH_API uint32_t etch_a11y_node_count(const EtchContext* ctx, struct SDL_Window* window);
 ETCH_API bool etch_get_a11y_node(uint32_t index, EtchA11yNode* out_node, const EtchContext* ctx, struct SDL_Window* window);
 ETCH_API bool etch_find_a11y_node(uint32_t element_id, EtchA11yNode* out_node, const EtchContext* ctx, struct SDL_Window* window);
 ETCH_API bool etch_perform_a11y_action(uint32_t element_id, EtchA11yAction action, float numeric_value, EtchStr text_value, EtchContext* ctx, struct SDL_Window* window);
+/* Consume a matching action during the active frame. Returned text is borrowed until frame end. */
+ETCH_API bool etch_take_a11y_action(uint32_t element_id, EtchA11yAction action, float* numeric_value, EtchStr* text_value);
 ETCH_API const char* etch_a11y_role_name(EtchA11yRole role);
 ETCH_API void etch_set_os_a11y_enabled(EtchContext* ctx, bool enabled);
 ETCH_API bool etch_os_a11y_enabled(const EtchContext* ctx);

@@ -307,6 +307,8 @@ struct LayoutNodeConfig {
     uint16_t grid_row_track_count = 0;
     uint16_t grid_col_span = 1;
     uint16_t grid_row_span = 1;
+    int16_t grid_col_start = 0;
+    int16_t grid_row_start = 0;
     int16_t z_index = 0;
     Axis axis = Axis::Row;
     AlignX align_x = AlignX::Left;
@@ -328,6 +330,7 @@ struct LayoutNodeConfig {
     bool scroll_x : 1 = false;
     bool scroll_y : 1 = false;
     bool clip_to_parent : 1 = false;
+    bool grid_auto_dense : 1 = false;
     bool absolute_scrolls_with_parent : 1 = false;
     bool clamp_to_viewport : 1 = false;
     bool flip_on_overflow : 1 = false;
@@ -411,6 +414,8 @@ struct LayoutNodeCold {
     uint16_t grid_row_track_count = 0;
     uint16_t grid_col_span = 1;
     uint16_t grid_row_span = 1;
+    int16_t grid_col_start = 0;
+    int16_t grid_row_start = 0;
     int16_t z_index = 0;
     AlignSelf align_self = AlignSelf::Auto;
     AttachTo attach_to = AttachTo::None;
@@ -420,11 +425,15 @@ struct LayoutNodeCold {
     HitboxBehavior hitbox_behavior = HitboxBehavior::Normal;
     bool percent_after_fixed : 1 = false;
     bool clip_to_parent : 1 = false;
+    bool grid_auto_dense : 1 = false;
     bool absolute_scrolls_with_parent : 1 = false;
     bool clamp_to_viewport : 1 = false;
     bool flip_on_overflow : 1 = false;
     bool has_custom_cross_gap : 1 = false;
     bool has_content_size : 1 = false;
+    bool needs_grid_occupancy : 1 = false;
+    bool has_grid_z_order : 1 = false;
+    bool has_grid_z : 1 = false;
 };
 
 enum class LayoutA11yKind : uint32_t {
@@ -2491,7 +2500,8 @@ struct DeferredA11yEmit {
     Str value_text;
     uint32_t state_flags;
     uint32_t actions_mask;
-    float value_num;
+    float value_num, min_value, max_value;
+    bool has_range;
     Rect bounds;
 };
 

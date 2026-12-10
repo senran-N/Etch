@@ -164,6 +164,7 @@ public final class EtchBridge {
             switch (role) {
                 case 7: case 18: return "android.widget.Button";
                 case 12: return "android.widget.ListView";
+                case 36: return "android.widget.GridView";
                 case 19: return "android.widget.CheckBox";
                 case 20: return "android.widget.Switch";
                 case 21: case 22: return "android.widget.SeekBar";

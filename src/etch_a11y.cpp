@@ -331,7 +331,7 @@ static void a11y_apply_emit_node(
     Str value_text,
     uint32_t state_flags,
     uint32_t actions_mask,
-    float value_num,
+    float value_num, float min_value, float max_value, bool has_range,
     Rect bounds) noexcept
 {
     A11yIndexEntry* existing = a11y_index(ctx, element_id, false);
@@ -350,6 +350,10 @@ static void a11y_apply_emit_node(
         }
     }
     b->node.value_num = std::isfinite(value_num) ? value_num : 0.0f;
+    if (has_range) {
+        b->node.min_value = min_value;
+        b->node.max_value = max_value;
+    }
     if (std::isfinite(bounds.x) && std::isfinite(bounds.y) &&
         std::isfinite(bounds.w) && std::isfinite(bounds.h) &&
         bounds.w > 0.0f && bounds.h > 0.0f)
@@ -387,7 +391,7 @@ void a11y_materialize_from_layout(Context* ctx) noexcept {
         while (def) {
             ctx->a11y_parent = ctx->a11y_first;
             a11y_apply_emit_node(ctx, def->element_id, def->role, def->label, def->value_text,
-                                 def->state_flags, def->actions_mask, def->value_num, def->bounds);
+                                 def->state_flags, def->actions_mask, def->value_num, def->min_value, def->max_value, def->has_range, def->bounds);
             def = def->next;
         }
         replay_deferred_patches();
@@ -407,7 +411,7 @@ void a11y_materialize_from_layout(Context* ctx) noexcept {
             ctx->a11y_parent = (def->parent_layout_idx < limit && def->parent_layout_idx < count)
                 ? node_map[def->parent_layout_idx] : ctx->a11y_first;
             a11y_apply_emit_node(ctx, def->element_id, def->role, def->label, def->value_text,
-                                 def->state_flags, def->actions_mask, def->value_num, def->bounds);
+                                 def->state_flags, def->actions_mask, def->value_num, def->min_value, def->max_value, def->has_range, def->bounds);
             def = def->next;
         }
     };
@@ -778,22 +782,38 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
     return true;
 }
 
-bool a11y_take_any(uint32_t id,uint32_t mask,PendingA11yAction* out) noexcept {
-    if(!id || !mask)return false;
+static PendingA11yAction* consume_frame_action(uint32_t id, uint32_t mask) noexcept {
+    if(!id || !mask)return nullptr;
     auto& ui=*current_context()->active_ui;
-    if(ui.frame_a11y_action_count==0u || !ui.frame_a11y_actions)return false;
+    if(ui.frame_a11y_action_count==0u || !ui.frame_a11y_actions)return nullptr;
     if(ui.modal_scope && id!=ui.modal_scope) {
         const auto* ws=state_map_find(&ui.states,id);
         const auto* mws=(ws && ws->collapsible_initialized)?state_map_find(&ui.states,id_index(id,0xC011u)):ws;
-        if(!mws || mws->focus_scope!=ui.modal_scope)return false;
+        if(!mws || mws->focus_scope!=ui.modal_scope)return nullptr;
     }
     for(uint32_t i=0;i<ui.frame_a11y_action_count;++i) {
         auto& act=ui.frame_a11y_actions[i];
         if(!act.consumed && act.id==id && (a11y_action_bit(act.action)&mask)!=0u) {
-            if(out) { *out=act; } act.consumed=true;return true;
+            act.consumed = true;
+            return &act;
         }
     }
-    return false;
+    return nullptr;
+}
+
+bool a11y_take_any(uint32_t id, uint32_t mask, PendingA11yAction* out) noexcept {
+    const auto* action = consume_frame_action(id, mask);
+    if (action && out) *out = *action;
+    return action != nullptr;
+}
+
+bool take_a11y_action(uint32_t id, A11yAction kind, float* numeric_value, Str* text_value) noexcept {
+    if (!frame_in_progress(current_context()) || kind > A11yAction::ScrollDown) return false;
+    const auto* action = consume_frame_action(id, a11y_action_bit(kind));
+    if (!action) return false;
+    if (numeric_value) *numeric_value = action->number;
+    if (text_value) *text_value = {action->heap_text ? action->heap_text : action->text, action->length, false};
+    return true;
 }
 
 bool a11y_take(uint32_t id,A11yAction action,PendingA11yAction* out) noexcept {
@@ -884,14 +904,14 @@ bool perform_a11y_action(uint32_t id,A11yAction action,float number,Str text,Con
     ui->redraw_budget=2;request_redraw(ctx);wake_up(ctx);
     return true;
 }
-void emit_a11y_node(
+static void emit_custom_a11y_node(
     uint32_t element_id,
     A11yRole role,
     Str label,
     Str value_text,
     uint32_t state_flags,
     uint32_t actions_mask,
-    float value_num,
+    float value_num, float min_value, float max_value, bool has_range,
     Rect bounds) noexcept
 {
     Context* ctx = current_context();
@@ -914,14 +934,30 @@ void emit_a11y_node(
         d->state_flags = state_flags;
         d->actions_mask = actions_mask;
         d->value_num = value_num;
+        d->min_value = min_value;
+        d->max_value = max_value;
+        d->has_range = has_range;
         d->bounds = bounds;
         if (ctx->a11y_deferred_last) ctx->a11y_deferred_last->next = d;
         else ctx->a11y_deferred_first = d;
         ctx->a11y_deferred_last = d;
         return;
     }
-    a11y_apply_emit_node(ctx, element_id, role, label, value_text, state_flags, actions_mask, value_num, bounds);
+    a11y_apply_emit_node(ctx, element_id, role, label, value_text, state_flags, actions_mask, value_num, min_value, max_value, has_range, bounds);
 }
+
+void emit_a11y_node(uint32_t id, A11yRole role, Str label, Str value_text, uint32_t state_flags,
+    uint32_t actions_mask, float value_num, Rect bounds) noexcept {
+    emit_custom_a11y_node(id, role, label, value_text, state_flags, actions_mask, value_num, 0, 0, false, bounds);
+}
+
+void emit_a11y_range_node(uint32_t id, A11yRole role, Str label, Str value_text, uint32_t state_flags,
+    uint32_t actions_mask, float value_num, float min_value, float max_value, Rect bounds) noexcept {
+    if (!std::isfinite(min_value) || !std::isfinite(max_value) || !std::isfinite(value_num) ||
+        !(min_value <= value_num && value_num <= max_value)) return;
+    emit_custom_a11y_node(id, role, label, value_text, state_flags, actions_mask, value_num, min_value, max_value, true, bounds);
+}
+
 void announce_a11y(Str message, A11yLiveMode priority, Context* ctx, SDL_Window* window) noexcept {
     if (!ctx) { ctx = current_context(); }
     if (!ctx || !message.chars || message.length == 0u || priority == A11yLiveMode::Off) {
@@ -969,7 +1005,7 @@ Str last_a11y_announcement(A11yLiveMode* out_priority, uint64_t* out_seq, const 
     return (ui->a11y_announce_len > 0u) ? Str{ui->a11y_announce_buf, ui->a11y_announce_len, false} : Str{};
 }
 const char* a11y_role_name(A11yRole role) noexcept {
-    static constexpr const char* names[]={"None","Window","Group","Region","Toolbar","MenuBar","Menu","MenuItem","TabList","Tab","Dialog","ScrollArea","List","ListItem","Table","Tree","TreeItem","StaticText","Button","Checkbox","Switch","Slider","SpinButton","ProgressBar","ComboBox","TextInput","CodeEditor","Canvas","Tooltip","heading","link","document","math","figure","alert","status"};
+    static constexpr const char* names[]={"None","Window","Group","Region","Toolbar","MenuBar","Menu","MenuItem","TabList","Tab","Dialog","ScrollArea","List","ListItem","Table","Tree","TreeItem","StaticText","Button","Checkbox","Switch","Slider","SpinButton","ProgressBar","ComboBox","TextInput","CodeEditor","Canvas","Tooltip","heading","link","document","math","figure","alert","status","grid","gridcell"};
     const uint32_t i=static_cast<uint32_t>(role);return i<ETCH_COUNTOF(names)?names[i]:"None";
 }
 } // namespace etch

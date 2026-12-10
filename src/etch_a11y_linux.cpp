@@ -176,6 +176,8 @@ uint32_t etch_to_atspi_role(A11yRole role) noexcept {
         case A11yRole::List:        return 30u; // ATSPI_ROLE_LIST
         case A11yRole::ListItem:    return 31u; // ATSPI_ROLE_LIST_ITEM
         case A11yRole::Table:       return 55u; // ATSPI_ROLE_TABLE
+        case A11yRole::Grid:        return 55u; // ATSPI_ROLE_TABLE
+        case A11yRole::GridCell:    return 56u; // ATSPI_ROLE_TABLE_CELL
         case A11yRole::Tree:        return 65u; // ATSPI_ROLE_TREE
         case A11yRole::TreeItem:    return 66u; // ATSPI_ROLE_TREE_ITEM
         case A11yRole::StaticText:  return 29u; // ATSPI_ROLE_LABEL
@@ -291,6 +293,8 @@ const char* etch_to_atspi_role_name(A11yRole role) noexcept {
         case A11yRole::List:        return "list";
         case A11yRole::ListItem:    return "list item";
         case A11yRole::Table:       return "table";
+        case A11yRole::Grid:        return "table";
+        case A11yRole::GridCell:    return "table cell";
         case A11yRole::Tree:        return "tree";
         case A11yRole::TreeItem:    return "tree item";
         case A11yRole::StaticText:  return "label";

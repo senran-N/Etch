@@ -2551,10 +2551,16 @@ void begin_box(const BoxDesc& desc_in) noexcept {
                           desc_in.position_mode == PositionMode::Fixed ||
                           desc_in.position_mode == PositionMode::Sticky);
     const bool has_scroll_off = (any_clip && is_scroll && box_ws != nullptr);
+    bool has_grid_z = false;
+    if (desc_in.z_index != BoxDesc{}.z_index && ln.parent_idx != kLayoutInvalidNode) {
+        const LayoutNodeCold* parent = layout_cold(ui.layout, ui.layout->nodes.data[ln.parent_idx]);
+        has_grid_z = parent && (parent->grid_columns || parent->grid_col_track_count);
+    }
     const bool need_cold = has_margin || has_custom_row_gap || has_pos || has_scroll_off ||
         desc_in.align_self != AlignSelf::Auto ||
         desc_in.flex_grow != 0.0f || desc_in.flex_shrink != 1.0f || desc_in.aspect_ratio != 0.0f ||
         desc_in.grid_columns != 0u || desc_in.grid_col_span > 1u || desc_in.grid_row_span > 1u ||
+        desc_in.grid_col_start || desc_in.grid_row_start || desc_in.grid_auto_dense || has_grid_z ||
         !desc_in.grid_tracks.empty() || !desc_in.grid_row_tracks.empty() ||
         eff_hitbox != HitboxBehavior::Normal;
 
@@ -2572,6 +2578,11 @@ void begin_box(const BoxDesc& desc_in) noexcept {
             cold->grid_columns = desc_in.grid_columns;
             cold->grid_col_span = desc_in.grid_col_span > 0u ? desc_in.grid_col_span : 1u;
             cold->grid_row_span = desc_in.grid_row_span > 0u ? desc_in.grid_row_span : 1u;
+            cold->grid_col_start = desc_in.grid_col_start;
+            cold->grid_row_start = desc_in.grid_row_start;
+            cold->grid_auto_dense = desc_in.grid_auto_dense;
+            cold->has_grid_z = has_grid_z;
+            if (has_grid_z) cold->z_index = desc_in.z_index;
             if (!desc_in.grid_tracks.empty()) pack_grid_tracks(desc_in.grid_tracks, &cold->grid_col_tracks, &cold->grid_col_track_count);
             if (!desc_in.grid_row_tracks.empty()) pack_grid_tracks(desc_in.grid_row_tracks, &cold->grid_row_tracks, &cold->grid_row_track_count);
             cold->hitbox_behavior = eff_hitbox;

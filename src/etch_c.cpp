@@ -142,13 +142,13 @@ inline bool validate_c_struct_size(uint32_t sz, size_t expected) noexcept {
 }
 
 template <typename T>
-inline const T* resolve_c_desc(const T* src, T* scratch, T (*make_default)()) noexcept {
+inline const T* resolve_c_desc(const T* src, T* scratch, T (*make_default)(), uint32_t implicit_size = sizeof(T)) noexcept {
     static_assert(std::is_trivially_copyable_v<T>);
-    const uint32_t sz = src->struct_size;
+    const uint32_t sz = src->struct_size ? src->struct_size : implicit_size;
     if (!validate_c_struct_size(sz, sizeof(T))) {
         return nullptr;
     }
-    if (sz == 0u || sz >= sizeof(T)) {
+    if (sz >= sizeof(T)) {
         return src;
     }
     *scratch = make_default();
@@ -438,6 +438,9 @@ inline etch::BoxDesc to_cpp(const EtchBoxDesc& d) noexcept {
         static_cast<uint8_t>(d.insets.mask & etch::InsetFlag_All)};
     out.animate_children = d.animate_children;
     out.absolute_scrolls_with_parent = d.absolute_scrolls_with_parent;
+    out.grid_col_start = d.grid_col_start;
+    out.grid_row_start = d.grid_row_start;
+    out.grid_auto_dense = d.grid_auto_dense;
     return out;
 }
 
@@ -578,7 +581,7 @@ ETCH_API EtchAlphaMaskDesc etch_alpha_mask_desc_default(void) {
     return from_cpp(etch::AlphaMaskDesc{});
 }
 
-ETCH_API EtchBoxDesc etch_box_desc_default(void) {
+static EtchBoxDesc box_defaults(void) {
     const etch::BoxDesc d{};
     return {static_cast<uint32_t>(sizeof(EtchBoxDesc)),
             d.id, static_cast<EtchAxis>(d.axis), from_cpp(d.width), from_cpp(d.height),
@@ -604,7 +607,30 @@ ETCH_API EtchBoxDesc etch_box_desc_default(void) {
             static_cast<EtchPositionMode>(d.position_mode),
             EtchInsets{d.insets.left, d.insets.top, d.insets.right, d.insets.bottom, d.insets.mask},
             d.animate_children,
-            d.absolute_scrolls_with_parent};
+            d.absolute_scrolls_with_parent, {}, d.grid_col_start, d.grid_row_start, d.grid_auto_dense};
+}
+
+// The original export returns into a caller-allocated buffer of the previous size.
+struct LegacyBoxDefaults {
+    uintptr_t words[offsetof(EtchBoxDesc, absolute_scrolls_with_parent) / sizeof(uintptr_t) + 1u];
+};
+static_assert(alignof(LegacyBoxDefaults) == alignof(EtchBoxDesc));
+static_assert(sizeof(LegacyBoxDefaults) <= offsetof(EtchBoxDesc, grid_col_start));
+
+#undef etch_box_desc_default
+extern "C" ETCH_API LegacyBoxDefaults etch_box_desc_default(void) {
+    EtchBoxDesc d = box_defaults();
+    d.struct_size = sizeof(LegacyBoxDefaults);
+    LegacyBoxDefaults legacy;
+    std::memcpy(&legacy, &d, sizeof(legacy));
+    return legacy;
+}
+
+ETCH_API void etch_box_desc_init(EtchBoxDesc* out, uint32_t size) {
+    if (!out || size < sizeof(uint32_t)) return;
+    EtchBoxDesc d = box_defaults();
+    d.struct_size = size < sizeof(d) ? size : static_cast<uint32_t>(sizeof(d));
+    std::memcpy(out, &d, d.struct_size);
 }
 
 ETCH_API EtchTextDesc etch_text_desc_default(void) {
@@ -1622,6 +1648,12 @@ ETCH_API void etch_emit_a11y_node(uint32_t element_id, EtchA11yRole role, EtchSt
                          state_flags, actions_mask, value_num, to_cpp(bounds));
 }
 
+ETCH_API void etch_emit_a11y_range_node(uint32_t element_id, EtchA11yRole role, EtchStr label, EtchStr value_text,
+    uint32_t state_flags, uint32_t actions_mask, float value_num, float min_value, float max_value, EtchRect bounds) {
+    etch::emit_a11y_range_node(element_id, static_cast<etch::A11yRole>(role), to_cpp(label), to_cpp(value_text),
+                               state_flags, actions_mask, value_num, min_value, max_value, to_cpp(bounds));
+}
+
 ETCH_API void etch_a11y_announce(EtchStr message, EtchA11yLiveMode priority, EtchContext* ctx, struct SDL_Window* window) {
     etch::announce_a11y(to_cpp(message), static_cast<etch::A11yLiveMode>(priority), to_ctx(ctx), window);
 }
@@ -1656,6 +1688,13 @@ ETCH_API bool etch_perform_a11y_action(uint32_t element_id, EtchA11yAction actio
     return etch::perform_a11y_action(element_id, static_cast<etch::A11yAction>(action), numeric_value,
                                      to_cpp(text_value), to_ctx(ctx), window);
 }
+ETCH_API bool etch_take_a11y_action(uint32_t element_id, EtchA11yAction action, float* numeric_value, EtchStr* text_value) {
+    if (static_cast<unsigned>(action) > ETCH_A11Y_ACT_SCROLL_DOWN) return false;
+    etch::Str text{};
+    if (!etch::take_a11y_action(element_id, static_cast<etch::A11yAction>(action), numeric_value, text_value ? &text : nullptr)) return false;
+    if (text_value) *text_value = from_cpp(text);
+    return true;
+}
 ETCH_API const char* etch_a11y_role_name(EtchA11yRole role) { return etch::a11y_role_name(static_cast<etch::A11yRole>(role)); }
 ETCH_API void etch_set_os_a11y_enabled(EtchContext* ctx, bool enabled) { etch::set_os_a11y_enabled(to_ctx(ctx), enabled); }
 ETCH_API bool etch_os_a11y_enabled(const EtchContext* ctx) { return etch::os_a11y_enabled(to_ctx(ctx)); }
@@ -1668,7 +1707,7 @@ ETCH_API bool etch_os_a11y_active(const EtchContext* ctx, struct SDL_Window* win
 ETCH_API void etch_begin_box(const EtchBoxDesc* desc) {
     if (!desc) { etch::begin_box(etch::BoxDesc{}); return; }
     EtchBoxDesc scratch{};
-    const EtchBoxDesc* d = resolve_c_desc(desc, &scratch, etch_box_desc_default);
+    const EtchBoxDesc* d = resolve_c_desc(desc, &scratch, box_defaults, sizeof(LegacyBoxDefaults));
     if (!d) return;
     etch::begin_box(to_cpp(*d));
 }
@@ -1676,7 +1715,7 @@ ETCH_API void etch_end_box(void) { etch::end_box(); }
 ETCH_API void etch_box(const EtchBoxDesc* desc) {
     if (!desc) { etch::box(etch::BoxDesc{}); return; }
     EtchBoxDesc scratch{};
-    const EtchBoxDesc* d = resolve_c_desc(desc, &scratch, etch_box_desc_default);
+    const EtchBoxDesc* d = resolve_c_desc(desc, &scratch, box_defaults, sizeof(LegacyBoxDefaults));
     if (!d) return;
     etch::box(to_cpp(*d));
 }

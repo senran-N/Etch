@@ -6,6 +6,32 @@
 #include <cstdio>
 #include <cstring>
 
+inline bool verify_grid_overlap(etch::Context* ctx, bool read_pixels) noexcept {
+    using namespace etch;
+    const GridTrack overlay_columns[] = {GridTrack::px(40), GridTrack::px(40)};
+    const uint32_t upper = id("grid_overlay_upper"), lower = id("grid_overlay_lower");
+    for (int frame = 0; frame < 2; ++frame) {
+        begin_frame(ctx, {.viewport_w = 96, .viewport_h = 64, .pointer_pos = {55, 10}});
+        begin_box({.width = Sizing::fixed(80), .height = Sizing::fixed(40), .grid_tracks = overlay_columns});
+        box({.id = upper, .width = Sizing::fixed(40), .height = Sizing::fixed(40), .background = Color::rgb_hex(0xe00010),
+            .z_index = 20, .grid_col_start = 2, .grid_row_start = 1});
+        box({.id = lower, .width = Sizing::fixed(40), .height = Sizing::fixed(40), .background = Color::rgb_hex(0x0000dc),
+            .grid_col_start = 2, .grid_row_start = 1});
+        end_box();
+        end_frame(ctx);
+    }
+    const Rect top = element_bounds(upper), bottom = element_bounds(lower);
+    if (top.x != 40 || top.y != 0 || top.w != 40 || top.h != 40 ||
+        bottom.x != top.x || bottom.y != top.y || bottom.w != top.w || bottom.h != top.h ||
+        topmost_hovered_id() != upper) return false;
+    if (!read_pixels) return true;
+    uint8_t pixel[4] = {};
+    return render_headless_pixels(ctx, {.frame_width=96, .frame_height=64, .x=55, .y=10, .width=1, .height=1,
+        .receive=[](const uint8_t* rgba, uint32_t, uint32_t, uint32_t, void* out) noexcept {
+            std::memcpy(out, rgba, 4); return true;
+        }, .user_data=pixel}) && pixel[0] > 200 && pixel[2] < 40;
+}
+
 inline bool verify_layout_core_cpu() noexcept {
     using namespace etch;
     bool ok = true;
@@ -162,6 +188,64 @@ inline bool verify_layout_core_cpu() noexcept {
         end_box();
         end_frame(ctx);
         check(near_f(element_bounds(body).y, 35) && near_f(element_bounds(apply).y, 57), __LINE__);
+    }
+
+    check(verify_grid_overlap(ctx, false), __LINE__);
+
+    // Definite axes reserve space before auto items, independent of declaration order.
+    for (bool dense : {false, true}) {
+        const GridTrack columns[] = {GridTrack::px(20), GridTrack::px(20), GridTrack::px(20), GridTrack::px(20)};
+        const GridTrack rows[] = {GridTrack::px(12), GridTrack::px(12), GridTrack::px(12)};
+        begin_frame(ctx, {.viewport_w = 100, .viewport_h = 100});
+        begin_box({.width = Sizing::fixed(80), .row_gap = 2, .grid_tracks = columns, .grid_row_tracks = rows,
+            .grid_auto_dense = dense});
+        box({.id = id("grid_wide"), .width = Sizing::grow(), .height = Sizing::fixed(12), .grid_col_span = 3});
+        box({.id = id("grid_hole"), .width = Sizing::grow(), .height = Sizing::fixed(12)});
+        box({.id = id("grid_last_col"), .width = Sizing::grow(), .height = Sizing::fixed(12), .grid_col_start = -1, .grid_row_start = 1});
+        box({.id = id("grid_reserve"), .width = Sizing::grow(), .height = Sizing::fixed(12), .grid_col_start = 2, .grid_row_start = 1});
+        box({.id = id("grid_row"), .width = Sizing::grow(), .height = Sizing::fixed(12), .grid_row_start = -1});
+        box({.id = id("grid_tail"), .width = Sizing::grow(), .height = Sizing::fixed(8),
+            .grid_col_span = 2, .grid_col_start = -2, .grid_row_start = 6});
+        box({.id = id("grid_pinned_col"), .width = Sizing::grow(), .height = Sizing::fixed(12), .grid_col_start = 2});
+        end_box();
+        end_frame(ctx);
+        const Rect wide = element_bounds(id("grid_wide"));
+        const Rect hole = element_bounds(id("grid_hole"));
+        const Rect row = element_bounds(id("grid_row"));
+        const Rect tail = element_bounds(id("grid_tail"));
+        const Rect pinned = element_bounds(id("grid_pinned_col"));
+        check(near_f(wide.x, 0) && near_f(wide.y, 14) && near_f(wide.w, 60), __LINE__);
+        check(near_f(hole.x, dense ? 0.f : 60.f) && near_f(hole.y, dense ? 0.f : 14.f), __LINE__);
+        check(near_f(element_bounds(id("grid_last_col")).x, 60) && near_f(element_bounds(id("grid_reserve")).x, 20), __LINE__);
+        check(near_f(row.x, 0) && near_f(row.y, 28), __LINE__);
+        check(near_f(tail.x, 40) && near_f(tail.w, 40) && near_f(tail.y, 46), __LINE__);
+        check(near_f(pinned.x, 20) && near_f(pinned.y, 28), __LINE__);
+    }
+
+    // Exercise the same 30,000 cells with automatic and explicit placement.
+    for (bool explicit_cells : {false, true}) {
+        constexpr int rows = 200, columns = 150;
+        const uint32_t last_id = id("grid_benchmark_last");
+        begin_frame(ctx, {.viewport_w=800, .viewport_h=600});
+        begin_box({.width=Sizing::fixed(750), .height=Sizing::fixed(400), .grid_columns=columns});
+        BoxDesc cell{.width=Sizing::fixed(5), .height=Sizing::fixed(2)};
+        for (int r = 0; r < rows; ++r) {
+            for (int c = 0; c < columns; ++c) {
+                cell.id = (r == rows - 1 && c == columns - 1) ? last_id : 0u;
+                if (explicit_cells) {
+                    cell.grid_row_start = static_cast<int16_t>(r + 1);
+                    cell.grid_col_start = static_cast<int16_t>(c + 1);
+                }
+                box(cell);
+            }
+        }
+        end_box();
+        end_frame(ctx);
+        const Rect last = element_bounds(last_id);
+        check(last.x == 745 && last.y == 398 && last.w == 5 && last.h == 2, __LINE__);
+        const FrameStats stats = frame_stats(ctx);
+        std::printf("grid_150x200 %s layout_us=%.1f arena_peak_bytes=%zu\n",
+            explicit_cells ? "explicit" : "auto", stats.layout_ms * 1000.0, stats.arena_peak_bytes);
     }
 
     // 3. > 16,384 elements in a single frame (proves zero Clay fixed element cap)
@@ -699,6 +783,8 @@ inline bool verify_cached_subtree_gpu() noexcept {
 
     Context* ctx = create_context({.headless = true});
     if (!ctx) return false;
+
+    check(verify_grid_overlap(ctx, true), __LINE__);
 
     const uint32_t sub_id = id("p2_cached_card");
     const uint32_t inner_lbl_id = id("p2_cached_lbl");

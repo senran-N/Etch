@@ -110,6 +110,8 @@ const char* etch_to_ns_a11y_role(A11yRole role) noexcept {
         case A11yRole::List:        return "AXList";
         case A11yRole::ListItem:    return "AXRow";
         case A11yRole::Table:       return "AXTable";
+        case A11yRole::Grid:        return "AXTable";
+        case A11yRole::GridCell:    return "AXCell";
         case A11yRole::Tree:        return "AXOutline";
         case A11yRole::TreeItem:    return "AXRow";
         case A11yRole::StaticText:  return "AXStaticText";

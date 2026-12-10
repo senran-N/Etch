@@ -338,6 +338,10 @@ uint32_t uia_find_index_by_id(std::span<const A11yNode> span, uint32_t elem_id) 
     return UINT32_MAX;
 }
 
+bool uia_is_grid_container(A11yRole role) noexcept {
+    return role == A11yRole::Table || role == A11yRole::Grid;
+}
+
 bool uia_is_table_row(
     std::span<const A11yNode> span,
     uint32_t idx,
@@ -346,7 +350,7 @@ bool uia_is_table_row(
 {
     if (idx == 0u || idx >= span.size() || span[idx].parent_id == 0u) return false;
     const uint32_t parent_idx = uia_find_index_by_id(span, span[idx].parent_id);
-    if (parent_idx >= span.size() || span[parent_idx].role != A11yRole::Table) return false;
+    if (parent_idx >= span.size() || !uia_is_grid_container(span[parent_idx].role)) return false;
     if (out_table_idx) *out_table_idx = parent_idx;
     if (out_row_ord) {
         uint32_t ord = 0u;
@@ -558,7 +562,7 @@ bool uia_supports_scroll(const A11yNode* an) noexcept {
 }
 
 bool uia_supports_grid(const A11yNode* an) noexcept {
-    return an && an->role == A11yRole::Table;
+    return an && uia_is_grid_container(an->role);
 }
 
 bool uia_supports_grid_item(std::span<const A11yNode> span, uint32_t idx) noexcept {
@@ -802,6 +806,8 @@ long uia_control_type(A11yRole role) noexcept {
         case A11yRole::List:        return UIA_ListControlTypeId;
         case A11yRole::ListItem:    return UIA_ListItemControlTypeId;
         case A11yRole::Table:       return UIA_TableControlTypeId;
+        case A11yRole::Grid:        return UIA_DataGridControlTypeId;
+        case A11yRole::GridCell:    return UIA_DataItemControlTypeId;
         case A11yRole::Tree:        return UIA_TreeControlTypeId;
         case A11yRole::TreeItem:    return UIA_TreeItemControlTypeId;
         case A11yRole::StaticText:  return UIA_TextControlTypeId;
@@ -3188,8 +3194,8 @@ bool uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, const 
         const uint32_t parent = ui.a11y_parent_indices[i];
         const uint32_t grandparent = parent < n_nodes ? ui.a11y_parent_indices[parent] : UINT32_MAX;
         if (uia_has_control_semantics(span[i]) ||
-            (parent < n_nodes && span[parent].role == A11yRole::Table) ||
-            (grandparent < n_nodes && span[grandparent].role == A11yRole::Table)) {
+            (parent < n_nodes && uia_is_grid_container(span[parent].role)) ||
+            (grandparent < n_nodes && uia_is_grid_container(span[grandparent].role))) {
             insert(span[i]);
         }
     }

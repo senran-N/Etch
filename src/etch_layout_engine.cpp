@@ -590,15 +590,10 @@ inline void layout_update_aspect_box(const LayoutEngine* le, LayoutNode& n) noex
 }
 
 inline uint32_t layout_place_grid_children(LayoutEngine* le, LayoutNode& p, uint32_t col_count) noexcept {
-    bool any_row_span = false;
-    for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-        const LayoutNode& ch = le->nodes.data[ci];
-        if (!ch.is_text && ch.cold_idx != kLayoutInvalidNode && le->cold_nodes.data[ch.cold_idx].grid_row_span > 1u) {
-            any_row_span = true;
-            break;
-        }
-    }
-    if (!any_row_span) {
+    const LayoutNodeCold& grid = le->cold_nodes.data[p.cold_idx];
+    const bool dense = grid.grid_auto_dense;
+    const uint32_t explicit_rows = grid.grid_row_track_count;
+    if (!grid.needs_grid_occupancy && !dense) {
         uint32_t row = 0, col = 0;
         for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
             LayoutNode& ch = le->nodes.data[ci];
@@ -616,50 +611,93 @@ inline uint32_t layout_place_grid_children(LayoutEngine* le, LayoutNode& p, uint
         return p.child_count > 0u ? (row + 1u) : 0u;
     }
 
-    // 2D occupancy grid when any child spans multiple rows.
+    const auto start_track = [](int16_t line, uint32_t track_count) noexcept -> uint32_t {
+        if (line > 0) return static_cast<uint32_t>(line - 1);
+        return static_cast<uint32_t>(std::max(0, static_cast<int32_t>(track_count) + line));
+    };
+
+    // Resolve definite axes before auto-placement. Fully positioned grids can overlap
+    // freely and do not need an occupancy map.
+    uint32_t max_row_end = 0;
+    bool needs_search = false;
+    for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
+        LayoutNodeCold* cell = layout_ensure_cold(le, le->nodes.data[ci]);
+        if (!cell) continue;
+        const uint32_t span = std::min<uint32_t>(cell->grid_col_span, col_count);
+        cell->cell_col_span = static_cast<int32_t>(span);
+        cell->cell_row_span = cell->grid_row_span;
+        cell->cell_col = cell->grid_col_start ? static_cast<int32_t>(
+            std::min(start_track(cell->grid_col_start, col_count), col_count - span)) : 0;
+        cell->cell_row = cell->grid_row_start ? static_cast<int32_t>(start_track(cell->grid_row_start, explicit_rows)) : 0;
+        needs_search |= !cell->grid_col_start || !cell->grid_row_start;
+        max_row_end = std::max(max_row_end, static_cast<uint32_t>(cell->cell_row + cell->cell_row_span));
+    }
+    if (!needs_search) return max_row_end;
+
+    const uint32_t stride = (col_count + 7u) / 8u;
     le->scratch_u8.clear();
-    uint32_t occ_rows = 0;
-    const auto ensure_rows = [&](uint32_t needed_rows) noexcept -> bool {
-        if (needed_rows <= occ_rows) return true;
-        const uint32_t needed_cells = needed_rows * col_count;
-        if (!le->scratch_u8.reserve(needed_cells)) return false;
-        std::memset(le->scratch_u8.data + occ_rows * col_count, 0, size_t(needed_cells - occ_rows * col_count));
-        le->scratch_u8.count = needed_cells;
-        occ_rows = needed_rows;
+    const auto occupy = [&](uint32_t row, uint32_t col, uint32_t height, uint32_t width) noexcept -> bool {
+        if (row + height > UINT32_MAX / stride) return false;
+        const uint32_t end = (row + height) * stride;
+        if (end > le->scratch_u8.count) {
+            if (!le->scratch_u8.reserve(end)) return false;
+            std::memset(le->scratch_u8.data + le->scratch_u8.count, 0, end - le->scratch_u8.count);
+            le->scratch_u8.count = end;
+        }
+        for (uint32_t r = row; r < row + height; ++r) {
+            uint8_t* bits = le->scratch_u8.data + r * stride;
+            for (uint32_t c = col; c < col + width; ++c) bits[c / 8u] |= uint8_t(1u << (c % 8u));
+        }
+        return true;
+    };
+    const auto fits = [&](uint32_t row, uint32_t col, uint32_t height, uint32_t width) noexcept {
+        const uint32_t end = std::min(row + height, le->scratch_u8.count / stride);
+        for (uint32_t r = row; r < end; ++r) {
+            const uint8_t* bits = le->scratch_u8.data + r * stride;
+            for (uint32_t c = col; c < col + width; ++c) {
+                if (bits[c / 8u] & (1u << (c % 8u))) return false;
+            }
+        }
         return true;
     };
 
-    uint32_t cur_row = 0, cur_col = 0, max_row_end = 0;
-    for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-        LayoutNode& ch = le->nodes.data[ci];
-        LayoutNodeCold* chc = layout_ensure_cold(le, ch);
-        if (!chc) continue;
-        uint32_t cspan = ch.is_text ? 1u : (chc->grid_col_span ? chc->grid_col_span : 1u);
-        uint32_t rspan = ch.is_text ? 1u : (chc->grid_row_span ? chc->grid_row_span : 1u);
-        if (cspan > col_count) cspan = col_count;
-        for (;;) {
-            if (cur_col + cspan > col_count) { ++cur_row; cur_col = 0; }
-            if (!ensure_rows(cur_row + rspan)) break;
-            bool free_slot = true;
-            for (uint32_t r = cur_row; r < cur_row + rspan && free_slot; ++r) {
-                for (uint32_t c = cur_col; c < cur_col + cspan; ++c) {
-                    if (le->scratch_u8.data[r * col_count + c]) { free_slot = false; break; }
+    // Reserve fully explicit rectangles first, then items with a fixed row,
+    // so later declarations constrain where earlier auto items can go.
+    uint32_t cursor_row = 0, cursor_col = 0;
+    for (uint32_t pass = 0; pass < 3; ++pass) {
+        for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
+            LayoutNodeCold* cell = layout_cold_mut(le, le->nodes.data[ci]);
+            if (!cell) continue;
+            const bool fixed_row = cell->grid_row_start != 0;
+            const bool fixed_col = cell->grid_col_start != 0;
+            if (pass != (fixed_row ? (fixed_col ? 0u : 1u) : 2u)) continue;
+            const uint32_t width = static_cast<uint32_t>(cell->cell_col_span);
+            const uint32_t height = static_cast<uint32_t>(cell->cell_row_span);
+            uint32_t row = static_cast<uint32_t>(cell->cell_row);
+            uint32_t col = static_cast<uint32_t>(cell->cell_col);
+            if (fixed_row && !fixed_col) {
+                while (col + width <= col_count && !fits(row, col, height, width)) ++col;
+                if (col + width > col_count) col = 0;
+            } else if (!fixed_row) {
+                row = dense ? 0 : cursor_row;
+                if (fixed_col) {
+                    while (!fits(row, col, height, width)) ++row;
+                } else {
+                    col = dense ? 0 : cursor_col;
+                    for (;;) {
+                        if (col + width > col_count) { ++row; col = 0; }
+                        if (fits(row, col, height, width)) break;
+                        ++col;
+                    }
                 }
+                cursor_row = row;
+                cursor_col = col + width;
             }
-            if (free_slot) break;
-            ++cur_col;
+            if (!occupy(row, col, height, width)) return max_row_end;
+            cell->cell_row = static_cast<int32_t>(row);
+            cell->cell_col = static_cast<int32_t>(col);
+            max_row_end = std::max(max_row_end, row + height);
         }
-        chc->cell_row = static_cast<int32_t>(cur_row);
-        chc->cell_col = static_cast<int32_t>(cur_col);
-        chc->cell_col_span = static_cast<int32_t>(cspan);
-        chc->cell_row_span = static_cast<int32_t>(rspan);
-        for (uint32_t r = cur_row; r < cur_row + rspan && r < occ_rows; ++r) {
-            for (uint32_t c = cur_col; c < cur_col + cspan; ++c) {
-                le->scratch_u8.data[r * col_count + c] = 1u;
-            }
-        }
-        if (cur_row + rspan > max_row_end) max_row_end = cur_row + rspan;
-        cur_col += cspan;
     }
     return max_row_end;
 }
@@ -901,6 +939,11 @@ void layout_attach_open(LayoutEngine* le, uint32_t idx) noexcept {
         }
     } else if (n->parent_idx != kLayoutInvalidNode) {
         LayoutNode& p = le->nodes.data[n->parent_idx];
+        if (cold && p.is_rows_node && layout_grid_col_count(le, p)) {
+            LayoutNodeCold& grid = le->cold_nodes.data[p.cold_idx];
+            grid.needs_grid_occupancy |= cold->grid_row_span > 1u || cold->grid_col_start || cold->grid_row_start;
+            grid.has_grid_z_order |= cold->has_grid_z;
+        }
         const uint32_t abs_cnt = p.has_abs_children ? le->cold_nodes.data[p.cold_idx].abs_child_count : 0u;
         n->decl_order = p.child_count + abs_cnt;
         if (p.last_child == kLayoutInvalidNode) p.first_child = idx;
@@ -964,7 +1007,7 @@ void layout_configure_open(LayoutEngine* le, const LayoutNodeConfig& cfg) noexce
         cfg.intrinsic_baseline_px >= 0.0f ||
         cfg.attach_element_id != 0u || cfg.cached_subtree_id != 0u ||
         cfg.grid_columns != 0u || cfg.grid_col_track_count != 0u || cfg.grid_row_track_count != 0u ||
-        cfg.grid_col_span != 1u || cfg.grid_row_span != 1u ||
+        cfg.grid_col_span != 1u || cfg.grid_row_span != 1u || cfg.grid_col_start || cfg.grid_row_start || cfg.grid_auto_dense ||
         cfg.z_index != 0 || cfg.align_self != AlignSelf::Auto ||
         cfg.attach_to != AttachTo::None || cfg.position_mode != PositionMode::Flow ||
         cfg.hitbox_behavior != HitboxBehavior::Normal ||
@@ -993,6 +1036,9 @@ void layout_configure_open(LayoutEngine* le, const LayoutNodeConfig& cfg) noexce
             c->grid_row_track_count = cfg.grid_row_track_count;
             c->grid_col_span = cfg.grid_col_span;
             c->grid_row_span = cfg.grid_row_span;
+            c->grid_col_start = cfg.grid_col_start;
+            c->grid_row_start = cfg.grid_row_start;
+            c->grid_auto_dense = cfg.grid_auto_dense;
             c->z_index = cfg.z_index;
             c->align_self = cfg.align_self;
             c->attach_to = cfg.attach_to;
@@ -3028,7 +3074,60 @@ inline void layout_emit_subtree_cmds(
         child_clip = layout_rect_intersect(active_clip, n.bounds);
     }
 
-    if (!n.has_abs_children) {
+    const auto emit_child = [&](uint32_t ci) noexcept {
+        const LayoutNode& ach = le->nodes.data[ci];
+        const LayoutNodeCold* achc = layout_cold(le, ach);
+        const bool need_extra_clip = ach.is_absolute && !has_scissor && achc && achc->clip_to_parent;
+        if (need_extra_clip) {
+            le->cmds.push(LayoutCmd{
+                .kind = LayoutCmdKind::ScissorStart,
+                .id = n.id,
+                .node_idx = idx,
+                .z_index = z_index,
+                .bounds = n.bounds,
+                .user_data = c.user_data,
+            });
+            layout_emit_subtree_cmds(le, ci, z_index, layout_rect_intersect(child_clip, n.bounds), true, child_capturing);
+            le->cmds.push(LayoutCmd{
+                .kind = LayoutCmdKind::ScissorEnd,
+                .id = n.id,
+                .node_idx = idx,
+                .z_index = z_index,
+                .bounds = n.bounds,
+                .user_data = c.user_data,
+            });
+        } else {
+            layout_emit_subtree_cmds(le, ci, z_index, child_clip, clipped_parent || has_scissor, child_capturing);
+        }
+    };
+
+    const LayoutNodeCold* grid = n.is_rows_node ? layout_cold(le, n) : nullptr;
+    const uint32_t base = le->scratch_children.count;
+    if (grid && grid->has_grid_z_order &&
+        le->scratch_children.reserve(base + n.child_count + grid->abs_child_count)) {
+        const uint32_t count = n.child_count + grid->abs_child_count;
+        for (uint32_t first : {n.first_child, grid->first_abs_child}) {
+            for (uint32_t ci = first; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
+                le->scratch_children.push(ci);
+            }
+        }
+        const auto paint_z = [&](const LayoutNode& child) noexcept {
+            const LayoutNodeCold* cold = layout_cold(le, child);
+            return cold && (cold->has_grid_z || child.is_absolute) ? cold->z_index : BoxDesc{}.z_index;
+        };
+        std::sort(le->scratch_children.data + base, le->scratch_children.data + base + count,
+            [&](uint32_t a, uint32_t b) noexcept {
+                const LayoutNode& na = le->nodes.data[a];
+                const LayoutNode& nb = le->nodes.data[b];
+                const int16_t za = paint_z(na), zb = paint_z(nb);
+                if (za != zb) return za < zb;
+                const bool sticky_a = layout_position_mode(le, na) == PositionMode::Sticky;
+                const bool sticky_b = layout_position_mode(le, nb) == PositionMode::Sticky;
+                return sticky_a != sticky_b ? !sticky_a : na.decl_order < nb.decl_order;
+            });
+        for (uint32_t j = base; j < base + count; ++j) emit_child(le->scratch_children.data[j]);
+        le->scratch_children.count = base;
+    } else if (!n.has_abs_children) {
         if (!n.has_sticky_children) {
             for (uint32_t ci = n.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
                 layout_emit_subtree_cmds(le, ci, z_index, child_clip, clipped_parent || has_scissor, child_capturing);
@@ -3048,32 +3147,6 @@ inline void layout_emit_subtree_cmds(
     } else {
         const uint32_t first_abs = le->cold_nodes.data[n.cold_idx].first_abs_child;
         const uint32_t abs_cnt = le->cold_nodes.data[n.cold_idx].abs_child_count;
-        const auto emit_abs_one = [&](uint32_t ci) noexcept {
-            const LayoutNode& ach = le->nodes.data[ci];
-            const LayoutNodeCold* achc = layout_cold(le, ach);
-            const bool need_extra_clip = !has_scissor && achc && achc->clip_to_parent;
-            if (need_extra_clip) {
-                le->cmds.push(LayoutCmd{
-                    .kind = LayoutCmdKind::ScissorStart,
-                    .id = n.id,
-                    .node_idx = idx,
-                    .z_index = z_index,
-                    .bounds = n.bounds,
-                    .user_data = c.user_data,
-                });
-                layout_emit_subtree_cmds(le, ci, z_index, layout_rect_intersect(child_clip, n.bounds), true, child_capturing);
-                le->cmds.push(LayoutCmd{
-                    .kind = LayoutCmdKind::ScissorEnd,
-                    .id = n.id,
-                    .node_idx = idx,
-                    .z_index = z_index,
-                    .bounds = n.bounds,
-                    .user_data = c.user_data,
-                });
-            } else {
-                layout_emit_subtree_cmds(le, ci, z_index, child_clip, clipped_parent || has_scissor, child_capturing);
-            }
-        };
         const auto emit_abs_bucket = [&](bool positive) noexcept {
             uint32_t bucket_nodes[kLayoutInlineZBucket];
             uint32_t cnt = 0u;
@@ -3095,7 +3168,7 @@ inline void layout_emit_subtree_cmds(
                     }
                     bucket_nodes[j] = key;
                 }
-                for (uint32_t i = 0u; i < cnt; ++i) emit_abs_one(bucket_nodes[i]);
+                for (uint32_t i = 0u; i < cnt; ++i) emit_child(bucket_nodes[i]);
                 return;
             }
             const uint32_t scratch_base = le->scratch_children.count;
@@ -3114,7 +3187,7 @@ inline void layout_emit_subtree_cmds(
                               if (za != zb) return za < zb;
                               return na.decl_order < nb.decl_order;
                           });
-                for (uint32_t i = scratch_base; i < scratch_end; ++i) emit_abs_one(le->scratch_children.data[i]);
+                for (uint32_t i = scratch_base; i < scratch_end; ++i) emit_child(le->scratch_children.data[i]);
                 le->scratch_children.count = scratch_base;
             } else {
                 int32_t min_allowed = positive ? 1 : -32768;
@@ -3127,7 +3200,7 @@ inline void layout_emit_subtree_cmds(
                     }
                     if (next_z > max_allowed) break;
                     for (uint32_t ci = first_abs; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-                        if (layout_z_index(le, le->nodes.data[ci]) == next_z) emit_abs_one(ci);
+                        if (layout_z_index(le, le->nodes.data[ci]) == next_z) emit_child(ci);
                     }
                     min_allowed = next_z + 1;
                 }
@@ -3148,7 +3221,7 @@ inline void layout_emit_subtree_cmds(
                 }
                 fi = le->nodes.data[fi].next_sibling;
             } else {
-                emit_abs_one(ai);
+                emit_child(ai);
                 ai = le->nodes.data[ai].next_sibling;
                 while (ai != kLayoutInvalidNode && layout_z_index(le, le->nodes.data[ai]) != 0) ai = le->nodes.data[ai].next_sibling;
             }

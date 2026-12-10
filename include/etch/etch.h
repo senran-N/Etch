@@ -1017,7 +1017,7 @@ static_assert(std::is_trivially_copyable_v<GlobalsUniform>);
 // Declarative UI & Context Lifecycle API
 // ============================================================================
 
-enum class A11yRole : uint8_t { None, Window, Group, Region, Toolbar, MenuBar, Menu, MenuItem, TabList, Tab, Dialog, ScrollArea, List, ListItem, Table, Tree, TreeItem, StaticText, Button, Checkbox, Switch, Slider, SpinButton, ProgressBar, ComboBox, TextInput, CodeEditor, Canvas, Tooltip, Heading, Link, Document, Math, Figure, Alert, Status };
+enum class A11yRole : uint8_t { None, Window, Group, Region, Toolbar, MenuBar, Menu, MenuItem, TabList, Tab, Dialog, ScrollArea, List, ListItem, Table, Tree, TreeItem, StaticText, Button, Checkbox, Switch, Slider, SpinButton, ProgressBar, ComboBox, TextInput, CodeEditor, Canvas, Tooltip, Heading, Link, Document, Math, Figure, Alert, Status, Grid, GridCell };
 enum A11yStateFlags : uint32_t { A11yState_None = 0u, A11yState_Focused = 1u << 0, A11yState_Hovered = 1u << 1, A11yState_Pressed = 1u << 2, A11yState_Checked = 1u << 3, A11yState_Selected = 1u << 4, A11yState_Expanded = 1u << 5, A11yState_Disabled = 1u << 6, A11yState_ReadOnly = 1u << 7, A11yState_Modal = 1u << 8, A11yState_Multiline = 1u << 9, A11yState_Password = 1u << 10, A11yState_LivePolite = 1u << 11, A11yState_LiveAssertive = 1u << 12, A11yState_Busy = 1u << 13, A11yState_Invalid = 1u << 14 };
 enum class A11yLiveMode : uint8_t { Off = 0, Polite = 1, Assertive = 2 };
 enum class A11yAction : uint8_t { Focus, Press, Increment, Decrement, Expand, Collapse, Dismiss, SetValue, ScrollUp, ScrollDown };
@@ -1628,6 +1628,9 @@ struct BoxDesc {
     Insets insets = {};
     bool animate_children = false;
     bool absolute_scrolls_with_parent = false;
+    int16_t grid_col_start = 0; // 0 auto, positive from first track, negative from last track.
+    int16_t grid_row_start = 0; // Negative starts count back from the last explicit row.
+    bool grid_auto_dense = false; // Fill earlier gaps when placing this grid's children.
 };
 
 inline constexpr uint16_t kFontSans       = 0u;
@@ -2904,6 +2907,8 @@ void set_a11y_override(const A11yOverrideDesc& desc) noexcept;
 void emit_a11y_node(uint32_t element_id, A11yRole role, Str label, Str value_text = {},
     uint32_t state_flags = A11yState_None, uint32_t actions_mask = 0u,
     float value_num = 0.0f, Rect bounds = {}) noexcept;
+void emit_a11y_range_node(uint32_t element_id, A11yRole role, Str label, Str value_text,
+    uint32_t state_flags, uint32_t actions_mask, float value_num, float min_value, float max_value, Rect bounds = {}) noexcept;
 void announce_a11y(Str message, A11yLiveMode priority = A11yLiveMode::Polite,
     Context* ctx = nullptr, SDL_Window* window = nullptr) noexcept;
 Str last_a11y_announcement(A11yLiveMode* out_priority = nullptr, uint64_t* out_seq = nullptr,
@@ -2911,6 +2916,8 @@ Str last_a11y_announcement(A11yLiveMode* out_priority = nullptr, uint64_t* out_s
 std::span<const A11yNode> frame_a11y_nodes(const Context* ctx = nullptr, SDL_Window* window = nullptr) noexcept;
 const A11yNode* find_a11y_node(uint32_t element_id, const Context* ctx = nullptr, SDL_Window* window = nullptr) noexcept;
 bool perform_a11y_action(uint32_t element_id, A11yAction action, float numeric_value = 0, Str text_value = {}, Context* ctx = nullptr, SDL_Window* window = nullptr) noexcept;
+// A custom widget consumes matching actions in its active frame. Text is borrowed until frame end.
+bool take_a11y_action(uint32_t element_id, A11yAction action, float* numeric_value = nullptr, Str* text_value = nullptr) noexcept;
 const char* a11y_role_name(A11yRole role) noexcept;
 void set_os_a11y_enabled(Context* ctx, bool enabled) noexcept;
 bool os_a11y_enabled(const Context* ctx = nullptr) noexcept;

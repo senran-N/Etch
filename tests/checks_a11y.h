@@ -11,6 +11,8 @@ static bool verify_first_frame_a11y() noexcept {
     constexpr uint32_t row_count = 3000u;
     const auto row_id = [](uint32_t index) noexcept { return id_index(list_id, index); };
     begin_frame(ctx, {.viewport_w = 640, .viewport_h = 480});
+    emit_a11y_range_node(id("a11y_year"), A11yRole::SpinButton, str_lit("Year"), {}, 0, 0,
+                        2026, 1900, 2100, {2, 3, 40, 20});
     begin_box({.id = list_id, .axis = Axis::Col, .width = Sizing::grow(),
                .height = Sizing::grow(), .scroll_y = true});
     for (uint32_t i = 0u; i < row_count; ++i) {
@@ -27,7 +29,9 @@ static bool verify_first_frame_a11y() noexcept {
     const auto* list = find_a11y_node(list_id, ctx);
     const auto* last = find_a11y_node(row_id(row_count - 1u), ctx);
     ElementGeometry last_geometry = {};
-    bool ok = nodes.size() == 2u * row_count + 2u && list && list->role == A11yRole::ScrollArea &&
+    const auto* range = find_a11y_node(id("a11y_year"), ctx);
+    bool ok = range && range->value_num == 2026 && range->min_value == 1900 && range->max_value == 2100 &&
+        range->bounds.x == 2 && range->bounds.w == 40 && nodes.size() == 2u * row_count + 3u && list && list->role == A11yRole::ScrollArea &&
         last && last->parent_id == list_id && last->first_child_idx < nodes.size() &&
         element_geometry(last->id, &last_geometry) && last_geometry.bounds.h == 20.0f;
     if (ok) {
@@ -36,7 +40,7 @@ static bool verify_first_frame_a11y() noexcept {
             label.label.length == 10u && std::memcmp(label.label.chars, "Order 3000", 10u) == 0;
     }
     if (!ok) std::fprintf(stderr, "first frame a11y published %zu nodes, expected %u\n",
-                          nodes.size(), 2u * row_count + 2u);
+                          nodes.size(), 2u * row_count + 3u);
     destroy_context(ctx);
     set_current_context(restore);
     return ok;

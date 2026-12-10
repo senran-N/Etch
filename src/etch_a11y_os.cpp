@@ -309,6 +309,8 @@ accesskit_role etch_to_accesskit_role(A11yRole role) noexcept {
         case A11yRole::List:        return ACCESSKIT_ROLE_LIST;
         case A11yRole::ListItem:    return ACCESSKIT_ROLE_LIST_ITEM;
         case A11yRole::Table:       return ACCESSKIT_ROLE_TABLE;
+        case A11yRole::Grid:        return ACCESSKIT_ROLE_GRID;
+        case A11yRole::GridCell:    return ACCESSKIT_ROLE_GRID_CELL;
         case A11yRole::Tree:        return ACCESSKIT_ROLE_TREE;
         case A11yRole::TreeItem:    return ACCESSKIT_ROLE_TREE_ITEM;
         case A11yRole::StaticText:  return ACCESSKIT_ROLE_LABEL;
