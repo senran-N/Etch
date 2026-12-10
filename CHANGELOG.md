@@ -11,6 +11,10 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-10
+
+Patch release (`ETCH_ABI_VERSION = 1`, C99 ABI binary-compatible with `0.2.0`).
+
 - Add opt-in reproducible headless/windowed benchmark harness (`benchmarks/etch_bench.cpp`, `-DETCH_BUILD_BENCHMARKS=ON`) covering resting idle, 100K/1M virtual lists, 600-cell live dashboard, 20K-word per-frame document resize, 1,000-row non-virtualized table, and cold-startup waterfall profiling (`--profile-startup`).
 - Add monospace / non-ligature ASCII direct-table fast text shaping (`AsciiFastFont`, `OpenTypeFlag_TabularNums`), sort-free `PrimKind::Rect + GrayscaleText` GPU dual-batch emission, `O(N)` cached 2D grid placement/prefix-sum layout, and zero-redundant-copy `etch_begin_box` / `etch_text` C99 ABI bridges.
 - Defer Slug CPU/GPU curve & band buffers and `mirror_linear_sampler` to first use, hoist non-overlapping opaque rects without allocating an Early-Z depth target or depth PSO, start primitive GPU buffers at `kMinPrimCap`, and reclaim idle GPU upload staging transfer buffers after 8 clean frames.
