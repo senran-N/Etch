@@ -234,7 +234,29 @@ bool record_shader_surfaces(Context* ctx, SDL_GPUCommandBuffer* cmd) noexcept {
         std::memcpy(uniform.params, s.eval.params, sizeof(uniform.params));
         SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, sizeof(uniform));
         if (s.num_samplers > 0u) {
-            SDL_GPUSampler* smp = s.sampler_mirror_repeat ? ctx->mirror_linear_sampler : ctx->linear_sampler;
+            if (s.sampler_mirror_repeat && !ctx->mirror_linear_sampler) {
+        const SDL_GPUSamplerCreateInfo mirror_info = {
+            .min_filter = SDL_GPU_FILTER_LINEAR,
+            .mag_filter = SDL_GPU_FILTER_LINEAR,
+            .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
+            .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT,
+            .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT,
+            .address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT,
+            .mip_lod_bias = 0.0f,
+            .max_anisotropy = 1.0f,
+            .compare_op = SDL_GPU_COMPAREOP_ALWAYS,
+            .min_lod = 0.0f,
+            .max_lod = 16.0f,
+            .enable_anisotropy = false,
+            .enable_compare = false,
+            .padding1 = 0u,
+            .padding2 = 0u,
+            .props = 0u,
+        };
+        ctx->mirror_linear_sampler = SDL_CreateGPUSampler(ctx->device, &mirror_info);
+    }
+    SDL_GPUSampler* smp = (s.sampler_mirror_repeat && ctx->mirror_linear_sampler)
+        ? ctx->mirror_linear_sampler : ctx->linear_sampler;
             SDL_GPUTextureSamplerBinding bindings[4] = {};
             for (uint32_t k = 0u; k < s.num_samplers; ++k) {
                 bindings[k] = {resolved_texs[k] ? resolved_texs[k] : ctx->surface_fallback_tex, smp};

@@ -470,11 +470,15 @@ uint64_t compute_active_ot_feature_hash(const Context* ctx) noexcept {
     return h;
 }
 
-AsciiFastFont* ascii_fast_font_for_run(Context* ctx, uint16_t slot_idx, const char* utf8, uint32_t byte_len) noexcept {
-    if (!ctx || slot_idx == kInvalidFont || ctx->active_ot_flags != 0u || ctx->active_ot_feature_count != 0u) {
+AsciiFastFont* ascii_fast_font_for_run(Context* ctx, uint16_t slot_idx, const char* utf8, uint32_t byte_len, uint32_t ot_flags_override) noexcept {
+    if (!ctx || slot_idx == kInvalidFont || ctx->active_ot_feature_count != 0u) {
         return nullptr;
     }
-    AsciiFastFont* af = ensure_ascii_fast_font(ctx, slot_idx);
+    const uint32_t ot_flags = (ot_flags_override != UINT32_MAX) ? ot_flags_override : ctx->active_ot_flags;
+    if (ot_flags != 0u && ot_flags != OpenTypeFlag_TabularNums) {
+        return nullptr;
+    }
+    AsciiFastFont* af = ensure_ascii_fast_font(ctx, slot_idx, ot_flags == OpenTypeFlag_TabularNums);
     if (!af || af->disabled) {
         return nullptr;
     }

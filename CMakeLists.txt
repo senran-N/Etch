@@ -11,6 +11,7 @@ if (APPLE AND CMAKE_SYSTEM_NAME STREQUAL "iOS")
 endif ()
 
 option(ETCH_BUILD_EXAMPLES "Build Etch sandbox and etch_studio examples" ${_etch_build_programs_default})
+option(ETCH_BUILD_BENCHMARKS "Build Etch performance benchmark suite" ${_etch_build_programs_default})
 option(ETCH_BUILD_TESTS "Build Etch CTest suite" ${_etch_build_programs_default})
 option(ETCH_INSTALL "Enable Etch install and package export targets" ${PROJECT_IS_TOP_LEVEL})
 option(ETCH_COMPILE_SHADERS "Compile HLSL shaders offline when DXC/shadercross are available" ON)
@@ -719,6 +720,22 @@ if (ETCH_BUILD_TESTS)
         set_tests_properties(downstream_consumers PROPERTIES TIMEOUT 120)
     endif ()
 endif()
+
+if (ETCH_BUILD_BENCHMARKS)
+    add_executable(etch_bench
+        benchmarks/etch_bench.cpp
+    )
+    etch_configure_orthodox_cpp(etch_bench)
+    target_link_libraries(etch_bench PRIVATE etch)
+    if (WIN32)
+        target_link_libraries(etch_bench PRIVATE psapi)
+        add_custom_command(TARGET etch_bench POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:etch_bench>>,copy_if_different,true>
+                    $<TARGET_RUNTIME_DLLS:etch_bench>
+                    $<$<BOOL:$<TARGET_RUNTIME_DLLS:etch_bench>>:$<TARGET_FILE_DIR:etch_bench>>
+            COMMAND_EXPAND_LISTS VERBATIM)
+    endif ()
+endif ()
 
 if (ETCH_INSTALL)
     include(CMakePackageConfigHelpers)

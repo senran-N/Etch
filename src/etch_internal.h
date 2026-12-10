@@ -401,6 +401,7 @@ struct LayoutNodeCold {
     uint32_t last_abs_child = kLayoutInvalidNode;
     uint32_t abs_child_count = 0;
     uint32_t sticky_child_count = 0;
+    uint32_t grid_placed_rows = 0;
     int32_t cell_row = 0;
     int32_t cell_col = 0;
     int32_t cell_col_span = 1;
@@ -434,6 +435,7 @@ struct LayoutNodeCold {
     bool needs_grid_occupancy : 1 = false;
     bool has_grid_z_order : 1 = false;
     bool has_grid_z : 1 = false;
+    bool grid_placed : 1 = false;
 };
 
 enum class LayoutA11yKind : uint32_t {
@@ -1221,6 +1223,7 @@ struct AsciiFastFont {
     uint8_t        has_kern_table;
     uint8_t        disabled;
     uint8_t        locale_unsafe;
+    uint8_t        is_tnum;
     uint8_t        pad0;
     uint32_t       checked_locale_hash;
     int16_t        pair_kern_fu[kCount][kCount];
@@ -1281,6 +1284,7 @@ struct FontSlot {
     uint64_t       variation_hash = 0;
     bool           is_variation = false;
     AsciiFastFont* ascii_fast = nullptr;
+    AsciiFastFont* ascii_fast_tnum = nullptr;
 };
 
 inline constexpr uint32_t kMaxVectorIconLayers = 8u;
@@ -2771,6 +2775,9 @@ struct Context {
     uint32_t                 prim_depth_tbuf_cursor = 0;
     SDL_GPUTransferBuffer*   atlas_transfer_buf = nullptr;
     uint32_t                 atlas_clean_frames = 0;
+    uint32_t                 slug_clean_frames = 0;
+    uint32_t                 clip_clean_frames = 0;
+    uint32_t                 grad_clean_frames = 0;
     SDL_GPUTransferBuffer*   subpixel_transfer_buf = nullptr;
     uint32_t                 subpixel_tbuf_size = 0;
     SDL_GPUCommandBuffer*    texture_upload_cmd = nullptr;
@@ -3606,8 +3613,8 @@ uint32_t utf8_decode_at(const char* s, uint32_t len, uint32_t pos) noexcept;
 
 // Cross-TU internals (etch_slug.cpp)
 uint16_t resolve_font_slot_idx(FontAtlas* atlas, uint16_t font_id) noexcept;
-AsciiFastFont* ensure_ascii_fast_font(Context* ctx, uint16_t slot_idx) noexcept;
-AsciiFastFont* ascii_fast_font_for_run(Context* ctx, uint16_t slot_idx, const char* utf8, uint32_t byte_len) noexcept;
+AsciiFastFont* ensure_ascii_fast_font(Context* ctx, uint16_t slot_idx, bool force_tnum = false) noexcept;
+AsciiFastFont* ascii_fast_font_for_run(Context* ctx, uint16_t slot_idx, const char* utf8, uint32_t byte_len, uint32_t ot_flags_override = UINT32_MAX) noexcept;
 int16_t ascii_fast_pair_kern(Context* ctx, uint16_t slot_idx, AsciiFastFont* af, uint8_t a, uint8_t b) noexcept;
 float scaled_font_span_px(Context* ctx, uint16_t font_id, float logical_font_px) noexcept;
 SlugColrLayers slug_get_colr_layers(const FontSlot& s, uint32_t glyph) noexcept;

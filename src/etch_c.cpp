@@ -400,7 +400,9 @@ inline etch::BoxDesc to_cpp(const EtchBoxDesc& d) noexcept {
     out.backdrop_blur = d.backdrop_blur; out.clamp_to_viewport = d.clamp_to_viewport;
     out.wrap = d.wrap; out.row_gap = d.row_gap; out.aspect_ratio = d.aspect_ratio;
     out.grid_columns = d.grid_columns;
-    out.grid_tracks = convert_frame_span<etch::GridTrack, EtchGridTrack>(d.grid_tracks, d.grid_track_count, to_cpp);
+    if (d.grid_track_count > 0u) {
+        out.grid_tracks = convert_frame_span<etch::GridTrack, EtchGridTrack>(d.grid_tracks, d.grid_track_count, to_cpp);
+    }
     out.grid_col_span = d.grid_col_span;
     out.border_sides = to_cpp(d.border_sides);
     out.border_dash_px = d.border_dash_px;
@@ -411,21 +413,25 @@ inline etch::BoxDesc to_cpp(const EtchBoxDesc& d) noexcept {
     out.flex_grow = d.flex_grow;
     out.flex_shrink = d.flex_shrink;
     out.margin = to_cpp(d.margin);
-    out.grid_row_tracks = convert_frame_span<etch::GridTrack, EtchGridTrack>(d.grid_row_tracks, d.grid_row_track_count, to_cpp);
+    if (d.grid_row_track_count > 0u) {
+        out.grid_row_tracks = convert_frame_span<etch::GridTrack, EtchGridTrack>(d.grid_row_tracks, d.grid_row_track_count, to_cpp);
+    }
     out.grid_row_span = d.grid_row_span ? d.grid_row_span : 1u;
     out.flip_on_overflow = d.flip_on_overflow;
     out.hitbox_behavior = (static_cast<uint32_t>(d.hitbox_behavior) <= static_cast<uint32_t>(ETCH_HITBOX_PASSIVE))
         ? static_cast<etch::HitboxBehavior>(d.hitbox_behavior)
         : etch::HitboxBehavior::Normal;
     out.stick_to_bottom = d.stick_to_bottom;
-    for (uint32_t i = 0u; i < 4u; ++i) {
+    out.shadow_count = d.shadow_count > 4u ? 4u : d.shadow_count;
+    for (uint32_t i = 0u; i < out.shadow_count; ++i) {
         out.shadows[i] = to_cpp(d.shadows[i]);
     }
-    out.shadow_count = d.shadow_count > 4u ? 4u : d.shadow_count;
     out.elevation = (static_cast<uint32_t>(d.elevation) <= static_cast<uint32_t>(ETCH_ELEVATION_XL))
         ? static_cast<etch::Elevation>(d.elevation)
         : etch::Elevation::None;
-    out.gradient = to_cpp(d.gradient);
+    if (d.gradient.kind != ETCH_GRADIENT_NONE) {
+        out.gradient = to_cpp(d.gradient);
+    }
     out.backdrop_saturation = d.backdrop_saturation;
     out.backdrop_brightness = d.backdrop_brightness;
     out.backdrop_noise = d.backdrop_noise;
@@ -1706,6 +1712,7 @@ ETCH_API bool etch_os_a11y_active(const EtchContext* ctx, struct SDL_Window* win
 
 ETCH_API void etch_begin_box(const EtchBoxDesc* desc) {
     if (!desc) { etch::begin_box(etch::BoxDesc{}); return; }
+    if (desc->struct_size == sizeof(EtchBoxDesc)) { etch::begin_box(to_cpp(*desc)); return; }
     EtchBoxDesc scratch{};
     const EtchBoxDesc* d = resolve_c_desc(desc, &scratch, box_defaults, sizeof(LegacyBoxDefaults));
     if (!d) return;
@@ -1714,6 +1721,7 @@ ETCH_API void etch_begin_box(const EtchBoxDesc* desc) {
 ETCH_API void etch_end_box(void) { etch::end_box(); }
 ETCH_API void etch_box(const EtchBoxDesc* desc) {
     if (!desc) { etch::box(etch::BoxDesc{}); return; }
+    if (desc->struct_size == sizeof(EtchBoxDesc)) { etch::box(to_cpp(*desc)); return; }
     EtchBoxDesc scratch{};
     const EtchBoxDesc* d = resolve_c_desc(desc, &scratch, box_defaults, sizeof(LegacyBoxDefaults));
     if (!d) return;
@@ -1721,6 +1729,7 @@ ETCH_API void etch_box(const EtchBoxDesc* desc) {
 }
 ETCH_API void etch_text(EtchStr content, const EtchTextDesc* desc) {
     if (!desc) { etch::text(to_cpp(content), etch::TextDesc{}); return; }
+    if (desc->struct_size == sizeof(EtchTextDesc)) { etch::text(to_cpp(content), to_cpp(*desc)); return; }
     EtchTextDesc scratch{};
     const EtchTextDesc* d = resolve_c_desc(desc, &scratch, etch_text_desc_default);
     if (!d) return;

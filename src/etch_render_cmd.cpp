@@ -449,7 +449,8 @@ bool etch_measure_ascii_fast_layout(
 {
     Context* ctx = static_cast<Context*>(user_data);
     if (!ctx || !ctx->atlas.font_valid ||
-        config.opentype_flags != 0u || config.font_feature_count != 0u ||
+        (config.opentype_flags != 0u && config.opentype_flags != OpenTypeFlag_TabularNums) ||
+        config.font_feature_count != 0u ||
         !text.chars || text.length == 0u)
     {
         return false;
@@ -478,7 +479,7 @@ bool etch_measure_ascii_fast_layout(
     }
     const uint16_t slot_idx = resolve_font_slot_idx(&ctx->atlas, req_font_id);
     if (slot_idx == kInvalidFont) return false;
-    AsciiFastFont* af = ascii_fast_font_for_run(ctx, slot_idx, text.chars, text.length);
+    AsciiFastFont* af = ascii_fast_font_for_run(ctx, slot_idx, text.chars, text.length, config.opentype_flags);
     if (!af) return false;
 
     const FontSlot& slot = ctx->atlas.slots[slot_idx];

@@ -2259,7 +2259,7 @@ void begin_box(const BoxDesc& desc_in) noexcept {
                 clear_ime_composition(ctx);
             }
         }
-    } else if (!captures_pointer && desc_in.id != 0u) {
+    } else if (!captures_pointer && desc_in.id != 0u && ui.states.count > 0u) {
         if (WidgetState* prev_ws = state_map_find(&ui.states, desc_in.id)) {
             prev_ws->is_user_element = false;
         }
@@ -2552,7 +2552,7 @@ void begin_box(const BoxDesc& desc_in) noexcept {
                           desc_in.position_mode == PositionMode::Sticky);
     const bool has_scroll_off = (any_clip && is_scroll && box_ws != nullptr);
     bool has_grid_z = false;
-    if (desc_in.z_index != BoxDesc{}.z_index && ln.parent_idx != kLayoutInvalidNode) {
+    if (desc_in.z_index != 0 && ln.parent_idx != kLayoutInvalidNode) {
         const LayoutNodeCold* parent = layout_cold(ui.layout, ui.layout->nodes.data[ln.parent_idx]);
         has_grid_z = parent && (parent->grid_columns || parent->grid_col_track_count);
     }

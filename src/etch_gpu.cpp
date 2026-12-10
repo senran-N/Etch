@@ -1362,12 +1362,25 @@ bool record_frame_commands(
             if (!prewarm_range(last_split_batch, ctx->gpu_batch_count, target_fmt, false)) return false;
         }
     }
+    bool need_static_slug = false;
+    bool need_dyn_slug = false;
+    for (uint32_t i = 0u; i < ctx->gpu_batch_count; ++i) {
+        const DrawBatch& b = ctx->gpu_batches[i];
+        if (b.prim_count == 0u) continue;
+        if (b.pipeline == GpuPipelineKind::Slug) need_static_slug = true;
+        else if (b.pipeline == GpuPipelineKind::SlugFill) need_dyn_slug = true;
+    }
+    for (uint32_t i = 0u; i < ctx->filter_prim_count && !(need_static_slug && need_dyn_slug); ++i) {
+        const PrimKind pk = static_cast<PrimKind>(ctx->filter_prims[i].style.w & 0xFu);
+        if (pk == PrimKind::SlugGlyph) need_static_slug = true;
+        else if (pk == PrimKind::SlugFill) need_dyn_slug = true;
+    }
     const bool slug_curves_pending = ctx->atlas.uploaded_slug_curves < ctx->atlas.slug_curve_count;
     const bool slug_bands_pending = ctx->atlas.uploaded_slug_bands < ctx->atlas.slug_band_count;
-    if (slug_curves_pending &&
+    if ((slug_curves_pending || (need_static_slug && !ctx->slug_curve_gpu_buf)) &&
         !ensure_slug_storage_pair(
             ctx->device,
-            ctx->atlas.slug_curve_count,
+            ctx->atlas.slug_curve_count > 0u ? ctx->atlas.slug_curve_count : 1u,
             static_cast<uint32_t>(sizeof(SlugCurveGpu)),
             &ctx->slug_curve_gpu_buf,
             &ctx->slug_curve_gpu_cap,
@@ -1377,10 +1390,10 @@ bool record_frame_commands(
     {
         return false;
     }
-    if (slug_bands_pending &&
+    if ((slug_bands_pending || (need_static_slug && !ctx->slug_band_gpu_buf)) &&
         !ensure_slug_storage_pair(
             ctx->device,
-            ctx->atlas.slug_band_count,
+            ctx->atlas.slug_band_count > 0u ? ctx->atlas.slug_band_count : 1u,
             static_cast<uint32_t>(sizeof(SlugBandEntryGpu)),
             &ctx->slug_band_gpu_buf,
             &ctx->slug_band_gpu_cap,
@@ -1405,12 +1418,12 @@ bool record_frame_commands(
     const GradientStopGpu empty_grad_stop = {};
     uint32_t dyn_curves_uploaded = 0u;
     uint32_t dyn_bands_uploaded = 0u;
-    if (ctx->dyn_slug_curve_count > 0u && !ensure_slug_storage_pair(ctx->device,
-        ctx->dyn_slug_curve_count, static_cast<uint32_t>(sizeof(SlugCurveGpu)), &ctx->dyn_slug_curve_gpu_buf,
+    if ((ctx->dyn_slug_curve_count > 0u || (need_dyn_slug && !ctx->dyn_slug_curve_gpu_buf)) && !ensure_slug_storage_pair(ctx->device,
+        ctx->dyn_slug_curve_count > 0u ? ctx->dyn_slug_curve_count : 1u, static_cast<uint32_t>(sizeof(SlugCurveGpu)), &ctx->dyn_slug_curve_gpu_buf,
         &ctx->dyn_slug_curve_gpu_cap, &ctx->dyn_slug_curve_tbuf, &ctx->dyn_slug_curve_tbuf_cap,
         &dyn_curves_uploaded)) return false;
-    if (ctx->dyn_slug_band_count > 0u && !ensure_slug_storage_pair(ctx->device,
-        ctx->dyn_slug_band_count, static_cast<uint32_t>(sizeof(SlugBandEntryGpu)), &ctx->dyn_slug_band_gpu_buf,
+    if ((ctx->dyn_slug_band_count > 0u || (need_dyn_slug && !ctx->dyn_slug_band_gpu_buf)) && !ensure_slug_storage_pair(ctx->device,
+        ctx->dyn_slug_band_count > 0u ? ctx->dyn_slug_band_count : 1u, static_cast<uint32_t>(sizeof(SlugBandEntryGpu)), &ctx->dyn_slug_band_gpu_buf,
         &ctx->dyn_slug_band_gpu_cap, &ctx->dyn_slug_band_tbuf, &ctx->dyn_slug_band_tbuf_cap,
         &dyn_bands_uploaded)) return false;
     const uint32_t total_prims = ctx->prim_count + ctx->filter_prim_count;
@@ -1661,17 +1674,49 @@ bool record_frame_commands(
         trace_add_upload_us(t_copy);
     }
 
-    if (!atlas_upload && ctx->atlas_transfer_buf && ++ctx->atlas_clean_frames >= 60u) {
+    if (atlas_upload) {
+        ctx->atlas_clean_frames = 0u;
+    } else if (ctx->atlas_transfer_buf && ++ctx->atlas_clean_frames >= 8u) {
         SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->atlas_transfer_buf);
         ctx->atlas_transfer_buf = nullptr;
         ctx->atlas_tbuf_size = 0u;
         ctx->atlas_clean_frames = 0u;
     }
-    if (!subpixel_upload && ctx->subpixel_transfer_buf && ++atlas.subpixel_clean_frames >= 60u) {
+    if (subpixel_upload) {
+        atlas.subpixel_clean_frames = 0u;
+    } else if (ctx->subpixel_transfer_buf && ++atlas.subpixel_clean_frames >= 8u) {
         SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->subpixel_transfer_buf);
         ctx->subpixel_transfer_buf = nullptr;
         ctx->subpixel_tbuf_size = 0u;
         atlas.subpixel_clean_frames = 0u;
+    }
+    const bool any_slug_upload = slug_curves_pending || slug_bands_pending ||
+                                 ctx->dyn_slug_curve_count > 0u || ctx->dyn_slug_band_count > 0u;
+    if (any_slug_upload) {
+        ctx->slug_clean_frames = 0u;
+    } else if ((ctx->slug_curve_tbuf || ctx->slug_band_tbuf || ctx->dyn_slug_curve_tbuf || ctx->dyn_slug_band_tbuf) &&
+               ++ctx->slug_clean_frames >= 8u) {
+        if (ctx->slug_curve_tbuf) { SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->slug_curve_tbuf); ctx->slug_curve_tbuf = nullptr; ctx->slug_curve_tbuf_cap = 0u; }
+        if (ctx->slug_band_tbuf) { SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->slug_band_tbuf); ctx->slug_band_tbuf = nullptr; ctx->slug_band_tbuf_cap = 0u; }
+        if (ctx->dyn_slug_curve_tbuf) { SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->dyn_slug_curve_tbuf); ctx->dyn_slug_curve_tbuf = nullptr; ctx->dyn_slug_curve_tbuf_cap = 0u; }
+        if (ctx->dyn_slug_band_tbuf) { SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->dyn_slug_band_tbuf); ctx->dyn_slug_band_tbuf = nullptr; ctx->dyn_slug_band_tbuf_cap = 0u; }
+        ctx->slug_clean_frames = 0u;
+    }
+    if (clip_shapes_dirty) {
+        ctx->clip_clean_frames = 0u;
+    } else if (ctx->clip_shape_transfer && ++ctx->clip_clean_frames >= 8u) {
+        SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->clip_shape_transfer);
+        ctx->clip_shape_transfer = nullptr;
+        ctx->clip_shape_transfer_capacity = 0u;
+        ctx->clip_clean_frames = 0u;
+    }
+    if (grad_stops_dirty) {
+        ctx->grad_clean_frames = 0u;
+    } else if (ctx->grad_stop_transfer && ++ctx->grad_clean_frames >= 8u) {
+        SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->grad_stop_transfer);
+        ctx->grad_stop_transfer = nullptr;
+        ctx->grad_stop_transfer_capacity = 0u;
+        ctx->grad_clean_frames = 0u;
     }
 
     if (ctx->filter_group_count > 0u) {
@@ -2364,16 +2409,7 @@ bool ensure_gpu_device(Context* ctx) noexcept {
     if (!ctx->nearest_sampler) {
         return fail();
     }
-    SDL_GPUSamplerCreateInfo mirror_info = sampler_info;
-    mirror_info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT;
-    mirror_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT;
-    mirror_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT;
-    ctx->mirror_linear_sampler = SDL_CreateGPUSampler(ctx->device, &mirror_info);
-    if (!ctx->mirror_linear_sampler) {
-        return fail();
-    }
-
-    const uint32_t init_prim_cap = ctx->max_prims < 1024u ? ctx->max_prims : 1024u;
+    const uint32_t init_prim_cap = ctx->max_prims < kMinPrimCap ? ctx->max_prims : kMinPrimCap;
     if (!ensure_prim_buffers(ctx, init_prim_cap) || !ensure_prim_depth_buffers(ctx, 1u, false)) {
         return fail();
     }
@@ -2393,32 +2429,7 @@ bool ensure_gpu_device(Context* ctx) noexcept {
     ctx->atlas.gpu_w = ctx->atlas.width;
     ctx->atlas.gpu_h = ctx->atlas.height;
     ctx->atlas_tbuf_size = 0u;
-    ctx->slug_curve_gpu_cap = kInitialSlugCurveCap;
-    const SDL_GPUBufferCreateInfo slug_curve_info = {
-        .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-        .size = ctx->slug_curve_gpu_cap * static_cast<uint32_t>(sizeof(SlugCurveGpu)),
-        .props = 0u,
-    };
-    ctx->slug_curve_gpu_buf = SDL_CreateGPUBuffer(ctx->device, &slug_curve_info);
-
-    ctx->slug_band_gpu_cap = kInitialSlugBandCap;
-    const SDL_GPUBufferCreateInfo slug_band_info = {
-        .usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
-        .size = ctx->slug_band_gpu_cap * static_cast<uint32_t>(sizeof(SlugBandEntryGpu)),
-        .props = 0u,
-    };
-    ctx->slug_band_gpu_buf = SDL_CreateGPUBuffer(ctx->device, &slug_band_info);
-
-    ctx->dyn_slug_curve_gpu_cap = 256;
-    const SDL_GPUBufferCreateInfo dyn_curve_info = {.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = 256u * sizeof(SlugCurveGpu), .props = 0u};
-    ctx->dyn_slug_curve_gpu_buf = SDL_CreateGPUBuffer(ctx->device, &dyn_curve_info);
-    ctx->dyn_slug_band_gpu_cap = 256;
-    const SDL_GPUBufferCreateInfo dyn_band_info = {.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, .size = 256u * sizeof(SlugBandEntryGpu), .props = 0u};
-    ctx->dyn_slug_band_gpu_buf = SDL_CreateGPUBuffer(ctx->device, &dyn_band_info);
-    if (!ctx->prim_gpu_buf || !ctx->prim_transfer_buf ||
-        !ctx->atlas.gpu_tex ||
-        !ctx->slug_curve_gpu_buf || !ctx->slug_band_gpu_buf || !ctx->dyn_slug_curve_gpu_buf || !ctx->dyn_slug_band_gpu_buf)
-    {
+    if (!ctx->prim_gpu_buf || !ctx->prim_transfer_buf || !ctx->atlas.gpu_tex) {
         return fail();
     }
 
@@ -2664,7 +2675,6 @@ bool try_emit_rect_and_grayscale(Context* ctx, bool allow_opaque) noexcept {
     uint32_t quad_count = 0u;
     bool has_glyph = false;
     bool has_alpha_rect = false;
-    Vec4 glyph_extent = {};
     Vec4 alpha_extent = {};
     const auto overlaps = [](const Vec4& a, const Vec4& b) noexcept {
         return !(a.z <= b.x || a.x >= b.z || a.w <= b.y || a.y >= b.w);
@@ -2675,25 +2685,145 @@ bool try_emit_rect_and_grayscale(Context* ctx, bool allow_opaque) noexcept {
         has = true;
     };
 
-    for (uint32_t at = 0u; at < count; ++at) {
+    // Fast exact glyph-overlap filter: 64x32 stack occupancy bitgrid + 16x16 coalesced GlyphRunBox grid.
+    // Preserves exact painter's order (zero false negatives) while keeping tiled grids/lists off the heavy DAG path.
+    const float vw = static_cast<float>(ctx->active_ui && ctx->active_ui->viewport_w > 0u ? ctx->active_ui->viewport_w : 1u);
+    const float vh = static_cast<float>(ctx->active_ui && ctx->active_ui->viewport_h > 0u ? ctx->active_ui->viewport_h : 1u);
+    const float inv_bw = 64.0f / vw;
+    const float inv_bh = 32.0f / vh;
+    const float inv_cw = 16.0f / vw;
+    const float inv_ch = 16.0f / vh;
+    auto clamp_cell = [](float v, uint32_t max_c) noexcept -> uint32_t {
+        if (v <= 0.0f) return 0u;
+        const uint32_t u = static_cast<uint32_t>(v);
+        return u < max_c ? u : max_c;
+    };
+
+    uint64_t glyph_occ[32] = {};
+    int32_t cell_head[256];
+    bool grid_inited = false;
+    const size_t arena_mark = ctx->frame_arena.mark();
+    struct GlyphRunNode { uint32_t box_idx; int32_t next; };
+    Vec4* run_boxes = nullptr;
+    GlyphRunNode* run_nodes = nullptr;
+    uint32_t run_box_cap = 0u, run_box_count = 0u;
+    uint32_t run_node_cap = 0u, run_node_count = 0u;
+
+    auto init_glyph_grid = [&]() noexcept -> bool {
+        if (grid_inited) return true;
+        const uint32_t est_boxes = std::min<uint32_t>(count, 8192u);
+        const uint32_t est_nodes = std::min<uint32_t>(est_boxes * 4u, 32768u);
+        const size_t need = size_t(est_boxes) * sizeof(Vec4) + size_t(est_nodes) * sizeof(GlyphRunNode) + 128u;
+        if (ctx->frame_arena.remaining() < need) return false;
+        run_boxes = ctx->frame_arena.alloc_uninit<Vec4>(est_boxes);
+        run_nodes = ctx->frame_arena.alloc_uninit<GlyphRunNode>(est_nodes);
+        if (!run_boxes || !run_nodes) return false;
+        run_box_cap = est_boxes;
+        run_node_cap = est_nodes;
+        std::memset(cell_head, -1, sizeof(cell_head));
+        grid_inited = true;
+        return true;
+    };
+
+    auto record_glyph_box = [&](const Vec4& box) noexcept -> bool {
+        if (box.z <= box.x || box.w <= box.y) return true;
+        if (run_box_count >= run_box_cap) return false;
+        const uint32_t bi = run_box_count++;
+        run_boxes[bi] = box;
+        const uint32_t bx0 = clamp_cell(box.x * inv_bw, 63u);
+        const uint32_t bx1 = clamp_cell((box.z - 1e-3f) * inv_bw, 63u);
+        const uint32_t by0 = clamp_cell(box.y * inv_bh, 31u);
+        const uint32_t by1 = clamp_cell((box.w - 1e-3f) * inv_bh, 31u);
+        const uint64_t xmask = (~0ULL >> (63u - (bx1 - bx0))) << bx0;
+        for (uint32_t ry = by0; ry <= by1; ++ry) glyph_occ[ry] |= xmask;
+        const uint32_t cx0 = clamp_cell(box.x * inv_cw, 15u);
+        const uint32_t cx1 = clamp_cell((box.z - 1e-3f) * inv_cw, 15u);
+        const uint32_t cy0 = clamp_cell(box.y * inv_ch, 15u);
+        const uint32_t cy1 = clamp_cell((box.w - 1e-3f) * inv_ch, 15u);
+        for (uint32_t cy = cy0; cy <= cy1; ++cy) {
+            for (uint32_t cx = cx0; cx <= cx1; ++cx) {
+                if (run_node_count >= run_node_cap) return false;
+                const uint32_t c = (cy << 4) | cx;
+                const int32_t ni = static_cast<int32_t>(run_node_count++);
+                run_nodes[ni] = GlyphRunNode{ bi, cell_head[c] };
+                cell_head[c] = ni;
+            }
+        }
+        has_glyph = true;
+        return true;
+    };
+
+    auto rect_overlaps_glyphs = [&](const Vec4& b) noexcept -> bool {
+        if (!has_glyph || b.z <= b.x || b.w <= b.y) return false;
+        const uint32_t bx0 = clamp_cell(b.x * inv_bw, 63u);
+        const uint32_t bx1 = clamp_cell((b.z - 1e-3f) * inv_bw, 63u);
+        const uint32_t by0 = clamp_cell(b.y * inv_bh, 31u);
+        const uint32_t by1 = clamp_cell((b.w - 1e-3f) * inv_bh, 31u);
+        const uint64_t xmask = (~0ULL >> (63u - (bx1 - bx0))) << bx0;
+        bool bit_hit = false;
+        for (uint32_t ry = by0; ry <= by1; ++ry) {
+            if ((glyph_occ[ry] & xmask) != 0ULL) { bit_hit = true; break; }
+        }
+        if (!bit_hit) return false;
+        const uint32_t cx0 = clamp_cell(b.x * inv_cw, 15u);
+        const uint32_t cx1 = clamp_cell((b.z - 1e-3f) * inv_cw, 15u);
+        const uint32_t cy0 = clamp_cell(b.y * inv_ch, 15u);
+        const uint32_t cy1 = clamp_cell((b.w - 1e-3f) * inv_ch, 15u);
+        for (uint32_t cy = cy0; cy <= cy1; ++cy) {
+            for (uint32_t cx = cx0; cx <= cx1; ++cx) {
+                for (int32_t ni = cell_head[(cy << 4) | cx]; ni >= 0; ni = run_nodes[ni].next) {
+                    if (overlaps(b, run_boxes[run_nodes[ni].box_idx])) return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    for (uint32_t at = 0u; at < count; ) {
         const Prim& prim = prims[at];
         const PrimKind kind = kind_of(prim);
         if (kind == PrimKind::Glyph) {
-            Vec4 b;
-            compute_prim_screen_aabb(prim, &b.x, &b.y, &b.z, &b.w);
-            expand(glyph_extent, has_glyph, b);
+            // If all remaining primitives are glyphs, no later rect can ever conflict.
+            uint32_t run_end = at + 1u;
+            while (run_end < count && kind_of(prims[run_end]) == PrimKind::Glyph) ++run_end;
+            if (run_end == count) break;
+            if (!init_glyph_grid()) { ctx->frame_arena.rewind(arena_mark); return false; }
+            bool have_cur = false;
+            Vec4 cur_box = {};
+            for (uint32_t gi = at; gi < run_end; ++gi) {
+                const Prim& gp = prims[gi];
+                const float gx0 = std::fmax(gp.bounds.x, gp.clip.x);
+                const float gy0 = std::fmax(gp.bounds.y, gp.clip.y);
+                const float gx1 = std::fmin(gp.bounds.x + gp.bounds.z, gp.clip.z);
+                const float gy1 = std::fmin(gp.bounds.y + gp.bounds.w, gp.clip.w);
+                if (gx1 <= gx0 || gy1 <= gy0) continue;
+                if (!have_cur) {
+                    cur_box = {gx0, gy0, gx1, gy1};
+                    have_cur = true;
+                } else if (gy0 <= cur_box.w && gy1 >= cur_box.y && gx0 >= cur_box.x && gx0 <= cur_box.z + 24.0f) {
+                    cur_box.x = std::min(cur_box.x, gx0);
+                    cur_box.y = std::min(cur_box.y, gy0);
+                    cur_box.z = std::max(cur_box.z, gx1);
+                    cur_box.w = std::max(cur_box.w, gy1);
+                } else {
+                    if (!record_glyph_box(cur_box)) { ctx->frame_arena.rewind(arena_mark); return false; }
+                    cur_box = {gx0, gy0, gx1, gy1};
+                }
+            }
+            if (have_cur && !record_glyph_box(cur_box)) { ctx->frame_arena.rewind(arena_mark); return false; }
+            at = run_end;
             continue;
         }
-        if (kind != PrimKind::Rect) return false;
+        if (kind != PrimKind::Rect) { ctx->frame_arena.rewind(arena_mark); return false; }
         const bool is_opaque = allow_opaque &&
             classify_prim_pipeline(prim, false, 0u, true, false) == GpuPipelineKind::QuadOpaque;
         const bool need_aabb = has_glyph || (is_opaque ? has_alpha_rect : allow_opaque);
         if (need_aabb) {
             Vec4 b;
             compute_prim_screen_aabb(prim, &b.x, &b.y, &b.z, &b.w);
-            if (has_glyph && overlaps(b, glyph_extent)) return false;
+            if (has_glyph && rect_overlaps_glyphs(b)) { ctx->frame_arena.rewind(arena_mark); return false; }
             if (is_opaque) {
-                if (has_alpha_rect && overlaps(b, alpha_extent)) return false;
+                if (has_alpha_rect && overlaps(b, alpha_extent)) { ctx->frame_arena.rewind(arena_mark); return false; }
             } else if (allow_opaque) {
                 expand(alpha_extent, has_alpha_rect, b);
             }
@@ -2701,7 +2831,9 @@ bool try_emit_rect_and_grayscale(Context* ctx, bool allow_opaque) noexcept {
             has_alpha_rect = true;
         }
         ++quad_count;
+        ++at;
     }
+    ctx->frame_arena.rewind(arena_mark);
 
     const uint32_t glyph_count = count - quad_count;
     const uint32_t batch_count = (quad_count ? 1u : 0u) + (glyph_count ? 1u : 0u);
@@ -3561,14 +3693,46 @@ void optimize_render_batches(Context* ctx) noexcept {
         (void)append_gpu_opt_prim(ctx, &out_prim_cursor, items[0], true);
         seg_start = 1u;
     } else if (seg0_opaque_count > 0u) {
-        ctx->gpu_use_early_z = true;
-        // Pass 0 (Segment 0): Front-to-back opaque Early-Z quad batch (writes depth, zero alpha blending).
-        bool first_op = true;
-        for (uint32_t i = seg0_item_count; i > 0u; --i) {
-            const OptPrimItem& it = items[i - 1u];
-            if (it.pipe == GpuPipelineKind::QuadOpaque) {
-                (void)append_gpu_opt_prim(ctx, &out_prim_cursor, it, first_op);
-                first_op = false;
+        bool need_early_z = true;
+        uint32_t prefix_opaque = 0u;
+        while (prefix_opaque < seg0_item_count && items[prefix_opaque].pipe == GpuPipelineKind::QuadOpaque) {
+            ++prefix_opaque;
+        }
+        if (prefix_opaque == seg0_opaque_count) {
+            need_early_z = false;
+        } else if (seg0_opaque_count <= 64u && seg0_item_count <= 256u) {
+            // If no QuadOpaque item overlaps any earlier non-opaque item in segment 0, hoisting
+            // all QuadOpaque items in back-to-front order is pixel-identical without a D32 target.
+            need_early_z = false;
+            for (uint32_t i = prefix_opaque; i < seg0_item_count && !need_early_z; ++i) {
+                if (items[i].pipe != GpuPipelineKind::QuadOpaque) continue;
+                for (uint32_t j = prefix_opaque; j < i; ++j) {
+                    if (items[j].pipe == GpuPipelineKind::QuadOpaque) continue;
+                    if (prim_overlaps(items[j], items[i])) {
+                        need_early_z = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!need_early_z) {
+            bool first_op = true;
+            for (uint32_t i = 0u; i < seg0_item_count; ++i) {
+                if (items[i].pipe == GpuPipelineKind::QuadOpaque) {
+                    (void)append_gpu_opt_prim(ctx, &out_prim_cursor, items[i], first_op);
+                    first_op = false;
+                }
+            }
+        } else {
+            ctx->gpu_use_early_z = true;
+            // Pass 0 (Segment 0): Front-to-back opaque Early-Z quad batch (writes depth, zero alpha blending).
+            bool first_op = true;
+            for (uint32_t i = seg0_item_count; i > 0u; --i) {
+                const OptPrimItem& it = items[i - 1u];
+                if (it.pipe == GpuPipelineKind::QuadOpaque) {
+                    (void)append_gpu_opt_prim(ctx, &out_prim_cursor, it, first_op);
+                    first_op = false;
+                }
             }
         }
         // Compact remaining non-opaque segment-0 items in original back-to-front order and spatially coalesce.

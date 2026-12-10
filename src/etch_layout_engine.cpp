@@ -763,46 +763,63 @@ inline void layout_compute_grid_columns(LayoutEngine* le, LayoutNode& p, float* 
     const uint32_t n = layout_grid_col_count(le, p);
     const float avail = layout_maxf(0.0f, p.width - p.cfg.padding.left - p.cfg.padding.right - float(n > 1u ? n - 1u : 0u) * p.cfg.child_gap);
     for (uint32_t c = 0; c < n; ++c) widths[c] = 0.0f;
-    (void)layout_place_grid_children(le, p, n);
-    const LayoutNodeCold* pc = layout_cold(le, p);
+    LayoutNodeCold* pc = layout_cold_mut(le, p);
+    if (!pc || !pc->grid_placed) {
+        const uint32_t placed_rows = layout_place_grid_children(le, p, n);
+        pc = layout_cold_mut(le, p);
+        if (pc) {
+            pc->grid_placed = true;
+            pc->grid_placed_rows = placed_rows;
+        }
+    }
     const uint16_t col_track_count = pc ? pc->grid_col_track_count : 0u;
     const LayoutGridTrack* col_tracks = pc ? pc->grid_col_tracks : nullptr;
     const auto is_fit_col = [&](uint32_t c) noexcept -> bool {
-        return (c >= col_track_count) ||
-               (col_tracks[c].kind == SizingKind::Fit) ||
-               (intrinsic && col_tracks[c].kind == SizingKind::Grow);
+        const SizingKind kind = (c < col_track_count && col_tracks) ? col_tracks[c].kind : SizingKind::Grow;
+        return (kind == SizingKind::Fit) || (intrinsic && kind == SizingKind::Grow);
     };
-    for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-        const LayoutNode& ch = le->nodes.data[ci];
-        const LayoutNodeCold* chc = layout_cold(le, ch);
-        if (!chc) continue;
-        if (chc->cell_col_span == 1) {
-            const uint32_t c = static_cast<uint32_t>(chc->cell_col);
-            if (c < n && is_fit_col(c)) {
-                const float outer_w = ch.width + chc->margin.left + chc->margin.right;
-                if (outer_w > widths[c]) widths[c] = outer_w;
+    bool any_fit_col = false;
+    for (uint32_t c = 0; c < n; ++c) {
+        if (is_fit_col(c)) { any_fit_col = true; break; }
+    }
+    if (any_fit_col) {
+        bool any_multi_col = false;
+        for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
+            const LayoutNode& ch = le->nodes.data[ci];
+            const LayoutNodeCold* chc = layout_cold(le, ch);
+            if (!chc) continue;
+            if (chc->cell_col_span == 1) {
+                const uint32_t c = static_cast<uint32_t>(chc->cell_col);
+                if (c < n && is_fit_col(c)) {
+                    const float outer_w = ch.width + chc->margin.left + chc->margin.right;
+                    if (outer_w > widths[c]) widths[c] = outer_w;
+                }
+            } else if (chc->cell_col_span > 1) {
+                any_multi_col = true;
             }
         }
-    }
-    // Distribute spanning items (col_span > 1) across spanned Fit columns.
-    for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-        const LayoutNode& ch = le->nodes.data[ci];
-        const LayoutNodeCold* chc = layout_cold(le, ch);
-        if (!chc || chc->cell_col_span <= 1) continue;
-        const uint32_t c0 = static_cast<uint32_t>(chc->cell_col);
-        const uint32_t c1 = c0 + static_cast<uint32_t>(chc->cell_col_span);
-        float spanned = float(chc->cell_col_span - 1) * p.cfg.child_gap;
-        uint32_t fit_cnt = 0u;
-        for (uint32_t c = c0; c < c1 && c < n; ++c) {
-            const bool is_fixed = (c < col_track_count && col_tracks[c].kind == SizingKind::Fixed);
-            spanned += is_fixed ? col_tracks[c].value : widths[c];
-            if (is_fit_col(c)) ++fit_cnt;
-        }
-        const float need = ch.width + chc->margin.left + chc->margin.right;
-        if (need > spanned && fit_cnt > 0u) {
-            const float add = (need - spanned) / float(fit_cnt);
-            for (uint32_t c = c0; c < c1 && c < n; ++c) {
-                if (is_fit_col(c)) widths[c] += add;
+        // Distribute spanning items (col_span > 1) across spanned Fit columns.
+        if (any_multi_col) {
+            for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
+                const LayoutNode& ch = le->nodes.data[ci];
+                const LayoutNodeCold* chc = layout_cold(le, ch);
+                if (!chc || chc->cell_col_span <= 1) continue;
+                const uint32_t c0 = static_cast<uint32_t>(chc->cell_col);
+                const uint32_t c1 = c0 + static_cast<uint32_t>(chc->cell_col_span);
+                float spanned = float(chc->cell_col_span - 1) * p.cfg.child_gap;
+                uint32_t fit_cnt = 0u;
+                for (uint32_t c = c0; c < c1 && c < n; ++c) {
+                    const bool is_fixed = (c < col_track_count && col_tracks[c].kind == SizingKind::Fixed);
+                    spanned += is_fixed ? col_tracks[c].value : widths[c];
+                    if (is_fit_col(c)) ++fit_cnt;
+                }
+                const float need = ch.width + chc->margin.left + chc->margin.right;
+                if (need > spanned && fit_cnt > 0u) {
+                    const float add = (need - spanned) / float(fit_cnt);
+                    for (uint32_t c = c0; c < c1 && c < n; ++c) {
+                        if (is_fit_col(c)) widths[c] += add;
+                    }
+                }
             }
         }
     }
@@ -1471,17 +1488,32 @@ inline void layout_size_rows_x(LayoutEngine* le, LayoutNode& p) noexcept {
     const float avail = layout_maxf(0.0f, p.width - c.padding.left - c.padding.right);
     const uint32_t col_count = layout_grid_col_count(le, p);
     if (col_count > 0u) {
-        if (!le->scratch_col_w.reserve(col_count)) return;
+        if (!le->scratch_col_w.reserve(col_count * 2u + 1u)) return;
         float* widths = le->scratch_col_w.data;
+        float* col_x = widths + col_count;
         layout_compute_grid_columns(le, p, widths, false);
+        float px = 0.0f;
+        for (uint32_t k = 0; k < col_count; ++k) {
+            col_x[k] = px;
+            px += widths[k] + c.child_gap;
+        }
+        col_x[col_count] = px;
         for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
             LayoutNode& ch = le->nodes.data[ci];
             LayoutNodeCold* chc = layout_ensure_cold(le, ch);
             if (!chc) continue;
-            float x = 0.0f, w = 0.0f;
-            for (int32_t k = 0; k < chc->cell_col; ++k) x += widths[k] + c.child_gap;
-            for (int32_t k = 0; k < chc->cell_col_span; ++k) w += widths[chc->cell_col + k];
-            w += float(chc->cell_col_span - 1) * c.child_gap;
+            const int32_t col = chc->cell_col;
+            const int32_t span = chc->cell_col_span;
+            const float x = (col >= 0 && static_cast<uint32_t>(col) < col_count) ? col_x[col] : 0.0f;
+            float w = 0.0f;
+            if (span == 1) {
+                w = (col >= 0 && static_cast<uint32_t>(col) < col_count) ? widths[col] : 0.0f;
+            } else if (span > 1 && col >= 0 && static_cast<uint32_t>(col + span) <= col_count) {
+                w = col_x[col + span] - col_x[col] - c.child_gap;
+            } else {
+                for (int32_t k = 0; k < span; ++k) w += widths[col + k];
+                w += float(span - 1) * c.child_gap;
+            }
             chc->cell_x = x;
             chc->cell_w = w;
             const float mx = chc->margin.left + chc->margin.right;
@@ -1610,11 +1642,13 @@ inline Vec2 layout_row_metrics(LayoutEngine* le, LayoutNode& p, LayoutRowPass pa
         const LayoutNodeCold* pc = layout_cold(le, p);
         const uint16_t row_track_count = pc ? pc->grid_row_track_count : 0u;
         const LayoutGridTrack* row_tracks = pc ? pc->grid_row_tracks : nullptr;
-        uint32_t max_row_end = 0;
-        for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-            const LayoutNodeCold* chc = layout_cold(le, le->nodes.data[ci]);
-            const uint32_t rend = chc ? static_cast<uint32_t>(chc->cell_row + chc->cell_row_span) : 1u;
-            if (rend > max_row_end) max_row_end = rend;
+        uint32_t max_row_end = (pc && pc->grid_placed) ? pc->grid_placed_rows : 0u;
+        if (!pc || !pc->grid_placed) {
+            for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
+                const LayoutNodeCold* chc = layout_cold(le, le->nodes.data[ci]);
+                const uint32_t rend = chc ? static_cast<uint32_t>(chc->cell_row + chc->cell_row_span) : 1u;
+                if (rend > max_row_end) max_row_end = rend;
+            }
         }
         if (row_track_count > max_row_end) max_row_end = row_track_count;
         if (max_row_end == 0u) return {};
@@ -1626,6 +1660,7 @@ inline Vec2 layout_row_metrics(LayoutEngine* le, LayoutNode& p, LayoutRowPass pa
         for (uint32_t r = 0; r < max_row_end; ++r) row_h[r] = 0.0f;
 
         // Single-row items set base intrinsic row heights.
+        bool any_multi_row = false;
         for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
             const LayoutNode& ch = le->nodes.data[ci];
             const LayoutNodeCold* chc = layout_cold(le, ch);
@@ -1637,6 +1672,8 @@ inline Vec2 layout_row_metrics(LayoutEngine* le, LayoutNode& p, LayoutRowPass pa
                     (row_tracks[r].kind == SizingKind::Fit) ||
                     (pass == LayoutRowPass::Measure && row_tracks[r].kind == SizingKind::Grow);
                 if (fit_row && outer_h > row_h[r]) row_h[r] = outer_h;
+            } else if (chc->cell_row_span > 1) {
+                any_multi_row = true;
             }
         }
         // Solve explicit row tracks if provided (supporting px/fr/percent/fit + min/max).
@@ -1646,18 +1683,20 @@ inline Vec2 layout_row_metrics(LayoutEngine* le, LayoutNode& p, LayoutRowPass pa
                                      avail_h, pass == LayoutRowPass::Measure, row_h);
         }
         // Expand auto rows if a multi-row spanning item is taller than its spanned tracks.
-        for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-            const LayoutNode& ch = le->nodes.data[ci];
-            const LayoutNodeCold* chc = layout_cold(le, ch);
-            if (!chc || chc->cell_row_span <= 1) continue;
-            const uint32_t r0 = static_cast<uint32_t>(chc->cell_row);
-            const uint32_t r1 = r0 + static_cast<uint32_t>(chc->cell_row_span);
-            float spanned = float(chc->cell_row_span - 1) * cross_gap;
-            for (uint32_t r = r0; r < r1 && r < max_row_end; ++r) spanned += row_h[r];
-            const float need = ch.height + chc->margin.top + chc->margin.bottom;
-            if (need > spanned) {
-                const float add = (need - spanned) / float(chc->cell_row_span);
-                for (uint32_t r = r0; r < r1 && r < max_row_end; ++r) row_h[r] += add;
+        if (any_multi_row) {
+            for (uint32_t ci = p.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
+                const LayoutNode& ch = le->nodes.data[ci];
+                const LayoutNodeCold* chc = layout_cold(le, ch);
+                if (!chc || chc->cell_row_span <= 1) continue;
+                const uint32_t r0 = static_cast<uint32_t>(chc->cell_row);
+                const uint32_t r1 = r0 + static_cast<uint32_t>(chc->cell_row_span);
+                float spanned = float(chc->cell_row_span - 1) * cross_gap;
+                for (uint32_t r = r0; r < r1 && r < max_row_end; ++r) spanned += row_h[r];
+                const float need = ch.height + chc->margin.top + chc->margin.bottom;
+                if (need > spanned) {
+                    const float add = (need - spanned) / float(chc->cell_row_span);
+                    for (uint32_t r = r0; r < r1 && r < max_row_end; ++r) row_h[r] += add;
+                }
             }
         }
         float y = 0.0f;
@@ -1671,9 +1710,14 @@ inline Vec2 layout_row_metrics(LayoutEngine* le, LayoutNode& p, LayoutRowPass pa
             LayoutNodeCold* chc = layout_ensure_cold(le, ch);
             if (!chc) continue;
             const uint32_t r0 = static_cast<uint32_t>(chc->cell_row);
-            const uint32_t r1 = r0 + static_cast<uint32_t>(chc->cell_row_span);
-            float cell_h = float(chc->cell_row_span - 1) * cross_gap;
-            for (uint32_t r = r0; r < r1 && r < max_row_end; ++r) cell_h += row_h[r];
+            float cell_h = 0.0f;
+            if (chc->cell_row_span == 1) {
+                cell_h = (r0 < max_row_end) ? row_h[r0] : 0.0f;
+            } else {
+                const uint32_t r1 = r0 + static_cast<uint32_t>(chc->cell_row_span);
+                cell_h = float(chc->cell_row_span - 1) * cross_gap;
+                for (uint32_t r = r0; r < r1 && r < max_row_end; ++r) cell_h += row_h[r];
+            }
             chc->cell_y = r0 < max_row_end ? row_y[r0] : 0.0f;
             chc->cell_h = cell_h;
             if (stretch_y && !ch.is_text && (ch.cfg.height.kind == SizingKind::Grow || chc->align_self == AlignSelf::Stretch)) {
@@ -2582,29 +2626,31 @@ inline void layout_position_subtree(LayoutEngine* le, uint32_t root_idx, Vec2 ro
             if (layout_is_rows(n)) {
                 const Vec2 content = layout_row_metrics(le, n, LayoutRowPass::Position);
                 node_content_size = {content.x + c.padding.left + c.padding.right, content.y + c.padding.top + c.padding.bottom};
-                uint32_t max_row_idx = 0u;
-                bool any_row_bl = false;
-                for (uint32_t ci = n.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-                    const LayoutNode& ch = le->nodes.data[ci];
-                    const LayoutNodeCold* chc = layout_cold(le, ch);
-                    if (chc && chc->cell_row >= 0 && static_cast<uint32_t>(chc->cell_row) >= max_row_idx) {
-                        max_row_idx = static_cast<uint32_t>(chc->cell_row) + 1u;
-                    }
-                    if (le->has_baseline_usage && layout_child_is_baseline(le, n, ch)) any_row_bl = true;
-                }
                 float* row_asc = nullptr;
-                if (any_row_bl && max_row_idx > 0u) {
-                    le->scratch_f.clear();
-                    if (le->scratch_f.reserve(max_row_idx)) {
-                        row_asc = le->scratch_f.data;
-                        for (uint32_t r = 0u; r < max_row_idx; ++r) row_asc[r] = 0.0f;
-                        for (uint32_t ci = n.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
-                            const LayoutNode& ch = le->nodes.data[ci];
-                            const LayoutNodeCold* chc = layout_cold(le, ch);
-                            if (chc && chc->cell_row >= 0 && layout_child_is_baseline(le, n, ch)) {
-                                const uint32_t r = static_cast<uint32_t>(chc->cell_row);
-                                const float asc = chc->margin.top + layout_effective_baseline(le, ch);
-                                if (asc > row_asc[r]) row_asc[r] = asc;
+                uint32_t max_row_idx = 0u;
+                if (le->has_baseline_usage) {
+                    bool any_row_bl = false;
+                    for (uint32_t ci = n.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
+                        const LayoutNode& ch = le->nodes.data[ci];
+                        const LayoutNodeCold* chc = layout_cold(le, ch);
+                        if (chc && chc->cell_row >= 0 && static_cast<uint32_t>(chc->cell_row) >= max_row_idx) {
+                            max_row_idx = static_cast<uint32_t>(chc->cell_row) + 1u;
+                        }
+                        if (layout_child_is_baseline(le, n, ch)) any_row_bl = true;
+                    }
+                    if (any_row_bl && max_row_idx > 0u) {
+                        le->scratch_f.clear();
+                        if (le->scratch_f.reserve(max_row_idx)) {
+                            row_asc = le->scratch_f.data;
+                            for (uint32_t r = 0u; r < max_row_idx; ++r) row_asc[r] = 0.0f;
+                            for (uint32_t ci = n.first_child; ci != kLayoutInvalidNode; ci = le->nodes.data[ci].next_sibling) {
+                                const LayoutNode& ch = le->nodes.data[ci];
+                                const LayoutNodeCold* chc = layout_cold(le, ch);
+                                if (chc && chc->cell_row >= 0 && layout_child_is_baseline(le, n, ch)) {
+                                    const uint32_t r = static_cast<uint32_t>(chc->cell_row);
+                                    const float asc = chc->margin.top + layout_effective_baseline(le, ch);
+                                    if (asc > row_asc[r]) row_asc[r] = asc;
+                                }
                             }
                         }
                     }
