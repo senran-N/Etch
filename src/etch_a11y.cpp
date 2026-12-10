@@ -666,6 +666,43 @@ void a11y_finish_actions(Context* ctx,bool snapshot_updated) noexcept {
     ui.frame_a11y_action_count=0;
 }
 
+uint32_t a11y_id_slot_count(uint32_t count) noexcept {
+    // Small trees fit a bounded scan; larger trees keep only a node offset per slot.
+    if (count <= 8u || count > (1u << 30)) return 0u;
+    const uint32_t minimum = count + (count + 2u) / 3u; // At most 75% full; always has an empty slot.
+    uint32_t capacity = 16u;
+    while (capacity < minimum) capacity *= 2u;
+    return capacity;
+}
+
+static uint32_t a11y_probe_id(A11ySnapshotView view, uint32_t id) noexcept {
+    const uint32_t mask = static_cast<uint32_t>(view.id_slots.size() - 1u);
+    uint32_t slot = hash_u32(id) & mask;
+    while (const uint32_t entry = view.id_slots[slot]) {
+        if (view.nodes[entry - 1u].id == id) break;
+        slot = (slot + 1u) & mask;
+    }
+    return slot;
+}
+
+void a11y_build_id_slots(std::span<const A11yNode> nodes, std::span<uint32_t> slots) noexcept {
+    if (slots.empty()) return;
+    std::fill(slots.begin(), slots.end(), 0u);
+    const A11ySnapshotView view{nodes, slots};
+    for (uint32_t i = 0u; i < nodes.size(); ++i) {
+        auto& entry = slots[a11y_probe_id(view, nodes[i].id)];
+        if (!entry) entry = i + 1u; // Match the first published node, including ID zero.
+    }
+}
+
+uint32_t A11ySnapshotView::find_index(uint32_t id) const noexcept {
+    if (!id_slots.empty()) return id_slots[a11y_probe_id(*this, id)] - 1u;
+    for (uint32_t i = 0u; i < nodes.size(); ++i) {
+        if (nodes[i].id == id) return i;
+    }
+    return UINT32_MAX;
+}
+
 bool a11y_commit_snapshot(Context* ctx) noexcept {
     auto& ui=*ctx->active_ui;
     if (ctx->a11y_defer_build) a11y_materialize_from_layout(ctx);
@@ -677,10 +714,19 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
         return true;
     }
     auto* tails=ctx->frame_arena.alloc_uninit<uint32_t>(ctx->a11y_count);if(!tails){return false;}
-    size_t bytes=size_t(ctx->a11y_count)*(sizeof(A11yNode) + sizeof(uint32_t));
+    const uint32_t slot_count = a11y_id_slot_count(ctx->a11y_count);
+    const uint64_t fixed = uint64_t(ctx->a11y_count) * (sizeof(A11yNode) + sizeof(uint32_t)) +
+                           uint64_t(slot_count) * sizeof(uint32_t);
+    if (fixed > SIZE_MAX) return false;
+    size_t bytes = static_cast<size_t>(fixed);
+    const auto add_bytes = [&](uint64_t extra) noexcept {
+        if (extra > SIZE_MAX - bytes) return false;
+        bytes += static_cast<size_t>(extra);
+        return true;
+    };
     uint32_t range_count = 0u;
     const auto string_bytes = [](const A11yNode& n) noexcept {
-        return size_t(n.label.length) + n.value_text.length + 2u;
+        return uint64_t(n.label.length) + n.value_text.length + 2u;
     };
     for (auto* b = ctx->a11y_first; b; b = b->next) {
         if (b->is_cached_range) {
@@ -688,22 +734,24 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
             ++range_count;
             if (range.edits) {
                 for (uint32_t i = 0u; i < range.meta->a11y_records.size(); ++i) {
-                    bytes += string_bytes(range.edits[i].node);
+                    if (!add_bytes(string_bytes(range.edits[i].node))) return false;
                 }
             } else {
-                bytes += range.meta->a11y_string_bytes;
+                if (!add_bytes(range.meta->a11y_string_bytes)) return false;
             }
         } else {
-            bytes += string_bytes(b->node);
+            if (!add_bytes(string_bytes(b->node))) return false;
         }
     }
-    if (range_count) bytes += size_t(range_count) * sizeof(A11ySnapshotRange) + alignof(A11ySnapshotRange);
+    if (range_count && !add_bytes(uint64_t(range_count) * sizeof(A11ySnapshotRange) + alignof(A11ySnapshotRange))) return false;
     if(bytes>ui.a11y_arena.capacity) {
-        size_t capacity=ui.a11y_arena.capacity?ui.a11y_arena.capacity:8192;while(capacity<bytes)capacity*=2;
+        size_t capacity = ui.a11y_arena.capacity ? ui.a11y_arena.capacity : 8192u;
+        while (capacity < bytes) capacity = capacity > SIZE_MAX / 2u ? bytes : capacity * 2u;
         Arena next=arena_create(capacity);if(!next.base){return false;}arena_destroy(&ui.a11y_arena);ui.a11y_arena=next;
     }
     ui.a11y_arena.reset();ui.a11y_nodes=ui.a11y_arena.alloc_uninit<A11yNode>(ctx->a11y_count);ui.a11y_node_count=ctx->a11y_count;
     ui.a11y_parent_indices = ui.a11y_arena.alloc_uninit<uint32_t>(ctx->a11y_count);
+    auto slots = std::span(ui.a11y_arena.alloc_uninit<uint32_t>(slot_count), slot_count);
     ui.a11y_snapshot_ranges = ui.a11y_arena.alloc_uninit<A11ySnapshotRange>(range_count);
     ui.a11y_snapshot_range_capacity = range_count;
     ui.a11y_snapshot_reuse = {};
@@ -778,6 +826,8 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
             publish(b->index, node, parent);
         }
     }
+    a11y_build_id_slots({ui.a11y_nodes, ui.a11y_node_count}, slots);
+    ui.a11y_id_slots = slots;
     ctx->stats.a11y_node_count=ui.a11y_node_count;
     return true;
 }
@@ -858,7 +908,7 @@ void set_a11y_override(const A11yOverrideDesc& desc) noexcept {
     if(entry->tail)entry->tail->next=p;else entry->patches=p;entry->tail=p;
     if(entry->build)a11y_patch(entry->build->node,p->desc);
 }
-std::span<const A11yNode> frame_a11y_nodes(const Context* ctx,SDL_Window* window) noexcept {
+A11ySnapshotView frame_a11y_snapshot(const Context* ctx, SDL_Window* window) noexcept {
     if(!ctx) { ctx=current_context(); }
     if(!ctx) { return {}; }
     auto* ui=const_cast<WindowUiState*>((!window && ctx->headless)?ctx->headless_ui:window_ui(ctx,window));
@@ -867,10 +917,15 @@ std::span<const A11yNode> frame_a11y_nodes(const Context* ctx,SDL_Window* window
     if(ui->a11y_snapshot_dirty && ctx->active_ui == ui && !ctx->in_frame) {
         a11y_commit_snapshot(const_cast<Context*>(ctx));
     }
-    return std::span<const A11yNode>(ui->a11y_nodes,ui->a11y_node_count);
+    return {{ui->a11y_nodes, ui->a11y_node_count}, ui->a11y_id_slots};
 }
-const A11yNode* find_a11y_node(uint32_t id,const Context* ctx,SDL_Window* window) noexcept {
-    for(const auto& n:frame_a11y_nodes(ctx,window)) { if(n.id==id) return &n; } return nullptr;
+std::span<const A11yNode> frame_a11y_nodes(const Context* ctx, SDL_Window* window) noexcept {
+    return frame_a11y_snapshot(ctx, window).nodes;
+}
+const A11yNode* find_a11y_node(uint32_t id, const Context* ctx, SDL_Window* window) noexcept {
+    const auto snapshot = frame_a11y_snapshot(ctx, window);
+    const uint32_t i = snapshot.find_index(id);
+    return i == UINT32_MAX ? nullptr : &snapshot.nodes[i];
 }
 bool perform_a11y_action(uint32_t id,A11yAction action,float number,Str text,Context* ctx,SDL_Window* window) noexcept {
     if(!ctx) { ctx=current_context(); } if(!ctx || !id || static_cast<uint8_t>(action)>static_cast<uint8_t>(A11yAction::ScrollDown) || !std::isfinite(number) || (text.length && !text.chars)) { return false; }

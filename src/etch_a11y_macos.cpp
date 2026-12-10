@@ -24,6 +24,7 @@ struct MacOsA11yItem {
     uint32_t element_id;
     uint32_t seen_gen;
     uint64_t last_value_hash;
+    uint32_t last_anchor, last_cursor;
     bool has_value_hash;
 };
 
@@ -53,6 +54,7 @@ struct MacOsA11yRuntime {
     ::id notif_focus_changed;
     ::id notif_layout_changed;
     ::id notif_value_changed;
+    ::id notif_selection_changed;
     ::id notif_announcement_requested;
     ::id key_announcement;
     ::id key_priority;
@@ -164,6 +166,11 @@ signed char macos_a11y_is_focused(::id self, SEL) noexcept {
 
 ::id macos_a11y_role(::id self, SEL) noexcept {
     const A11yNode* an = macos_a11y_live_node(macos_a11y_get_item(self));
+    if (an) {
+        auto* slot = macos_a11y_get_item(self)->slot;
+        const auto pos = a11y_table_position(frame_a11y_nodes(slot->ctx, slot->window), *an);
+        if (pos.row >= 0) return macos_nsstring_cstr(pos.column >= 0 ? "AXCell" : "AXRow");
+    }
     return macos_nsstring_cstr(an ? etch_to_ns_a11y_role(an->role) : "AXUnknown");
 }
 
@@ -176,6 +183,14 @@ signed char macos_a11y_is_focused(::id self, SEL) noexcept {
 ::id macos_a11y_value(::id self, SEL) noexcept {
     const A11yNode* an = macos_a11y_live_node(macos_a11y_get_item(self));
     if (!an) return nullptr;
+    if (an->role == A11yRole::CodeEditor) {
+        auto* slot = macos_a11y_get_item(self)->slot;
+        PodBuf<char> scratch{};
+        const auto text = native_a11y_text(*slot->ctx, slot->claimed->ui, *an, A11yTextUnit::Utf16, scratch);
+        const auto value = macos_nsstring(text.value.chars, text.value.length);
+        scratch.destroy();
+        return value;
+    }
     if (an->value_text.chars && an->value_text.length > 0u) {
         return macos_nsstring(an->value_text.chars, an->value_text.length);
     }
@@ -191,6 +206,65 @@ signed char macos_a11y_is_focused(::id self, SEL) noexcept {
         return ns_num ? reinterpret_cast<NumDoubleFn>(objc_msgSend)(ns_num, sel_registerName("numberWithDouble:"), static_cast<double>(an->value_num)) : nullptr;
     }
     return nullptr;
+}
+
+struct MacA11yRange { uintptr_t location, length; };
+
+::id macos_a11y_string_for_range(::id self, SEL, MacA11yRange range) noexcept {
+    auto* item = macos_a11y_get_item(self);
+    const auto* node = macos_a11y_live_node(item);
+    if (!node || range.location > UINT32_MAX || range.length > UINT32_MAX - range.location) return nullptr;
+    PodBuf<char> scratch{};
+    constexpr auto unit = A11yTextUnit::Utf16;
+    const auto text = native_a11y_text(*item->slot->ctx, item->slot->claimed->ui, *node, unit, scratch);
+    uint32_t a, b;
+    ::id out = nullptr;
+    if (a11y_text_byte(text.value, static_cast<uint32_t>(range.location), unit, a) &&
+        a11y_text_byte(text.value, static_cast<uint32_t>(range.location + range.length), unit, b)) {
+        out = b == a ? reinterpret_cast<::id (*)(Class, SEL)>(objc_msgSend)(objc_getClass("NSString"), sel_registerName("string")) :
+            macos_nsstring(text.value.chars + a, b - a);
+    }
+    scratch.destroy();
+    return out;
+}
+
+MacA11yRange macos_a11y_selected_range(::id self, SEL) noexcept {
+    auto* item = macos_a11y_get_item(self);
+    const auto* node = macos_a11y_live_node(item);
+    if (!node) return {static_cast<uintptr_t>(INTPTR_MAX), 0};
+    PodBuf<char> scratch{};
+    const auto text = native_a11y_text(*item->slot->ctx, item->slot->claimed->ui, *node, A11yTextUnit::Utf16, scratch);
+    const auto first = std::min(text.anchor, text.cursor);
+    scratch.destroy();
+    return {first, std::max(text.anchor, text.cursor) - first};
+}
+
+::id macos_a11y_selected_text(::id self, SEL sel) noexcept {
+    return macos_a11y_string_for_range(self, sel, macos_a11y_selected_range(self, sel));
+}
+
+intptr_t macos_a11y_character_count(::id self, SEL) noexcept {
+    auto* item = macos_a11y_get_item(self);
+    const auto* node = macos_a11y_live_node(item);
+    if (!node) return 0;
+    PodBuf<char> scratch{};
+    const auto text = native_a11y_text(*item->slot->ctx, item->slot->claimed->ui, *node, A11yTextUnit::Utf16, scratch);
+    const auto length = a11y_text_offset(text.value, text.value.length, A11yTextUnit::Utf16);
+    scratch.destroy();
+    return length;
+}
+
+void macos_a11y_set_selected_range(::id self, SEL, MacA11yRange range) noexcept {
+    auto* item = macos_a11y_get_item(self);
+    const auto* node = macos_a11y_live_node(item);
+    if (!node || range.location > UINT32_MAX || range.length > UINT32_MAX - range.location) return;
+    PodBuf<char> scratch{};
+    auto& ui = item->slot->claimed->ui;
+    constexpr auto unit = A11yTextUnit::Utf16;
+    const auto text = native_a11y_text(*item->slot->ctx, ui, *node, unit, scratch);
+    native_a11y_select(*item->slot->ctx, item->slot->window, ui, *node, text, unit,
+        static_cast<uint32_t>(range.location), static_cast<uint32_t>(range.location + range.length));
+    scratch.destroy();
 }
 
 ::id macos_a11y_identifier(::id self, SEL) noexcept {
@@ -284,6 +358,63 @@ void macos_insert_id_hash(MacOsA11ySlot* mac, uint32_t elem_id, uint32_t item_id
         }
     }
     return arr;
+}
+
+::id macos_a11y_cell(::id self, SEL, intptr_t column, intptr_t row) noexcept {
+    auto* item = macos_a11y_get_item(self);
+    const auto* table = macos_a11y_live_node(item);
+    if (!table || !a11y_table_role(table->role) || row < 0 || row > UINT32_MAX || column < 0 || column > UINT32_MAX) return nullptr;
+    const auto nodes = frame_a11y_nodes(item->slot->ctx, item->slot->window);
+    const auto r = a11y_child_at(nodes, *table, static_cast<uint32_t>(row));
+    const auto c = r < nodes.size() ? a11y_child_at(nodes, nodes[r], static_cast<uint32_t>(column)) : UINT32_MAX;
+    return c < nodes.size() ? macos_find_item_elem(item->slot, nodes[c].id) : nullptr;
+}
+
+intptr_t macos_a11y_table_count(::id self, SEL sel) noexcept {
+    auto* item = macos_a11y_get_item(self);
+    const auto* table = macos_a11y_live_node(item);
+    if (!table || !a11y_table_role(table->role)) return 0;
+    int rows, columns;
+    a11y_table_size(frame_a11y_nodes(item->slot->ctx, item->slot->window), *table, rows, columns);
+    return sel == sel_registerName("accessibilityRowCount") ? rows : columns;
+}
+
+MacA11yRange macos_a11y_cell_position(::id self, SEL sel) noexcept {
+    auto* item = macos_a11y_get_item(self);
+    const auto* node = macos_a11y_live_node(item);
+    if (!node) return {static_cast<uintptr_t>(INTPTR_MAX), 0};
+    const auto pos = a11y_table_position(frame_a11y_nodes(item->slot->ctx, item->slot->window), *node);
+    const int ordinal = sel == sel_registerName("accessibilityColumnIndexRange") ? pos.column : pos.row;
+    return ordinal < 0 ? MacA11yRange{static_cast<uintptr_t>(INTPTR_MAX), 0} : MacA11yRange{static_cast<uintptr_t>(ordinal), 1};
+}
+
+intptr_t macos_a11y_row_index(::id self, SEL) noexcept {
+    auto* item = macos_a11y_get_item(self);
+    const auto* node = macos_a11y_live_node(item);
+    if (!node) return INTPTR_MAX;
+    const auto pos = a11y_table_position(frame_a11y_nodes(item->slot->ctx, item->slot->window), *node);
+    return pos.row < 0 ? INTPTR_MAX : pos.row;
+}
+
+BOOL macos_a11y_selector_allowed(::id self, SEL sel, SEL query) noexcept {
+    auto* item = macos_a11y_get_item(self);
+    const auto* an = macos_a11y_live_node(item);
+    if (!an) return false;
+    if (query == sel_registerName("accessibilityRows") || query == sel_registerName("accessibilityCellForColumn:row:") ||
+        query == sel_registerName("accessibilityRowCount") || query == sel_registerName("accessibilityColumnCount"))
+        return a11y_table_role(an->role);
+    if (query == sel_registerName("accessibilityIndex")) {
+        const auto pos = a11y_table_position(frame_a11y_nodes(item->slot->ctx, item->slot->window), *an);
+        return pos.row >= 0 && pos.column < 0;
+    }
+    if (query == sel_registerName("accessibilityColumnIndexRange") || query == sel_registerName("accessibilityRowIndexRange"))
+        return a11y_table_position(frame_a11y_nodes(item->slot->ctx, item->slot->window), *an).column >= 0;
+    if (query == sel_registerName("accessibilitySelectedTextRange") || query == sel_registerName("accessibilitySelectedText") ||
+        query == sel_registerName("setAccessibilitySelectedTextRange:") || query == sel_registerName("accessibilityStringForRange:") ||
+        query == sel_registerName("accessibilityNumberOfCharacters"))
+        return an->role == A11yRole::TextInput || an->role == A11yRole::CodeEditor;
+    objc_super base{self, class_getSuperclass(object_getClass(self))};
+    return reinterpret_cast<BOOL (*)(objc_super*, SEL, SEL)>(objc_msgSendSuper)(&base, sel, query);
 }
 
 ::id macos_a11y_min_value(::id self, SEL) noexcept {
@@ -396,6 +527,19 @@ bool ensure_macos_a11y_runtime() noexcept {
         class_addMethod(cls, sel_registerName("accessibilityRole"), reinterpret_cast<IMP>(macos_a11y_role), "@@:");
         class_addMethod(cls, sel_registerName("accessibilityLabel"), reinterpret_cast<IMP>(macos_a11y_label), "@@:");
         class_addMethod(cls, sel_registerName("accessibilityValue"), reinterpret_cast<IMP>(macos_a11y_value), "@@:");
+        class_addMethod(cls, sel_registerName("isAccessibilitySelectorAllowed:"), reinterpret_cast<IMP>(macos_a11y_selector_allowed), "c@::");
+        class_addMethod(cls, sel_registerName("accessibilitySelectedTextRange"), reinterpret_cast<IMP>(macos_a11y_selected_range), "{_NSRange=QQ}@:");
+        class_addMethod(cls, sel_registerName("setAccessibilitySelectedTextRange:"), reinterpret_cast<IMP>(macos_a11y_set_selected_range), "v@:{_NSRange=QQ}");
+        class_addMethod(cls, sel_registerName("accessibilityStringForRange:"), reinterpret_cast<IMP>(macos_a11y_string_for_range), "@@:{_NSRange=QQ}");
+        class_addMethod(cls, sel_registerName("accessibilitySelectedText"), reinterpret_cast<IMP>(macos_a11y_selected_text), "@@:");
+        class_addMethod(cls, sel_registerName("accessibilityNumberOfCharacters"), reinterpret_cast<IMP>(macos_a11y_character_count), "q@:");
+        class_addMethod(cls, sel_registerName("accessibilityIndex"), reinterpret_cast<IMP>(macos_a11y_row_index), "q@:");
+        class_addMethod(cls, sel_registerName("accessibilityRows"), reinterpret_cast<IMP>(macos_a11y_children), "@@:");
+        class_addMethod(cls, sel_registerName("accessibilityRowCount"), reinterpret_cast<IMP>(macos_a11y_table_count), "q@:");
+        class_addMethod(cls, sel_registerName("accessibilityColumnCount"), reinterpret_cast<IMP>(macos_a11y_table_count), "q@:");
+        class_addMethod(cls, sel_registerName("accessibilityCellForColumn:row:"), reinterpret_cast<IMP>(macos_a11y_cell), "@@:qq");
+        class_addMethod(cls, sel_registerName("accessibilityRowIndexRange"), reinterpret_cast<IMP>(macos_a11y_cell_position), "{_NSRange=QQ}@:");
+        class_addMethod(cls, sel_registerName("accessibilityColumnIndexRange"), reinterpret_cast<IMP>(macos_a11y_cell_position), "{_NSRange=QQ}@:");
         class_addMethod(cls, sel_registerName("accessibilityMinValue"), reinterpret_cast<IMP>(macos_a11y_min_value), "@@:");
         class_addMethod(cls, sel_registerName("accessibilityMaxValue"), reinterpret_cast<IMP>(macos_a11y_max_value), "@@:");
         class_addMethod(cls, sel_registerName("accessibilityIdentifier"), reinterpret_cast<IMP>(macos_a11y_identifier), "@@:");
@@ -419,6 +563,7 @@ bool ensure_macos_a11y_runtime() noexcept {
     };
     g_macos_a11y.notif_focus_changed = load_const_id("NSAccessibilityFocusedUIElementChangedNotification");
     g_macos_a11y.notif_layout_changed = load_const_id("NSAccessibilityLayoutChangedNotification");
+    g_macos_a11y.notif_selection_changed = load_const_id("NSAccessibilitySelectedTextChangedNotification");
     g_macos_a11y.notif_value_changed = load_const_id("NSAccessibilityValueChangedNotification");
     g_macos_a11y.notif_announcement_requested = load_const_id("NSAccessibilityAnnouncementRequestedNotification");
     g_macos_a11y.key_announcement = load_const_id("NSAccessibilityAnnouncementKey");
@@ -564,6 +709,7 @@ void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
             it.element_id = an.id;
             it.seen_gen = gen;
             it.last_value_hash = 0u;
+            it.last_anchor = it.last_cursor = 0;
             it.has_value_hash = false;
             objc_setAssociatedObject(obj, &kMacOsA11yAssocKey, reinterpret_cast<::id>(&it), OBJC_ASSOCIATION_ASSIGN);
             macos_insert_id_hash(mac, an.id, new_idx);
@@ -628,7 +774,20 @@ void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
             const uint32_t idx = macos_find_item_index(mac, an.id);
             if (idx >= mac->item_count) continue;
             MacOsA11yItem& it = mac->items[idx];
-            const uint64_t vh = macos_a11y_value_hash(an);
+            uint64_t vh = macos_a11y_value_hash(an);
+            if (an.role == A11yRole::TextInput || an.role == A11yRole::CodeEditor) {
+                const auto* ws = state_map_find(&slot->ui.states, an.id);
+                const auto* cold = ws ? ws->cold : nullptr;
+                if (cold && cold->sel_text_epoch == ctx->arena_epoch) {
+                    if (it.has_value_hash && (it.last_anchor != cold->edit_sel_anchor || it.last_cursor != cold->edit_cursor) &&
+                        g_macos_a11y.notif_selection_changed)
+                        g_macos_a11y.post_notification(it.ns_elem, g_macos_a11y.notif_selection_changed);
+                    it.last_anchor = cold->edit_sel_anchor;
+                    it.last_cursor = cold->edit_cursor;
+                    if (an.role == A11yRole::CodeEditor && cold->edit_text_buffer)
+                        vh ^= text_buffer_revision(cold->edit_text_buffer);
+                }
+            }
             if (it.has_value_hash && it.last_value_hash != vh && it.ns_elem) {
                 g_macos_a11y.post_notification(it.ns_elem, g_macos_a11y.notif_value_changed);
             }

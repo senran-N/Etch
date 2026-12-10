@@ -2039,7 +2039,16 @@ struct A11ySnapshotReuse {
     bool properties = false;
 };
 
-inline constexpr uint32_t kUiaProviderIndexMinNodes = 8u;
+// A view never extends its owner's lifetime: window readers stay on the UI thread;
+// Android readers hold the enclosing snapshot reference until their JNI read returns.
+struct A11ySnapshotView {
+    std::span<const A11yNode> nodes;
+    std::span<const uint32_t> id_slots;
+    uint32_t find_index(uint32_t id) const noexcept;
+};
+uint32_t a11y_id_slot_count(uint32_t node_count) noexcept;
+void a11y_build_id_slots(std::span<const A11yNode> nodes, std::span<uint32_t> slots) noexcept;
+A11ySnapshotView frame_a11y_snapshot(const Context* ctx, SDL_Window* window) noexcept;
 struct A11yPatch { A11yOverrideDesc desc = {}; A11yPatch* next = nullptr; };
 struct A11yIndexEntry { uint32_t id = 0; A11yBuild* build = nullptr; A11yPatch* patches = nullptr; A11yPatch* tail = nullptr; };
 struct SelectionGroupMember {
@@ -2114,6 +2123,7 @@ struct WindowUiState {
     bool has_anim_handoffs = false;
     Arena a11y_arena = {}; A11yNode* a11y_nodes = nullptr; uint32_t a11y_node_count = 0;
     uint32_t* a11y_parent_indices = nullptr;
+    std::span<const uint32_t> a11y_id_slots{}; // Same arena and node order as a11y_nodes.
     A11ySnapshotRange* a11y_snapshot_ranges = nullptr;
     uint32_t a11y_snapshot_range_capacity = 0u; // The first unused range has first == UINT32_MAX.
     A11ySnapshotReuse a11y_snapshot_reuse = {};
@@ -3411,6 +3421,7 @@ void macos_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void macos_a11y_detach_window(ClaimedWindowSlot* slot) noexcept;
 void macos_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 #elif defined(__ANDROID__)
+bool android_a11y_provider_active() noexcept;
 void android_a11y_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept;
 void android_a11y_detach_window(ClaimedWindowSlot* slot) noexcept;
 void android_a11y_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept;
@@ -3431,6 +3442,25 @@ void a11y_replay_cached_subtree(Context* ctx, SubtreeMeta* meta) noexcept;
 void a11y_begin(Context* ctx) noexcept;
 void a11y_finish_actions(Context* ctx, bool snapshot_updated) noexcept;
 bool a11y_commit_snapshot(Context* ctx) noexcept;
+enum class A11yTextUnit { Scalar, Utf16 };
+struct NativeA11yText {
+    Str value = {}, backing = {};
+    WidgetCold* edit = nullptr;
+    uint32_t anchor = 0, cursor = 0;
+    bool masked = false;
+};
+// UI-thread only. The caller owns scratch for discontiguous editor text.
+NativeA11yText native_a11y_text(Context& ctx, WindowUiState& ui, const A11yNode& node,
+    A11yTextUnit unit, PodBuf<char>& scratch) noexcept;
+uint32_t a11y_text_offset(Str text, uint32_t byte, A11yTextUnit unit) noexcept;
+bool a11y_text_byte(Str text, uint32_t offset, A11yTextUnit unit, uint32_t& byte) noexcept;
+bool native_a11y_select(Context& ctx, SDL_Window* window, WindowUiState& ui, const A11yNode& node,
+    NativeA11yText text, A11yTextUnit unit, uint32_t anchor, uint32_t cursor) noexcept;
+inline bool a11y_table_role(A11yRole role) noexcept { return role == A11yRole::Table || role == A11yRole::Grid; }
+uint32_t a11y_child_at(std::span<const A11yNode> nodes, const A11yNode& parent, uint32_t ordinal) noexcept;
+struct A11yTablePosition { int row = -1, column = -1; uint32_t table_id = 0; };
+A11yTablePosition a11y_table_position(std::span<const A11yNode> nodes, const A11yNode& node) noexcept;
+void a11y_table_size(std::span<const A11yNode> nodes, const A11yNode& table, int& rows, int& columns) noexcept;
 bool a11y_take_any(uint32_t id, uint32_t mask, PendingA11yAction* out = nullptr) noexcept;
 bool a11y_take(uint32_t id, A11yAction action, PendingA11yAction* out = nullptr) noexcept;
 void a11y_toggle(uint32_t id, bool* open) noexcept;

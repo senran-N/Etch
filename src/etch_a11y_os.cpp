@@ -19,13 +19,125 @@
 #endif
 
 #if !defined(_WIN32) && !ETCH_MOBILE_PLATFORM && defined(ETCH_USE_ACCESSKIT) && ETCH_ENABLE_OS_A11Y
+#    if defined(__GNUC__)
+// The AccessKit C ABI declares anonymous structs inside a tagged union.
+#        pragma GCC diagnostic push
+#        pragma GCC diagnostic ignored "-Wpedantic"
+#    endif
 #    include <accesskit.h>
+#    if defined(__GNUC__)
+#        pragma GCC diagnostic pop
+#    endif
 #    define ETCH_HAS_ACCESSKIT 1
 #else
 #    define ETCH_HAS_ACCESSKIT 0
 #endif
 
 namespace etch {
+
+uint32_t a11y_text_offset(Str text, uint32_t byte, A11yTextUnit unit) noexcept {
+    uint32_t offset = 0;
+    for (uint32_t i = 0; i < byte && i < text.length; ++i) {
+        const auto lead = static_cast<uint8_t>(text.chars[i]);
+        if ((lead & 0xc0u) != 0x80u) offset += unit == A11yTextUnit::Utf16 && lead >= 0xf0u ? 2u : 1u;
+    }
+    return offset;
+}
+
+bool a11y_text_byte(Str text, uint32_t offset, A11yTextUnit unit, uint32_t& byte) noexcept {
+    byte = 0;
+    if (!offset) return true;
+    while (byte < text.length) {
+        const auto lead = static_cast<uint8_t>(text.chars[byte++]);
+        const unsigned width = unit == A11yTextUnit::Utf16 && lead >= 0xf0u ? 2u : 1u;
+        if (offset < width) return false;
+        while (byte < text.length && (text.chars[byte] & 0xc0) == 0x80) ++byte;
+        offset -= width;
+        if (!offset) return true;
+    }
+    return false;
+}
+
+NativeA11yText native_a11y_text(Context& ctx, WindowUiState& ui, const A11yNode& node,
+    A11yTextUnit unit, PodBuf<char>& scratch) noexcept {
+    NativeA11yText text{};
+    text.value = node.role == A11yRole::StaticText ? node.label : node.value_text;
+    if (node.role != A11yRole::TextInput && node.role != A11yRole::CodeEditor) return text;
+    auto* ws = state_map_find(&ui.states, node.id);
+    auto* cold = ws ? ws->cold : nullptr;
+    if (node.role == A11yRole::CodeEditor) text.value = {};
+    if (!cold || cold->sel_text_epoch != ctx.arena_epoch) return text;
+    if (node.role == A11yRole::CodeEditor) {
+        if (!cold->edit_text_buffer) return text;
+        const uint32_t length = text_buffer_byte_length(cold->edit_text_buffer);
+        if (length && !scratch.reserve(length)) return text;
+        if (length) text_buffer_copy_range(cold->edit_text_buffer, 0, length, scratch.data, length);
+        text.backing = text.value = {scratch.data, length};
+    } else {
+        text.backing = {cold->sel_text_ptr, cold->sel_text_len};
+        text.masked = (node.state_flags & A11yState_Password) != 0;
+        if (!text.masked) text.value = text.backing;
+    }
+    text.edit = cold;
+    if (text.masked) unit = A11yTextUnit::Scalar; // One BMP bullet per source scalar.
+    text.anchor = a11y_text_offset(text.backing, cold->edit_sel_anchor, unit);
+    text.cursor = a11y_text_offset(text.backing, cold->edit_cursor, unit);
+    return text;
+}
+
+bool native_a11y_select(Context& ctx, SDL_Window* window, WindowUiState& ui, const A11yNode& node,
+    NativeA11yText text, A11yTextUnit unit, uint32_t anchor, uint32_t cursor) noexcept {
+    if (!text.edit || (node.state_flags & A11yState_Disabled)) return false;
+    const auto* ws = state_map_find(&ui.states, node.id);
+    if (ui.modal_scope && node.id != ui.modal_scope && ws->focus_scope != ui.modal_scope) return false;
+    if (text.masked) unit = A11yTextUnit::Scalar;
+    uint32_t a, c;
+    if (!a11y_text_byte(text.backing, anchor, unit, a) || !a11y_text_byte(text.backing, cursor, unit, c)) return false;
+    text.edit->edit_initialized = true;
+    text.edit->edit_sel_anchor = a;
+    text.edit->edit_cursor = c;
+    text.edit->edit_preferred_x = -1.0f;
+    text.edit->edit_wrap_affinity = false;
+    if (node.role == A11yRole::CodeEditor) text.edit->editor_reveal = true;
+    else text.edit->edit_reveal_caret = true;
+    ui.redraw_budget = 2;
+    request_window_redraw(&ctx, window);
+    wake_up(&ctx);
+    return true;
+}
+
+uint32_t a11y_child_at(std::span<const A11yNode> nodes, const A11yNode& parent, uint32_t ordinal) noexcept {
+    uint32_t i = parent.first_child_idx;
+    while (i < nodes.size() && ordinal--) i = nodes[i].next_sibling_idx;
+    return i;
+}
+
+A11yTablePosition a11y_table_position(std::span<const A11yNode> nodes, const A11yNode& node) noexcept {
+    A11yTablePosition pos{};
+    auto child = &node;
+    int index = -1;
+    for (int depth = 0; depth < 2 && child->parent_id; ++depth) {
+        const A11yNode* parent = nullptr;
+        for (const auto& n : nodes) if (n.id == child->parent_id) { parent = &n; break; }
+        if (!parent) break;
+        int ordinal = 0;
+        for (auto i = parent->first_child_idx; i < nodes.size() && nodes[i].id != child->id; i = nodes[i].next_sibling_idx) ++ordinal;
+        if (a11y_table_role(parent->role)) return {ordinal, index, parent->id};
+        index = ordinal;
+        child = parent;
+    }
+    return pos;
+}
+
+void a11y_table_size(std::span<const A11yNode> nodes, const A11yNode& table, int& rows, int& columns) noexcept {
+    rows = columns = 0;
+    for (auto r = table.first_child_idx; r < nodes.size(); r = nodes[r].next_sibling_idx) {
+        ++rows;
+        int width = 0;
+        for (auto c = nodes[r].first_child_idx; c < nodes.size(); c = nodes[c].next_sibling_idx) ++width;
+        if (width > columns) columns = width;
+    }
+}
 
 ClaimedWindowSlot* find_claimed_slot(Context* ctx, SDL_Window* win) noexcept {
     if (!ctx || !win) {
@@ -284,13 +396,12 @@ namespace {
 
 struct AccessKitSlot {
     Context* ctx;
-    ClaimedWindowSlot* claimed;
     SDL_Window* window;
     void* adapter;
     uint32_t root_id;
-    uint64_t prev_struct_hash;
-    uint32_t prev_focus_id;
-    bool initialized;
+    SDL_AtomicInt active;
+    SDL_Mutex* queue_mutex;
+    PodBuf<accesskit_action_request*> requests;
 };
 
 accesskit_role etch_to_accesskit_role(A11yRole role) noexcept {
@@ -336,15 +447,15 @@ accesskit_role etch_to_accesskit_role(A11yRole role) noexcept {
     }
 }
 
-accesskit_tree_update* etch_accesskit_build_update(AccessKitSlot* ak) noexcept {
-    if (!ak || !ak->ctx || !ak->window) return nullptr;
-    const auto span = frame_a11y_nodes(ak->ctx, ak->window);
-    if (span.empty()) return nullptr;
-    const uint32_t count = static_cast<uint32_t>(span.size());
-    const WindowUiState* ui = ak->claimed ? &ak->claimed->ui : window_ui(ak->ctx, ak->window);
+// Called synchronously by update_if_active from the frame owner after snapshot commit.
+accesskit_tree_update* etch_accesskit_build_update(void* userdata) noexcept {
+    auto* ak = static_cast<AccessKitSlot*>(userdata);
+    const WindowUiState* ui = window_ui(ak->ctx, ak->window);
+    const auto* span = ui->a11y_nodes;
+    const uint32_t count = ui->a11y_node_count;
     const accesskit_node_id root_id = static_cast<accesskit_node_id>(span[0].id);
     accesskit_node_id focus_id = root_id;
-    if (ui && ui->focus_id != 0u) {
+    if (ui->focus_id != 0u) {
         for (uint32_t i = 0u; i < count; ++i) {
             if (span[i].id == ui->focus_id) {
                 focus_id = static_cast<accesskit_node_id>(ui->focus_id);
@@ -354,16 +465,12 @@ accesskit_tree_update* etch_accesskit_build_update(AccessKitSlot* ak) noexcept {
     }
     accesskit_tree_update* update = accesskit_tree_update_with_capacity_and_focus(count, focus_id);
     if (!update) return nullptr;
-    if (!ak->initialized || ak->root_id != span[0].id) {
-        accesskit_tree_update_set_tree(update, accesskit_tree_new(root_id));
-        ak->root_id = span[0].id;
-        ak->initialized = true;
-    }
+    accesskit_tree_update_set_tree_info(update, accesskit_tree_info_new(root_id));
 
     accesskit_node_id stack_children[128];
     for (uint32_t i = 0u; i < count; ++i) {
         const A11yNode& an = span[i];
-        accesskit_node_builder* b = accesskit_node_builder_new(etch_to_accesskit_role(an.role));
+        accesskit_node* b = accesskit_node_new(etch_to_accesskit_role(an.role));
         if (!b) continue;
 
         const accesskit_rect rect = {
@@ -372,61 +479,61 @@ accesskit_tree_update* etch_accesskit_build_update(AccessKitSlot* ak) noexcept {
             static_cast<double>(an.bounds.x + an.bounds.w),
             static_cast<double>(an.bounds.y + an.bounds.h),
         };
-        accesskit_node_builder_set_bounds(b, rect);
+        accesskit_node_set_bounds(b, rect);
 
         if (an.label.chars && an.label.length > 0u) {
-            accesskit_node_builder_set_name_with_length(b, an.label.chars, an.label.length);
+            accesskit_node_set_label_with_length(b, an.label.chars, an.label.length);
         }
         if (an.value_text.chars && an.value_text.length > 0u) {
-            accesskit_node_builder_set_value_with_length(b, an.value_text.chars, an.value_text.length);
+            accesskit_node_set_value_with_length(b, an.value_text.chars, an.value_text.length);
         }
         if (an.role == A11yRole::Slider || an.role == A11yRole::SpinButton || an.role == A11yRole::ProgressBar) {
-            accesskit_node_builder_set_numeric_value(b, static_cast<double>(an.value_num));
-            accesskit_node_builder_set_min_numeric_value(b, static_cast<double>(an.min_value));
-            accesskit_node_builder_set_max_numeric_value(b, static_cast<double>(an.max_value));
+            accesskit_node_set_numeric_value(b, static_cast<double>(an.value_num));
+            accesskit_node_set_min_numeric_value(b, static_cast<double>(an.min_value));
+            accesskit_node_set_max_numeric_value(b, static_cast<double>(an.max_value));
         }
         if (an.role == A11yRole::Checkbox || an.role == A11yRole::Switch) {
             const accesskit_toggled t = ((an.state_flags & A11yState_Checked) != 0u)
                 ? ACCESSKIT_TOGGLED_TRUE : ACCESSKIT_TOGGLED_FALSE;
-            accesskit_node_builder_set_toggled(b, t);
+            accesskit_node_set_toggled(b, t);
         }
         if ((an.actions_mask & ((1u << static_cast<uint32_t>(A11yAction::Expand)) |
                                 (1u << static_cast<uint32_t>(A11yAction::Collapse)))) != 0u)
         {
-            accesskit_node_builder_set_expanded(b, (an.state_flags & A11yState_Expanded) != 0u);
+            accesskit_node_set_expanded(b, (an.state_flags & A11yState_Expanded) != 0u);
         }
         if ((an.state_flags & A11yState_Selected) != 0u) {
-            accesskit_node_builder_set_selected(b, true);
+            accesskit_node_set_selected(b, true);
         }
         if ((an.state_flags & A11yState_Disabled) != 0u) {
-            accesskit_node_builder_set_disabled(b);
+            accesskit_node_set_disabled(b);
         }
         if ((an.actions_mask & (1u << static_cast<uint32_t>(A11yAction::Press))) != 0u) {
-            accesskit_node_builder_add_action(b, ACCESSKIT_ACTION_DEFAULT);
+            accesskit_node_add_action(b, ACCESSKIT_ACTION_CLICK);
         }
         if ((an.actions_mask & (1u << static_cast<uint32_t>(A11yAction::Focus))) != 0u) {
-            accesskit_node_builder_add_action(b, ACCESSKIT_ACTION_FOCUS);
+            accesskit_node_add_action(b, ACCESSKIT_ACTION_FOCUS);
         }
         if ((an.actions_mask & (1u << static_cast<uint32_t>(A11yAction::Increment))) != 0u) {
-            accesskit_node_builder_add_action(b, ACCESSKIT_ACTION_INCREMENT);
+            accesskit_node_add_action(b, ACCESSKIT_ACTION_INCREMENT);
         }
         if ((an.actions_mask & (1u << static_cast<uint32_t>(A11yAction::Decrement))) != 0u) {
-            accesskit_node_builder_add_action(b, ACCESSKIT_ACTION_DECREMENT);
+            accesskit_node_add_action(b, ACCESSKIT_ACTION_DECREMENT);
         }
         if ((an.actions_mask & (1u << static_cast<uint32_t>(A11yAction::SetValue))) != 0u) {
-            accesskit_node_builder_add_action(b, ACCESSKIT_ACTION_SET_VALUE);
+            accesskit_node_add_action(b, ACCESSKIT_ACTION_SET_VALUE);
         }
         if ((an.actions_mask & (1u << static_cast<uint32_t>(A11yAction::Expand))) != 0u) {
-            accesskit_node_builder_add_action(b, ACCESSKIT_ACTION_EXPAND);
+            accesskit_node_add_action(b, ACCESSKIT_ACTION_EXPAND);
         }
         if ((an.actions_mask & (1u << static_cast<uint32_t>(A11yAction::Collapse))) != 0u) {
-            accesskit_node_builder_add_action(b, ACCESSKIT_ACTION_COLLAPSE);
+            accesskit_node_add_action(b, ACCESSKIT_ACTION_COLLAPSE);
         }
         if ((an.actions_mask & a11y_action_bit(A11yAction::ScrollUp)) != 0u) {
-            accesskit_node_builder_add_action(b, ACCESSKIT_ACTION_SCROLL_UP);
+            accesskit_node_add_action(b, ACCESSKIT_ACTION_SCROLL_UP);
         }
         if ((an.actions_mask & a11y_action_bit(A11yAction::ScrollDown)) != 0u) {
-            accesskit_node_builder_add_action(b, ACCESSKIT_ACTION_SCROLL_DOWN);
+            accesskit_node_add_action(b, ACCESSKIT_ACTION_SCROLL_DOWN);
         }
 
         uint32_t child_count = 0u;
@@ -443,28 +550,42 @@ accesskit_tree_update* etch_accesskit_build_update(AccessKitSlot* ak) noexcept {
                 for (uint32_t c = an.first_child_idx; c != 0xFFFFFFFFu && c < count && ci < child_count; c = span[c].next_sibling_idx) {
                     child_ids[ci++] = static_cast<accesskit_node_id>(span[c].id);
                 }
-                accesskit_node_builder_set_children(b, ci, child_ids);
+                accesskit_node_set_children(b, ci, child_ids);
                 if (child_ids != stack_children) {
                     std::free(child_ids);
                 }
             }
         }
-        accesskit_tree_update_push_node(update, static_cast<accesskit_node_id>(an.id), accesskit_node_builder_build(b));
+        accesskit_tree_update_push_node(update, static_cast<accesskit_node_id>(an.id), b);
     }
     return update;
 }
 
 accesskit_tree_update* etch_accesskit_initial_tree_cb(void* userdata) noexcept {
-    return etch_accesskit_build_update(static_cast<AccessKitSlot*>(userdata));
+    auto* ak = static_cast<AccessKitSlot*>(userdata);
+    // On Unix this callback is off-thread; publish only an immutable root.
+    accesskit_tree_update* update = accesskit_tree_update_with_focus(ak->root_id);
+    accesskit_tree_update_set_tree_info(update, accesskit_tree_info_new(ak->root_id));
+    accesskit_tree_update_push_node(update, ak->root_id, accesskit_node_new(ACCESSKIT_ROLE_WINDOW));
+    SDL_SetAtomicInt(&ak->active, 1);
+    wake_up(ak->ctx);
+    return update;
 }
 
 void etch_accesskit_action_cb(accesskit_action_request* req, void* userdata) noexcept {
     auto* ak = static_cast<AccessKitSlot*>(userdata);
-    if (!req) return;
-    if (ak && ak->ctx && ak->window) {
-        const uint32_t elem_id = static_cast<uint32_t>(req->target);
+    SDL_LockMutex(ak->queue_mutex);
+    const bool queued = ak->requests.push(req);
+    SDL_UnlockMutex(ak->queue_mutex);
+    if (queued) wake_up(ak->ctx);
+    else accesskit_action_request_free(req);
+}
+
+void etch_accesskit_dispatch(AccessKitSlot* ak, accesskit_action_request* req) noexcept {
+    if (req->target_node <= UINT32_MAX) {
+        const uint32_t elem_id = static_cast<uint32_t>(req->target_node);
         switch (req->action) {
-            case ACCESSKIT_ACTION_DEFAULT:
+            case ACCESSKIT_ACTION_CLICK:
                 perform_a11y_action(elem_id, A11yAction::Press, 0.0f, {}, ak->ctx, ak->window);
                 break;
             case ACCESSKIT_ACTION_FOCUS:
@@ -511,7 +632,7 @@ void etch_accesskit_action_cb(accesskit_action_request* req, void* userdata) noe
 
 void etch_accesskit_deactivate_cb(void* userdata) noexcept {
     auto* ak = static_cast<AccessKitSlot*>(userdata);
-    if (ak) ak->initialized = false;
+    SDL_SetAtomicInt(&ak->active, 0);
 }
 
 void accesskit_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
@@ -519,7 +640,9 @@ void accesskit_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
     auto* ak = static_cast<AccessKitSlot*>(std::calloc(1u, sizeof(AccessKitSlot)));
     if (!ak) return;
     ak->ctx = ctx;
-    ak->claimed = slot;
+    ak->root_id = id_index(id("etch_a11y_window"), SDL_GetWindowID(slot->window));
+    ak->queue_mutex = SDL_CreateMutex();
+    if (!ak->queue_mutex) { std::free(ak); return; }
     ak->window = slot->window;
 #if defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX
     void* nswin = SDL_GetPointerProperty(SDL_GetWindowProperties(slot->window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
@@ -532,6 +655,7 @@ void accesskit_attach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
         etch_accesskit_initial_tree_cb, ak, etch_accesskit_action_cb, ak, etch_accesskit_deactivate_cb, ak);
 #endif
     if (!ak->adapter) {
+        SDL_DestroyMutex(ak->queue_mutex);
         std::free(ak);
         return;
     }
@@ -549,22 +673,31 @@ void accesskit_detach_window(ClaimedWindowSlot* slot) noexcept {
         accesskit_unix_adapter_free(static_cast<accesskit_unix_adapter*>(ak->adapter));
 #endif
     }
+    for (uint32_t i = 0; i < ak->requests.count; ++i) accesskit_action_request_free(ak->requests.data[i]);
+    ak->requests.destroy();
+    SDL_DestroyMutex(ak->queue_mutex);
     std::free(ak);
 }
 
 void accesskit_notify_commit(Context* ctx, ClaimedWindowSlot* slot) noexcept {
     if (!ctx || !slot || !slot->os_a11y) return;
     auto* ak = static_cast<AccessKitSlot*>(slot->os_a11y);
-    if (!ak->adapter) return;
+    SDL_LockMutex(ak->queue_mutex);
+    auto pending = ak->requests;
+    ak->requests = {};
+    SDL_UnlockMutex(ak->queue_mutex);
+    for (uint32_t i = 0; i < pending.count; ++i) etch_accesskit_dispatch(ak, pending.data[i]);
+    pending.destroy();
+    if (!SDL_GetAtomicInt(&ak->active) || !slot->ui.a11y_node_count) return;
 #if defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX
     accesskit_macos_queued_events* events = accesskit_macos_subclassing_adapter_update_if_active(
-        static_cast<accesskit_macos_subclassing_adapter*>(ak->adapter), etch_accesskit_initial_tree_cb, ak);
+        static_cast<accesskit_macos_subclassing_adapter*>(ak->adapter), etch_accesskit_build_update, ak);
     if (events) {
         accesskit_macos_queued_events_raise(events);
     }
 #elif defined(__linux__) && !defined(__ANDROID__)
     accesskit_unix_adapter_update_if_active(
-        static_cast<accesskit_unix_adapter*>(ak->adapter), etch_accesskit_initial_tree_cb, ak);
+        static_cast<accesskit_unix_adapter*>(ak->adapter), etch_accesskit_build_update, ak);
 #endif
     slot->ui.a11y_announce_dirty = false;
 }
@@ -618,6 +751,16 @@ void os_a11y_detach_window(Context* ctx, ClaimedWindowSlot* slot) noexcept {
 bool os_a11y_provider_active(const Context* ctx) noexcept {
 #if defined(_WIN32) && ETCH_ENABLE_OS_A11Y
     return win32_a11y_provider_active(ctx);
+#elif ETCH_HAS_ACCESSKIT
+    if (!ctx || !ctx->enable_os_a11y || ctx->headless || !ctx->active_window) return false;
+    const ClaimedWindowSlot* slot = find_claimed_slot(ctx, ctx->active_window);
+    auto* ak = slot ? static_cast<AccessKitSlot*>(slot->os_a11y) : nullptr;
+    return ak && SDL_GetAtomicInt(&ak->active);
+#elif !defined(ETCH_USE_ACCESSKIT) && defined(__ANDROID__) && ETCH_ENABLE_OS_A11Y
+    return ctx->enable_os_a11y && !ctx->headless && android_a11y_provider_active();
+#elif !defined(ETCH_USE_ACCESSKIT) && ETCH_ENABLE_OS_A11Y && \
+    ((defined(__linux__) && !defined(__ANDROID__)) || (defined(__APPLE__) && defined(__MACH__) && TARGET_OS_IPHONE))
+    return ctx->active_ui && ctx->active_ui->a11y_ever_queried;
 #elif (ETCH_HAS_ACCESSKIT || (defined(__APPLE__) && defined(__MACH__) && TARGET_OS_OSX) || \
     (!defined(ETCH_USE_ACCESSKIT) && ((defined(__APPLE__) && defined(__MACH__) && TARGET_OS_IPHONE) || defined(__ANDROID__))) || \
     (defined(__linux__) && !defined(__ANDROID__))) && ETCH_ENABLE_OS_A11Y

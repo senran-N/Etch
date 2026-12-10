@@ -32,12 +32,14 @@ public final class EtchBridge {
     public static native void nativeSetKeyboardInsets(float top, float right, float bottom, float left);
     public static native void nativeNotifyLowMemory();
     private static native void nativeA11yBind();
+    private static native void nativeA11yServiceActive(boolean active);
     public static native int nativeA11yNodeCount();
     public static native int nativeA11yHitTest(float xPx, float yPx);
     public static native int[] nativeA11yNodeIds(int parentId);
     public static native int[] nativeA11yNodeMeta(int nodeId);
     public static native String nativeA11yNodeText(int nodeId, boolean valueText);
     public static native String nativeA11yActionLabel(boolean increase);
+    private static native boolean nativeA11ySetSelection(int nodeId, int anchor, int cursor);
     public static native boolean nativeA11yPerformAction(int nodeId, int etchAction);
 
     public static String queryLocale() {
@@ -98,6 +100,23 @@ public final class EtchBridge {
         nativeA11yBind();
         final EtchProvider provider = new EtchProvider(view);
         activeProvider = new WeakReference<>(provider);
+        final AccessibilityManager.AccessibilityStateChangeListener listener = enabled -> {
+            if (activeProvider.get() == provider) nativeA11yServiceActive(enabled);
+        };
+        view.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View host) {
+                provider.manager.addAccessibilityStateChangeListener(listener);
+                listener.onAccessibilityStateChanged(provider.manager.isEnabled());
+            }
+            @Override public void onViewDetachedFromWindow(View host) {
+                provider.manager.removeAccessibilityStateChangeListener(listener);
+                if (activeProvider.get() == provider) nativeA11yServiceActive(false);
+            }
+        });
+        if (view.isAttachedToWindow()) {
+            provider.manager.addAccessibilityStateChangeListener(listener);
+            listener.onAccessibilityStateChanged(provider.manager.isEnabled());
+        }
         view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         view.setAccessibilityDelegate(new View.AccessibilityDelegate() {
             @Override public AccessibilityNodeProvider getAccessibilityNodeProvider(View host) {
@@ -143,6 +162,9 @@ public final class EtchBridge {
         }
 
         // Etch IDs use all 32 bits. Android reserves virtual IDs for the host and undefined nodes.
+        private final SparseIntArray selectionStart = new SparseIntArray();
+        private final SparseIntArray selectionEnd = new SparseIntArray();
+
         private int virtualId(int etchId) {
             int id = etchToVirtual.get(etchId, NONE);
             if (id == NONE) {
@@ -164,7 +186,7 @@ public final class EtchBridge {
             switch (role) {
                 case 7: case 18: return "android.widget.Button";
                 case 12: return "android.widget.ListView";
-                case 36: return "android.widget.GridView";
+                case 14: case 36: return "android.widget.GridView";
                 case 19: return "android.widget.CheckBox";
                 case 20: return "android.widget.Switch";
                 case 21: case 22: return "android.widget.SeekBar";
@@ -204,6 +226,19 @@ public final class EtchBridge {
             node.setText(value);
             node.setEditable(editor && (state & (1 << 7)) == 0);
             node.setEnabled((state & (1 << 6)) == 0);
+            if (meta[10] >= 0)
+                node.setCollectionInfo(AccessibilityNodeInfo.CollectionInfo.obtain(meta[10], meta[11], false));
+            if (meta[12] >= 0)
+                node.setCollectionItemInfo(AccessibilityNodeInfo.CollectionItemInfo.obtain(
+                    meta[12], 1, meta[13], 1, false, (state & (1 << 4)) != 0));
+            if (meta[8] >= 0) {
+                if (selectionStart.indexOfKey(id) < 0) {
+                    selectionStart.put(id, meta[8]);
+                    selectionEnd.put(id, meta[9]);
+                }
+                node.setTextSelection(meta[8], meta[9]);
+                if (node.isEnabled()) node.addAction(AccessibilityNodeInfo.ACTION_SET_SELECTION);
+            }
             node.setSelected((state & (1 << 4)) != 0);
             node.setCheckable(role == 19 || role == 20);
             node.setChecked((state & (1 << 3)) != 0);
@@ -317,6 +352,16 @@ public final class EtchBridge {
                 return true;
             }
 
+            if (action == AccessibilityNodeInfo.ACTION_SET_SELECTION) {
+                final String start = AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT;
+                final String end = AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT;
+                if (arguments == null || (!arguments.containsKey(start) && !arguments.containsKey(end))) {
+                    final int[] meta = nativeA11yNodeMeta(etchId);
+                    return meta != null && nativeA11ySetSelection(etchId, meta[9], meta[9]);
+                }
+                return arguments.containsKey(start) && arguments.containsKey(end) &&
+                    nativeA11ySetSelection(etchId, arguments.getInt(start), arguments.getInt(end));
+            }
             final int nativeAction;
             if (action == INCREASE.getId()) nativeAction = INCREMENT;
             else if (action == DECREASE.getId()) nativeAction = DECREMENT;
@@ -365,8 +410,19 @@ public final class EtchBridge {
             if (!manager.isEnabled()) return;
             for (int i = etchToVirtual.size() - 1; i >= 0; --i) {
                 final int etchId = etchToVirtual.keyAt(i);
-                if (nativeA11yNodeMeta(etchId) != null) continue;
                 final int id = etchToVirtual.valueAt(i);
+                final int[] meta = nativeA11yNodeMeta(etchId);
+                if (meta != null) {
+                    if (meta[8] >= 0 && selectionStart.indexOfKey(id) >= 0 &&
+                        (selectionStart.get(id) != meta[8] || selectionEnd.get(id) != meta[9])) {
+                        selectionStart.put(id, meta[8]);
+                        selectionEnd.put(id, meta[9]);
+                        send(id, AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED);
+                    }
+                    continue;
+                }
+                selectionStart.delete(id);
+                selectionEnd.delete(id);
                 if (accessibilityFocus == id) {
                     send(id, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
                     accessibilityFocus = NONE;
@@ -394,6 +450,14 @@ public final class EtchBridge {
                 if (meta != null) {
                     event.setClassName(roleClass(meta[0]));
                     event.setContentDescription(nativeA11yNodeText(etchId, false));
+                    if (type == AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED) {
+                        final String value = nativeA11yNodeText(etchId, true);
+                        event.setFromIndex(meta[8]);
+                        event.setToIndex(meta[9]);
+                        event.setItemCount(value == null ? 0 : value.length());
+                        if (value != null) event.getText().add(value);
+                        event.setPassword((meta[1] & (1 << 10)) != 0);
+                    }
                 }
             }
             parent.requestSendAccessibilityEvent(view, event);

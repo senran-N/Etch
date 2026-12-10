@@ -39,6 +39,23 @@ static bool verify_first_frame_a11y() noexcept {
         ok = label.role == A11yRole::StaticText && label.parent_id == last->id &&
             label.label.length == 10u && std::memcmp(label.label.chars, "Order 3000", 10u) == 0;
     }
+    // Random-access against a committed 6,003-node tree, not its frame builders.
+    for (uint32_t i = 0u; ok && i < row_count; ++i) {
+        const uint32_t k = (i * 877u) % row_count; // 877 is coprime to 3000
+        const auto* row = find_a11y_node(row_id(k), ctx);
+        ok = row && row->parent_id == list_id && row->first_child_idx < nodes.size() &&
+             nodes[row->first_child_idx].parent_id == row_id(k);
+    }
+    if (ok) {
+        // The old span is valid while the following frame is being built, not after it is published.
+        begin_frame(ctx, {.viewport_w = 640, .viewport_h = 480});
+        emit_a11y_node(list_id, A11yRole::Heading, str_lit("Replacement"));
+        ok = find_a11y_node(row_id(row_count - 1u), ctx) == last;
+        end_frame(ctx);
+        const auto* replacement = find_a11y_node(list_id, ctx);
+        ok = ok && replacement && replacement->role == A11yRole::Heading &&
+             !find_a11y_node(row_id(row_count - 1u), ctx);
+    }
     if (!ok) std::fprintf(stderr, "first frame a11y published %zu nodes, expected %u\n",
                           nodes.size(), 2u * row_count + 3u);
     destroy_context(ctx);
@@ -228,6 +245,44 @@ static bool verify_a11y_checks(etch::Context* restore) noexcept {
         release_window(ctx,w);
     }else check(false,__LINE__);
     if(w)SDL_DestroyWindow(w);
+
+    // A cached group preserves the native grid hierarchy and custom range metadata.
+    for (int frame = 0; frame < 3; ++frame) {
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 150});
+        if (begin_cached_subtree(id("a11y_grid_cache"), 1)) {
+            begin_box({.id = id("a11y_grid"), .axis = Axis::Col});
+            emit_a11y_node(id("a11y_grid"), A11yRole::Grid, str_lit("Days"));
+            begin_box({.id = id("a11y_grid_row"), .axis = Axis::Row});
+            emit_a11y_node(id("a11y_day"), A11yRole::GridCell, str_lit("Monday"), {}, A11yState_Selected,
+                a11y_action_bit(A11yAction::Press), 0, {10, 15, 25, 20});
+            emit_a11y_node(id("a11y_day_2"), A11yRole::GridCell, str_lit("Tuesday"), {}, 0, 0, 0, {35, 15, 25, 20});
+            end_box();
+            begin_box({.id = id("a11y_grid_row_2"), .axis = Axis::Row});
+            emit_a11y_node(id("a11y_day_3"), A11yRole::GridCell, str_lit("Wednesday"), {}, 0, 0, 0, {10, 35, 25, 20});
+            end_box();
+            emit_a11y_range_node(id("a11y_month"), A11yRole::SpinButton, str_lit("Month"), {}, 0,
+                a11y_action_bit(A11yAction::Increment), 7, 1, 12, {5, 40, 80, 20});
+            end_box();
+            end_cached_subtree();
+        }
+        end_frame(ctx);
+        const auto* g = find_a11y_node(id("a11y_grid"), ctx);
+        const auto* row = find_a11y_node(id("a11y_grid_row"), ctx);
+        const auto* day = find_a11y_node(id("a11y_day"), ctx);
+        const auto* month = find_a11y_node(id("a11y_month"), ctx);
+        check(g && g->role == A11yRole::Grid && row && row->parent_id == g->id, __LINE__);
+        check(day && row && day->parent_id == row->id && day->role == A11yRole::GridCell &&
+            (day->state_flags & A11yState_Selected) && day->bounds.w == 25, __LINE__);
+        const auto snapshot = frame_a11y_nodes(ctx);
+        const auto* row2 = find_a11y_node(id("a11y_grid_row_2"), ctx);
+        const auto* tue = find_a11y_node(id("a11y_day_2"), ctx);
+        const auto* wed = find_a11y_node(id("a11y_day_3"), ctx);
+        check(row2 && g && row2->parent_id == g->id && tue && row && tue->parent_id == row->id &&
+              wed && wed->parent_id == row2->id && day && day->next_sibling_idx < snapshot.size() &&
+              snapshot[day->next_sibling_idx].id == tue->id && wed->next_sibling_idx == UINT32_MAX, __LINE__);
+        check(month && month->min_value == 1 && month->max_value == 12 &&
+            month->value_num == 7 && month->bounds.w == 80, __LINE__);
+    }
 
     // The first keyed override can arrive after a large sequential build.
     {

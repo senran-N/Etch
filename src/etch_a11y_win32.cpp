@@ -159,7 +159,6 @@ struct WinUiaNode {
     HWND hwnd;
     DWORD owner_tid;
     uint32_t element_id;
-    uint32_t snapshot_index;
     LONG ref_count;
     bool is_root;
     volatile LONG detached;
@@ -301,29 +300,15 @@ ULONG uia_release(WinUiaNode* n) noexcept {
     return static_cast<ULONG>(next);
 }
 
-const A11yNode* uia_live_node(WinUiaNode* n, uint32_t* out_idx = nullptr) noexcept {
-    if (uia_is_detached(n) || !n->slot || !n->slot->ctx || !n->slot->window) {
-        return nullptr;
-    }
-    const auto span = frame_a11y_nodes(n->slot->ctx, n->slot->window);
-    if (n->is_root) {
-        if (span.empty()) {
-            return nullptr;
-        }
-        if (out_idx) {
-            *out_idx = 0u;
-        }
-        return &span[0];
-    }
-    for (uint32_t i = 0u; i < span.size(); ++i) {
-        if (span[i].id == n->element_id) {
-            if (out_idx) {
-                *out_idx = i;
-            }
-            return &span[i];
-        }
-    }
-    return nullptr;
+const A11yNode* uia_live_node(WinUiaNode* n, uint32_t* out_idx = nullptr,
+                              A11ySnapshotView* out_view = nullptr) noexcept {
+    if (uia_is_detached(n) || !n->slot || !n->slot->ctx || !n->slot->window) return nullptr;
+    const auto view = frame_a11y_snapshot(n->slot->ctx, n->slot->window);
+    const uint32_t i = n->is_root ? 0u : view.find_index(n->element_id);
+    if (i >= view.nodes.size()) return nullptr;
+    if (out_idx) *out_idx = i;
+    if (out_view) *out_view = view;
+    return &view.nodes[i];
 }
 
 WindowUiState* uia_window_ui(WinUiaSlot* slot) noexcept {
@@ -331,25 +316,19 @@ WindowUiState* uia_window_ui(WinUiaSlot* slot) noexcept {
     return slot->claimed ? &slot->claimed->ui : window_ui(slot->ctx, slot->window);
 }
 
-uint32_t uia_find_index_by_id(std::span<const A11yNode> span, uint32_t elem_id) noexcept {
-    for (uint32_t i = 0u; i < span.size(); ++i) {
-        if (span[i].id == elem_id) return i;
-    }
-    return UINT32_MAX;
-}
-
 bool uia_is_grid_container(A11yRole role) noexcept {
     return role == A11yRole::Table || role == A11yRole::Grid;
 }
 
 bool uia_is_table_row(
-    std::span<const A11yNode> span,
+    A11ySnapshotView view,
     uint32_t idx,
     uint32_t* out_table_idx = nullptr,
     uint32_t* out_row_ord = nullptr) noexcept
 {
+    const auto span = view.nodes;
     if (idx == 0u || idx >= span.size() || span[idx].parent_id == 0u) return false;
-    const uint32_t parent_idx = uia_find_index_by_id(span, span[idx].parent_id);
+    const uint32_t parent_idx = view.find_index(span[idx].parent_id);
     if (parent_idx >= span.size() || !uia_is_grid_container(span[parent_idx].role)) return false;
     if (out_table_idx) *out_table_idx = parent_idx;
     if (out_row_ord) {
@@ -370,18 +349,19 @@ bool uia_is_table_row(
 }
 
 bool uia_cell_coords(
-    std::span<const A11yNode> span,
+    A11ySnapshotView view,
     uint32_t idx,
     uint32_t* out_table_idx = nullptr,
     uint32_t* out_row = nullptr,
     uint32_t* out_col = nullptr) noexcept
 {
+    const auto span = view.nodes;
     if (idx == 0u || idx >= span.size() || span[idx].parent_id == 0u) return false;
-    const uint32_t row_idx = uia_find_index_by_id(span, span[idx].parent_id);
+    const uint32_t row_idx = view.find_index(span[idx].parent_id);
     if (row_idx >= span.size()) return false;
     uint32_t tbl_idx = UINT32_MAX;
     uint32_t row_ord = 0u;
-    if (!uia_is_table_row(span, row_idx, &tbl_idx, &row_ord)) return false;
+    if (!uia_is_table_row(view, row_idx, &tbl_idx, &row_ord)) return false;
     uint32_t col_ord = 0u;
     uint32_t c = span[row_idx].first_child_idx;
     uint32_t guard = 0u;
@@ -495,9 +475,10 @@ bool uia_has_control_semantics(const A11yNode& an) noexcept {
     return false;
 }
 
-bool uia_is_control_element(std::span<const A11yNode> span, uint32_t idx) noexcept {
+bool uia_is_control_element(A11ySnapshotView view, uint32_t idx) noexcept {
+    const auto span = view.nodes;
     return idx < span.size() && (uia_has_control_semantics(span[idx]) ||
-        uia_is_table_row(span, idx) || uia_cell_coords(span, idx));
+        uia_is_table_row(view, idx) || uia_cell_coords(view, idx));
 }
 
 bool uia_is_live_role(A11yRole role) noexcept {
@@ -565,8 +546,8 @@ bool uia_supports_grid(const A11yNode* an) noexcept {
     return an && uia_is_grid_container(an->role);
 }
 
-bool uia_supports_grid_item(std::span<const A11yNode> span, uint32_t idx) noexcept {
-    return uia_cell_coords(span, idx);
+bool uia_supports_grid_item(A11ySnapshotView view, uint32_t idx) noexcept {
+    return uia_cell_coords(view, idx);
 }
 
 struct UiaScrollGeom {
@@ -708,11 +689,11 @@ HRESULT uia_qi_node(WinUiaNode* n, REFIID riid, void** ppv) noexcept {
     void* iface = nullptr;
     const HRESULT hr = uia_run_on_owner(n, [&]() noexcept -> HRESULT {
         uint32_t idx = 0u;
-        const A11yNode* an = uia_live_node(n, &idx);
+        A11ySnapshotView view{};
+        const A11yNode* an = uia_live_node(n, &idx, &view);
         if (!an) {
             return E_NOINTERFACE;
         }
-        const auto span = frame_a11y_nodes(n->slot->ctx, n->slot->window);
         if (wants_invoke && uia_supports_invoke(an)) {
             iface = &n->invoke;
         } else if (wants_value && uia_supports_value(an)) {
@@ -731,11 +712,11 @@ HRESULT uia_qi_node(WinUiaNode* n, REFIID riid, void** ppv) noexcept {
             iface = &n->scroll;
         } else if (wants_grid && uia_supports_grid(an)) {
             iface = &n->grid;
-        } else if (wants_grid_item && uia_supports_grid_item(span, idx)) {
+        } else if (wants_grid_item && uia_supports_grid_item(view, idx)) {
             iface = &n->grid_item;
         } else if (wants_table && uia_supports_grid(an)) {
             iface = &n->table;
-        } else if (wants_table_item && uia_supports_grid_item(span, idx)) {
+        } else if (wants_table_item && uia_supports_grid_item(view, idx)) {
             iface = &n->table_item;
         }
         if (!iface) {
@@ -869,9 +850,9 @@ HRESULT STDMETHODCALLTYPE uia_get_pattern_provider(IRawElementProviderSimple* Th
     WinUiaNode* n = uia_owner(This);
     return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
         uint32_t idx = 0u;
-        const A11yNode* an = uia_live_node(n, &idx);
+        A11ySnapshotView view{};
+        const A11yNode* an = uia_live_node(n, &idx, &view);
         if (!an) return (uia_is_detached(n) || !n->is_root) ? kUiaElemNotAvail : S_OK;
-        const auto span = frame_a11y_nodes(n->slot->ctx, n->slot->window);
         void* iface = nullptr;
         if (patternId == UIA_InvokePatternId && uia_supports_invoke(an)) {
             iface = &n->invoke;
@@ -891,11 +872,11 @@ HRESULT STDMETHODCALLTYPE uia_get_pattern_provider(IRawElementProviderSimple* Th
             iface = &n->scroll;
         } else if (patternId == UIA_GridPatternId && uia_supports_grid(an)) {
             iface = &n->grid;
-        } else if (patternId == UIA_GridItemPatternId && uia_supports_grid_item(span, idx)) {
+        } else if (patternId == UIA_GridItemPatternId && uia_supports_grid_item(view, idx)) {
             iface = &n->grid_item;
         } else if (patternId == UIA_TablePatternId && uia_supports_grid(an)) {
             iface = &n->table;
-        } else if (patternId == UIA_TableItemPatternId && uia_supports_grid_item(span, idx)) {
+        } else if (patternId == UIA_TableItemPatternId && uia_supports_grid_item(view, idx)) {
             iface = &n->table_item;
         }
         if (iface) {
@@ -912,14 +893,15 @@ HRESULT STDMETHODCALLTYPE uia_get_property_value(IRawElementProviderSimple* This
     WinUiaNode* n = uia_owner(This);
     return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
         uint32_t idx = 0u;
-        const A11yNode* an = uia_live_node(n, &idx);
+        A11ySnapshotView view{};
+        const A11yNode* an = uia_live_node(n, &idx, &view);
         if (!an) return (uia_is_detached(n) || !n->is_root) ? kUiaElemNotAvail : S_OK;
-        const auto span = frame_a11y_nodes(n->slot->ctx, n->slot->window);
+        const auto span = view.nodes;
 
         switch (propertyId) {
             case UIA_ControlTypePropertyId:
                 pRetVal->vt = VT_I4;
-                if (an->role == A11yRole::Group && (uia_is_table_row(span, idx) || uia_cell_coords(span, idx))) {
+                if (an->role == A11yRole::Group && (uia_is_table_row(view, idx) || uia_cell_coords(view, idx))) {
                     pRetVal->lVal = UIA_DataItemControlTypeId;
                 } else {
                     pRetVal->lVal = uia_control_type(an->role);
@@ -962,11 +944,11 @@ HRESULT STDMETHODCALLTYPE uia_get_property_value(IRawElementProviderSimple* This
                 break;
             case UIA_IsControlElementPropertyId:
                 pRetVal->vt = VT_BOOL;
-                pRetVal->boolVal = uia_is_control_element(span, idx) ? VARIANT_TRUE : VARIANT_FALSE;
+                pRetVal->boolVal = uia_is_control_element(view, idx) ? VARIANT_TRUE : VARIANT_FALSE;
                 break;
             case UIA_IsContentElementPropertyId: {
                 pRetVal->vt = VT_BOOL;
-                pRetVal->boolVal = uia_is_control_element(span, idx) ? VARIANT_TRUE : VARIANT_FALSE;
+                pRetVal->boolVal = uia_is_control_element(view, idx) ? VARIANT_TRUE : VARIANT_FALSE;
                 if (an->role == A11yRole::StaticText && an->label.length && !an->actions_mask) {
                     const uint32_t parent = uia_window_ui(n->slot)->a11y_parent_indices[idx];
                     if (parent < span.size() && span[parent].role == A11yRole::Button &&
@@ -1076,7 +1058,7 @@ HRESULT STDMETHODCALLTYPE uia_get_property_value(IRawElementProviderSimple* This
             case UIA_IsGridItemPatternAvailablePropertyId:
             case UIA_IsTableItemPatternAvailablePropertyId:
                 pRetVal->vt = VT_BOOL;
-                pRetVal->boolVal = uia_supports_grid_item(span, idx) ? VARIANT_TRUE : VARIANT_FALSE;
+                pRetVal->boolVal = uia_supports_grid_item(view, idx) ? VARIANT_TRUE : VARIANT_FALSE;
                 break;
             case UIA_ToggleToggleStatePropertyId:
                 if (uia_supports_toggle(an)) {
@@ -1195,7 +1177,7 @@ HRESULT STDMETHODCALLTYPE uia_get_property_value(IRawElementProviderSimple* This
             case UIA_GridItemColumnSpanPropertyId:
             case UIA_GridItemContainingGridPropertyId: {
                 uint32_t tbl_idx = UINT32_MAX, row_ord = 0u, col_ord = 0u;
-                if (uia_cell_coords(span, idx, &tbl_idx, &row_ord, &col_ord)) {
+                if (uia_cell_coords(view, idx, &tbl_idx, &row_ord, &col_ord)) {
                     if (propertyId == UIA_GridItemRowPropertyId) {
                         pRetVal->vt = VT_I4;
                         pRetVal->lVal = static_cast<long>(row_ord);
@@ -1240,18 +1222,17 @@ HRESULT STDMETHODCALLTYPE uia_navigate(IRawElementProviderFragment* This, enum N
     WinUiaNode* n = uia_owner(This);
     return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
         uint32_t idx = 0u;
-        const A11yNode* an = uia_live_node(n, &idx);
+        A11ySnapshotView view{};
+        const A11yNode* an = uia_live_node(n, &idx, &view);
         if (!an) return (uia_is_detached(n) || !n->is_root) ? kUiaElemNotAvail : S_OK;
-        const auto span = frame_a11y_nodes(n->slot->ctx, n->slot->window);
+        const auto span = view.nodes;
         const uint32_t count = static_cast<uint32_t>(span.size());
 
         uint32_t target_idx = 0xFFFFFFFFu;
         switch (direction) {
             case NavigateDirection_Parent:
                 if (!n->is_root && an->parent_id != 0u) {
-                    for (uint32_t i = 0u; i < count; ++i) {
-                        if (span[i].id == an->parent_id) { target_idx = i; break; }
-                    }
+                    target_idx = view.find_index(an->parent_id);
                 }
                 break;
             case NavigateDirection_FirstChild:
@@ -1382,7 +1363,8 @@ HRESULT STDMETHODCALLTYPE uia_elem_from_point(IRawElementProviderFragmentRoot* T
         const float lx = static_cast<float>((x - static_cast<double>(tl.x)) / sx);
         const float ly = static_cast<float>((y - static_cast<double>(tl.y)) / sy);
         const Vec2 pt = {lx, ly};
-        const auto span = frame_a11y_nodes(root->slot->ctx, root->slot->window);
+        const auto view = frame_a11y_snapshot(root->slot->ctx, root->slot->window);
+        const auto span = view.nodes;
         if (span.empty()) return S_OK;
 
         uint32_t hit_idx = 0u;
@@ -1394,7 +1376,7 @@ HRESULT STDMETHODCALLTYPE uia_elem_from_point(IRawElementProviderFragmentRoot* T
             uint32_t hovered_span_id = 0u;
             hitbox_run_hit_test(ui->hitboxes.data, ui->hitboxes.count, pt, true, &hit_ids, &topmost_id, &hovered_span_id);
             if (hovered_span_id != 0u) {
-                const uint32_t si = uia_find_index_by_id(span, hovered_span_id);
+                const uint32_t si = view.find_index(hovered_span_id);
                 if (si < span.size()) {
                     hit_idx = si;
                     matched = true;
@@ -1402,8 +1384,8 @@ HRESULT STDMETHODCALLTYPE uia_elem_from_point(IRawElementProviderFragmentRoot* T
             }
             if (!matched && hit_ids.count > 0u) {
                 for (uint32_t k = hit_ids.count; k > 0u; --k) {
-                    const uint32_t si = uia_find_index_by_id(span, hit_ids.data[k - 1u]);
-                    if (si < span.size() && uia_is_control_element(span, si)) {
+                    const uint32_t si = view.find_index(hit_ids.data[k - 1u]);
+                    if (si < span.size() && uia_is_control_element(view, si)) {
                         hit_idx = si;
                         matched = true;
                         break;
@@ -1411,7 +1393,7 @@ HRESULT STDMETHODCALLTYPE uia_elem_from_point(IRawElementProviderFragmentRoot* T
                 }
                 if (!matched) {
                     for (uint32_t k = hit_ids.count; k > 0u; --k) {
-                        const uint32_t si = uia_find_index_by_id(span, hit_ids.data[k - 1u]);
+                        const uint32_t si = view.find_index(hit_ids.data[k - 1u]);
                         if (si < span.size()) {
                             hit_idx = si;
                             matched = true;
@@ -1430,7 +1412,7 @@ HRESULT STDMETHODCALLTYPE uia_elem_from_point(IRawElementProviderFragmentRoot* T
                     if (h.behavior == HitboxBehavior::BlockMouse || h.is_floating_root || h.id != 0u || h.is_opaque_surface) {
                         occluded_by_hitbox = true;
                         if (h.layout_elem_id != 0u) {
-                            const uint32_t si = uia_find_index_by_id(span, h.layout_elem_id);
+                            const uint32_t si = view.find_index(h.layout_elem_id);
                             if (si < span.size()) {
                                 hit_idx = si;
                                 matched = true;
@@ -1465,15 +1447,13 @@ HRESULT STDMETHODCALLTYPE uia_get_focus(IRawElementProviderFragmentRoot* This, I
         if (uia_is_detached(root) || !root->slot) return kUiaElemNotAvail;
         const WindowUiState* ui = root->slot->claimed ? &root->slot->claimed->ui : window_ui(root->slot->ctx, root->slot->window);
         if (!ui || ui->focus_id == 0u) return S_OK;
-        const auto span = frame_a11y_nodes(root->slot->ctx, root->slot->window);
-        for (uint32_t i = 0u; i < span.size(); ++i) {
-            if (span[i].id == ui->focus_id) {
-                WinUiaNode* dst = uia_get_or_create_node(root->slot, span[i].id, i == 0u);
-                if (dst) {
-                    *pRetVal = reinterpret_cast<IRawElementProviderFragment*>(&dst->fragment);
-                    uia_addref(dst);
-                }
-                break;
+        const auto view = frame_a11y_snapshot(root->slot->ctx, root->slot->window);
+        const uint32_t i = view.find_index(ui->focus_id);
+        if (i != UINT32_MAX) {
+            WinUiaNode* dst = uia_get_or_create_node(root->slot, ui->focus_id, i == 0u);
+            if (dst) {
+                *pRetVal = reinterpret_cast<IRawElementProviderFragment*>(&dst->fragment);
+                uia_addref(dst);
             }
         }
         return S_OK;
@@ -2762,10 +2742,10 @@ HRESULT STDMETHODCALLTYPE uia_grid_item_get_row(IGridItemProvider* This, int* pR
     WinUiaNode* n = uia_owner(This);
     return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
         uint32_t idx = 0u;
-        if (!uia_live_node(n, &idx)) return kUiaElemNotAvail;
-        const auto span = frame_a11y_nodes(n->slot->ctx, n->slot->window);
+        A11ySnapshotView view{};
+        if (!uia_live_node(n, &idx, &view)) return kUiaElemNotAvail;
         uint32_t row = 0u;
-        if (!uia_cell_coords(span, idx, nullptr, &row, nullptr)) return kUiaElemNotAvail;
+        if (!uia_cell_coords(view, idx, nullptr, &row, nullptr)) return kUiaElemNotAvail;
         *pRetVal = static_cast<int>(row);
         return S_OK;
     });
@@ -2777,10 +2757,10 @@ HRESULT STDMETHODCALLTYPE uia_grid_item_get_col(IGridItemProvider* This, int* pR
     WinUiaNode* n = uia_owner(This);
     return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
         uint32_t idx = 0u;
-        if (!uia_live_node(n, &idx)) return kUiaElemNotAvail;
-        const auto span = frame_a11y_nodes(n->slot->ctx, n->slot->window);
+        A11ySnapshotView view{};
+        if (!uia_live_node(n, &idx, &view)) return kUiaElemNotAvail;
         uint32_t col = 0u;
-        if (!uia_cell_coords(span, idx, nullptr, nullptr, &col)) return kUiaElemNotAvail;
+        if (!uia_cell_coords(view, idx, nullptr, nullptr, &col)) return kUiaElemNotAvail;
         *pRetVal = static_cast<int>(col);
         return S_OK;
     });
@@ -2808,10 +2788,11 @@ HRESULT STDMETHODCALLTYPE uia_grid_item_get_grid(IGridItemProvider* This, IRawEl
     WinUiaNode* n = uia_owner(This);
     return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
         uint32_t idx = 0u;
-        if (!uia_live_node(n, &idx)) return kUiaElemNotAvail;
-        const auto span = frame_a11y_nodes(n->slot->ctx, n->slot->window);
+        A11ySnapshotView view{};
+        if (!uia_live_node(n, &idx, &view)) return kUiaElemNotAvail;
+        const auto span = view.nodes;
         uint32_t tbl_idx = UINT32_MAX;
-        if (!uia_cell_coords(span, idx, &tbl_idx, nullptr, nullptr) || tbl_idx >= span.size()) return kUiaElemNotAvail;
+        if (!uia_cell_coords(view, idx, &tbl_idx, nullptr, nullptr) || tbl_idx >= span.size()) return kUiaElemNotAvail;
         WinUiaNode* tbl = uia_get_or_create_node(n->slot, span[tbl_idx].id, false);
         if (!tbl) return E_OUTOFMEMORY;
         *pRetVal = reinterpret_cast<IRawElementProviderSimple*>(&tbl->simple);
@@ -2839,10 +2820,11 @@ HRESULT STDMETHODCALLTYPE uia_table_get_col_headers(ITableProvider* This, SAFEAR
     *pRetVal = nullptr;
     WinUiaNode* n = uia_owner(This);
     return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
-        const A11yNode* an = uia_live_node(n);
+        A11ySnapshotView view{};
+        const A11yNode* an = uia_live_node(n, nullptr, &view);
         if (!an) return kUiaElemNotAvail;
         const WindowUiState* ui = uia_window_ui(n->slot);
-        const auto span = frame_a11y_nodes(n->slot->ctx, n->slot->window);
+        const auto span = view.nodes;
         uint32_t col_cap = 0u;
         if (ui) {
             for (uint32_t ti = 0u; ti < ui->table_count; ++ti) {
@@ -2857,7 +2839,7 @@ HRESULT STDMETHODCALLTYPE uia_table_get_col_headers(ITableProvider* This, SAFEAR
             for (uint32_t c = 0u; c < col_cap; ++c) {
                 const uint32_t hid = uia_table_column_header_id(ui, an->id, c);
                 if (hid == 0u) break;
-                if (uia_find_index_by_id(span, hid) < span.size()) {
+                if (view.find_index(hid) < span.size()) {
                     if (WinUiaNode* hn = uia_get_or_create_node(n->slot, hid, false)) {
                         hdrs[count++] = reinterpret_cast<IUnknown*>(&hn->simple);
                     }
@@ -2890,14 +2872,15 @@ HRESULT STDMETHODCALLTYPE uia_table_item_get_col_headers(ITableItemProvider* Thi
     WinUiaNode* n = uia_owner(This);
     return uia_run_on_owner(n, [&]() noexcept -> HRESULT {
         uint32_t idx = 0u;
-        if (!uia_live_node(n, &idx)) return kUiaElemNotAvail;
-        const auto span = frame_a11y_nodes(n->slot->ctx, n->slot->window);
+        A11ySnapshotView view{};
+        if (!uia_live_node(n, &idx, &view)) return kUiaElemNotAvail;
+        const auto span = view.nodes;
         uint32_t tbl_idx = UINT32_MAX, col = 0u;
         IUnknown* hdrs[1] = {};
         uint32_t count = 0u;
-        if (uia_cell_coords(span, idx, &tbl_idx, nullptr, &col) && tbl_idx < span.size()) {
+        if (uia_cell_coords(view, idx, &tbl_idx, nullptr, &col) && tbl_idx < span.size()) {
             const uint32_t hid = uia_table_column_header_id(uia_window_ui(n->slot), span[tbl_idx].id, col);
-            if (hid != 0u && uia_find_index_by_id(span, hid) < span.size()) {
+            if (hid != 0u && view.find_index(hid) < span.size()) {
                 if (WinUiaNode* hn = uia_get_or_create_node(n->slot, hid, false)) {
                     hdrs[count++] = reinterpret_cast<IUnknown*>(&hn->simple);
                 }
@@ -3101,7 +3084,6 @@ WinUiaNode* uia_get_or_create_node(WinUiaSlot* slot, uint32_t elem_id, bool is_r
     n->hwnd = slot->hwnd;
     n->owner_tid = slot->owner_tid;
     n->element_id = elem_id;
-    n->snapshot_index = UINT32_MAX;
     n->ref_count = 1L;
     n->is_root = is_root;
     n->detached = 0L;
@@ -3146,7 +3128,8 @@ const WinUiaTrackedNode* uia_tracked_find(const WinUiaSlot* uia, uint32_t elem_i
     return nullptr;
 }
 
-bool uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, const WindowUiState& ui) noexcept {
+bool uia_tracked_rebuild(WinUiaSlot* uia, A11ySnapshotView view, const WindowUiState& ui) noexcept {
+    const auto span = view.nodes;
     const uint32_t n_nodes = static_cast<uint32_t>(span.size());
     const uint32_t want = (n_nodes < kUiaMaxTrackedNodes) ? n_nodes : kUiaMaxTrackedNodes;
     uint32_t cap = 64u;
@@ -3184,7 +3167,7 @@ bool uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, const 
     };
     // Always prioritize focused node and live-region nodes first.
     if (ui.focus_id != 0u) {
-        const uint32_t fi = uia_find_index_by_id(span, ui.focus_id);
+        const uint32_t fi = view.find_index(ui.focus_id);
         if (fi < n_nodes) insert(span[fi]);
     }
     for (uint32_t i = 0u; i < n_nodes && uia->prev_tracked_count < kUiaMaxTrackedNodes; ++i) {
@@ -3202,73 +3185,18 @@ bool uia_tracked_rebuild(WinUiaSlot* uia, std::span<const A11yNode> span, const 
     return true;
 }
 
-void uia_prune_nodes(WinUiaSlot& uia, std::span<const A11yNode> span) noexcept {
-    const auto providers = std::span(uia.nodes, uia.node_count);
-    bool all_current = true;
-    for (const auto* node : providers) {
-        if (!node->is_root &&
-            (node->snapshot_index >= span.size() || span[node->snapshot_index].id != node->element_id)) {
-            all_current = false;
-            break;
-        }
-    }
-    if (all_current) return;
-
-    struct ProviderMembership {
-        uint32_t id;
-        uint32_t index_plus_one;
-    };
-    // Index the existing providers, whose count is usually much smaller than the tree.
-    // Membership is determined from the published snapshot, independent of frame builders.
-    auto& arena = uia.ctx->frame_arena;
-    const size_t mark = arena.mark();
-    uint32_t cap = 1u;
-    ProviderMembership* slots = nullptr;
-    if (uia.node_count >= kUiaProviderIndexMinNodes && span.size() >= kUiaProviderIndexMinNodes) {
-        while (cap < uia.node_count * 2u) cap *= 2u;
-        slots = arena.alloc<ProviderMembership>(cap);
-    }
-    const auto slot = [&](uint32_t id) noexcept -> ProviderMembership& {
-        uint32_t i = hash_u32(id) & (cap - 1u);
-        while (slots[i].id && slots[i].id != id) i = (i + 1u) & (cap - 1u);
-        return slots[i];
-    };
-    if (slots) {
-        uint32_t missing = 0u;
-        for (const auto* node : providers) {
-            if (node->is_root) continue;
-            slot(node->element_id).id = node->element_id;
-            ++missing;
-        }
-        for (uint32_t i = 0u; i < span.size() && missing; ++i) {
-            const auto& an = span[i];
-            if (!an.id) continue;
-            auto& member = slot(an.id);
-            if (member.id && !member.index_plus_one) {
-                member.index_plus_one = i + 1u;
-                --missing;
-            }
-        }
-    }
-
+void uia_prune_nodes(WinUiaSlot& uia, A11ySnapshotView view) noexcept {
     uint32_t write = 0u;
-    for (auto* node : providers) {
-        if (node->is_root) {
+    for (auto* node : std::span(uia.nodes, uia.node_count)) {
+        if (node->is_root || view.find_index(node->element_id) != UINT32_MAX) {
             uia.nodes[write++] = node;
-            continue;
+        } else {
+            InterlockedExchange(&node->detached, 1L);
+            node->slot = nullptr;
+            uia_release(node);
         }
-        node->snapshot_index = slots ? slot(node->element_id).index_plus_one - 1u :
-                                      uia_find_index_by_id(span, node->element_id);
-        if (node->snapshot_index != UINT32_MAX) {
-            uia.nodes[write++] = node;
-            continue;
-        }
-        InterlockedExchange(&node->detached, 1L);
-        node->slot = nullptr;
-        uia_release(node);
     }
     uia.node_count = write;
-    arena.rewind(mark);
 }
 
 void uia_refresh_reduced_motion(Context* ctx, SDL_Window* win, bool force_redraw) noexcept {
@@ -3450,9 +3378,10 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
         return;
     }
     const WindowUiState& ui = slot->ui;
-    const auto span = frame_a11y_nodes(ctx, slot->window);
+    const auto view = frame_a11y_snapshot(ctx, slot->window);
+    const auto span = view.nodes;
     const auto reuse = ui.a11y_snapshot_reuse;
-    if (!reuse.order) uia_prune_nodes(*uia, span);
+    if (!reuse.order) uia_prune_nodes(*uia, view);
 
     const bool can_raise = g_win_uia.ok && g_win_uia.clients_listening && g_win_uia.clients_listening() && g_win_uia.raise_event;
     if (can_raise && ui.frame_a11y_actions) {
@@ -3629,7 +3558,7 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
     uia->has_prev_snapshot = true;
     uia->prev_node_count = count;
     uia->prev_struct_hash = struct_hash;
-    uia->tracking_current = uia_tracked_rebuild(uia, span, ui);
+    uia->tracking_current = uia_tracked_rebuild(uia, view, ui);
 }
 #endif // _WIN32 && ETCH_ENABLE_OS_A11Y
 
