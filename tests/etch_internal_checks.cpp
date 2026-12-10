@@ -2616,17 +2616,21 @@ bool verify_ime_clauses() noexcept {
     compose(long_preedit, 100, 4095, 1);
     check(ui.ime_preedit.count == 4096 && ime_clauses(ctx).back().byte_start == 4095, "long preedit retained");
 
-    const char* marked = "abcdefghijklmno";
+    const char* marked = "abWWWWWWWWWWWWWWWWyz";
     for (int which = 0; which < 4; ++which) {
         editor = which >= 2; wrap = (which & 1) != 0;
         compose("", 102, 0, 0); frame(); frame();
         set_text_selection(field, 0, 0);
-        compose(marked, 103, 2, 10); frame();
+        compose(marked, 103, 2, 16); frame();
         uint32_t thick = 0, thin = 0;
         const auto color = Prim::make_rect({}, {}, mark).style.y;
         for (auto& p : frame_prims(ctx)) if (p.style.y == color && p.bounds.z > 1.0f) {
             if (std::fabs(p.bounds.w - 3.0f) < .01f) ++thick;
             if (std::fabs(p.bounds.w - 1.0f) < .01f) ++thin;
+        }
+        if (!(thick >= (wrap ? 2u : 1u) && thin >= 1u)) {
+            std::fprintf(stderr, "ime_clauses[which=%d editor=%d wrap=%d]: thick=%u thin=%u\n",
+                which, int(editor), int(wrap), thick, thin);
         }
         check(thick >= (wrap ? 2u : 1u) && thin >= 1u, "target and input underlines across visual rows");
     }
