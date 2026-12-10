@@ -1340,13 +1340,20 @@ void end_frame(Context* ctx_arg) noexcept {
     if (!ctx->headless && ctx->active_window && SDL_GetKeyboardFocus() == ctx->active_window) {
         if (ctx->active_ui->ime_focused_id != 0u) {
             if (ctx->ime_active_window != ctx->active_window) {
-                if (ctx->ime_active_window) SDL_StopTextInput(ctx->ime_active_window);
+                if (ctx->ime_active_window) {
+                    if (auto* old_ui = window_ui(ctx, ctx->ime_active_window)) {
+                        detach_ime_client(*old_ui);
+                        old_ui->ime_input_started = false;
+                    }
+                    SDL_StopTextInput(ctx->ime_active_window);
+                }
                 ctx->ime_active_window = ctx->active_window;
                 ctx->active_ui->ime_input_started = false;
             }
             WindowUiState& ui = *ctx->active_ui;
             if (!ui.ime_input_started || ui.ime_properties != ui.applied_ime_properties) {
                 if (ui.ime_input_started) {
+                    detach_ime_client(ui);
                     SDL_ClearComposition(ctx->active_window);
                     SDL_StopTextInput(ctx->active_window);
                     ui.ime_input_started = false;
@@ -1378,12 +1385,14 @@ void end_frame(Context* ctx_arg) noexcept {
                     ui.ime_input_started = SDL_StartTextInputWithProperties(ctx->active_window, props);
                     SDL_DestroyProperties(props);
                     if (ui.ime_input_started) {
+                        if (settings.kind != TextInputKind::Password) attach_ime_client(ctx->active_window, ui);
                         ui.applied_ime_properties = settings;
                         ui.applied_ime_rect = {-1, -1, 0, 0};
                         ui.applied_ime_cursor = -1;
                     }
                 }
             } else if (ctx->active_ui->prev_ime_focused_id != 0u && ctx->active_ui->prev_ime_focused_id != ctx->active_ui->ime_focused_id) {
+                clear_ime_composition(ctx);
                 SDL_ClearComposition(ctx->active_window);
             }
 
@@ -1419,6 +1428,7 @@ void end_frame(Context* ctx_arg) noexcept {
             }
         } else if (ctx->active_ui->ime_input_started && ctx->ime_active_window == ctx->active_window) {
             ctx->ime_active_window = nullptr;
+            detach_ime_client(*ctx->active_ui);
             SDL_ClearComposition(ctx->active_window);
             SDL_StopTextInput(ctx->active_window);
             ctx->active_ui->ime_input_started = false;

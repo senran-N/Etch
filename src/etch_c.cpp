@@ -2041,6 +2041,20 @@ ETCH_API EtchStr etch_selected_text(uint32_t element_id, EtchArena* arena) {
     return from_cpp(out);
 }
 ETCH_API void etch_clear_text_selection(uint32_t element_id) { etch::clear_text_selection(element_id); }
+ETCH_API uint32_t etch_ime_clause_count(const EtchContext* ctx) {
+    return static_cast<uint32_t>(etch::ime_clauses(to_ctx(ctx)).size());
+}
+ETCH_API bool etch_ime_clause_at(const EtchContext* ctx, uint32_t index, EtchImeClause* out) {
+    const auto clauses = etch::ime_clauses(to_ctx(ctx));
+    if (!out || index >= clauses.size()) return false;
+    const auto& c = clauses[index];
+    *out = {c.byte_start, c.byte_end, static_cast<EtchImeClauseStyle>(c.style)};
+    return true;
+}
+ETCH_API EtchImeSurroundingText etch_ime_surrounding_text(const EtchContext* ctx) {
+    const auto d = etch::ime_surrounding_text(to_ctx(ctx));
+    return {from_cpp(d.text), d.document_byte_start, d.selection_start, d.selection_end};
+}
 ETCH_API EtchRect etch_ime_cursor_rect(const EtchContext* ctx) { return from_cpp(etch::ime_cursor_rect(to_ctx(ctx))); }
 ETCH_API void etch_request_text_input(uint32_t element_id, EtchRect ime_cursor_rect) { etch::request_text_input(element_id, to_cpp(ime_cursor_rect)); }
 ETCH_API EtchStr etch_typed_text(uint32_t element_id) { return from_cpp(etch::typed_text(element_id)); }

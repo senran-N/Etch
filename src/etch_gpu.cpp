@@ -1084,7 +1084,18 @@ bool run_kawase_step(
 }
 
 void destroy_window_ui_state(Context*, WindowUiState* ui) noexcept {
+    detach_ime_client(*ui);
     ui->ime_preedit.destroy();
+    ui->ime_runs.destroy();
+#ifdef _WIN32
+    ui->ime_imm_scratch.destroy();
+#endif
+    ui->ime_native.utf8.destroy();
+    ui->ime_native.clauses.destroy();
+    ui->ime_history.text.destroy();
+    ui->ime_history.clauses.destroy();
+    ui->ime_history.events.destroy();
+    ui->ime_document.overflow.destroy();
     free_window_ui_cold_arrays(ui);
     arena_destroy(&ui->a11y_arena);
     for (uint32_t i = 0; i < ui->vlist_count; ++i) free_vlist(&ui->vlists[i]);
@@ -4456,6 +4467,7 @@ void release_window_impl(Context* ctx, SDL_Window* window, bool destroying) noex
         if (slot.window != window) continue;
         detach_shader_surface_window(ctx, window);
         if (ctx->ime_active_window == window) {
+            detach_ime_client(slot.ui);
             SDL_StopTextInput(window); ctx->ime_active_window = nullptr;
         }
         if (ctx->mouse_capture_window == window) {

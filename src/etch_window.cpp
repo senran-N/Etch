@@ -3,6 +3,7 @@
 
 #if defined(_WIN32)
 #include <commctrl.h>
+#include <imm.h>
 #elif defined(__linux__) && !defined(__ANDROID__)
 #include <cerrno>
 #include <fcntl.h>
@@ -2240,3 +2241,170 @@ void c_bridge_set_window_refresh(Context* ctx, EtchWindowRefreshFn fn, void* use
     }
 }
 } // namespace etch
+
+namespace etch {
+#if defined(_WIN32)
+bool map_imm_clauses(ImeNativeCapture& n, const uint8_t* attrs, const uint32_t* boundaries, uint32_t boundary_words) noexcept {
+    n.clauses.clear();
+    uint32_t u = 0, boundary = 1;
+    for (uint32_t byte = 0; byte < n.utf8.count;) {
+        const uint32_t next = utf8_next_boundary(n.utf8.data, n.utf8.count, byte);
+        const uint8_t attr = attrs ? attrs[u] : ATTR_INPUT;
+        const ImeClauseStyle style = attr == ATTR_TARGET_CONVERTED || attr == ATTR_TARGET_NOTCONVERTED
+            ? ImeClauseStyle::Target : attr == ATTR_CONVERTED || attr == ATTR_FIXEDCONVERTED
+            ? ImeClauseStyle::Converted : ImeClauseStyle::Input;
+        bool split = false;
+        while (boundaries && boundary + 1 < boundary_words && boundaries[boundary] <= u) {
+            split |= boundaries[boundary++] == u;
+        }
+        if (!n.clauses.count || split || n.clauses.data[n.clauses.count - 1].style != style) {
+            if (!n.clauses.push({byte, next, style})) return false;
+        } else n.clauses.data[n.clauses.count - 1].byte_end = next;
+        u += next - byte == 4 ? 2u : 1u;
+        byte = next;
+    }
+    return true;
+}
+namespace {
+constexpr UINT_PTR kImeSubclass = 0x4554494du;
+
+void capture_imm_clauses(WindowUiState& ui, HIMC imc) noexcept {
+    auto& n = ui.ime_native;
+    n.owner = 0;
+    n.clauses.clear();
+    const LONG text_bytes = ImmGetCompositionStringW(imc, GCS_COMPSTR, nullptr, 0);
+    if (text_bytes <= 0 || (text_bytes & 1)) return;
+    const LONG attr_bytes = std::max<LONG>(0, ImmGetCompositionStringW(imc, GCS_COMPATTR, nullptr, 0));
+    const LONG boundary_bytes = std::max<LONG>(0, ImmGetCompositionStringW(imc, GCS_COMPCLAUSE, nullptr, 0));
+    if (!attr_bytes && !boundary_bytes) return;
+    const uint32_t text_words = (uint32_t(text_bytes) + 3) / 4, boundary_words = uint32_t(boundary_bytes) / 4;
+    auto& scratch = ui.ime_imm_scratch;
+    if (!scratch.reserve(text_words + boundary_words + (uint32_t(attr_bytes) + 3) / 4)) return;
+    auto* wide = reinterpret_cast<wchar_t*>(scratch.data);
+    auto* boundaries = scratch.data + text_words;
+    auto* attrs = reinterpret_cast<uint8_t*>(boundaries + boundary_words);
+    if (ImmGetCompositionStringW(imc, GCS_COMPSTR, wide, DWORD(text_bytes)) != text_bytes) return;
+    const LONG units = text_bytes / 2;
+    const bool have_attrs = attr_bytes >= units &&
+        ImmGetCompositionStringW(imc, GCS_COMPATTR, attrs, DWORD(attr_bytes)) == attr_bytes;
+    const bool have_boundaries = boundary_words >= 2 && !(boundary_bytes & 3) &&
+        ImmGetCompositionStringW(imc, GCS_COMPCLAUSE, boundaries, DWORD(boundary_bytes)) == boundary_bytes &&
+        boundaries[0] == 0 && boundaries[boundary_words - 1] == uint32_t(units);
+    if (!have_attrs && !have_boundaries) return;
+    const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, units, nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0 || !n.utf8.reserve(uint32_t(bytes))) return;
+    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, units, n.utf8.data, bytes, nullptr, nullptr);
+    n.utf8.count = uint32_t(bytes);
+    if (!map_imm_clauses(n, have_attrs ? attrs : nullptr, have_boundaries ? boundaries : nullptr, boundary_words)) return;
+    n.owner = ui.focus_id;
+}
+
+LRESULT imm_document_request(WindowUiState& ui, WPARAM request, RECONVERTSTRING* out) noexcept {
+    const auto doc = ime_document_view(ui);
+    if (!doc.text.chars) return 0;
+    if (request == IMR_CONFIRMRECONVERTSTRING) {
+        if (!out || ui.ime_reconvert_owner != ui.focus_id || ui.ime_reconvert_origin != doc.document_byte_start ||
+            doc.text.length > INT_MAX || out->dwVersion || out->dwSize < sizeof(*out) ||
+            out->dwStrOffset < sizeof(*out) || out->dwStrOffset > out->dwSize || (out->dwStrOffset & 1) ||
+            out->dwStrLen > (out->dwSize - out->dwStrOffset) / sizeof(wchar_t)) return 0;
+        const auto* w = reinterpret_cast<const wchar_t*>(reinterpret_cast<const uint8_t*>(out) + out->dwStrOffset);
+        // Confirm only against the same document. Edits between the two requests invalidate the proposal.
+        const int wanted = doc.text.length ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, doc.text.chars,
+            int(doc.text.length), nullptr, 0) : 0;
+        if (wanted < 0 || uint32_t(wanted) != out->dwStrLen ||
+            (out->dwCompStrOffset & 1) || out->dwCompStrOffset / 2 > out->dwStrLen ||
+            out->dwCompStrLen > out->dwStrLen - out->dwCompStrOffset / 2) return 0;
+        auto& scratch = ui.ime_imm_scratch;
+        if (!scratch.reserve((uint32_t(wanted) + 1u) / 2u)) return 0;
+        if (wanted && (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, doc.text.chars, int(doc.text.length),
+            reinterpret_cast<wchar_t*>(scratch.data), wanted) != wanted ||
+            std::memcmp(w, scratch.data, size_t(wanted) * sizeof(wchar_t)))) return 0;
+        const uint32_t first = out->dwCompStrOffset / 2, last = first + out->dwCompStrLen;
+        const uint32_t lo = ime_byte_from_utf16(doc.text, first), hi = ime_byte_from_utf16(doc.text, last);
+        return ime_utf16_from_byte(doc.text, lo) == first && ime_utf16_from_byte(doc.text, hi) == last &&
+            ime_reselect(ui, lo, hi);
+    }
+    const bool marked = request == IMR_DOCUMENTFEED && ui.ime_preedit.count && ui.ime_owner == ui.focus_id;
+    const Str prefix = {doc.text.chars, doc.selection_start};
+    const Str selected = marked ? Str{ui.ime_preedit.data, ui.ime_preedit.count}
+        : Str{doc.text.chars + doc.selection_start, doc.selection_end - doc.selection_start};
+    const Str suffix = {doc.text.chars + doc.selection_end, doc.text.length - doc.selection_end};
+    const uint32_t before = ime_utf16_from_byte(prefix, prefix.length);
+    const uint32_t comp = ime_utf16_from_byte(selected, selected.length);
+    const uint64_t total = uint64_t(before) + comp + ime_utf16_from_byte(suffix, suffix.length);
+    const uint64_t needed = sizeof(RECONVERTSTRING) + (total + 1u) * sizeof(wchar_t);
+    if (needed > UINT32_MAX) return 0;
+    if (!out) return LRESULT(needed);
+    if (out->dwSize < needed || out->dwVersion) return 0;
+    *out = {};
+    out->dwSize = DWORD(needed); out->dwStrLen = DWORD(total); out->dwStrOffset = sizeof(*out);
+    out->dwCompStrOffset = before * sizeof(wchar_t); out->dwCompStrLen = comp;
+    out->dwTargetStrOffset = out->dwCompStrOffset; out->dwTargetStrLen = comp;
+    if (marked) {
+        for (const auto& run : std::span<const ImeClause>(ui.ime_runs.data, ui.ime_runs.count)) {
+            if (run.style != ImeClauseStyle::Target) continue;
+            const auto start = ime_utf16_from_byte(selected, run.byte_start);
+            out->dwTargetStrOffset = (before + start) * sizeof(wchar_t);
+            out->dwTargetStrLen = ime_utf16_from_byte(selected, run.byte_end) - start;
+            break;
+        }
+    }
+    auto* p = reinterpret_cast<wchar_t*>(out + 1);
+    for (Str part : {prefix, selected, suffix}) {
+        if (!part.length) continue;
+        if (part.length > INT_MAX) return 0;
+        const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, part.chars, int(part.length),
+            p, int(std::min<uint64_t>(total, INT_MAX)));
+        if (!count) return 0;
+        p += count;
+    }
+    *p = 0;
+    if (request == IMR_RECONVERTSTRING) {
+        ui.ime_reconvert_owner = ui.focus_id;
+        ui.ime_reconvert_origin = doc.document_byte_start;
+    }
+    return LRESULT(needed);
+}
+
+LRESULT CALLBACK ime_window_proc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR ref) {
+    auto& ui = *reinterpret_cast<WindowUiState*>(ref);
+    if (msg == WM_IME_REQUEST && (w == IMR_DOCUMENTFEED || w == IMR_RECONVERTSTRING || w == IMR_CONFIRMRECONVERTSTRING))
+        return imm_document_request(ui, w, reinterpret_cast<RECONVERTSTRING*>(l));
+    if (msg == WM_IME_COMPOSITION && (l & (GCS_COMPSTR | GCS_COMPATTR | GCS_COMPCLAUSE))) {
+        auto& n = ui.ime_native;
+        begin_ime_native_capture(ui);
+        if (HIMC imc = ImmGetContext(hwnd)) {
+            capture_imm_clauses(ui, imc);
+            ImmReleaseContext(hwnd, imc);
+        }
+        if (!(l & GCS_COMPSTR)) refresh_ime_attributes(ui);
+        n.begin_ns = SDL_GetTicksNS(); n.end_ns = UINT64_MAX;
+        const LRESULT result = DefSubclassProc(hwnd, msg, w, l);
+        n.end_ns = SDL_GetTicksNS();
+        return result;
+    }
+    if (msg == WM_KILLFOCUS || msg == WM_NCDESTROY) {
+        ui.ime_document.owner = ui.ime_native.owner = ui.ime_reconvert_owner = 0;
+        ui.ime_history.clear();
+        if (msg == WM_NCDESTROY) { RemoveWindowSubclass(hwnd, ime_window_proc, id); ui.ime_platform_client = nullptr; }
+    }
+    return DefSubclassProc(hwnd, msg, w, l);
+}
+}
+void attach_ime_client(SDL_Window* window, WindowUiState& ui) noexcept {
+    auto hwnd = static_cast<HWND>(SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr));
+    if (hwnd && SetWindowSubclass(hwnd, ime_window_proc, kImeSubclass, reinterpret_cast<DWORD_PTR>(&ui)))
+        ui.ime_platform_client = hwnd;
+}
+void detach_ime_client(WindowUiState& ui) noexcept {
+    if (ui.ime_platform_client) RemoveWindowSubclass(static_cast<HWND>(ui.ime_platform_client), ime_window_proc, kImeSubclass);
+    ui.ime_platform_client = nullptr;
+    ui.ime_reconvert_owner = 0;
+    ui.ime_native.owner = 0;
+    ui.ime_history.clear();
+}
+#elif !defined(SDL_PLATFORM_MACOS)
+void attach_ime_client(SDL_Window*, WindowUiState&) noexcept {}
+void detach_ime_client(WindowUiState&) noexcept {}
+#endif
+}

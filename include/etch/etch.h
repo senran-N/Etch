@@ -3265,6 +3265,15 @@ void set_text_selection(uint32_t element_id, uint32_t anchor_byte, uint32_t curs
 bool has_text_selection(uint32_t element_id = 0) noexcept;
 Str selected_text(uint32_t element_id = 0, Arena* arena = nullptr) noexcept;
 void clear_text_selection(uint32_t element_id = 0) noexcept;
+enum class ImeClauseStyle : uint8_t { Input, Converted, Target };
+struct ImeClause { uint32_t byte_start, byte_end; ImeClauseStyle style; };
+struct ImeSurroundingText {
+    Str text = {};              // Borrowed UTF-8 context around the selection.
+    uint32_t document_byte_start = 0, selection_start = 0, selection_end = 0;
+};
+// Byte offsets are local to their respective strings. Views expire on the next edit or frame.
+std::span<const ImeClause> ime_clauses(const Context* ctx = nullptr) noexcept;
+ImeSurroundingText ime_surrounding_text(const Context* ctx = nullptr) noexcept;
 Rect ime_cursor_rect(const Context* ctx = nullptr) noexcept;
 void request_text_input(uint32_t element_id, Rect ime_cursor_rect = {}) noexcept;
 Str typed_text(uint32_t element_id = 0) noexcept;

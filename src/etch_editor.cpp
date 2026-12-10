@@ -2523,6 +2523,7 @@ struct CodeEditorExtra {
     double scroll = 0.0, total_h = 0.0;
     float scroll_x = 0.0f, stride = 20.0f, gutter = 60.0f, wrap_w = 0.0f;
     Str composition = {};
+    std::span<const ImeClause> clauses = {};
     uint32_t comp_cursor = 0u, comp_selection = 0u;
     Str ghost_text = {};
     Str search_query = {};
@@ -3836,7 +3837,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     uint32_t preedit_row = UINT32_MAX;
     double preedit_delta_h = 0.0;
     float comp_active_h = stride;
-    if (vc && focus && !d.read_only && ui.ime_preedit.count > 0u) {
+    if (vc && focus && !d.read_only && ui.ime_owner == d.id && ui.ime_preedit.count > 0u) {
         const TextLineCol pos = text_buffer_line_col(b, c);
         if (!ed_is_line_folded(ext, pos.line)) {
             preedit_row = ed_visible_row(ext, pos.line);
@@ -4098,7 +4099,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
             cold->edit_wrap_affinity = (wrap_w > 0.0f) && hit_aff;
         }
         cold->edit_preferred_x = -1.0f;
-        if (ws->pressed_this_frame && focus && ui.ime_preedit.count > 0u) {
+        if (ws->pressed_this_frame && focus && ui.ime_owner == d.id && ui.ime_preedit.count > 0u) {
             cancel_ime_composition(ctx);
         }
     }
@@ -5337,7 +5338,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     sanitize_extra_cursors();
     const auto lc = text_buffer_line_col(b, c);
 
-    const bool composing = focus && !d.read_only && ui.ime_preedit.count > 0u;
+    const bool composing = focus && !d.read_only && ui.ime_owner == d.id && ui.ime_preedit.count > 0u;
     const uint32_t post_lines = tb_lines(b);
 
     const uint32_t visible_line_count = ed_visible_row(ext, post_lines);
@@ -5884,6 +5885,11 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
 
     if (composing) {
         e->composition = ctx->frame_arena.push_str(ui.ime_preedit.data, ui.ime_preedit.count);
+        const auto clauses = ime_clauses(ctx);
+        if (auto* copy = ctx->frame_arena.alloc_uninit<ImeClause>(clauses.size())) {
+            if (!clauses.empty()) std::memcpy(copy, clauses.data(), clauses.size_bytes());
+            e->clauses = {copy, clauses.size()};
+        }
         e->comp_cursor = ui.ime_comp_cursor_byte;
         e->comp_selection = ui.ime_comp_sel_len_byte;
     }
@@ -5920,6 +5926,19 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
             stride,
         };
         ui.ime_cursor_offset_win = 0;
+        const uint32_t lo = std::min(c, a), hi = std::max(c, a), len = tb_len(b);
+        auto& doc = ui.ime_document;
+        const uint64_t identity = tb_document_id(b);
+        if (doc.owner != d.id || doc.editor_identity != identity || doc.editor_revision != b->version ||
+            lo != doc.origin + doc.selection_start || hi != doc.origin + doc.selection_end) {
+            const uint32_t start = tb_clamp(b, lo - std::min(lo, kImeContextMargin));
+            const uint32_t stop = tb_clamp(b, hi + std::min(len - hi, kImeContextMargin));
+            if (char* out = ime_document_storage(ui, d.id, start, stop, a, c)) {
+                tb_copy(b, start, stop, out);
+                doc.editor_identity = identity;
+                doc.editor_revision = b->version;
+            }
+        }
     }
     const uint32_t summary_start = tb_start(b, lc.line), summary_end = text_buffer_line_end(b, lc.line);
     char summary[256];
@@ -6122,6 +6141,21 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
     const float eff_span = scaled_font_span_px(ctx, d.font_id, d.font_size_px);
     const float lead_y = std::fmax(0.0f, (e->stride - eff_span) * 0.5f);
     const float asc = (slot != kInvalidFont ? ctx->atlas.slots[slot].ascent_em * d.font_size_px : d.font_size_px * 0.8f) * dpi + lead_y * dpi;
+    const auto underline_preedit = [&](Str row, uint32_t offset, uint32_t begin, uint32_t end, float ox, float y,
+                                       const ClipEntry& cp) {
+        auto it = std::lower_bound(e->clauses.begin(), e->clauses.end(), begin,
+            [](const ImeClause& clause, uint32_t pos) { return clause.byte_end <= pos; });
+        for (; it != e->clauses.end() && it->byte_start < end; ++it) {
+            const uint32_t lo = std::max(it->byte_start, begin), hi = std::min(it->byte_end, end);
+            const float x0 = editor_x(ctx, d, row, offset + lo - begin);
+            const float x1 = editor_x(ctx, d, row, offset + hi - begin);
+            const float gap = hi == it->byte_end && hi < e->composition.length ? 1.0f : 0.0f;
+            const float width = std::fabs(x1 - x0) - gap;
+            const float h = it->style == ImeClauseStyle::Target ? 2.5f : 1.0f;
+            if (width > 0) push_prim(ctx, Prim::make_rect({(ox + std::min(x0, x1)) * dpi,
+                (y + e->stride - 1.0f - h) * dpi, width * dpi, h * dpi}, cp.rect, d.composition_color));
+        }
+    };
     const auto glyph = [&](Str s, Color color, uint16_t font, float x, float y, const ClipEntry& cp) noexcept {
         float px = 0.0f, py = 0.0f;
         emit_utf8_glyph_run(ctx, font, s.chars, s.length, d.font_size_px, 0.0f, asc, e->stride, color, x, y, 0.0f, 0.0f, cp, dpi, false, false, &px, &py, d.tab_width);
@@ -6453,7 +6487,7 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
                     const float cz = editor_x(ctx, d, e->composition, e->comp_cursor + e->comp_selection);
                     push_prim(ctx, Prim::make_rect({ (x + ca) * dpi, y * dpi, (cz - ca) * dpi, e->stride * dpi }, clip.rect, d.selection_color));
                     glyph(e->composition, d.composition_color, d.font_id, x, y, clip);
-                    push_prim(ctx, Prim::make_rect({ x * dpi, (y + e->stride - 2.0f) * dpi, preedit_width * dpi, dpi }, clip.rect, d.composition_color));
+                    underline_preedit(e->composition, 0, 0, e->composition.length, x, y, clip);
                     caret_x += ca;
                 }
                 if (ctx->active_ui->caret_blink_on) {
@@ -6666,7 +6700,7 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
                         }
                         glyph({ draw_str.chars + cs, ce - cs }, d.composition_color, d.font_id, cx0, sy, clip);
                         if (cx1 > cx0) {
-                            push_prim(ctx, Prim::make_rect({ cx0 * dpi, (sy + e->stride - 2.0f) * dpi, (cx1 - cx0) * dpi, dpi }, clip.rect, d.composition_color));
+                            underline_preedit(sub_str, cs - sub.start, cs - caret, ce - caret, ox, sy, clip);
                             if (!comp_rect_set || (has_caret && sub.sub_idx == csub.sub_idx)) {
                                 comp_rect_set = true;
                                 comp_first_x = cx0;

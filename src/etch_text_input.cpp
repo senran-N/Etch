@@ -479,6 +479,8 @@ void clear_ime_composition(Context* ctx) noexcept {
         return;
     }
     ctx->active_ui->ime_preedit.clear();
+    ctx->active_ui->ime_runs.clear();
+    ctx->active_ui->ime_owner = 0;
     ctx->active_ui->ime_comp_cursor_byte = 0u;
     ctx->active_ui->ime_comp_sel_len_byte = 0u;
 }
@@ -1834,7 +1836,7 @@ void emit_text_input_command(
     const TextInnerGeom geom = compute_text_inner_geom(ctx, box_logical, desc);
     const Corners rad_px = scale_corners(desc.radius, dpi);
     const bool is_focused = ti->is_focused;
-    const bool composing = is_focused && !desc.read_only && !desc.password && ctx->active_ui->ime_preedit.count > 0u;
+    const bool composing = is_focused && !desc.read_only && !desc.password && ctx->active_ui->ime_owner == desc.id && ctx->active_ui->ime_preedit.count > 0u;
 
     if (is_focused && desc.focus_border_color.a > 0u && desc.focus_border_width > 0.0f && desc.focus_glow_blur > 0.0f) {
         const Color glow_col = Color::rgba8(desc.focus_border_color.r, desc.focus_border_color.g, desc.focus_border_color.b, 80u);
@@ -1905,6 +1907,24 @@ void emit_text_input_command(
     const float ascender_px = (slot_idx != kInvalidFont)
         ? (ctx->atlas.slots[slot_idx].ascent_em * phys_px)
         : (phys_px * 0.8f);
+
+    const auto underline_preedit = [&](uint32_t begin, uint32_t end, float x, float bottom) {
+        const auto& ui = *ctx->active_ui;
+        const auto runs = ime_clauses(ctx);
+        auto it = std::lower_bound(runs.begin(), runs.end(), begin,
+            [](const ImeClause& clause, uint32_t pos) { return clause.byte_end <= pos; });
+        for (; it != runs.end() && it->byte_start < end; ++it) {
+            const uint32_t lo = std::max(it->byte_start, begin), hi = std::min(it->byte_end, end);
+            float left = 0.0f, right = 0.0f;
+            measure_line_segment_x(ctx, desc.font_id, ui.ime_preedit.data + begin, end - begin,
+                lo - begin, hi - begin, base_px, desc.letter_spacing, false, false, &left, &right, nullptr);
+            const float thick = it->style == ImeClauseStyle::Target ? 2.5f : 1.0f;
+            const float gap = hi == it->byte_end && hi < ui.ime_preedit.count ? 1.0f : 0.0f;
+            const float width = std::fabs(right - left) - gap;
+            if (width > 0) push_prim(ctx, Prim::make_rect({(x + std::min(left, right)) * dpi,
+                (bottom - thick) * dpi, width * dpi, thick * dpi}, inner_clip.rect, desc.composition_color));
+        }
+    };
 
     const char* s = ti->committed_text.chars ? ti->committed_text.chars : "";
     const uint32_t len = ti->committed_text.length;
@@ -2136,15 +2156,8 @@ void emit_text_input_command(
                                     base_px, desc.letter_spacing, ascender_px, geom.line_adv,
                                     desc.composition_color, geom.origin_x, geom.origin_y, scroll_x, scroll_y,
                                     inner_clip, dpi, false, false, &px, &sub_py);
-                                if (px > comp_sx) {
-                                    const Rect uline = {
-                                        (geom.origin_x + comp_sx - scroll_x) * dpi,
-                                        (geom.origin_y + py + geom.line_h - scroll_y + 0.5f) * dpi,
-                                        (px - comp_sx) * dpi,
-                                        (1.5f * dpi > 1.0f) ? (1.5f * dpi) : 1.0f,
-                                    };
-                                    push_prim(ctx, Prim::make_rect(uline, inner_clip.rect, desc.composition_color));
-                                }
+                                underline_preedit(cs - rel_c, ce - rel_c,
+                                    geom.origin_x + comp_sx - scroll_x, geom.origin_y + py + geom.line_h - scroll_y + 2.0f);
                             }
                             if (!caret_set && (caret_spliced < sub.end || (caret_spliced == sub.end && (sub.end >= spliced_len || comp_len == 0u)))) {
                                 caret_set = true;
@@ -2253,15 +2266,8 @@ void emit_text_input_command(
             desc.composition_color, geom.origin_x, geom.origin_y, scroll_x, scroll_y,
             inner_clip, dpi, false, false, &pen_x, &pen_y);
 
-        if (comp_w > 0.0f) {
-            const Rect uline = {
-                (geom.origin_x + comp_start_x - scroll_x) * dpi,
-                (geom.origin_y + comp_start_y + geom.line_h - scroll_y + 0.5f) * dpi,
-                comp_w * dpi,
-                (1.5f * dpi > 1.0f) ? (1.5f * dpi) : 1.0f,
-            };
-            push_prim(ctx, Prim::make_rect(uline, inner_clip.rect, desc.composition_color));
-        }
+        underline_preedit(0, ctx->active_ui->ime_preedit.count, geom.origin_x + comp_start_x - scroll_x,
+            geom.origin_y + comp_start_y + geom.line_h - scroll_y + 2.0f);
 
         if (c_byte < len) {
             emit_committed_highlights(c_byte, len, pen_x, pen_y);
@@ -2806,6 +2812,160 @@ void clear_text_selection(uint32_t element_id) noexcept {
     if (auto* ws = state_map_find(&ctx->active_ui->states,element_id ? element_id : ctx->active_ui->focus_id); ws && ws->cold) {
         ws->cold->edit_sel_anchor = ws->cold->edit_cursor; request_redraw(ctx);
     }
+}
+
+uint32_t ime_byte_from_utf16(Str text, uint32_t units) noexcept {
+    uint32_t byte = 0;
+    while (byte < text.length && units) {
+        const uint32_t next = utf8_next_boundary(text.chars, text.length, byte);
+        const uint32_t width = next - byte == 4u ? 2u : 1u;
+        if (units < width) break;
+        units -= width;
+        byte = next;
+    }
+    return byte;
+}
+
+uint32_t ime_utf16_from_byte(Str text, uint32_t byte) noexcept {
+    const uint32_t end = utf8_clamp_boundary(text.chars, text.length, byte);
+    uint32_t units = 0;
+    for (uint32_t i = 0; i < end;) {
+        const uint32_t next = utf8_next_boundary(text.chars, text.length, i);
+        units += next - i == 4u ? 2u : 1u;
+        i = next;
+    }
+    return units;
+}
+
+char* ime_document_storage(WindowUiState& ui, uint32_t owner, uint32_t origin, uint32_t end,
+                           uint32_t anchor, uint32_t cursor) noexcept {
+    auto& d = ui.ime_document;
+    d.length = end - origin;
+    if (d.length >= sizeof(d.local) && (d.length == UINT32_MAX || !d.overflow.reserve(d.length + 1u))) {
+        d.owner = 0;
+        return nullptr;
+    }
+    d.owner = owner;
+    d.editor_identity = 0;
+    d.origin = origin;
+    d.selection_start = std::min(anchor, cursor) - origin;
+    d.selection_end = std::max(anchor, cursor) - origin;
+    d.bytes()[d.length] = 0;
+    return d.bytes();
+}
+
+ImeSurroundingText ime_document_view(const WindowUiState& ui) noexcept {
+    const auto& d = ui.ime_document;
+    if (!d.owner || d.owner != ui.focus_id || d.owner != ui.ime_focused_id ||
+        ui.ime_properties.kind == TextInputKind::Password) return {};
+    return {{d.bytes(), d.length}, d.origin, d.selection_start, d.selection_end};
+}
+
+bool ime_reselect(WindowUiState& ui, uint32_t lo, uint32_t hi) noexcept {
+    const auto d = ime_document_view(ui);
+    if (!d.text.chars || hi < lo || hi > d.text.length ||
+        utf8_clamp_boundary(d.text.chars, d.text.length, lo) != lo ||
+        utf8_clamp_boundary(d.text.chars, d.text.length, hi) != hi) return false;
+    WidgetState* ws = state_map_find(&ui.states, ui.focus_id);
+    if (!ws || !ws->cold) return false;
+    ws->cold->edit_sel_anchor = d.document_byte_start + lo;
+    ws->cold->edit_cursor = d.document_byte_start + hi;
+    ui.ime_document.selection_start = lo;
+    ui.ime_document.selection_end = hi;
+    return true;
+}
+
+void begin_ime_native_capture(WindowUiState& ui) noexcept {
+    auto& n = ui.ime_native;
+    auto& h = ui.ime_history;
+    if (!SDL_HasEvent(SDL_EVENT_TEXT_EDITING)) h.clear();
+    else if (n.owner && n.clauses.count && n.end_ns) {
+        if (h.first && h.first >= h.events.count / 2u) {
+            const auto rec = h.events.data[h.first];
+            const uint32_t t = rec.text_offset, c = rec.clause_offset;
+            std::memmove(h.text.data, h.text.data + t, h.text.count - t);
+            std::memmove(h.clauses.data, h.clauses.data + c, (h.clauses.count - c) * sizeof(ImeClause));
+            h.text.count -= t; h.clauses.count -= c;
+            h.events.count -= h.first;
+            std::memmove(h.events.data, h.events.data + h.first, h.events.count * sizeof(ImeNativeRecord));
+            for (uint32_t i = 0; i < h.events.count; ++i) {
+                h.events.data[i].text_offset -= t;
+                h.events.data[i].clause_offset -= c;
+            }
+            h.first = 0;
+        }
+        const uint32_t t = h.text.count, c = h.clauses.count;
+        if (n.utf8.count <= UINT32_MAX - t && n.clauses.count <= UINT32_MAX - c &&
+            h.text.reserve(t + n.utf8.count) && h.clauses.reserve(c + n.clauses.count) &&
+            h.events.push({n.begin_ns, n.end_ns, n.owner, t, n.utf8.count, c, n.clauses.count})) {
+            std::memcpy(h.text.data + t, n.utf8.data, n.utf8.count);
+            std::memcpy(h.clauses.data + c, n.clauses.data, n.clauses.count * sizeof(ImeClause));
+            h.text.count += n.utf8.count;
+            h.clauses.count += n.clauses.count;
+        }
+    }
+    n.owner = 0;
+    n.clauses.clear();
+}
+
+static bool use_native_ime_runs(WindowUiState& ui, uint32_t owner, Str text,
+                                 std::span<const ImeClause> clauses) noexcept {
+    if (!owner || owner != ui.ime_owner || owner != ui.focus_id || clauses.empty() ||
+        text.length != ui.ime_preedit.count || std::memcmp(text.chars, ui.ime_preedit.data, text.length)) return false;
+    const auto count = static_cast<uint32_t>(clauses.size());
+    if (!ui.ime_runs.reserve(count, 4)) return false;
+    std::memcpy(ui.ime_runs.data, clauses.data(), clauses.size_bytes());
+    ui.ime_runs.count = count;
+    return true;
+}
+
+void accept_ime_native(WindowUiState& ui, uint64_t stamp) noexcept {
+    ui.ime_runs.clear();
+    auto& h = ui.ime_history;
+    bool used = false;
+    while (stamp && h.first < h.events.count && stamp >= h.events.data[h.first].begin_ns) {
+        const auto& rec = h.events.data[h.first++];
+        if (stamp <= rec.end_ns && use_native_ime_runs(ui, rec.owner,
+                {h.text.data + rec.text_offset, rec.text_len}, {h.clauses.data + rec.clause_offset, rec.clause_count})) {
+            used = true; break;
+        }
+    }
+    if (h.first == h.events.count) h.clear();
+    if (used) return;
+    auto& n = ui.ime_native;
+    if (stamp && stamp >= n.begin_ns && stamp <= n.end_ns &&
+        use_native_ime_runs(ui, n.owner, {n.utf8.data, n.utf8.count}, {n.clauses.data, n.clauses.count})) {
+        n.owner = 0;
+        return;
+    }
+    const uint32_t start = ui.ime_comp_cursor_byte, end = start + ui.ime_comp_sel_len_byte;
+    if (!ui.ime_runs.reserve(3, 4)) return;
+    if (!ui.ime_comp_sel_len_byte) {
+        ui.ime_runs.push({0, ui.ime_preedit.count, ImeClauseStyle::Input});
+    } else {
+        if (start) ui.ime_runs.push({0, start, ImeClauseStyle::Input});
+        ui.ime_runs.push({start, end, ImeClauseStyle::Target});
+        if (end < ui.ime_preedit.count) ui.ime_runs.push({end, ui.ime_preedit.count, ImeClauseStyle::Input});
+    }
+}
+
+void refresh_ime_attributes(WindowUiState& ui) noexcept {
+    const auto& n = ui.ime_native;
+    if (ui.ime_preedit.count && use_native_ime_runs(ui, n.owner, {n.utf8.data, n.utf8.count}, {n.clauses.data, n.clauses.count}))
+        ui.redraw_budget = std::max(ui.redraw_budget, 2u);
+}
+
+std::span<const ImeClause> ime_clauses(const Context* ctx_arg) noexcept {
+    const Context* ctx = ctx_arg ? ctx_arg : current_context();
+    if (!ctx || !ctx->active_ui) return {};
+    const auto& ui = *ctx->active_ui;
+    if (!ui.ime_owner || ui.ime_owner != ui.focus_id || ui.ime_properties.kind == TextInputKind::Password) return {};
+    return {ui.ime_runs.data, ui.ime_runs.count};
+}
+
+ImeSurroundingText ime_surrounding_text(const Context* ctx_arg) noexcept {
+    const Context* ctx = ctx_arg ? ctx_arg : current_context();
+    return ctx && ctx->active_ui ? ime_document_view(*ctx->active_ui) : ImeSurroundingText{};
 }
 
 Rect ime_cursor_rect(const Context* ctx_arg) noexcept {
@@ -3632,6 +3792,13 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         }
     }
 
+    if (is_focused && writable && ui.ime_properties.kind != TextInputKind::Password) {
+        const uint32_t lo = std::min(cursor, anchor), hi = std::max(cursor, anchor);
+        const uint32_t start = utf8_clamp_boundary(buf, len, lo - std::min(lo, kImeContextMargin));
+        const uint32_t end = utf8_clamp_boundary(buf, len, hi + std::min(len - hi, kImeContextMargin));
+        if (char* out = ime_document_storage(ui, desc.id, start, end, anchor, cursor))
+            std::memcpy(out, buf + start, end - start);
+    }
     const Str committed_slice = (buf && len > 0u) ? ctx->frame_arena.push_str(buf, len) : Str{};
     if (cold) {
         cold->sel_text_ptr = committed_slice.chars;
@@ -3640,7 +3807,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         cold->sel_text_static = false;
     }
     if (!is_focused && ctx->active_ui->ime_focused_id==desc.id) ctx->active_ui->ime_focused_id=0;
-    const bool composing = is_focused && !desc.read_only && !desc.password && ctx->active_ui->ime_preedit.count > 0u;
+    const bool composing = is_focused && !desc.read_only && !desc.password && ctx->active_ui->ime_owner == desc.id && ctx->active_ui->ime_preedit.count > 0u;
     Rect caret_rect = {};
     if (is_focused && ws && ws->last_box_logical.w > 0.0f) {
         const TextInnerGeom pre_geom = compute_text_inner_geom(ctx, ws->last_box_logical, desc);

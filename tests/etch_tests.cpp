@@ -947,7 +947,12 @@ static bool gpu_suite() noexcept {
     destroy_context(vk);set_current_context(nullptr);
     return ok;
 }
+namespace etch { bool verify_ime_clauses() noexcept; }
 int main(int argc,char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--suite=ime_clauses") == 0) {
+        ensure_test_video();
+        return finish_tests(etch::verify_ime_clauses() ? 0 : 1);
+    }
     if (argc == 2 && std::strcmp(argv[1], "--suite=os_drag_source") == 0)
         return os_drag_source_without_window() ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--suite=mobile_interactions") == 0)

@@ -960,6 +960,8 @@ inline constexpr uint32_t kHudHistorySamples = 64u;
 inline constexpr uint32_t kCursorCount = 10u;
 inline constexpr uint32_t kMaxTextOpsPerFrame = 16384u;
 inline constexpr uint32_t kMaxPendingTextBytes = 16u * 1024u * 1024u;
+// The OS queries a local document around the complete selection; align the context edges to scalars.
+inline constexpr uint32_t kImeContextMargin = 64u;
 inline constexpr uint32_t kMaxKeyEventsPerFrame = 32u;
 inline constexpr uint32_t kMaxChromeClientRects = 16384u;
 inline constexpr uint32_t kMaxDragLabelBytes = 64u;
@@ -2071,6 +2073,32 @@ struct TextInputProperties {
     bool operator==(const TextInputProperties&) const noexcept = default;
 };
 
+struct ImeNativeRecord {
+    uint64_t begin_ns, end_ns;
+    uint32_t owner, text_offset, text_len, clause_offset, clause_count;
+};
+struct ImeNativeHistory {
+    PodBuf<ImeNativeRecord> events = {};
+    PodBuf<char> text = {};
+    PodBuf<ImeClause> clauses = {};
+    uint32_t first = 0;
+    void clear() noexcept { events.clear(); text.clear(); clauses.clear(); first = 0; }
+};
+struct ImeNativeCapture {
+    PodBuf<char> utf8 = {};
+    PodBuf<ImeClause> clauses = {};
+    uint32_t owner = 0;
+    uint64_t begin_ns = 0, end_ns = 0;
+};
+struct ImeDocument {
+    uint32_t owner = 0, origin = 0, length = 0, selection_start = 0, selection_end = 0;
+    uint64_t editor_identity = 0, editor_revision = 0;
+    char local[2u * kImeContextMargin + 8u] = {};
+    PodBuf<char> overflow = {};
+    char* bytes() noexcept { return length < sizeof(local) ? local : overflow.data; }
+    const char* bytes() const noexcept { return length < sizeof(local) ? local : overflow.data; }
+};
+
 struct WindowUiState {
     SafeAreaInsets safe_area_insets = {};
     SafeAreaInsets keyboard_insets = {};
@@ -2329,6 +2357,16 @@ struct WindowUiState {
     uint32_t      frame_text_utf8_len = 0;
 
     PodBuf<char>  ime_preedit = {}; // count is UTF-8 bytes, excluding the terminator.
+    PodBuf<ImeClause> ime_runs = {};
+    ImeNativeCapture ime_native = {};
+    ImeNativeHistory ime_history = {};
+#ifdef _WIN32
+    PodBuf<uint32_t> ime_imm_scratch = {};
+    uint32_t ime_reconvert_owner = 0, ime_reconvert_origin = 0;
+#endif
+    ImeDocument ime_document = {};
+    uint32_t ime_owner = 0;
+    void* ime_platform_client = nullptr;
     uint32_t      ime_comp_cursor_byte = 0;
     uint32_t      ime_comp_sel_len_byte = 0;
     bool          pending_ime_comp_edited = false;
@@ -3560,6 +3598,20 @@ void line_bounds_at(const char* s, uint32_t len, uint32_t pos, uint32_t* out_sta
 bool reserve_text_ops(PendingTextOp*& ops, uint32_t& capacity, uint32_t count) noexcept;
 void push_pending_text_op(Context* ctx, PendingTextOp op, Str utf8) noexcept;
 void cancel_ime_composition(Context* ctx) noexcept;
+void attach_ime_client(SDL_Window* window, WindowUiState& ui) noexcept;
+void detach_ime_client(WindowUiState& ui) noexcept;
+ImeSurroundingText ime_document_view(const WindowUiState& ui) noexcept;
+char* ime_document_storage(WindowUiState& ui, uint32_t owner, uint32_t origin, uint32_t end,
+    uint32_t anchor, uint32_t cursor) noexcept;
+uint32_t ime_byte_from_utf16(Str text, uint32_t units) noexcept;
+uint32_t ime_utf16_from_byte(Str text, uint32_t byte) noexcept;
+#ifdef _WIN32
+bool map_imm_clauses(ImeNativeCapture&, const uint8_t*, const uint32_t*, uint32_t) noexcept;
+#endif
+void begin_ime_native_capture(WindowUiState& ui) noexcept;
+void accept_ime_native(WindowUiState& ui, uint64_t timestamp) noexcept;
+void refresh_ime_attributes(WindowUiState& ui) noexcept;
+bool ime_reselect(WindowUiState& ui, uint32_t lo, uint32_t hi) noexcept;
 struct WrappedInlineInset {
     uint32_t byte_offset = 0u;
     float    width_px = 0.0f;

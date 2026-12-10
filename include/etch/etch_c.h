@@ -2871,6 +2871,19 @@ ETCH_API void etch_set_text_selection(uint32_t element_id, uint32_t anchor_byte,
 ETCH_API bool etch_has_text_selection(uint32_t element_id);
 ETCH_API EtchStr etch_selected_text(uint32_t element_id, EtchArena* arena);
 ETCH_API void etch_clear_text_selection(uint32_t element_id);
+typedef enum EtchImeClauseStyle {
+    ETCH_IME_CLAUSE_INPUT, ETCH_IME_CLAUSE_CONVERTED, ETCH_IME_CLAUSE_TARGET
+} EtchImeClauseStyle;
+typedef struct EtchImeClause { uint32_t byte_start, byte_end; EtchImeClauseStyle style; } EtchImeClause;
+typedef struct EtchImeSurroundingText {
+    EtchStr text;
+    uint32_t document_byte_start, selection_start, selection_end;
+} EtchImeSurroundingText;
+/* Query the current window. Byte ranges are local to the preedit or surrounding string.
+   Borrowed text remains valid until the next edit or frame. */
+ETCH_API uint32_t etch_ime_clause_count(const EtchContext* ctx);
+ETCH_API bool etch_ime_clause_at(const EtchContext* ctx, uint32_t index, EtchImeClause* out);
+ETCH_API EtchImeSurroundingText etch_ime_surrounding_text(const EtchContext* ctx);
 ETCH_API EtchRect etch_ime_cursor_rect(const EtchContext* ctx);
 ETCH_API void etch_request_text_input(uint32_t element_id, EtchRect ime_cursor_rect);
 ETCH_API EtchStr etch_typed_text(uint32_t element_id);

@@ -2,8 +2,10 @@
 
 #include "etch_internal.h"
 #include "etch_surface_schedule.h"
+#include <etch/etch_c.h>
 #if defined(_WIN32)
 #include <shellapi.h>
+#include <imm.h>
 #endif
 
 namespace etch {
@@ -2502,6 +2504,139 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
 
     destroy_context(ctx);
     set_current_context(restore);
+    return ok;
+}
+
+bool verify_ime_clauses() noexcept {
+    Context* ctx = create_context({.headless = true});
+    if (!ctx) return false;
+    set_current_context(ctx);
+    auto& ui = *ctx->active_ui;
+    const uint32_t field = id("ime-clause-input");
+    constexpr Color mark = Color::rgba8(220, 54, 130);
+    char input[256] = "A😀甲乙B";
+    bool password = false, editor = false, wrap = false;
+    TextBuffer buffer = {};
+    init_text_buffer(&buffer, str_lit("A😀甲乙B"));
+    auto frame = [&]() {
+        begin_frame(ctx, {.viewport_w = 496, .viewport_h = 220});
+        if (editor) {
+            CodeEditorDesc d = {};
+            d.id = field; d.buffer = &buffer; d.width = Sizing::fixed(wrap ? 93.f : 470.f);
+            d.height = Sizing::fixed(180); d.word_wrap = wrap; d.show_line_numbers = false;
+            d.composition_color = mark;
+            code_editor(d);
+        } else {
+            TextInputDesc d = {};
+            d.id = field; d.buffer = input; d.capacity = sizeof(input); d.password = password;
+            d.width = Sizing::fixed(wrap ? 93.f : 470.f); d.height = Sizing::fixed(180);
+            d.multiline = wrap; d.word_wrap = wrap; d.composition_color = mark;
+            text_input(d);
+        }
+        end_frame(ctx);
+    };
+    bool ok = true;
+    auto check = [&](bool result, const char* name) {
+        if (!result) std::fprintf(stderr, "ime_clauses: %s failed\n", name);
+        ok &= result;
+    };
+    frame(); request_focus(field); frame(); frame();
+    set_text_selection(field, 1, 5); frame();
+    auto doc = ime_surrounding_text(ctx);
+    check(doc.text.length == 12 && doc.selection_start == 1 && doc.selection_end == 5, "UTF-8 document selection");
+    check(ime_byte_from_utf16(doc.text, 2) == 1 && ime_byte_from_utf16(doc.text, 3) == 5 &&
+          ime_utf16_from_byte(doc.text, 5) == 3, "UTF-16 surrogate boundaries");
+    check(!ime_reselect(ui, 2, 5), "reject split surrogate UTF-8 selection");
+    check(ime_reselect(ui, 1, 5), "confirm complete selection");
+
+#ifdef _WIN32
+    SDL_Window* w = SDL_CreateWindow("Etch IME document test", 180, 100, SDL_WINDOW_HIDDEN);
+    check(w != nullptr, "native window");
+    if (w) {
+        attach_ime_client(w, ui);
+        auto hwnd = static_cast<HWND>(ui.ime_platform_client);
+        const auto needed = SendMessageW(hwnd, WM_IME_REQUEST, IMR_RECONVERTSTRING, 0);
+        alignas(RECONVERTSTRING) uint8_t bytes[192] = {};
+        auto* result = reinterpret_cast<RECONVERTSTRING*>(bytes);
+        result->dwSize = sizeof(bytes);
+        check(needed == sizeof(RECONVERTSTRING) + 14 &&
+              SendMessageW(hwnd, WM_IME_REQUEST, IMR_RECONVERTSTRING, LPARAM(result)) == needed &&
+              result->dwStrLen == 6 && result->dwCompStrOffset == 2 && result->dwCompStrLen == 2 &&
+              !std::wcscmp(reinterpret_cast<wchar_t*>(bytes + result->dwStrOffset), L"A😀甲乙B"),
+              "native IMR_RECONVERTSTRING sizes and content");
+        result->dwCompStrOffset = 4; result->dwCompStrLen = 1;
+        check(!SendMessageW(hwnd, WM_IME_REQUEST, IMR_CONFIRMRECONVERTSTRING, LPARAM(result)), "native split rejected");
+        result->dwCompStrOffset = 6; result->dwCompStrLen = 2;
+        check(SendMessageW(hwnd, WM_IME_REQUEST, IMR_CONFIRMRECONVERTSTRING, LPARAM(result)) == TRUE,
+              "native reconversion selection accepted");
+        doc = ime_surrounding_text(ctx);
+        check(doc.selection_start == 5 && doc.selection_end == 11, "reconversion selection applied");
+        detach_ime_client(ui);
+        check(!SendMessageW(hwnd, WM_IME_REQUEST, IMR_DOCUMENTFEED, 0), "native provider detached");
+        SDL_DestroyWindow(w);
+    }
+#endif
+
+    const char* mixed = "A😀漢Z";
+    auto compose = [&](const char* value, uint64_t stamp, int start, int len) {
+        SDL_Event ev = {}; ev.type = SDL_EVENT_TEXT_EDITING; ev.edit.text = value;
+        ev.edit.timestamp = stamp; ev.edit.start = start; ev.edit.length = len;
+        process_event(ctx, ev);
+    };
+    auto& native = ui.ime_native;
+    native.utf8.reserve(32);
+    std::memcpy(native.utf8.data, mixed, 9);
+    native.utf8.count = 9;
+    native.owner = field; native.begin_ns = 77; native.end_ns = 79;
+#ifdef _WIN32
+    const uint8_t attributes[] = {ATTR_INPUT, ATTR_TARGET_CONVERTED, ATTR_CONVERTED, ATTR_CONVERTED, ATTR_CONVERTED};
+    const uint32_t boundaries[] = {0, 1, 3, 4, 5};
+    check(map_imm_clauses(native, attributes, boundaries, 4u + 1u), "Imm32 UTF-16 attributes");
+#else
+    native.clauses.push({0,1,ImeClauseStyle::Input});
+    native.clauses.push({1,5,ImeClauseStyle::Target});
+    native.clauses.push({5,8,ImeClauseStyle::Converted});
+    native.clauses.push({8,9,ImeClauseStyle::Converted});
+#endif
+    compose(mixed, 78, 0, 0);
+    auto runs = ime_clauses(ctx);
+    check(runs.size() == 4 && runs[0].byte_end == 1u && runs[1].byte_start == 1u &&
+          runs[1].byte_end == 5u && runs[1].style == ImeClauseStyle::Target &&
+          runs[2].byte_end == 8u && runs[3].byte_end == 9u, "mixed native clause boundaries");
+    const auto* c = reinterpret_cast<const EtchContext*>(ctx);
+    EtchImeClause out = {};
+    check(etch_ime_clause_count(c) == 4 && etch_ime_clause_at(c, 1, &out) && out.style == ETCH_IME_CLAUSE_TARGET &&
+          !etch_ime_clause_at(c, 4, &out), "C99 clause parity");
+    native.owner = field; native.begin_ns = 87; native.end_ns = 90;
+    compose(mixed, 80, 0, 0);
+    check(ime_clauses(ctx).size() == 1 && ime_clauses(ctx)[0].style == ImeClauseStyle::Input, "older identical SDL preedit");
+    compose("", 91, 0, 0);
+    check(ime_clauses(ctx).empty(), "cancel clears clauses");
+    char long_preedit[4097]; std::memset(long_preedit,'x',sizeof(long_preedit)-1); long_preedit[4096] = 0;
+    compose(long_preedit, 100, 4095, 1);
+    check(ui.ime_preedit.count == 4096 && ime_clauses(ctx).back().byte_start == 4095, "long preedit retained");
+
+    const char* marked = "abcdefghijklmno";
+    for (int which = 0; which < 4; ++which) {
+        editor = which >= 2; wrap = (which & 1) != 0;
+        compose("", 102, 0, 0); frame(); frame();
+        set_text_selection(field, 0, 0);
+        compose(marked, 103, 2, 10); frame();
+        uint32_t thick = 0, thin = 0;
+        const auto color = Prim::make_rect({}, {}, mark).style.y;
+        for (auto& p : frame_prims(ctx)) if (p.style.y == color && p.bounds.z > 1.0f) {
+            if (std::fabs(p.bounds.w - 3.0f) < .01f) ++thick;
+            if (std::fabs(p.bounds.w - 1.0f) < .01f) ++thin;
+        }
+        check(thick >= (wrap ? 2u : 1u) && thin >= 1u, "target and input underlines across visual rows");
+    }
+    compose("", 105, 0, 0);
+    editor = false; wrap = false; password = true; frame();
+    check(!ime_surrounding_text(ctx).text.chars, "password hides context");
+    password = false; frame(); request_focus(0); frame();
+    check(!ime_surrounding_text(ctx).text.chars, "blur clears context");
+    free_text_buffer(&buffer);
+    destroy_context(ctx); set_current_context(nullptr);
     return ok;
 }
 

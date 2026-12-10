@@ -752,11 +752,13 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             } else {
                 std::memcpy(ui.ime_preedit.data, src, bytes + 1u);
                 ui.ime_preedit.count = static_cast<uint32_t>(bytes);
+                ui.ime_owner = ui.focus_id;
                 ui.ime_comp_cursor_byte = event.edit.start < 0 ? ui.ime_preedit.count :
                     utf8_codepoint_to_byte_offset(src, ui.ime_preedit.count, event.edit.start);
                 ui.ime_comp_sel_len_byte = event.edit.length <= 0 ? 0u :
                     utf8_codepoint_to_byte_offset(src + ui.ime_comp_cursor_byte,
                                                   ui.ime_preedit.count - ui.ime_comp_cursor_byte, event.edit.length);
+                accept_ime_native(ui, event.edit.timestamp);
             }
             ctx->active_ui->caret_blink_on = true;
             ctx->active_ui->caret_blink_cycles = 0u;
