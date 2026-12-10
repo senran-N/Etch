@@ -167,7 +167,40 @@ inline bool verify_snap_sheet() noexcept {
               dlg.paths[0].length == 18u && !poll_file_dialog(c).ready;
         end_frame(c);
     }
+    // Local tags may coincide. Poll in the opposite order to completion. These
+    // empty synthetic results never access an actual path or display any OS UI.
+    auto* left = create_file_dialog_inbox(c);
+    auto* right = create_file_dialog_inbox(c);
+    auto* retired = create_file_dialog_inbox(c);
+    ok &= left && right && retired;
+    auto cancel = prepare_dialog_cancellation(retired, 1u);
+    ok &= cancel.token != nullptr;
+    inject_file_dialog_result(right, 1u, {}, true, 2);
+    inject_file_dialog_result(c, 1u, {}, false, 7);
+    inject_file_dialog_result(left, 1u, {}, false, 4);
+    inject_file_dialog_result(left, 2u, {}, true, 5);
+    const auto l1 = poll_file_dialog_inbox(left);
+    const auto h = poll_file_dialog(c);
+    const auto l2 = poll_file_dialog_inbox(left);
+    const auto r = poll_file_dialog_inbox(right);
+    ok &= l1.ready && l1.request_tag == 1u && !l1.cancelled && l1.selected_filter == 4 &&
+          h.ready && h.request_tag == 1u && !h.cancelled && h.selected_filter == 7 &&
+          l2.ready && l2.request_tag == 2u && l2.cancelled && l2.selected_filter == 5 &&
+          r.ready && r.request_tag == 1u && r.cancelled && r.selected_filter == 2 &&
+          !poll_file_dialog(c).ready && !poll_file_dialog_inbox(left).ready && !poll_file_dialog_inbox(right).ready;
+    inject_file_dialog_result(retired, 2u, {}, true, 3);
+    destroy_file_dialog_inbox(retired);  // drops stored completion
+    auto* replacement = create_file_dialog_inbox(c);
+    cancel.deliver(cancel.token);        // old native cookie, after VM retirement
+    ok &= replacement && !poll_file_dialog_inbox(replacement).ready && !poll_file_dialog(c).ready;
+    auto late = prepare_dialog_cancellation(right, 2u);
+    ok &= late.token != nullptr;
+    destroy_file_dialog_inbox(replacement);
+    destroy_file_dialog_inbox(left);
     destroy_context(c);set_current_context(nullptr);
+    late.deliver(late.token); // context-first teardown is also inert
+    ok &= !poll_file_dialog_inbox(right).ready;
+    destroy_file_dialog_inbox(right);
     if(!ok)std::fprintf(stderr,"Snap sheet position/drag/exit/sleep failure\n");
     return ok;
 }

@@ -2089,6 +2089,19 @@ int main(void) {
         fprintf(stderr, "c99_abi_smoke: etch_create_context failed\n");
         return 1;
     }
+    /* Opaque handle, empty results and headless refusal use the public C ABI. */
+    {
+        EtchFileDialogInbox* inbox = etch_create_file_dialog_inbox(ctx);
+        if (!inbox || etch_poll_file_dialog_inbox(inbox, NULL).ready ||
+            etch_start_file_dialog(inbox, ETCH_DIALOG_OPEN_FILE, NULL, NULL, 0u, NULL, 1u, false)) {
+            fprintf(stderr, "c99_abi_smoke: dialog inbox contract failed\n");
+            etch_destroy_file_dialog_inbox(inbox);
+            etch_destroy_context(ctx);
+            return 1;
+        }
+        etch_destroy_file_dialog_inbox(inbox);
+    }
+
     if (!test_mobile_abi(ctx)) {
         fprintf(stderr, "c99_abi_smoke: test_mobile_abi failed\n");
         etch_destroy_context(ctx);

@@ -2047,17 +2047,34 @@ ETCH_API bool etch_open_save_file_dialog(EtchContext* ctx, struct SDL_Window* pa
                                        default_location, request_tag);
 }
 
-ETCH_API EtchFileDialogResult etch_poll_file_dialog(EtchContext* ctx, EtchArena* arena) {
-    etch::Context* c = to_ctx(ctx);
-    c = c ? c : etch::current_context();
-    if (!c) return {false, false, false, 0u, -1, nullptr, 0u};
-    etch::Arena local_arena = arena ? to_cpp_arena(arena) : etch::Arena{};
-    etch::Arena* target_arena = arena ? &local_arena : etch::frame_arena(c);
-    const etch::FileDialogResult r = etch::poll_file_dialog(c, target_arena);
-    if (arena) sync_c_arena(arena, local_arena);
+ETCH_API EtchFileDialogInbox* etch_create_file_dialog_inbox(EtchContext* ctx) {
+    return reinterpret_cast<EtchFileDialogInbox*>(etch::create_file_dialog_inbox(to_ctx(ctx)));
+}
+ETCH_API void etch_destroy_file_dialog_inbox(EtchFileDialogInbox* inbox) {
+    etch::destroy_file_dialog_inbox(reinterpret_cast<etch::FileDialogInbox*>(inbox));
+}
+ETCH_API bool etch_start_file_dialog(EtchFileDialogInbox* inbox, EtchFileDialogKind kind, struct SDL_Window* parent,
+    const EtchFileDialogFilter* filters, uint32_t count, const char* location, uint32_t tag, bool many) {
+    if (kind < ETCH_DIALOG_OPEN_FILE || kind > ETCH_DIALOG_SAVE_FILE || (count && !filters)) return false;
+    return etch::start_file_dialog(reinterpret_cast<etch::FileDialogInbox*>(inbox), static_cast<etch::FileDialogKind>(kind),
+        parent, view_compatible_span<etch::FileDialogFilter>(filters, count), location, tag, many);
+}
+static EtchFileDialogResult c_dialog_result(const etch::FileDialogResult& r) {
     const uint32_t cnt = static_cast<uint32_t>(r.paths.size());
-    const EtchStr* c_paths = (cnt > 0u) ? reinterpret_cast<const EtchStr*>(r.paths.data()) : nullptr;
+    const EtchStr* c_paths = cnt ? reinterpret_cast<const EtchStr*>(r.paths.data()) : nullptr;
     return {r.ready, r.cancelled, r.error, r.request_tag, r.selected_filter, c_paths, cnt};
+}
+ETCH_API EtchFileDialogResult etch_poll_file_dialog_inbox(EtchFileDialogInbox* inbox, EtchArena* arena) {
+    etch::Arena local = arena ? to_cpp_arena(arena) : etch::Arena{};
+    auto r = etch::poll_file_dialog_inbox(reinterpret_cast<etch::FileDialogInbox*>(inbox), arena ? &local : nullptr);
+    if (arena) sync_c_arena(arena, local);
+    return c_dialog_result(r);
+}
+ETCH_API EtchFileDialogResult etch_poll_file_dialog(EtchContext* ctx, EtchArena* arena) {
+    etch::Arena local = arena ? to_cpp_arena(arena) : etch::Arena{};
+    auto r = etch::poll_file_dialog(to_ctx(ctx), arena ? &local : nullptr);
+    if (arena) sync_c_arena(arena, local);
+    return c_dialog_result(r);
 }
 
 ETCH_API EtchDesktopNotificationDesc etch_desktop_notification_desc_default(void) {

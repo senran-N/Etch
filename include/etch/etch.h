@@ -3296,6 +3296,17 @@ bool open_folder_dialog(Context* ctx, SDL_Window* parent_window = nullptr, const
 bool open_file_dialog(Context* ctx, SDL_Window* parent_window = nullptr, std::span<const FileDialogFilter> filters = {}, const char* default_location = nullptr, uint32_t request_tag = 0, bool allow_many = false) noexcept;
 bool open_save_file_dialog(Context* ctx, SDL_Window* parent_window = nullptr, std::span<const FileDialogFilter> filters = {}, const char* default_location = nullptr, uint32_t request_tag = 0) noexcept;
 FileDialogResult poll_file_dialog(Context* ctx = nullptr, Arena* arena = nullptr) noexcept;
+// A private result destination for independent UI clients sharing a context. All calls
+// except the platform's completion callback are on the context owner thread. The
+// context may shut down first: an outstanding inbox then stays empty until destroyed.
+struct FileDialogInbox;
+enum class FileDialogKind : uint8_t { OpenFile, OpenFolder, SaveFile };
+FileDialogInbox* create_file_dialog_inbox(Context* ctx) noexcept;
+void destroy_file_dialog_inbox(FileDialogInbox* inbox) noexcept;
+bool start_file_dialog(FileDialogInbox* inbox, FileDialogKind kind, SDL_Window* parent_window,
+                       std::span<const FileDialogFilter> filters, const char* default_location,
+                       uint32_t request_tag, bool allow_many) noexcept;
+FileDialogResult poll_file_dialog_inbox(FileDialogInbox* inbox, Arena* arena = nullptr) noexcept;
 
 // Desktop OS integration: external URLs, window attention/progress, notifications & system tray
 enum class WindowFlashKind : uint8_t { Cancel = 0, Brief = 1, UntilFocused = 2 };

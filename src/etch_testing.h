@@ -17,6 +17,10 @@ void inject_os_drop_begin(Context* ctx, Vec2 logical_pos, SDL_Window* window = n
 void inject_os_drop_move(Context* ctx, Vec2 logical_pos, SDL_Window* window = nullptr) noexcept;
 void inject_os_drop_complete(Context* ctx, Vec2 logical_pos, SDL_Window* window = nullptr) noexcept;
 void inject_file_dialog_result(Context* ctx, uint32_t request_tag, std::span<const Str> paths, bool cancelled = false, int32_t selected_filter = -1) noexcept;
+void inject_file_dialog_result(FileDialogInbox* inbox, uint32_t tag, std::span<const Str> paths, bool cancelled = false, int32_t filter = -1) noexcept;
+// Holds the same native callback cookie as a real request but never opens a dialog.
+struct TestDialogCancellation { void* token; void (*deliver)(void*) noexcept; };
+TestDialogCancellation prepare_dialog_cancellation(FileDialogInbox* inbox, uint32_t tag) noexcept;
 void rebuild_gpu_batches_for_test(Context* ctx) noexcept;
 bool verify_opaque_backdrop_depth() noexcept;
 bool verify_vlist_splice_and_fenwick_property() noexcept;

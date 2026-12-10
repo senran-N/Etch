@@ -2885,6 +2885,21 @@ ETCH_API bool etch_open_file_dialog(EtchContext* ctx, struct SDL_Window* parent_
 ETCH_API bool etch_open_save_file_dialog(EtchContext* ctx, struct SDL_Window* parent_window, const EtchFileDialogFilter* filters, uint32_t filter_count, const char* default_location, uint32_t request_tag);
 ETCH_API EtchFileDialogResult etch_poll_file_dialog(EtchContext* ctx, EtchArena* arena);
 
+/* Private completion destination. Existing open/poll functions use the host's default
+   destination exclusively. Tags are local to each inbox. Call on the context thread.
+   Destroy on owner teardown; native callbacks in flight are discarded. If the context
+   is destroyed first the inbox becomes inert and still must be destroyed by its owner. */
+typedef struct EtchFileDialogInbox EtchFileDialogInbox;
+typedef enum EtchFileDialogKind {
+    ETCH_DIALOG_OPEN_FILE = 0, ETCH_DIALOG_OPEN_FOLDER = 1, ETCH_DIALOG_SAVE_FILE = 2
+} EtchFileDialogKind;
+ETCH_API EtchFileDialogInbox* etch_create_file_dialog_inbox(EtchContext* ctx);
+ETCH_API void etch_destroy_file_dialog_inbox(EtchFileDialogInbox* inbox);
+ETCH_API bool etch_start_file_dialog(EtchFileDialogInbox* inbox, EtchFileDialogKind kind,
+    struct SDL_Window* parent_window, const EtchFileDialogFilter* filters, uint32_t filter_count,
+    const char* default_location, uint32_t request_tag, bool allow_many);
+ETCH_API EtchFileDialogResult etch_poll_file_dialog_inbox(EtchFileDialogInbox* inbox, EtchArena* arena);
+
 typedef enum EtchWindowFlashKind {
     ETCH_WINDOW_FLASH_CANCEL = 0,
     ETCH_WINDOW_FLASH_BRIEF = 1,

@@ -145,7 +145,8 @@ struct PendingDialogEvent {
     uint32_t path_count = 0;
 };
 
-struct DialogSharedQueue {
+struct FileDialogInbox {
+    FileDialogInbox* next = nullptr; // context thread only
     SDL_AtomicInt refs = {};
     SDL_Mutex* mutex = nullptr;
     Context* live_ctx = nullptr;
@@ -167,28 +168,23 @@ void free_pending_dialog_event(PendingDialogEvent* ev) noexcept {
     SDL_free(ev);
 }
 
-void retain_dialog_queue(DialogSharedQueue* q) noexcept {
+void retain_dialog_queue(FileDialogInbox* q) noexcept {
     if (q) SDL_AtomicIncRef(&q->refs);
 }
 
-void release_dialog_queue(DialogSharedQueue* q) noexcept {
+void release_dialog_queue(FileDialogInbox* q) noexcept {
     if (!q) return;
     if (SDL_AtomicDecRef(&q->refs)) {
-        PendingDialogEvent* cur = q->head;
-        while (cur) {
-            PendingDialogEvent* nxt = cur->next;
-            free_pending_dialog_event(cur);
-            cur = nxt;
-        }
         if (q->mutex) SDL_DestroyMutex(q->mutex);
         SDL_free(q);
     }
 }
 
-DialogSharedQueue* ensure_dialog_queue(Context* ctx) noexcept {
+} // namespace
+
+FileDialogInbox* create_file_dialog_inbox(Context* ctx) noexcept {
     if (!ctx) return nullptr;
-    if (ctx->dialog_queue) return ctx->dialog_queue;
-    auto* q = static_cast<DialogSharedQueue*>(SDL_calloc(1u, sizeof(DialogSharedQueue)));
+    auto* q = static_cast<FileDialogInbox*>(SDL_calloc(1u, sizeof(FileDialogInbox)));
     if (!q) return nullptr;
     q->mutex = SDL_CreateMutex();
     if (!q->mutex) {
@@ -198,12 +194,40 @@ DialogSharedQueue* ensure_dialog_queue(Context* ctx) noexcept {
     SDL_SetAtomicInt(&q->refs, 1);
     q->live_ctx = ctx;
     q->wake_event_type = ctx->wake_event_type;
-    ctx->dialog_queue = q;
+    q->next = ctx->dialog_inboxes;
+    ctx->dialog_inboxes = q;
     return q;
 }
 
+namespace {
+
+FileDialogInbox* default_dialog_inbox(Context* ctx) noexcept {
+    if (ctx && !ctx->default_dialog_inbox) ctx->default_dialog_inbox = create_file_dialog_inbox(ctx);
+    return ctx ? ctx->default_dialog_inbox : nullptr;
+}
+
+// Only the context thread manipulates the inbox list. A native callback holds a
+// reference to its exact destination; it can never be retargeted to a new owner.
+void disconnect_inbox(FileDialogInbox* q) noexcept {
+    if (!q || !q->live_ctx) return;
+    auto** link = &q->live_ctx->dialog_inboxes;
+    while (*link != q) link = &(*link)->next;
+    *link = q->next;
+    q->next = nullptr;
+    SDL_LockMutex(q->mutex);
+    q->live_ctx = nullptr;
+    auto* cur = q->head;
+    q->head = q->tail = nullptr;
+    SDL_UnlockMutex(q->mutex);
+    while (cur) {
+        auto* next = cur->next;
+        free_pending_dialog_event(cur);
+        cur = next;
+    }
+}
+
 struct DialogRequestCookie {
-    DialogSharedQueue* queue = nullptr;
+    FileDialogInbox* queue = nullptr;
     uint32_t request_tag = 0;
     SDL_DialogFileFilter* filters = nullptr;
     uint32_t filter_count = 0;
@@ -230,8 +254,7 @@ void free_dialog_cookie(DialogRequestCookie* c) noexcept {
     SDL_free(c);
 }
 
-DialogRequestCookie* make_dialog_cookie(Context* ctx, uint32_t request_tag, std::span<const FileDialogFilter> filters) noexcept {
-    DialogSharedQueue* q = ensure_dialog_queue(ctx);
+DialogRequestCookie* make_dialog_cookie(FileDialogInbox* q, uint32_t request_tag, std::span<const FileDialogFilter> filters) noexcept {
     if (!q) return nullptr;
     auto* c = static_cast<DialogRequestCookie*>(SDL_calloc(1u, sizeof(DialogRequestCookie)));
     if (!c) return nullptr;
@@ -260,7 +283,7 @@ DialogRequestCookie* make_dialog_cookie(Context* ctx, uint32_t request_tag, std:
     return c;
 }
 
-void enqueue_dialog_event(DialogSharedQueue* q, PendingDialogEvent* ev) noexcept {
+void enqueue_dialog_event(FileDialogInbox* q, PendingDialogEvent* ev) noexcept {
     if (!q || !ev) return;
     SDL_LockMutex(q->mutex);
     if (!q->live_ctx) {
@@ -311,59 +334,67 @@ void SDLCALL sdl_dialog_callback(void* userdata, const char* const* filelist, in
 
 } // namespace
 
+void destroy_file_dialog_inbox(FileDialogInbox* inbox) noexcept {
+    disconnect_inbox(inbox);
+    release_dialog_queue(inbox);
+}
+
 void shutdown_dialog_queue(Context* ctx) noexcept {
-    if (!ctx || !ctx->dialog_queue) return;
-    DialogSharedQueue* q = ctx->dialog_queue;
-    ctx->dialog_queue = nullptr;
-    SDL_LockMutex(q->mutex);
-    q->live_ctx = nullptr;
-    SDL_UnlockMutex(q->mutex);
-    release_dialog_queue(q);
+    if (!ctx) return;
+    while (ctx->dialog_inboxes) disconnect_inbox(ctx->dialog_inboxes);
+    release_dialog_queue(ctx->default_dialog_inbox);
+    ctx->default_dialog_inbox = nullptr;
 }
 
-bool open_folder_dialog(Context* ctx, SDL_Window* parent_window, const char* default_location, uint32_t request_tag, bool allow_many) noexcept {
-    Context* c = ctx ? ctx : current_context();
-    if (!c || c->headless) return false;
+bool start_file_dialog(FileDialogInbox* inbox, FileDialogKind kind, SDL_Window* parent_window,
+                       std::span<const FileDialogFilter> filters, const char* default_location,
+                       uint32_t request_tag, bool allow_many) noexcept {
+    Context* c = inbox ? inbox->live_ctx : nullptr;
+    if (!c || c->headless || kind > FileDialogKind::SaveFile) return false;
     SDL_Window* win = parent_window ? parent_window : (c->active_window ? c->active_window : c->window);
-    DialogRequestCookie* cookie = make_dialog_cookie(c, request_tag, {});
+    DialogRequestCookie* cookie = make_dialog_cookie(inbox, request_tag, filters);
     if (!cookie) return false;
-    SDL_ShowOpenFolderDialog(sdl_dialog_callback, cookie, win, default_location, allow_many);
+    switch (kind) {
+    case FileDialogKind::OpenFolder:
+        SDL_ShowOpenFolderDialog(sdl_dialog_callback, cookie, win, default_location, allow_many);
+        break;
+    case FileDialogKind::OpenFile:
+        SDL_ShowOpenFileDialog(sdl_dialog_callback, cookie, win, cookie->filters, static_cast<int>(cookie->filter_count), default_location, allow_many);
+        break;
+    case FileDialogKind::SaveFile:
+        SDL_ShowSaveFileDialog(sdl_dialog_callback, cookie, win, cookie->filters, static_cast<int>(cookie->filter_count), default_location);
+        break;
+    }
     return true;
 }
 
-bool open_file_dialog(Context* ctx, SDL_Window* parent_window, std::span<const FileDialogFilter> filters, const char* default_location, uint32_t request_tag, bool allow_many) noexcept {
-    Context* c = ctx ? ctx : current_context();
-    if (!c || c->headless) return false;
-    SDL_Window* win = parent_window ? parent_window : (c->active_window ? c->active_window : c->window);
-    DialogRequestCookie* cookie = make_dialog_cookie(c, request_tag, filters);
-    if (!cookie) return false;
-    SDL_ShowOpenFileDialog(sdl_dialog_callback, cookie, win, cookie->filters, static_cast<int>(cookie->filter_count), default_location, allow_many);
-    return true;
+bool open_folder_dialog(Context* ctx, SDL_Window* win, const char* location, uint32_t tag, bool many) noexcept {
+    return start_file_dialog(default_dialog_inbox(ctx ? ctx : current_context()), FileDialogKind::OpenFolder, win, {}, location, tag, many);
 }
 
-bool open_save_file_dialog(Context* ctx, SDL_Window* parent_window, std::span<const FileDialogFilter> filters, const char* default_location, uint32_t request_tag) noexcept {
-    Context* c = ctx ? ctx : current_context();
-    if (!c || c->headless) return false;
-    SDL_Window* win = parent_window ? parent_window : (c->active_window ? c->active_window : c->window);
-    DialogRequestCookie* cookie = make_dialog_cookie(c, request_tag, filters);
-    if (!cookie) return false;
-    SDL_ShowSaveFileDialog(sdl_dialog_callback, cookie, win, cookie->filters, static_cast<int>(cookie->filter_count), default_location);
-    return true;
+bool open_file_dialog(Context* ctx, SDL_Window* win, std::span<const FileDialogFilter> filters, const char* location, uint32_t tag, bool many) noexcept {
+    return start_file_dialog(default_dialog_inbox(ctx ? ctx : current_context()), FileDialogKind::OpenFile, win, filters, location, tag, many);
+}
+
+bool open_save_file_dialog(Context* ctx, SDL_Window* win, std::span<const FileDialogFilter> filters, const char* location, uint32_t tag) noexcept {
+    return start_file_dialog(default_dialog_inbox(ctx ? ctx : current_context()), FileDialogKind::SaveFile, win, filters, location, tag, false);
 }
 
 FileDialogResult poll_file_dialog(Context* ctx, Arena* arena) noexcept {
     Context* c = ctx ? ctx : current_context();
-    if (!c || !c->dialog_queue) return {};
-    Arena* dst_arena = arena ? arena : &c->frame_arena;
+    return poll_file_dialog_inbox(c ? c->default_dialog_inbox : nullptr, arena);
+}
 
-    PendingDialogEvent* ev = nullptr;
-    SDL_LockMutex(c->dialog_queue->mutex);
-    if (c->dialog_queue->head) {
-        ev = c->dialog_queue->head;
-        c->dialog_queue->head = ev->next;
-        if (!c->dialog_queue->head) c->dialog_queue->tail = nullptr;
+FileDialogResult poll_file_dialog_inbox(FileDialogInbox* q, Arena* arena) noexcept {
+    if (!q || !q->live_ctx) return {};
+    Arena* dst_arena = arena ? arena : &q->live_ctx->frame_arena;
+    SDL_LockMutex(q->mutex);
+    auto* ev = q->head;
+    if (ev) {
+        q->head = ev->next;
+        if (!q->head) q->tail = nullptr;
     }
-    SDL_UnlockMutex(c->dialog_queue->mutex);
+    SDL_UnlockMutex(q->mutex);
     if (!ev) return {};
 
     FileDialogResult out{};
@@ -391,8 +422,18 @@ FileDialogResult poll_file_dialog(Context* ctx, Arena* arena) noexcept {
 }
 
 void inject_file_dialog_result(Context* ctx, uint32_t request_tag, std::span<const Str> paths, bool cancelled, int32_t selected_filter) noexcept {
-    if (!ctx) return;
-    DialogSharedQueue* q = ensure_dialog_queue(ctx);
+    inject_file_dialog_result(default_dialog_inbox(ctx), request_tag, paths, cancelled, selected_filter);
+}
+
+TestDialogCancellation prepare_dialog_cancellation(FileDialogInbox* inbox, uint32_t tag) noexcept {
+    return {make_dialog_cookie(inbox, tag, {}), [](void* token) noexcept {
+        const char* const no_selection[] = {nullptr};
+        sdl_dialog_callback(token, no_selection, -1);
+    }};
+}
+
+void inject_file_dialog_result(FileDialogInbox* q, uint32_t request_tag, std::span<const Str> paths,
+                               bool cancelled, int32_t selected_filter) noexcept {
     if (!q) return;
     auto* ev = static_cast<PendingDialogEvent*>(SDL_calloc(1u, sizeof(PendingDialogEvent)));
     if (!ev) return;

@@ -12,6 +12,7 @@ only when an explicit release is cut.
 ## [Unreleased]
 
 - Experimental wasm32 WebGPU rendering for the built-in Etch pipelines, with an installed-SDK first-frame check. The native showcase and Inlay Web packaging are not part of this change.
+- Add opt-in file-dialog result inboxes (`FileDialogInbox` / `etch_create_file_dialog_inbox`) for independent clients of one context. Existing host dialog functions keep their default destination; retiring a private inbox discards pending and late native completions without affecting other owners.
 
 ### Changed
 

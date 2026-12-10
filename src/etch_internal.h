@@ -2716,7 +2716,8 @@ struct Context {
 
     char*         clipboard_fallback = nullptr;
     uint32_t      clipboard_fallback_cap = 0;
-    struct DialogSharedQueue* dialog_queue = nullptr;
+    FileDialogInbox* default_dialog_inbox = nullptr;
+    FileDialogInbox* dialog_inboxes = nullptr; // non-owning list; disconnected at context shutdown
     uint32_t      desktop_notification_count = 0u;
     struct Win32NotifyTagEntry {
         uint32_t tag = 0u;
