@@ -2564,6 +2564,17 @@ struct DeferredA11yEmit {
     Rect bounds;
 };
 
+struct NativeVideoBridge {
+    Context* ctx;
+    NativeVideoDesc desc;
+    LoadedTexture upload;
+};
+VideoSurface* open_platform_video(Context*, const NativeVideoDesc&) noexcept;
+SDL_GPUTexture* media_upload_rgba(NativeVideoBridge&, const void*, uint32_t, uint32_t, uint32_t) noexcept;
+void media_reset_bridge(NativeVideoBridge&, SDL_GPUDevice*) noexcept;
+
+void media_release_device(Context*) noexcept;
+void media_destroy_all(Context*) noexcept;
 struct Context {
     ShaderSurfaceSlot shader_surfaces[64] = {};
     ShaderSurfaceSchedule shader_schedule = {};
@@ -2572,6 +2583,8 @@ struct Context {
     float ui_zoom = 1.0f;
     float default_font_size_px = 14.0f;
     bool reduced_motion = false;
+    AnimatedImage* animated_images = nullptr;
+    VideoSurface* video_surfaces = nullptr;
     bool respect_system_reduced_motion = true;
     AppLifecycleState app_lifecycle = AppLifecycleState::Foreground;
     InputDensity input_density_mode = InputDensity::Auto;

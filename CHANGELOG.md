@@ -11,6 +11,7 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+- Play animated GIF and WebP images from memory or a file with frame deadlines, reduced-motion first-frame freeze, and hidden-surface suspension; draw video through a same-device texture producer (`VideoSurface`) or opt-in native decoders (`ETCH_ENABLE_NATIVE_VIDEO=ON`: Media Foundation, AVFoundation, GStreamer) with GPU import or `CpuUpload`.
 - Complete native accessibility platform bridges across Windows UIA, macOS NSAccessibility, Linux AT-SPI2, Android `AccessibilityNodeProvider`, iOS `UIAccessibility` (data-table protocols and native UTF-16 text editing/selection), AccessKit C 0.24 node API migration, and an O(1) snapshot node-ID index.
 - Text fields and code editors expose UTF-8 IME clauses, distinguish the active target during composition, and provide surrounding text for native desktop input methods.
 - Add native OS drag sources for UTF-8 text, files, and encoded PNG images on Windows and macOS (`start_os_drag_*` / `etch_start_os_drag_*`).

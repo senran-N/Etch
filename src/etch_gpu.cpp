@@ -2127,6 +2127,7 @@ void release_gpu_device_resources(Context* ctx, bool unclaim_windows = true) noe
                 slot->swapchain_claimed = false;
             }
         }
+        media_release_device(ctx);
         release_shader_surface_gpu_resources(ctx);
         release_pso_table(ctx);
         if (ctx->quad_vs_shader) SDL_ReleaseGPUShader(ctx->device, ctx->quad_vs_shader);
@@ -3886,6 +3887,7 @@ void destroy_context(Context* ctx) noexcept {
     for (uint32_t i = 0; i < ctx->claimed_window_cap; ++i)
         if (ctx->claimed_windows[i]) release_window_impl(ctx, ctx->claimed_windows[i]->window, true);
     ctx->active_ui = ctx->headless_ui;
+    media_destroy_all(ctx);
     release_shader_surfaces(ctx);
     release_gpu_device_resources(ctx, false);
 

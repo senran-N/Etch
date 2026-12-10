@@ -8,6 +8,10 @@ endif ()
 include(ExternalProject)
 find_package(Git REQUIRED)
 
+option(ETCH_SDL_VIDEO_IMPORT "Expose Etch's sample-only D3D12 video texture bridge" OFF)
+if(ETCH_SDL_VIDEO_IMPORT)
+    set(_etch_video_patch "${CMAKE_CURRENT_LIST_DIR}/d3d12-video-import.patch")
+endif()
 ExternalProject_Add(etch_windows_sdl3
     URL "https://codeload.github.com/libsdl-org/SDL/tar.gz/refs/tags/release-3.4.22"
     URL_HASH SHA256=57f2e10625fcc9190e3393d1c28dc9162e86c72414c50fff679d3e3c3519c349
@@ -18,7 +22,7 @@ ExternalProject_Add(etch_windows_sdl3
         "${GIT_EXECUTABLE}" apply
         "${CMAKE_CURRENT_LIST_DIR}/d3d12-reuse-probe.patch"
         "${CMAKE_CURRENT_LIST_DIR}/vulkan-adaptive-pages.patch"
-        "${CMAKE_CURRENT_LIST_DIR}/vulkan-nonblocking-acquire.patch"
+        "${CMAKE_CURRENT_LIST_DIR}/vulkan-nonblocking-acquire.patch" ${_etch_video_patch}
     INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/install"
     CMAKE_ARGS
         "-DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}"

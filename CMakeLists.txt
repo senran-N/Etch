@@ -381,6 +381,7 @@ set(_etch_modular_core_sources
     src/etch_arena.cpp
     src/etch_theme.cpp
     src/etch_motion.cpp
+    src/etch_media.cpp
     src/etch_image.cpp
     src/etch_slug.cpp
     src/etch_bidi.cpp
@@ -425,6 +426,29 @@ else ()
     )
 endif ()
 add_library(etch STATIC ${_etch_sources} $<TARGET_OBJECTS:etch_plutovg> $<TARGET_OBJECTS:etch_lunasvg> $<TARGET_OBJECTS:etch_simplewebp>)
+
+option(ETCH_ENABLE_NATIVE_VIDEO "Build the native video decoder for this platform" OFF)
+if(ETCH_ENABLE_NATIVE_VIDEO)
+    target_compile_definitions(etch PUBLIC ETCH_ENABLE_NATIVE_VIDEO=1)
+    if(WIN32)
+        target_sources(etch PRIVATE src/etch_video_win32.cpp)
+        target_link_libraries(etch PRIVATE mfplat mfreadwrite mfuuid d3d11)
+    elseif(APPLE)
+        enable_language(OBJCXX)
+        target_sources(etch PRIVATE src/etch_video_apple.mm)
+        set_source_files_properties(src/etch_video_apple.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+        set_target_properties(etch PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+        target_link_libraries(etch PRIVATE "-framework AVFoundation" "-framework Foundation" "-framework CoreVideo" "-framework CoreMedia")
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(ETCH_GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-app-1.0 gstreamer-video-1.0)
+        target_sources(etch PRIVATE src/etch_video_linux.cpp)
+        target_link_libraries(etch PRIVATE PkgConfig::ETCH_GSTREAMER)
+    else()
+        message(FATAL_ERROR "Native video is available on Windows, Apple platforms, and Linux")
+    endif()
+endif()
+
 add_library(Etch::etch ALIAS etch)
 etch_configure_orthodox_cpp(etch)
 set(_etch_shader_inc_dirs "${CMAKE_CURRENT_SOURCE_DIR}/src/shaders_gen")
@@ -625,9 +649,12 @@ if (ETCH_BUILD_TESTS)
                     $<$<BOOL:$<TARGET_RUNTIME_DLLS:etch_tests>>:$<TARGET_FILE_DIR:etch_tests>>
             COMMAND_EXPAND_LISTS)
     endif ()
-    foreach(suite command_chords mobile_core mobile_interactions motion_layers_presence arena_and_elasticity unicode_bidi_grapheme layout_clay_flex_grid fenwick_virtual_list_1m widgets_and_dockspace text_buffer_and_code_editor a11y_semantic_tree property_invariants headless_gpu_invariants os_drag_source ime_clauses)
+    foreach(suite media command_chords mobile_core mobile_interactions motion_layers_presence arena_and_elasticity unicode_bidi_grapheme layout_clay_flex_grid fenwick_virtual_list_1m widgets_and_dockspace text_buffer_and_code_editor a11y_semantic_tree property_invariants headless_gpu_invariants os_drag_source ime_clauses)
         add_test(NAME ${suite} COMMAND etch_tests --suite=${suite})
     endforeach()
+    if(ETCH_ENABLE_NATIVE_VIDEO)
+        set_property(TEST media APPEND PROPERTY ENVIRONMENT "ETCH_MEDIA_TEST_VIDEO=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/media-colors.mp4")
+    endif()
 
     add_executable(etch_c_abi_tests tests/etch_c_abi_tests.c)
     set_source_files_properties(tests/etch_c_abi_tests.c PROPERTIES OBJECT_DEPENDS "${_etch_common_dependencies}")

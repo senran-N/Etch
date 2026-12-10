@@ -19,6 +19,7 @@
 #include "checks_editor.h"
 #include "checks_a11y.h"
 #include "checks_media_emoji.h"
+#include "checks_media.h"
 #include "checks_theme_wrap.h"
 #include "checks_os_window_a11y.h"
 #include "checks_svg_c_abi.h"
@@ -983,6 +984,7 @@ int main(int argc,char** argv) {
     if(argc==2 && std::strcmp(argv[1],"--suite=elastic_restraint")==0) { ensure_test_video(); return finish_tests((verify_elastic_restraint_cpu() && verify_elastic_restraint_gpu()) ? 0 : 1); }
     if(argc==2 && std::strcmp(argv[1],"--suite=i18n")==0) return finish_tests(verify_i18n_checks() ? 0 : 1);
     if(argc==2 && std::strcmp(argv[1],"--suite=property_invariants")==0) return finish_tests(verify_property_invariants() ? 0 : 1);
+    if (argc==2 && std::strcmp(argv[1],"--suite=media")==0) { ensure_test_video(); return finish_tests(media_checks::run()?0:1); }
     const char* names[]={"arena_and_elasticity","unicode_bidi_grapheme","layout_clay_flex_grid","fenwick_virtual_list_1m","widgets_and_dockspace","text_buffer_and_code_editor","a11y_semantic_tree","headless_gpu_invariants"};
     const char* selected=argc==2 && std::strncmp(argv[1],"--suite=",8)==0?argv[1]+8:nullptr;
     if(argc>1 && !selected) { return 2; } bool found=false,ok=true;

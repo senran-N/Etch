@@ -2839,6 +2839,73 @@ ETCH_API void etch_destroy_sprite(EtchContext* ctx, uint32_t sprite_id);
 ETCH_API EtchVec2 etch_sprite_size(const EtchContext* ctx, uint32_t sprite_id);
 ETCH_API uint32_t etch_sprite_count(const EtchContext* ctx);
 
+typedef struct EtchAnimatedImage EtchAnimatedImage;
+typedef struct EtchVideoSurface EtchVideoSurface;
+/* Submit draws using the borrowed texture before the next frame request or device reset.
+   next_ms is an absolute media-clock deadline. UINT64_MAX means no scheduled wakeup.
+   A null texture with a finite deadline asks the host to retry asynchronous decoding. */
+typedef struct EtchMediaFrame {
+    struct SDL_GPUTexture* texture;
+    uint32_t width, height;
+    uint64_t starts_ms, next_ms;
+} EtchMediaFrame;
+typedef struct EtchAnimatedImageDesc {
+    uint32_t struct_size;
+    size_t decoded_byte_budget;
+} EtchAnimatedImageDesc;
+typedef struct SDL_GPUTexture* (*EtchVideoAcquireFn)(void*, struct SDL_GPUDevice*, uint64_t generation,
+    uint64_t position_ms, uint64_t* starts_ms, uint64_t* next_ms, uint32_t* width, uint32_t* height);
+typedef void (*EtchVideoDeviceResetFn)(void*, struct SDL_GPUDevice*);
+typedef void (*EtchVideoCloseFn)(void*);
+/* Return total duration in milliseconds or UINT64_MAX. Set exhausted on confirmed end of stream. */
+typedef uint64_t (*EtchVideoTimingFn)(void*, bool* exhausted);
+typedef enum EtchVideoFrameState {
+    ETCH_VIDEO_FRAME_UNKNOWN, ETCH_VIDEO_FRAME_READY, ETCH_VIDEO_FRAME_ENDED, ETCH_VIDEO_FRAME_HIDDEN
+} EtchVideoFrameState;
+typedef struct EtchVideoSurfaceStatus {
+    uint64_t duration_ms;
+    EtchVideoFrameState state;
+} EtchVideoSurfaceStatus;
+typedef struct EtchVideoBackendVTable {
+    uint32_t struct_size;
+    void* user_data;
+    EtchVideoAcquireFn acquire;
+    EtchVideoDeviceResetFn reset_device;
+    EtchVideoCloseFn close;
+    EtchVideoTimingFn timing;
+} EtchVideoBackendVTable;
+ETCH_API EtchAnimatedImageDesc etch_animated_image_desc_default(void);
+ETCH_API EtchAnimatedImage* etch_load_animated_image_memory(EtchContext*, const void*, size_t, const EtchAnimatedImageDesc*);
+ETCH_API EtchAnimatedImage* etch_load_animated_image_file(EtchContext*, const char*, const EtchAnimatedImageDesc*);
+/* Paused playback uses a fixed position. Hidden and completed animations report UINT64_MAX for next_ms. */
+ETCH_API EtchMediaFrame etch_animated_image_frame(EtchAnimatedImage*, uint64_t position_ms, bool visible);
+ETCH_API void etch_destroy_animated_image(EtchAnimatedImage*);
+ETCH_API EtchVideoSurface* etch_create_video_surface(EtchContext*, const EtchVideoBackendVTable*);
+ETCH_API EtchMediaFrame etch_video_surface_frame(EtchVideoSurface*, uint64_t position_ms, bool visible);
+/* Query the last requested position without advancing the source. Duration may be unknown in any state. */
+ETCH_API EtchVideoSurfaceStatus etch_video_surface_status(const EtchVideoSurface*);
+ETCH_API void etch_destroy_video_surface(EtchVideoSurface*);
+
+typedef enum EtchNativeVideoSample {
+    ETCH_VIDEO_D3D11_TEXTURE = 1, ETCH_VIDEO_CV_PIXEL_BUFFER, ETCH_VIDEO_GST_SAMPLE
+} EtchNativeVideoSample;
+typedef enum EtchNativeVideoTransfer { ETCH_VIDEO_GPU_IMPORT, ETCH_VIDEO_CPU_UPLOAD } EtchNativeVideoTransfer;
+/* Import receives a borrowed decoder sample. Retain its native references until GPU sampling completes.
+   A callback-free GPU import is available with the ETCH_SDL_VIDEO_IMPORT D3D12 build. */
+typedef struct SDL_GPUTexture* (*EtchVideoImportFn)(void*, struct SDL_GPUDevice*, uint64_t generation,
+    uint32_t native_sample_type, void* native_sample, uint32_t subresource, uint32_t width, uint32_t height);
+typedef struct EtchNativeVideoDesc {
+    uint32_t struct_size;
+    const char* source;
+    EtchNativeVideoTransfer transfer;
+    EtchVideoImportFn import_frame;
+    EtchVideoDeviceResetFn reset_device;
+    void* user_data;
+} EtchNativeVideoDesc;
+ETCH_API EtchNativeVideoDesc etch_native_video_desc_default(void);
+ETCH_API EtchVideoSurface* etch_open_native_video(EtchContext*, const EtchNativeVideoDesc*);
+ETCH_API bool etch_native_video_available(void);
+
 ETCH_API EtchLoadedTexture etch_create_texture_rgba(EtchContext* ctx, const EtchTextureDesc* desc);
 ETCH_API bool etch_flush_texture_uploads(EtchContext* ctx);
 ETCH_API bool etch_update_texture_rgba(EtchContext* ctx, struct SDL_GPUTexture* texture, uint32_t width, uint32_t height, const void* rgba_pixels, uint32_t row_pitch_bytes);

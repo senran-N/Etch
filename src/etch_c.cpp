@@ -1916,6 +1916,64 @@ ETCH_API void etch_destroy_sprite(EtchContext* ctx, uint32_t sprite_id) { etch::
 ETCH_API EtchVec2 etch_sprite_size(const EtchContext* ctx, uint32_t sprite_id) { return from_cpp(etch::sprite_size(to_ctx(ctx), sprite_id)); }
 ETCH_API uint32_t etch_sprite_count(const EtchContext* ctx) { return etch::sprite_count(to_ctx(ctx)); }
 
+ETCH_API EtchAnimatedImageDesc etch_animated_image_desc_default(void) {
+    return {sizeof(EtchAnimatedImageDesc), etch::AnimatedImageDesc{}.decoded_byte_budget};
+}
+ETCH_API EtchAnimatedImage* etch_load_animated_image_memory(EtchContext* ctx, const void* bytes, size_t size,
+                                                            const EtchAnimatedImageDesc* desc) {
+    EtchAnimatedImageDesc scratch{};
+    const auto* d = desc ? resolve_c_desc(desc, &scratch, etch_animated_image_desc_default) : nullptr;
+    if (desc && !d) return nullptr;
+    etch::AnimatedImageDesc cfg{};
+    if (d) cfg.decoded_byte_budget = d->decoded_byte_budget;
+    return reinterpret_cast<EtchAnimatedImage*>(etch::load_animated_image_memory(to_ctx(ctx), bytes, size, cfg));
+}
+ETCH_API EtchAnimatedImage* etch_load_animated_image_file(EtchContext* ctx, const char* path, const EtchAnimatedImageDesc* desc) {
+    EtchAnimatedImageDesc scratch{};
+    const auto* d = desc ? resolve_c_desc(desc, &scratch, etch_animated_image_desc_default) : nullptr;
+    if (desc && !d) return nullptr;
+    etch::AnimatedImageDesc cfg{};
+    if (d) cfg.decoded_byte_budget = d->decoded_byte_budget;
+    return reinterpret_cast<EtchAnimatedImage*>(etch::load_animated_image_file(to_ctx(ctx), path, cfg));
+}
+ETCH_API EtchMediaFrame etch_animated_image_frame(EtchAnimatedImage* image, uint64_t pos, bool visible) {
+    const auto f = etch::animated_image_frame(reinterpret_cast<etch::AnimatedImage*>(image), pos, visible);
+    return {f.texture, f.width, f.height, f.starts_ms, f.next_ms};
+}
+ETCH_API void etch_destroy_animated_image(EtchAnimatedImage* image) {
+    etch::destroy_animated_image(reinterpret_cast<etch::AnimatedImage*>(image));
+}
+ETCH_API EtchVideoSurface* etch_create_video_surface(EtchContext* ctx, const EtchVideoBackendVTable* backend) {
+    if (!backend || backend->struct_size < offsetof(EtchVideoBackendVTable, timing)) return nullptr;
+    const auto timing = backend->struct_size >= sizeof(EtchVideoBackendVTable) ? backend->timing : nullptr;
+    return reinterpret_cast<EtchVideoSurface*>(etch::create_video_surface(to_ctx(ctx),
+        {backend->user_data, backend->acquire, backend->reset_device, backend->close, timing}));
+}
+ETCH_API EtchMediaFrame etch_video_surface_frame(EtchVideoSurface* surface, uint64_t pos, bool visible) {
+    const auto f = etch::video_surface_frame(reinterpret_cast<etch::VideoSurface*>(surface), pos, visible);
+    return {f.texture, f.width, f.height, f.starts_ms, f.next_ms};
+}
+ETCH_API void etch_destroy_video_surface(EtchVideoSurface* surface) {
+    etch::destroy_video_surface(reinterpret_cast<etch::VideoSurface*>(surface));
+}
+ETCH_API EtchVideoSurfaceStatus etch_video_surface_status(const EtchVideoSurface* surface) {
+    const auto s = etch::video_surface_status(reinterpret_cast<const etch::VideoSurface*>(surface));
+    return {s.duration_ms, static_cast<EtchVideoFrameState>(s.state)};
+}
+
+ETCH_API EtchNativeVideoDesc etch_native_video_desc_default(void) {
+    return {sizeof(EtchNativeVideoDesc), nullptr, ETCH_VIDEO_GPU_IMPORT, nullptr, nullptr, nullptr};
+}
+ETCH_API EtchVideoSurface* etch_open_native_video(EtchContext* ctx, const EtchNativeVideoDesc* desc) {
+    if (!desc) return nullptr;
+    EtchNativeVideoDesc scratch{};
+    const auto* d = resolve_c_desc(desc, &scratch, etch_native_video_desc_default);
+    if (!d) return nullptr;
+    return reinterpret_cast<EtchVideoSurface*>(etch::open_native_video(to_ctx(ctx), {d->source,
+        static_cast<etch::NativeVideoTransfer>(d->transfer), d->import_frame, d->reset_device, d->user_data}));
+}
+ETCH_API bool etch_native_video_available(void) { return etch::native_video_available(); }
+
 ETCH_API EtchLoadedTexture etch_create_texture_rgba(EtchContext* ctx, const EtchTextureDesc* desc) {
     if (!desc) return {};
     const etch::LoadedTexture t = etch::create_texture_rgba(to_ctx(ctx), {

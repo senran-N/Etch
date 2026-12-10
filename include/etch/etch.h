@@ -3232,6 +3232,70 @@ bool update_texture_rgba(
 bool update_texture_region_rgba(Context* ctx, SDL_GPUTexture* texture,
     uint32_t x, uint32_t y, uint32_t width, uint32_t height,
     const void* rgba_pixels, uint32_t row_pitch_bytes = 0) noexcept;
+
+struct AnimatedImage;
+struct VideoSurface;
+// next_ms is the next absolute media position. A null texture and finite deadline means decoding is pending.
+struct MediaFrame {
+    SDL_GPUTexture* texture = nullptr;
+    uint32_t width = 0, height = 0;
+    uint64_t starts_ms = 0, next_ms = UINT64_MAX;
+};
+struct AnimatedImageDesc {
+    size_t decoded_byte_budget = 64u * 1024u * 1024u;
+};
+// Position is the host's media clock. Stop advancing it to pause. UINT64_MAX means no wakeup.
+// Submit draws using the borrowed frame before seeking, requesting another frame or destroying the player.
+AnimatedImage* load_animated_image_memory(Context*, const void* bytes, size_t size, const AnimatedImageDesc& = {}) noexcept;
+AnimatedImage* load_animated_image_file(Context*, const char* path, const AnimatedImageDesc& = {}) noexcept;
+MediaFrame animated_image_frame(AnimatedImage*, uint64_t position_ms, bool visible = true) noexcept;
+void destroy_animated_image(AnimatedImage*) noexcept;
+
+// The backend owns its same-device, sampleable RGBA texture. Keep each returned frame valid through
+// submission. reset_device runs while the old device is alive, after outstanding GPU work completes.
+using VideoAcquireFn = SDL_GPUTexture* (*)(void*, SDL_GPUDevice*, uint64_t generation, uint64_t position_ms,
+    uint64_t* starts_ms, uint64_t* next_ms, uint32_t* width, uint32_t* height);
+using VideoDeviceResetFn = void (*)(void*, SDL_GPUDevice*);
+using VideoCloseFn = void (*)(void*);
+// Return duration in milliseconds or UINT64_MAX. Set exhausted when a native source reports end of stream.
+using VideoTimingFn = uint64_t (*)(void*, bool* exhausted);
+enum class VideoFrameState : uint32_t { Unknown, Ready, Ended, Hidden };
+struct VideoSurfaceStatus {
+    uint64_t duration_ms = UINT64_MAX;
+    VideoFrameState state = VideoFrameState::Unknown;
+};
+struct VideoBackendVTable {
+    void* user_data = nullptr;
+    VideoAcquireFn acquire = nullptr;
+    VideoDeviceResetFn reset_device = nullptr;
+    VideoCloseFn close = nullptr;
+    VideoTimingFn timing = nullptr;
+};
+VideoSurface* create_video_surface(Context*, const VideoBackendVTable&) noexcept;
+MediaFrame video_surface_frame(VideoSurface*, uint64_t position_ms, bool visible = true) noexcept;
+// Reports the last requested position. Hidden playback suppresses Ended until visible playback resumes.
+VideoSurfaceStatus video_surface_status(const VideoSurface*) noexcept;
+void destroy_video_surface(VideoSurface*) noexcept;
+
+enum class NativeVideoSample : uint32_t { D3D11Texture = 1, CVPixelBuffer, GstSample };
+enum class NativeVideoTransfer : uint32_t { GpuImport, CpuUpload };
+// During import the decoder lends an ID3D11Texture2D (+ subresource), CVPixelBufferRef or GstSample*.
+// The host imports or converts on the GPU, synchronizes the decoder with this SDL device, and retains
+// native references until sampling completes. Returned textures use the same lifetime as VideoAcquireFn.
+using VideoImportFn = SDL_GPUTexture* (*)(void*, SDL_GPUDevice*, uint64_t device_generation,
+    uint32_t native_sample_type, void* native_sample, uint32_t subresource, uint32_t width, uint32_t height);
+struct NativeVideoDesc {
+    const char* source = nullptr;
+    NativeVideoTransfer transfer = NativeVideoTransfer::GpuImport;
+    VideoImportFn import = nullptr;
+    VideoDeviceResetFn reset_device = nullptr;
+    void* user_data = nullptr;
+};
+// CpuUpload requests software-readable decoder output. On Windows, GpuImport with no callback uses
+// an SDL D3D12 build with ETCH_SDL_VIDEO_IMPORT. Explicit importers can support other devices.
+VideoSurface* open_native_video(Context*, const NativeVideoDesc&) noexcept;
+bool native_video_available() noexcept;
+
 struct SvgRasterDesc {
     uint32_t width_px = 0;         // 0 = intrinsic width * scale (or aspect-matched to height_px)
     uint32_t height_px = 0;        // 0 = intrinsic height * scale (or aspect-matched to width_px)

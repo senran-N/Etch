@@ -1,0 +1,67 @@
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -3508,15 +3508,37 @@
+ 
+     initialState = isSwapchainTexture ? D3D12_RESOURCE_STATE_PRESENT : D3D12_INTERNAL_DefaultTextureResourceState(createinfo->usage);
+ 
+-    res = ID3D12Device_CreateCommittedResource(
+-        renderer->device,
+-        &heapProperties,
+-        heapFlags,
+-        &desc,
+-        initialState,
+-        useClearValue ? &clearValue : NULL,
+-        D3D_GUID(D3D_IID_ID3D12Resource),
+-        (void **)&handle);
++    // Etch video interop only accepts read-only BGRA on the same native device.
++    handle = createinfo->props ? SDL_GetPointerProperty(createinfo->props, "Etch.video.d3d12.import", NULL) : NULL;
++    if (handle) {
++        D3D12_RESOURCE_DESC imported;
++        ID3D12Device *owner = NULL;
++        ID3D12Resource_GetDesc(handle, &imported);
++        res = ID3D12Resource_GetDevice(handle, D3D_GUID(D3D_IID_ID3D12Device), (void **)&owner);
++        if (SUCCEEDED(res) && (owner != renderer->device ||
++            imported.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
++            imported.Width != createinfo->width || imported.Height != createinfo->height ||
++            imported.DepthOrArraySize != 1 || imported.MipLevels != 1 || imported.SampleDesc.Count != 1 ||
++            (imported.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
++            (imported.Format != DXGI_FORMAT_B8G8R8A8_UNORM && imported.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS) ||
++            createinfo->format != SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB ||
++            createinfo->usage != SDL_GPU_TEXTUREUSAGE_SAMPLER ||
++            createinfo->type != SDL_GPU_TEXTURETYPE_2D || layerCount != 1 || createinfo->num_levels != 1 || isMultisample)) {
++            res = E_INVALIDARG;
++        }
++        if (owner) ID3D12Device_Release(owner);
++        if (SUCCEEDED(res)) ID3D12Resource_AddRef(handle);
++    } else {
++        res = ID3D12Device_CreateCommittedResource(
++            renderer->device,
++            &heapProperties,
++            heapFlags,
++            &desc,
++            initialState,
++            useClearValue ? &clearValue : NULL,
++            D3D_GUID(D3D_IID_ID3D12Resource),
++            (void **)&handle);
++    }
+     if (FAILED(res)) {
+         D3D12_INTERNAL_SetError(renderer, "Failed to create texture!", res);
+         D3D12_INTERNAL_DestroyTexture(texture);
+@@ -3755,7 +3777,7 @@
+         container->debugName = SDL_strdup(SDL_GetStringProperty(createinfo->props, SDL_PROP_GPU_TEXTURE_CREATE_NAME_STRING, NULL));
+     }
+ 
+-    container->canBeCycled = true;
++    container->canBeCycled = !createinfo->props || !SDL_HasProperty(createinfo->props, "Etch.video.d3d12.import");
+ 
+     D3D12Texture *texture = D3D12_INTERNAL_CreateTexture(
+         (D3D12Renderer *)driverData,
+@@ -9659,6 +9681,8 @@
+         shaderFormats |= SDL_GPU_SHADERFORMAT_DXIL;
+     }
+ 
++    SDL_SetPointerProperty(renderer->props, "Etch.video.d3d12.device", renderer->device);
++    SDL_SetPointerProperty(renderer->props, "Etch.video.d3d12.queue", renderer->commandQueue);
+     ASSIGN_DRIVER(D3D12)
+     result->driverData = (SDL_GPURenderer *)renderer;
+     result->shader_formats = shaderFormats;
