@@ -13,6 +13,10 @@ only when an explicit release is cut.
 
 - Experimental wasm32 WebGPU rendering for the built-in Etch pipelines, with an installed-SDK first-frame check. The native showcase and Inlay Web packaging are not part of this change.
 
+### Changed
+
+- Shader-surface wakeups now inspect only enabled continuous surfaces. Idle applications do not consult a global lock or clock for missing shader deadlines; each surface owns its shader source for GPU recovery.
+
 ### Fixed
 
 - Keep two-step command shortcuts in the window and focus scope where they began. Losing focus cancels an unfinished shortcut, including a first key still waiting in the input queue.

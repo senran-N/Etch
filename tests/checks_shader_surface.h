@@ -10,8 +10,9 @@ inline bool verify_shader_surface_gpu() noexcept {
         .spirv={g_etch_surface_demo_spv,sizeof(g_etch_surface_demo_spv)},
         .dxil={g_etch_surface_demo_dxil,sizeof(g_etch_surface_demo_dxil)},
         .msl={g_etch_surface_demo_msl,sizeof(g_etch_surface_demo_msl)}};
+    const bool verified_schedule = verify_shader_surface_schedule(code);
     const auto id = create_shader_surface(c,code);
-    bool ok = id != 0 && create_shader_surface(c,{}) == 0;
+    bool ok = verified_schedule && id != 0 && create_shader_surface(c,{}) == 0;
     const char* path = "surface-check.png";
     SDL_GPUTexture* previous = nullptr;
     for (uint32_t frame=0;frame<6;++frame) {

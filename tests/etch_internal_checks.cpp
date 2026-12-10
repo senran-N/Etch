@@ -1,11 +1,120 @@
 // Internal engine invariant checks compiled ONLY into etch_tests (zero test code in production etch.lib).
 
 #include "etch_internal.h"
+#include "etch_surface_schedule.h"
 #if defined(_WIN32)
 #include <shellapi.h>
 #endif
 
 namespace etch {
+// Exercise the real publication, trim and release paths. The query's visit/clock
+// policies count work without adding instrumentation to the production kernel.
+bool verify_shader_surface_schedule(const ShaderSurfaceCreateDesc& code) noexcept {
+    auto* ctx=create_context({.headless=true,.respect_reduced_motion=false});
+    if (!ctx) return false;
+    bool ok=true;
+    const auto expect=[&](bool passed,const char* what) {
+        if (!passed) { ok=false; std::fprintf(stderr,"surface scheduling: %s\n",what); }
+    };
+    uint64_t now=1000;
+    const auto poll=[&](int input,int output,uint32_t visits,uint32_t clocks,const char* what,
+                        SDL_Window* w=nullptr,bool all=true) {
+        uint32_t v=0,c=0;
+        const int d=surface_deadline_query(ctx,w,all,input,[&](uint32_t) {++v;},
+            [&]() {++c;return SurfaceClock{now,1000.0};});
+        if(d!=output||v!=visits||c!=clocks) std::fprintf(stderr,"  %s: timeout %d, visits %u, clocks %u\n",what,d,v,c);
+        expect(d==output&&v==visits&&c==clocks,what);
+    };
+    poll(77,77,0,0,"empty context bypass");
+    // Check the high bit and all 64 candidates using real slot layout with a
+    // controlled clock. The independent integration section below uses public APIs.
+    begin_frame(ctx,{.viewport_w=16,.viewport_h=16});end_frame(ctx);
+    auto* ui=ctx->headless_ui;
+    for(uint32_t i=0;i<64;++i) {
+        auto& slot=ctx->shader_surfaces[i];slot.seen_frame=ui->frame_index;
+        slot.initialized=true;slot.max_fps=2.f;slot.last_render_tick=1000;
+    }
+    ctx->shader_schedule={UINT64_MAX,0};
+    poll(-1,-1,0,0,"64 disabled continuous surfaces bypass");
+    ctx->shader_schedule={0,UINT64_MAX};
+    poll(70,70,0,0,"64 enabled static surfaces bypass");
+    ctx->shader_schedule={UINT64_MAX,UINT64_MAX};
+    poll(-1,500,64,1,"64 eligible slots share one clock sample");
+    ctx->shader_schedule.enabled=ShaderSurfaceSchedule::bit(63);
+    poll(-1,500,1,1,"high slot visited on its own");
+    --ctx->shader_surfaces[63].seen_frame;poll(42,42,1,0,"stale owner frame never reads the clock");
+    ++ctx->shader_surfaces[63].seen_frame;ctx->shader_surfaces[63].initialized=false;
+    poll(42,0,1,0,"uninitialized eligible surface is due immediately");
+    ctx->shader_surfaces[63].initialized=true;ctx->shader_surfaces[63].max_fps=3.f;
+    poll(-1,334,1,1,"fractional deadline rounds up");
+    now=1501;poll(55,0,1,1,"overdue");
+    ctx->reduced_motion=true;poll(55,55,0,0,"reduced motion");ctx->reduced_motion=false;
+    set_time_scale(ctx,0);poll(55,55,0,0,"paused");set_time_scale(ctx,1);
+    for(auto& slot:ctx->shader_surfaces) slot={};
+    ctx->shader_schedule={};
+
+    auto tick=code;tick.continuous_time=true;tick.max_fps=2.f;
+    // The caller can release its shader bytes/entrypoint at registration return.
+    // A later GPU trim must recover using only this slot's owned backing.
+    void* caller_data[3]={};ShaderSurfaceCode* variants[]={&tick.spirv,&tick.dxil,&tick.msl};
+    char caller_entry[]="ps_main";
+    for(uint32_t i=0;i<3;++i) {
+        auto& v=*variants[i];
+        if(!v.data || !v.size)continue;
+        caller_data[i]=std::malloc(v.size);
+        if(caller_data[i]) {std::memcpy(caller_data[i],v.data,v.size); v.data=caller_data[i];v.entrypoint=caller_entry;}
+        else expect(false,"allocate caller test data");
+    }
+    const auto id=create_shader_surface(ctx,tick),stat=create_shader_surface(ctx,code);
+    caller_entry[0]='x';
+    for(uint32_t i=0;i<3;++i) if(caller_data[i]) {
+        std::memset(caller_data[i],0,variants[i]->size);std::free(caller_data[i]);
+    }
+    expect(id&&stat,"create continuous and static");
+    if (!id || !stat) { destroy_context(ctx);set_current_context(nullptr);return false; }
+    poll(60,60,0,0,"unevaluated slots are not scheduled");
+    const auto draw=[&](bool enabled) {
+        begin_frame(ctx,{.viewport_w=16,.viewport_h=16});
+        const auto* tex=eval_shader_surface(ctx,id,{.width=8,.height=8,.enabled=enabled});
+        expect((tex!=nullptr)==enabled,"publish enabled policy");
+        const auto* same=eval_shader_surface(ctx,id,{.width=8,.height=8,.enabled=!enabled});
+        expect(same==tex,"same-frame evaluation cannot override publication");
+        expect(eval_shader_surface(ctx,stat,{.width=8,.height=8})!=nullptr,"static surface");
+        end_frame(ctx);
+    };
+    draw(false);poll(40,40,0,0,"disabled plus static");
+    draw(true);poll(40,0,1,0,"enable schedules first draw");
+    draw(false);poll(40,40,0,0,"disable removes last deadline");
+    draw(true);release_shader_surface_gpu_resources(ctx);poll(40,40,0,0,"GPU trim invalidates publication");
+    expect(ctx->shader_surfaces[(id&0xffffu)-1u].backing!=nullptr,"trim retains slot-owned CPU source");
+    draw(true);poll(40,0,1,0,"restore after resource trim");
+    detach_shader_surface_window(ctx,nullptr);poll(40,40,0,0,"owner detach removes deadline");
+    SDL_Window* hidden=SDL_CreateWindow("Etch surface clock",64,64,SDL_WINDOW_HIDDEN);
+    expect(hidden!=nullptr,"private hidden window");
+    if (hidden) {
+        begin_window_frame(ctx,hidden,1.f/60.f);
+        expect(frame_in_progress(ctx) && eval_shader_surface(ctx,id,{.width=8,.height=8}),"bind to private window");
+        end_window_frame(ctx);
+        poll(40,40,1,0,"hidden owner cannot schedule global wakeups");
+        poll(40,40,1,0,"other window cannot schedule this surface",nullptr,false);
+        begin_frame(ctx,{.viewport_w=16,.viewport_h=16});
+        expect(!eval_shader_surface(ctx,id,{}),"other window cannot claim the bound surface");
+        end_frame(ctx);
+        release_window(ctx,hidden);SDL_DestroyWindow(hidden);
+        poll(40,40,0,0,"release_window removes scheduling membership");
+    }
+    draw(true);poll(40,0,1,0,"reattach restores deadline");
+    destroy_shader_surface(ctx,id);poll(40,40,0,0,"destroy last clock source");
+    const auto replacement=create_shader_surface(ctx,code);
+    expect(replacement&&replacement!=id,"slot reuse advances generation");
+    destroy_shader_surface(ctx,id);
+    begin_frame(ctx,{.viewport_w=16,.viewport_h=16});
+    expect(!eval_shader_surface(ctx,id,{}) && eval_shader_surface(ctx,replacement,{}),"stale handle cannot claim replacement");
+    end_frame(ctx);poll(40,40,0,0,"static reuse does not inherit continuous bit");
+    destroy_shader_surface(ctx,replacement);destroy_shader_surface(ctx,stat);
+    destroy_context(ctx);set_current_context(nullptr);return ok;
+}
+
 
 bool verify_grapheme_conformance() noexcept {
     struct Case { Str text; const char* boundaries; };

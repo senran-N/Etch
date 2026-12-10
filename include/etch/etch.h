@@ -3039,7 +3039,8 @@ struct ShaderSurfaceEvalDesc {
 };
 // Fragment shaders receive TEXCOORD0 UV and one 80-byte uniform at b0,space3:
 // float4 viewport_time (width,height,time,frame), followed by float4 params[4].
-// Output is premultiplied linear RGBA16F. Bytecode is copied by SDL at creation.
+// Output is premultiplied linear RGBA16F. On the context owner thread: creation copies
+// the bytecode and entrypoints for later GPU resource recovery.
 ShaderSurfaceId create_shader_surface(Context*, const ShaderSurfaceCreateDesc&) noexcept;
 void destroy_shader_surface(Context*, ShaderSurfaceId) noexcept;
 // Evaluate once per frame, before drawing the returned borrowed texture. A surface

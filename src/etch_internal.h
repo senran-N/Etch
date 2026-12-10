@@ -2444,7 +2444,25 @@ struct ClaimedWindowSlot {
     WindowUiState ui = {};
 };
 
+// CPU recovery data and generational liveness belong to this context's slot.
+struct ShaderSurfaceBacking;
+struct ShaderSurfaceEvalState {
+    uint32_t width = 1, height = 1;
+    uint64_t revision = 0;
+    Vec4 params[4] = {};
+    SDL_GPUTexture* textures[4] = {};
+};
+struct ShaderSurfaceSchedule {
+    // The authoritative continuous and enabled flags, indexed by stable slot.
+    uint64_t continuous = 0, enabled = 0;
+    static constexpr uint64_t bit(uint32_t index) noexcept { return uint64_t{1} << index; }
+    uint64_t candidates() const noexcept { return continuous & enabled; }
+    void set_enabled(uint32_t index, bool on) noexcept {
+        if (on) enabled |= bit(index); else enabled &= ~bit(index);
+    }
+};
 struct ShaderSurfaceSlot {
+    ShaderSurfaceBacking* backing = nullptr;
     SDL_GPUShader* shader = nullptr;
     SDL_GPUGraphicsPipeline* pipeline = nullptr;
     SDL_GPUTexture* texture = nullptr;
@@ -2452,7 +2470,7 @@ struct ShaderSurfaceSlot {
     SDL_GPUTexture* prev_texture = nullptr;
     SDL_GPUTexture* retired_prev_tex = nullptr;
     SDL_Window* window = nullptr;
-    ShaderSurfaceEvalDesc eval = {};
+    ShaderSurfaceEvalState eval = {};
     uint64_t last_render_tick = 0;
     uint64_t output_epoch = 0;
     uint64_t pending_output_epoch = 0;
@@ -2460,7 +2478,7 @@ struct ShaderSurfaceSlot {
     uint64_t pending_sampled_epochs[4] = {};
     uint32_t generation = 1, seen_frame = 0, num_samplers = 0;
     float max_fps = 60;
-    bool continuous_time = false, sampler_mirror_repeat = false, enable_feedback = false, owner_bound = false, initialized = false, dirty = true, recorded = false, swapped_this_frame = false;
+    bool sampler_mirror_repeat = false, enable_feedback = false, owner_bound = false, initialized = false, dirty = true, recorded = false, swapped_this_frame = false;
 };
 
 struct DeferredA11yEmit {
@@ -2479,6 +2497,7 @@ struct DeferredA11yEmit {
 
 struct Context {
     ShaderSurfaceSlot shader_surfaces[64] = {};
+    ShaderSurfaceSchedule shader_schedule = {};
     const VisualLayerNode* active_render_layer = nullptr;
     float time_scale = 1;
     float ui_zoom = 1.0f;

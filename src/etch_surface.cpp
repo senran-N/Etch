@@ -1,7 +1,15 @@
 // Persistent procedural material targets. Included after etch_gpu.cpp in the unity build.
 #include "etch_internal.h"
+#include "etch_surface_schedule.h"
+#include <cstddef>
+#include <new>
 
 namespace etch {
+struct ShaderSurfaceBacking {
+    ShaderSurfaceCode code[3];
+    char entrypoints[3][128];
+    // One allocation: immutable shader bytes follow this header.
+};
 namespace {
 struct alignas(16) SurfaceUniform {
     Vec4 viewport_time;
@@ -9,162 +17,32 @@ struct alignas(16) SurfaceUniform {
 };
 static_assert(sizeof(SurfaceUniform) == 80 && sizeof(SurfaceUniform) % 16 == 0);
 
-struct SurfaceCodeCopy {
-    uint8_t* bytes = nullptr;
-    size_t   size = 0u;
-    char     entrypoint[128] = {};
-};
-
-struct SurfaceCpuEntry {
-    const Context*  ctx = nullptr;
-    uint32_t        slot_index = 0u;
-    SurfaceCodeCopy spirv = {};
-    SurfaceCodeCopy dxil = {};
-    SurfaceCodeCopy msl = {};
-};
-
-SDL_SpinLock     g_surface_cpu_lock = 0;
-SurfaceCpuEntry* g_surface_cpu_entries = nullptr;
-uint32_t         g_surface_cpu_count = 0u;
-uint32_t         g_surface_cpu_cap = 0u;
-
-void free_surface_code_copy(SurfaceCodeCopy* copy) noexcept {
-    std::free(copy->bytes);
-    *copy = {};
-}
-
-void free_surface_cpu_entry(SurfaceCpuEntry* entry) noexcept {
-    free_surface_code_copy(&entry->spirv);
-    free_surface_code_copy(&entry->dxil);
-    free_surface_code_copy(&entry->msl);
-    *entry = {};
-}
-
-bool copy_surface_code(const ShaderSurfaceCode& src, SurfaceCodeCopy* dst) noexcept {
-    *dst = {};
-    if (!src.data || src.size == 0u || !src.entrypoint || !src.entrypoint[0]) {
-        return true;
+ShaderSurfaceBacking* copy_surface_backing(const ShaderSurfaceCreateDesc& desc) noexcept {
+    const ShaderSurfaceCode inputs[] = {desc.spirv, desc.dxil, desc.msl};
+    size_t total = sizeof(ShaderSurfaceBacking);
+    size_t entry_len[3] = {}, offset[3] = {};
+    constexpr size_t align = alignof(std::max_align_t);
+    for (uint32_t i = 0; i < 3; ++i) {
+        const auto& code = inputs[i];
+        if (!code.data || !code.size || !code.entrypoint || !code.entrypoint[0]) continue;
+        entry_len[i] = std::strlen(code.entrypoint);
+        if (entry_len[i] >= sizeof(ShaderSurfaceBacking::entrypoints[i]) || total > SIZE_MAX-(align-1)) return nullptr;
+        offset[i] = (total+align-1) & ~(align-1);
+        if (code.size > SIZE_MAX-offset[i]) return nullptr;
+        total = offset[i]+code.size;
     }
-    const size_t ep_len = std::strlen(src.entrypoint);
-    if (ep_len >= sizeof(dst->entrypoint)) {
-        return false;
+    void* mem = std::malloc(total);
+    if (!mem) return nullptr;
+    auto* backing = new (mem) ShaderSurfaceBacking{};
+    for (uint32_t i = 0; i < 3; ++i) {
+        if (!entry_len[i]) continue;
+        const auto& code = inputs[i];
+        auto* bytes = static_cast<uint8_t*>(mem)+offset[i];
+        std::memcpy(bytes, code.data, code.size);
+        std::memcpy(backing->entrypoints[i], code.entrypoint, entry_len[i]+1);
+        backing->code[i] = {bytes, code.size, backing->entrypoints[i]};
     }
-    auto* buf = static_cast<uint8_t*>(std::malloc(src.size));
-    if (!buf) {
-        return false;
-    }
-    std::memcpy(buf, src.data, src.size);
-    dst->bytes = buf;
-    dst->size = src.size;
-    std::memcpy(dst->entrypoint, src.entrypoint, ep_len + 1u);
-    return true;
-}
-
-bool has_surface_cpu(const Context* ctx, uint32_t slot_index) noexcept {
-    SDL_LockSpinlock(&g_surface_cpu_lock);
-    bool found = false;
-    for (uint32_t i = 0u; i < g_surface_cpu_count; ++i) {
-        if (g_surface_cpu_entries[i].ctx == ctx && g_surface_cpu_entries[i].slot_index == slot_index) {
-            found = true;
-            break;
-        }
-    }
-    SDL_UnlockSpinlock(&g_surface_cpu_lock);
-    return found;
-}
-
-bool clone_surface_cpu(const Context* ctx, uint32_t slot_index, SurfaceCpuEntry* out) noexcept {
-    *out = {};
-    SDL_LockSpinlock(&g_surface_cpu_lock);
-    bool copied = false;
-    for (uint32_t i = 0u; i < g_surface_cpu_count; ++i) {
-        const SurfaceCpuEntry& e = g_surface_cpu_entries[i];
-        if (e.ctx == ctx && e.slot_index == slot_index) {
-            out->ctx = e.ctx;
-            out->slot_index = e.slot_index;
-            const ShaderSurfaceCode spirv = {e.spirv.bytes, e.spirv.size, e.spirv.entrypoint};
-            const ShaderSurfaceCode dxil = {e.dxil.bytes, e.dxil.size, e.dxil.entrypoint};
-            const ShaderSurfaceCode msl = {e.msl.bytes, e.msl.size, e.msl.entrypoint};
-            copied = copy_surface_code(spirv, &out->spirv) &&
-                     copy_surface_code(dxil, &out->dxil) &&
-                     copy_surface_code(msl, &out->msl);
-            break;
-        }
-    }
-    SDL_UnlockSpinlock(&g_surface_cpu_lock);
-    if (!copied) free_surface_cpu_entry(out);
-    return copied;
-}
-
-void remove_surface_cpu(const Context* ctx, uint32_t slot_index) noexcept {
-    SurfaceCpuEntry removed = {};
-    bool found = false;
-    SurfaceCpuEntry* free_array = nullptr;
-    SDL_LockSpinlock(&g_surface_cpu_lock);
-    for (uint32_t i = 0u; i < g_surface_cpu_count; ++i) {
-        if (g_surface_cpu_entries[i].ctx == ctx && g_surface_cpu_entries[i].slot_index == slot_index) {
-            removed = g_surface_cpu_entries[i];
-            found = true;
-            g_surface_cpu_entries[i] = g_surface_cpu_entries[--g_surface_cpu_count];
-            if (g_surface_cpu_count == 0u) {
-                free_array = g_surface_cpu_entries;
-                g_surface_cpu_entries = nullptr;
-                g_surface_cpu_cap = 0u;
-            }
-            break;
-        }
-    }
-    SDL_UnlockSpinlock(&g_surface_cpu_lock);
-    if (found) free_surface_cpu_entry(&removed);
-    if (free_array) std::free(free_array);
-}
-
-bool store_surface_cpu(const Context* ctx, uint32_t slot_index, const ShaderSurfaceCreateDesc& desc) noexcept {
-    SurfaceCpuEntry entry = {};
-    entry.ctx = ctx;
-    entry.slot_index = slot_index;
-    if (!copy_surface_code(desc.spirv, &entry.spirv) ||
-        !copy_surface_code(desc.dxil, &entry.dxil) ||
-        !copy_surface_code(desc.msl, &entry.msl))
-    {
-        free_surface_cpu_entry(&entry);
-        return false;
-    }
-    SurfaceCpuEntry replaced = {};
-    bool had_replaced = false;
-    bool stored = false;
-    SDL_LockSpinlock(&g_surface_cpu_lock);
-    for (uint32_t i = 0u; i < g_surface_cpu_count; ++i) {
-        if (g_surface_cpu_entries[i].ctx == ctx && g_surface_cpu_entries[i].slot_index == slot_index) {
-            replaced = g_surface_cpu_entries[i];
-            g_surface_cpu_entries[i] = entry;
-            had_replaced = true;
-            stored = true;
-            break;
-        }
-    }
-    if (!stored) {
-        if (g_surface_cpu_count == g_surface_cpu_cap) {
-            const uint32_t next_cap = g_surface_cpu_cap ? (g_surface_cpu_cap * 2u) : 8u;
-            void* p = std::realloc(g_surface_cpu_entries, size_t(next_cap) * sizeof(SurfaceCpuEntry));
-            if (p) {
-                g_surface_cpu_entries = static_cast<SurfaceCpuEntry*>(p);
-                g_surface_cpu_cap = next_cap;
-            }
-        }
-        if (g_surface_cpu_count < g_surface_cpu_cap) {
-            g_surface_cpu_entries[g_surface_cpu_count++] = entry;
-            stored = true;
-        }
-    }
-    SDL_UnlockSpinlock(&g_surface_cpu_lock);
-    if (had_replaced) free_surface_cpu_entry(&replaced);
-    if (!stored) free_surface_cpu_entry(&entry);
-    return stored;
-}
-
-bool surface_slot_live(const Context* ctx, uint32_t index) noexcept {
-    return ctx->shader_surfaces[index].shader != nullptr || has_surface_cpu(ctx, index);
+    return backing;
 }
 
 bool create_surface_shader_and_pipeline(
@@ -200,15 +78,11 @@ bool ensure_surface_gpu_pipeline(Context* ctx, uint32_t index) noexcept {
     ShaderSurfaceSlot& s = ctx->shader_surfaces[index];
     if (s.shader && s.pipeline) return true;
     if (!ensure_gpu_device(ctx)) return false;
-    SurfaceCpuEntry cpu = {};
-    if (!clone_surface_cpu(ctx, index, &cpu)) return false;
-    const ShaderSurfaceCode spirv = {cpu.spirv.bytes, cpu.spirv.size, cpu.spirv.entrypoint};
-    const ShaderSurfaceCode dxil = {cpu.dxil.bytes, cpu.dxil.size, cpu.dxil.entrypoint};
-    const ShaderSurfaceCode msl = {cpu.msl.bytes, cpu.msl.size, cpu.msl.entrypoint};
+    if (!s.backing) return false;
+    const auto* code = s.backing->code;
     SDL_GPUShader* shader = nullptr;
     SDL_GPUGraphicsPipeline* pipe = nullptr;
-    const bool ok = create_surface_shader_and_pipeline(ctx, spirv, dxil, msl, s.num_samplers, &shader, &pipe);
-    free_surface_cpu_entry(&cpu);
+    const bool ok = create_surface_shader_and_pipeline(ctx, code[0], code[1], code[2], s.num_samplers, &shader, &pipe);
     if (!ok) {
         return false;
     }
@@ -222,30 +96,14 @@ ShaderSurfaceSlot* surface_slot(Context* ctx, ShaderSurfaceId id) noexcept {
     const uint32_t index = id & 0xffffu;
     if (!index || index > 64) return nullptr;
     ShaderSurfaceSlot& s = ctx->shader_surfaces[index - 1];
-    return surface_slot_live(ctx, index - 1u) && s.generation == (id >> 16) ? &s : nullptr;
-}
-
-bool surface_window_suspended(SDL_Window* window) noexcept {
-    return window && (SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN));
+    return s.backing && s.generation == (id >> 16) ? &s : nullptr;
 }
 
 } // namespace
 
 int32_t shader_surface_timeout(const Context* ctx, SDL_Window* window, bool all_windows, int32_t timeout) noexcept {
-    if (ctx->time_scale == 0 || ctx->reduced_motion) return timeout;
-    const uint64_t now = SDL_GetPerformanceCounter();
-    const double freq = double(SDL_GetPerformanceFrequency());
-    for (uint32_t i = 0u; i < 64u; ++i) {
-        const ShaderSurfaceSlot& s = ctx->shader_surfaces[i];
-        if (!surface_slot_live(ctx, i) || !s.owner_bound || !s.eval.enabled || !s.continuous_time ||
-            (!all_windows && s.window != window) || surface_window_suspended(s.window)) continue;
-        const WindowUiState* ui = s.window ? window_ui(ctx, s.window) : ctx->headless_ui;
-        if (!ui || s.seen_frame != ui->frame_index) continue;
-        const double remaining = s.initialized ? (double(s.last_render_tick) - double(now)) / freq + 1.0 / s.max_fps : 0;
-        const int32_t ms = remaining > 0 ? static_cast<int32_t>(std::ceil(remaining * 1000)) : 0;
-        if (timeout < 0 || ms < timeout) timeout = ms;
-    }
-    return timeout;
+    return surface_deadline_query(ctx, window, all_windows, timeout, [](uint32_t) noexcept {},
+        []() noexcept { return SurfaceClock{SDL_GetPerformanceCounter(), double(SDL_GetPerformanceFrequency())}; });
 }
 
 bool surface_texture_premultiplied(const Context* ctx, SDL_GPUTexture* texture) noexcept {
@@ -280,7 +138,7 @@ bool record_shader_surfaces(Context* ctx, SDL_GPUCommandBuffer* cmd) noexcept {
         ShaderSurfaceSlot& s = ctx->shader_surfaces[i];
         if (!s.shader || !s.owner_bound || s.window != ctx->active_window) continue;
         s.recorded = false;
-        if (!s.texture || !s.eval.enabled || s.seen_frame != ctx->active_ui->frame_index ||
+        if (!s.texture || !(ctx->shader_schedule.enabled & ShaderSurfaceSchedule::bit(i)) || s.seen_frame != ctx->active_ui->frame_index ||
             surface_window_suspended(s.window)) continue;
         active[i] = true;
         ++remaining;
@@ -329,7 +187,7 @@ bool record_shader_surfaces(Context* ctx, SDL_GPUCommandBuffer* cmd) noexcept {
                 break;
             }
         }
-        const bool due = upstream_updated || (s.continuous_time && ctx->time_scale > 0 && !ctx->reduced_motion &&
+        const bool due = upstream_updated || ((ctx->shader_schedule.continuous & ShaderSurfaceSchedule::bit(next)) && ctx->time_scale > 0 && !ctx->reduced_motion &&
             double(now - s.last_render_tick) >= freq / s.max_fps);
         if (s.initialized && !s.dirty && !due) continue;
         SDL_GPUTexture* resolved_texs[4] = {};
@@ -372,7 +230,7 @@ bool record_shader_surfaces(Context* ctx, SDL_GPUCommandBuffer* cmd) noexcept {
         SDL_SetGPUScissor(pass, &scissor);
         SurfaceUniform uniform = {};
         uniform.viewport_time = {float(s.eval.width), float(s.eval.height),
-            s.continuous_time && !ctx->reduced_motion ? ctx->active_ui->elapsed_seconds : 0, float(s.seen_frame)};
+            (ctx->shader_schedule.continuous & ShaderSurfaceSchedule::bit(next)) && !ctx->reduced_motion ? ctx->active_ui->elapsed_seconds : 0, float(s.seen_frame)};
         std::memcpy(uniform.params, s.eval.params, sizeof(uniform.params));
         SDL_PushGPUFragmentUniformData(cmd, 0, &uniform, sizeof(uniform));
         if (s.num_samplers > 0u) {
@@ -426,7 +284,7 @@ void detach_shader_surface_window(Context* ctx, SDL_Window* window) noexcept {
         if (!s.owner_bound || s.window != window) continue;
         s.window = nullptr;
         s.owner_bound = false;
-        s.eval.enabled = false;
+        ctx->shader_schedule.set_enabled(static_cast<uint32_t>(&s-ctx->shader_surfaces), false);
         s.seen_frame = 0;
     }
 }
@@ -454,6 +312,8 @@ void release_surface_gpu_handles(Context* ctx, ShaderSurfaceSlot& s) noexcept {
 
 void release_shader_surface_gpu_resources(Context* ctx) noexcept {
     if (!ctx) return;
+    // All previous GPU evaluations have been invalidated; first successful eval republishes.
+    ctx->shader_schedule.enabled = 0;
     for (ShaderSurfaceSlot& s : ctx->shader_surfaces) {
         release_surface_gpu_handles(ctx, s);
         s.initialized = false;
@@ -474,7 +334,9 @@ namespace {
 void release_surface_slot(Context* ctx, uint32_t index) noexcept {
     ShaderSurfaceSlot& s = ctx->shader_surfaces[index];
     release_surface_gpu_handles(ctx, s);
-    remove_surface_cpu(ctx, index);
+    ctx->shader_schedule.set_enabled(index, false);
+    ctx->shader_schedule.continuous &= ~ShaderSurfaceSchedule::bit(index);
+    std::free(s.backing);
     const uint32_t next = (s.generation + 1u) & 0xffffu;
     s = {};
     s.generation = next;
@@ -485,7 +347,7 @@ void release_surface_slot(Context* ctx, uint32_t index) noexcept {
 void release_shader_surfaces(Context* ctx) noexcept {
     if (!ctx) return;
     for (uint32_t i = 0u; i < 64u; ++i) {
-        if (surface_slot_live(ctx, i)) release_surface_slot(ctx, i);
+        if (ctx->shader_surfaces[i].backing) release_surface_slot(ctx, i);
     }
 }
 
@@ -493,26 +355,28 @@ ShaderSurfaceId create_shader_surface(Context* ctx, const ShaderSurfaceCreateDes
     if (!ctx || ctx->in_frame || !std::isfinite(desc.max_fps) || desc.max_fps < 1 || desc.max_fps > 240 ||
         desc.num_samplers > 4u || !ensure_gpu_device(ctx)) return 0;
     uint32_t index = 0;
-    while (index < 64 && surface_slot_live(ctx, index)) ++index;
+    while (index < 64 && ctx->shader_surfaces[index].backing) ++index;
     if (index == 64) return 0;
     SDL_GPUShader* shader = nullptr;
     SDL_GPUGraphicsPipeline* pipe = nullptr;
     if (!create_surface_shader_and_pipeline(ctx, desc.spirv, desc.dxil, desc.msl, desc.num_samplers, &shader, &pipe)) {
         return 0;
     }
-    if (!store_surface_cpu(ctx, index, desc)) {
+    ShaderSurfaceBacking* backing = copy_surface_backing(desc);
+    if (!backing) {
         SDL_ReleaseGPUGraphicsPipeline(ctx->device, pipe);
         SDL_ReleaseGPUShader(ctx->device, shader);
         return 0;
     }
     ShaderSurfaceSlot& s = ctx->shader_surfaces[index];
+    s.backing = backing;
     s.shader = shader;
     s.pipeline = pipe;
     s.num_samplers = desc.num_samplers;
     s.sampler_mirror_repeat = desc.sampler_mirror_repeat;
     s.enable_feedback = desc.enable_feedback;
     s.max_fps = desc.max_fps;
-    s.continuous_time = desc.continuous_time;
+    if (desc.continuous_time) ctx->shader_schedule.continuous |= ShaderSurfaceSchedule::bit(index);
     s.dirty = true;
     return (s.generation << 16) | (index + 1);
 }
@@ -528,9 +392,10 @@ SDL_GPUTexture* eval_shader_surface(Context* ctx, ShaderSurfaceId id, const Shad
     if (!ctx || !ctx->in_frame || desc.width == 0 || desc.height == 0 || desc.width > 8192 || desc.height > 8192) return nullptr;
     ShaderSurfaceSlot* s = surface_slot(ctx, id);
     if (!s || (s->owner_bound && s->window != ctx->active_window)) return nullptr;
-    // One evaluation per owner frame keeps earlier draw commands' borrowed texture alive.
-    if (s->owner_bound && s->seen_frame == ctx->active_ui->frame_index) return s->eval.enabled ? s->texture : nullptr;
     const uint32_t slot_index = static_cast<uint32_t>(s - ctx->shader_surfaces);
+    // One evaluation per owner frame keeps earlier draw commands' borrowed texture alive.
+    if (s->owner_bound && s->seen_frame == ctx->active_ui->frame_index)
+        return (ctx->shader_schedule.enabled & ShaderSurfaceSchedule::bit(slot_index)) ? s->texture : nullptr;
     if (!ctx->device && !ensure_gpu_device(ctx)) return nullptr;
     if ((!s->shader || !s->pipeline) && !ensure_surface_gpu_pipeline(ctx, slot_index)) return nullptr;
     const bool resize = !s->texture || s->eval.width != desc.width || s->eval.height != desc.height;
@@ -590,7 +455,11 @@ SDL_GPUTexture* eval_shader_surface(Context* ctx, ShaderSurfaceId id, const Shad
     }
     s->dirty |= resize || textures_changed || s->eval.revision != desc.revision ||
         std::memcmp(s->eval.params, desc.params, sizeof(desc.params)) != 0;
-    s->eval = desc;
+    s->eval.width = desc.width;
+    s->eval.height = desc.height;
+    s->eval.revision = desc.revision;
+    std::memcpy(s->eval.params, desc.params, sizeof(desc.params));
+    std::memcpy(s->eval.textures, desc.textures, sizeof(desc.textures));
     if (old_tex) {
         for (uint32_t i = 0u; i < s->num_samplers; ++i) {
             if (s->eval.textures[i] == old_tex) {
@@ -601,7 +470,7 @@ SDL_GPUTexture* eval_shader_surface(Context* ctx, ShaderSurfaceId id, const Shad
     }
     if (desc.enabled && s->enable_feedback && s->initialized && s->prev_texture && !s->swapped_this_frame) {
         bool will_render = s->dirty || has_external_surface_input;
-        if (!will_render && s->continuous_time && ctx->time_scale > 0.0f && !ctx->reduced_motion) {
+        if (!will_render && (ctx->shader_schedule.continuous & ShaderSurfaceSchedule::bit(slot_index)) && ctx->time_scale > 0.0f && !ctx->reduced_motion) {
             const uint64_t now = SDL_GetPerformanceCounter();
             const double freq = static_cast<double>(SDL_GetPerformanceFrequency());
             if (double(now - s->last_render_tick) >= freq / s->max_fps) {
@@ -634,6 +503,7 @@ SDL_GPUTexture* eval_shader_surface(Context* ctx, ShaderSurfaceId id, const Shad
     s->seen_frame = ctx->active_ui->frame_index;
     s->window = ctx->active_window;
     s->owner_bound = true;
+    ctx->shader_schedule.set_enabled(slot_index, desc.enabled);
     return desc.enabled ? s->texture : nullptr;
 }
 } // namespace etch
