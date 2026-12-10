@@ -189,7 +189,7 @@ cmake --install build --prefix "$PWD/install"
 cmake_minimum_required(VERSION 3.24)
 project(my_app LANGUAGES C CXX)
 
-find_package(Etch 0.1 CONFIG REQUIRED)
+find_package(Etch 0.2 CONFIG REQUIRED)
 add_executable(my_app main.cpp)
 target_link_libraries(my_app PRIVATE Etch::etch)
 ```

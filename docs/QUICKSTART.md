@@ -36,7 +36,7 @@ project(hello_etch LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Either point to a sibling checkout via add_subdirectory, or use find_package(Etch 0.1 CONFIG REQUIRED)
+# Either point to a sibling checkout via add_subdirectory, or use find_package(Etch 0.2 CONFIG REQUIRED)
 add_subdirectory(../Etch etch_build)
 
 add_executable(hello_etch main.cpp)

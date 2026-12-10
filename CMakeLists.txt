@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(etch VERSION 0.1.3 LANGUAGES C CXX)
+project(etch VERSION 0.2.0 LANGUAGES C CXX)
 
 set(_etch_build_programs_default ${PROJECT_IS_TOP_LEVEL})
 if (CMAKE_CROSSCOMPILING)

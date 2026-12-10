@@ -11,6 +11,12 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-10
+
+Minor release (`ETCH_ABI_VERSION = 1`, C99 ABI binary-compatible with `0.1.x`).
+
+### Added
+
 - Play animated GIF and WebP images from memory or a file with frame deadlines, reduced-motion first-frame freeze, and hidden-surface suspension; draw video through a same-device texture producer (`VideoSurface`) or opt-in native decoders (`ETCH_ENABLE_NATIVE_VIDEO=ON`: Media Foundation, AVFoundation, GStreamer) with GPU import or `CpuUpload`, plus synchronized native PCM audio output (`video_surface_audio` / `etch_video_surface_audio` over SDL audio streams with mute, gain, seek, and playback rate).
 - Complete native accessibility platform bridges across Windows UIA, macOS NSAccessibility, Linux AT-SPI2, Android `AccessibilityNodeProvider`, iOS `UIAccessibility` (data-table protocols and native UTF-16 text editing/selection), AccessKit C 0.24 node API migration, and an O(1) snapshot node-ID index.
 - Text fields and code editors expose UTF-8 IME clauses, distinguish the active target during composition, and provide surrounding text for native desktop input methods.
