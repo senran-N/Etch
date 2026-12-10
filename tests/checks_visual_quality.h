@@ -15,17 +15,35 @@ inline bool verify_visual_quality_cpu() noexcept {
     };
     check(!set_font_tabular_numbers(nullptr,kFontSans,true),__LINE__);
     check(!set_font_tabular_numbers(ctx,kMaxFontSlots,true),__LINE__);
-    check(set_font_tabular_numbers(ctx,kFontSans,true),__LINE__);
-    begin_frame(ctx,{.viewport_w=400,.viewport_h=200});
-    float numeral_width=0;
-    for (const char* digit : {"0","1","2","3","4","5","6","7","8","9"}) {
-        const float width=measure_text(str_cstr(digit),kFontSans,16).x;
-        if (!numeral_width) numeral_width=width;
-        check(std::fabs(width-numeral_width)<.01f,__LINE__);
+    // The bundled metric-only font is deliberately proportional with tnum off.
+    // Do not use a system font here: equal widths alone also pass on monospace,
+    // missing glyphs, font fallback, or a no-op feature toggle.
+    const uint16_t digits=load_font_file(ctx,ETCH_TEST_TNUM_FONT);
+    if (digits==kInvalidFont) {
+        std::fprintf(stderr,"could not load tnum test font: %s\n",ETCH_TEST_TNUM_FONT);
+        destroy_context(ctx);set_current_context(nullptr);return false;
     }
-    check(!set_font_tabular_numbers(ctx,kFontSans,false),__LINE__);
-    end_frame(ctx);
-    check(set_font_tabular_numbers(ctx,kFontSans,false),__LINE__);
+    float widths[3][10]{};
+    for (int pass=0;pass<3;++pass) {
+        check(set_font_tabular_numbers(ctx,digits,pass==1),__LINE__);
+        begin_frame(ctx,{.viewport_w=400,.viewport_h=200});
+        for (int i=0;i<10;++i) {
+            const char digit=static_cast<char>('0'+i);
+            const float w=measure_text({&digit,1,false},digits,20).x;
+            widths[pass][i]=w;
+            check(std::isfinite(w) && w>0.f,__LINE__);
+        }
+        check(!set_font_tabular_numbers(ctx,digits,pass!=1),__LINE__);
+        end_frame(ctx);
+    }
+    for (int i=0;i<10;++i) {
+        if (i) check(widths[0][i]>widths[0][i-1]+.1f,__LINE__);
+        check(std::fabs(widths[1][i]-widths[1][0])<.02f,__LINE__);
+        check(widths[1][i]>widths[0][i]+.5f,__LINE__);
+        check(std::fabs(widths[2][i]-widths[0][i])<.02f,__LINE__);
+    }
+    std::printf("tnum digits 0/9 widths (20 px): off %.2f/%.2f, on %.2f/%.2f, restored %.2f/%.2f\n",
+                widths[0][0],widths[0][9],widths[1][0],widths[1][9],widths[2][0],widths[2][9]);
 #if defined(_WIN32)
     check(is_font_loaded(ctx,kFontSemiBold),__LINE__);
 #endif
