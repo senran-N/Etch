@@ -3264,12 +3264,24 @@ struct VideoSurfaceStatus {
     uint64_t duration_ms = UINT64_MAX;
     VideoFrameState state = VideoFrameState::Unknown;
 };
+// Pull one borrowed interleaved float PCM packet. Its lifetime ends at the next read or close.
+// seek_us = -1 continues; otherwise reset the track cursor to that exact media time.
+struct VideoPcm { const float* data; uint64_t start_us; uint32_t frames, channels, sample_rate; };
+enum class VideoPcmRead : uint32_t { Data, Again, End, NoTrack, Error };
+using VideoPcmFn = VideoPcmRead (*)(void*, int64_t seek_us, VideoPcm*);
+enum class VideoAudioState : uint32_t { Paused, Active, Ended, NoTrack, Unsupported, Error, Buffering };
+struct VideoAudioControl {
+    uint64_t position_ms; float rate, volume; bool playing, muted, discontinuity;
+    uint32_t output_device; // optional borrowed SDL playback device; zero opens an owned default logical device
+};
+VideoAudioState video_surface_audio(VideoSurface*, const VideoAudioControl&) noexcept;
 struct VideoBackendVTable {
     void* user_data = nullptr;
     VideoAcquireFn acquire = nullptr;
     VideoDeviceResetFn reset_device = nullptr;
     VideoCloseFn close = nullptr;
     VideoTimingFn timing = nullptr;
+    VideoPcmFn pcm = nullptr;
 };
 VideoSurface* create_video_surface(Context*, const VideoBackendVTable&) noexcept;
 MediaFrame video_surface_frame(VideoSurface*, uint64_t position_ms, bool visible = true) noexcept;

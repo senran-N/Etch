@@ -9,6 +9,13 @@
     AVAssetTrack* track;
     AVAssetReader* reader;
     AVAssetReaderTrackOutput* output;
+    AVAssetTrack* audioTrack;
+    AVAssetReader* audioReader;
+    AVAssetReaderTrackOutput* audioOutput;
+    CMSampleBufferRef audioSample;
+    NSMutableData* audioScratch;
+    bool audioRequested, audioReady, audioFailed;
+    int64_t audioSeek;
     uint8_t* rgba;
     size_t capacity;
     uint64_t nextTime, durationMs;
@@ -17,6 +24,9 @@
 @implementation EtchAssetVideo
 - (void)dealloc {
     [reader cancelReading];
+    [audioReader cancelReading];
+    if (audioSample)
+        CFRelease(audioSample);
     std::free(rgba);
 }
 @end
@@ -123,6 +133,99 @@ void apple_media_reset(void* user, SDL_GPUDevice* device) {
     v->reader = nil;
     v->output = nil;
 }
+VideoPcmRead apple_audio_pcm(void* user, int64_t seek, VideoPcm* out) {
+    auto* v = (__bridge EtchAssetVideo*)user;
+    @autoreleasepool {
+        if (v->audioSample) {
+            CFRelease(v->audioSample);
+            v->audioSample = nullptr;
+        }
+        AVAssetTrack* track = nil;
+        @synchronized(v) {
+            if (!v->audioRequested) {
+                v->audioRequested = true;
+                if (@available(macOS 12.0, iOS 15.0, *)) {
+                    [v->asset loadTracksWithMediaType:AVMediaTypeAudio
+                                    completionHandler:^(NSArray<AVAssetTrack*>* tracks, NSError* error) {
+                                      @synchronized(v) {
+                                          v->audioTrack = tracks.firstObject;
+                                          v->audioFailed = error != nil;
+                                          v->audioReady = true;
+                                      }
+                                    }];
+                } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    v->audioTrack = [v->asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+#pragma clang diagnostic pop
+                    v->audioReady = true;
+                }
+            }
+            if (seek >= 0)
+                v->audioSeek = seek;
+            if (!v->audioReady)
+                return VideoPcmRead::Again;
+            if (v->audioFailed)
+                return VideoPcmRead::Error;
+            track = v->audioTrack;
+        }
+        if (!track)
+            return VideoPcmRead::NoTrack;
+        if (!v->audioReader || v->audioSeek >= 0) {
+            [v->audioReader cancelReading];
+            NSError* error = nil;
+            v->audioReader = [[AVAssetReader alloc] initWithAsset:v->asset error:&error];
+            v->audioOutput = [[AVAssetReaderTrackOutput alloc] initWithTrack:track
+                                                              outputSettings:@{
+                                                                  AVFormatIDKey : @(kAudioFormatLinearPCM),
+                                                                  AVLinearPCMBitDepthKey : @32,
+                                                                  AVLinearPCMIsFloatKey : @YES,
+                                                                  AVLinearPCMIsNonInterleaved : @NO,
+                                                                  AVLinearPCMIsBigEndianKey : @NO
+                                                              }];
+            if (!v->audioReader || ![v->audioReader canAddOutput:v->audioOutput])
+                return VideoPcmRead::Error;
+            [v->audioReader addOutput:v->audioOutput];
+            const auto target = CMTimeMake(std::max<int64_t>(v->audioSeek, 0), 1000000);
+            v->audioReader.timeRange = CMTimeRangeMake(target, kCMTimePositiveInfinity);
+            v->audioSeek = -1;
+            if (![v->audioReader startReading])
+                return VideoPcmRead::Error;
+        }
+        v->audioSample = [v->audioOutput copyNextSampleBuffer];
+        if (!v->audioSample)
+            return v->audioReader.status == AVAssetReaderStatusCompleted ? VideoPcmRead::End : VideoPcmRead::Error;
+        const auto* asbd =
+            CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(v->audioSample));
+        auto* block = CMSampleBufferGetDataBuffer(v->audioSample);
+        if (!asbd || !block || asbd->mChannelsPerFrame < 1 || asbd->mChannelsPerFrame > 8 ||
+            asbd->mBitsPerChannel != 32 || !(asbd->mFormatFlags & kAudioFormatFlagIsFloat) ||
+            (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) || asbd->mSampleRate < 8000 ||
+            asbd->mSampleRate > 192000)
+            return VideoPcmRead::Error;
+        size_t contiguous = 0, size = 0;
+        char* ptr = nullptr;
+        if (CMBlockBufferGetDataPointer(block, 0, &contiguous, &size, &ptr) != kCMBlockBufferNoErr || !size ||
+            size > 65536u * asbd->mChannelsPerFrame * sizeof(float))
+            return VideoPcmRead::Error;
+        if (contiguous != size) {
+            if ([v->audioScratch length] < size)
+                v->audioScratch = [NSMutableData dataWithLength:size];
+            if (!v->audioScratch ||
+                CMBlockBufferCopyDataBytes(block, 0, size, v->audioScratch.mutableBytes) != kCMBlockBufferNoErr)
+                return VideoPcmRead::Error;
+            ptr = static_cast<char*>(v->audioScratch.mutableBytes);
+        }
+        const auto ts = CMTimeConvertScale(CMSampleBufferGetPresentationTimeStamp(v->audioSample), 1000000,
+                                           kCMTimeRoundingMethod_Default);
+        if (!CMTIME_IS_NUMERIC(ts) || size % (sizeof(float) * asbd->mChannelsPerFrame))
+            return VideoPcmRead::Error;
+        *out = {reinterpret_cast<const float*>(ptr), uint64_t(std::max<int64_t>(ts.value, 0)),
+                uint32_t(size / (sizeof(float) * asbd->mChannelsPerFrame)), asbd->mChannelsPerFrame,
+                uint32_t(asbd->mSampleRate)};
+        return VideoPcmRead::Data;
+    }
+}
 void apple_media_close(void* user) { (void)CFBridgingRelease(user); }
 uint64_t apple_media_timing(void* user, bool* exhausted) {
     auto* v = (__bridge EtchAssetVideo*)user;
@@ -169,8 +272,8 @@ VideoSurface* open_platform_video(Context* ctx, const NativeVideoDesc& desc) noe
         if (CMTIME_IS_NUMERIC(duration) && duration.value > 0)
             v->durationMs = uint64_t(duration.value);
         void* owned = (__bridge_retained void*)v;
-        auto* s = create_video_surface(
-            ctx, {owned, apple_media_frame, apple_media_reset, apple_media_close, apple_media_timing});
+        auto* s = create_video_surface(ctx, {owned, apple_media_frame, apple_media_reset, apple_media_close,
+                                             apple_media_timing, apple_audio_pcm});
         if (!s)
             apple_media_close(owned);
         return s;

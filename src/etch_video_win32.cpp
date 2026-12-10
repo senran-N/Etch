@@ -14,6 +14,9 @@ namespace {
 struct WinVideo {
     NativeVideoBridge bridge;
     IMFSourceReader* reader;
+    IMFSourceReader* audio_reader;
+    IMFMediaBuffer* audio_buf;
+    UINT32 audio_rate, audio_channels;
     IMFDXGIDeviceManager* manager;
     ID3D11Device* decoder_device;
     WCHAR* path;
@@ -42,6 +45,89 @@ template <class T> void win_media_release(T*& ptr) noexcept {
         ptr = nullptr;
     }
 }
+// Separate per-track demux cursor; never seeks or reconfigures the live video stream.
+// Both cursors follow the caller's one media timeline; no platform player or independent clock.
+void win_audio_unpin(WinVideo& v) {
+    if (v.audio_buf) {
+        v.audio_buf->Unlock();
+        win_media_release(v.audio_buf);
+    }
+}
+VideoPcmRead win_audio_pcm(void* user, int64_t seek, VideoPcm* out) {
+    auto& v = *static_cast<WinVideo*>(user);
+    win_audio_unpin(v);
+    constexpr DWORD stream = static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM);
+    if (!v.audio_reader) {
+        if (FAILED(MFCreateSourceReaderFromURL(v.path, nullptr, &v.audio_reader)))
+            return VideoPcmRead::Error;
+        IMFMediaType* source = nullptr;
+        const auto track = v.audio_reader->GetNativeMediaType(stream, 0, &source);
+        win_media_release(source);
+        if (track == MF_E_INVALIDSTREAMNUMBER || track == MF_E_NO_MORE_TYPES)
+            return VideoPcmRead::NoTrack;
+        IMFMediaType* requested = nullptr;
+        bool ok = SUCCEEDED(track) &&
+                  SUCCEEDED(v.audio_reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS),
+                                                               FALSE)) &&
+                  SUCCEEDED(v.audio_reader->SetStreamSelection(stream, TRUE)) &&
+                  SUCCEEDED(MFCreateMediaType(&requested)) &&
+                  SUCCEEDED(requested->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio)) &&
+                  SUCCEEDED(requested->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_Float)) &&
+                  SUCCEEDED(v.audio_reader->SetCurrentMediaType(stream, nullptr, requested));
+        win_media_release(requested);
+        if (!ok)
+            return VideoPcmRead::Error;
+    }
+    if (seek >= 0) {
+        if (uint64_t(seek) > uint64_t(INT64_MAX) / 10)
+            return VideoPcmRead::Error;
+        PROPVARIANT pos{};
+        pos.vt = VT_I8;
+        pos.hVal.QuadPart = seek * 10;
+        if (FAILED(v.audio_reader->SetCurrentPosition(GUID_NULL, pos)))
+            return VideoPcmRead::Error;
+    }
+    DWORD flags = 0;
+    LONGLONG pts = 0;
+    IMFSample* sample = nullptr;
+    HRESULT hr = v.audio_reader->ReadSample(stream, 0, nullptr, &flags, &pts, &sample);
+    if (FAILED(hr) || (flags & MF_SOURCE_READERF_ERROR)) {
+        win_media_release(sample);
+        return VideoPcmRead::Error;
+    }
+    if (!sample)
+        return (flags & MF_SOURCE_READERF_ENDOFSTREAM) ? VideoPcmRead::End : VideoPcmRead::Again;
+    if (!v.audio_channels || (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)) {
+        IMFMediaType* type = nullptr;
+        GUID fmt{};
+        bool ok = SUCCEEDED(v.audio_reader->GetCurrentMediaType(stream, &type)) &&
+                  SUCCEEDED(type->GetGUID(MF_MT_SUBTYPE, &fmt)) && fmt == MFAudioFormat_Float &&
+                  SUCCEEDED(type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &v.audio_rate)) &&
+                  SUCCEEDED(type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &v.audio_channels)) &&
+                  v.audio_channels >= 1 && v.audio_channels <= 8;
+        win_media_release(type);
+        if (!ok) {
+            win_media_release(sample);
+            return VideoPcmRead::Error;
+        }
+    }
+    IMFMediaBuffer* buf = nullptr;
+    hr = sample->ConvertToContiguousBuffer(&buf);
+    win_media_release(sample);
+    BYTE* data = nullptr;
+    DWORD size = 0;
+    if (FAILED(hr) || FAILED(buf->Lock(&data, nullptr, &size))) {
+        win_media_release(buf);
+        return VideoPcmRead::Error;
+    }
+    v.audio_buf = buf;
+    const uint32_t stride = uint32_t(sizeof(float)) * v.audio_channels;
+    if (!size || size % stride)
+        return VideoPcmRead::Error;
+    *out = {reinterpret_cast<const float*>(data), uint64_t(std::max<LONGLONG>(0, pts)) / 10, size / stride,
+            v.audio_channels, v.audio_rate};
+    return VideoPcmRead::Data;
+}
 void win_media_release_reader(WinVideo* v) {
     win_media_release(v->reader);
     win_media_release(v->manager);
@@ -55,6 +141,8 @@ void win_media_release_reader(WinVideo* v) {
 }
 void win_media_close(void* user) {
     auto* v = static_cast<WinVideo*>(user);
+    win_audio_unpin(*v);
+    win_media_release(v->audio_reader);
     win_media_release_reader(v);
     std::free(v->path);
     std::free(v->rgba);
@@ -355,9 +443,9 @@ VideoSurface* open_platform_video(Context* ctx, const NativeVideoDesc& desc) noe
     const bool ok = v->mf && v->path &&
                     MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, desc.source, -1, v->path, len) &&
                     win_media_open_reader(v, gpu_device(ctx));
-    VideoSurface* surface =
-        ok ? create_video_surface(ctx, {v, win_media_acquire, win_media_reset, win_media_close, win_media_timing})
-           : nullptr;
+    VideoSurface* surface = ok ? create_video_surface(ctx, {v, win_media_acquire, win_media_reset, win_media_close,
+                                                            win_media_timing, win_audio_pcm})
+                               : nullptr;
     if (!surface)
         win_media_close(v);
     return surface;

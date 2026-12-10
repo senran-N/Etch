@@ -346,6 +346,14 @@ inline bool run() {
         return UINT64_MAX;
     };
     auto* stream = etch_create_video_surface(cc, &live);
+    EtchVideoAudioControl audio{sizeof(EtchVideoAudioControl), 0, 1.f, 1.f, true, false, false, 0};
+    ok &= etch_video_surface_audio(stream, &audio) == ETCH_VIDEO_AUDIO_UNSUPPORTED;
+    audio.muted = true;
+    ok &= etch_video_surface_audio(stream, &audio) == ETCH_VIDEO_AUDIO_PAUSED;
+    audio.volume = 1.2f;
+    ok &= etch_video_surface_audio(stream, &audio) == ETCH_VIDEO_AUDIO_ERROR;
+    audio.struct_size = 0;
+    ok &= etch_video_surface_audio(stream, &audio) == ETCH_VIDEO_AUDIO_ERROR;
     etch_video_surface_frame(stream, 100, true);
     ok &= etch_video_surface_status(stream).duration_ms == UINT64_MAX &&
           etch_video_surface_status(stream).state == ETCH_VIDEO_FRAME_ENDED;

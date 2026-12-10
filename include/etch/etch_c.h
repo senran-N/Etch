@@ -2884,6 +2884,19 @@ ETCH_API EtchVideoSurface* etch_create_video_surface(EtchContext*, const EtchVid
 ETCH_API EtchMediaFrame etch_video_surface_frame(EtchVideoSurface*, uint64_t position_ms, bool visible);
 /* Query the last requested position without advancing the source. Duration may be unknown in any state. */
 ETCH_API EtchVideoSurfaceStatus etch_video_surface_status(const EtchVideoSurface*);
+/* Apply transport on the same timeline used by etch_video_surface_frame. On ACTIVE or BUFFERING call again in
+   <=20 ms while playing. Muted, paused, unavailable and ended streams need no audio timer.
+   output_device is a borrowed SDL logical playback ID, or 0 for an owned default logical device. */
+typedef enum EtchVideoAudioState { ETCH_VIDEO_AUDIO_PAUSED, ETCH_VIDEO_AUDIO_ACTIVE, ETCH_VIDEO_AUDIO_ENDED,
+    ETCH_VIDEO_AUDIO_NO_TRACK, ETCH_VIDEO_AUDIO_UNSUPPORTED, ETCH_VIDEO_AUDIO_ERROR, ETCH_VIDEO_AUDIO_BUFFERING } EtchVideoAudioState;
+typedef struct EtchVideoAudioControl {
+    uint32_t struct_size;
+    uint64_t position_ms;
+    float rate, volume;
+    bool playing, muted, discontinuity;
+    uint32_t output_device;
+} EtchVideoAudioControl;
+ETCH_API EtchVideoAudioState etch_video_surface_audio(EtchVideoSurface*, const EtchVideoAudioControl*);
 ETCH_API void etch_destroy_video_surface(EtchVideoSurface*);
 
 typedef enum EtchNativeVideoSample {

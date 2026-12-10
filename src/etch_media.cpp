@@ -10,7 +10,15 @@ struct AnimatedImage {
     LoadedTexture texture;
 };
 
+struct VideoAudioQueue {
+    SDL_AudioStream* stream;
+    uint64_t written_us, deferred_us;
+    uint32_t channels, sample_rate, output;
+    bool active, ended, absent, failed, audio_init, primed;
+    float rate, gain;
+};
 struct VideoSurface {
+    VideoAudioQueue audio;
     Context* ctx;
     VideoSurface* next;
     VideoBackendVTable backend;
@@ -365,6 +373,160 @@ VideoSurfaceStatus video_surface_status(const VideoSurface* s) noexcept {
         return {duration, VideoFrameState::Ended};
     return {duration, s->frame.texture ? VideoFrameState::Ready : VideoFrameState::Unknown};
 }
+namespace {
+void close_audio_queue(VideoAudioQueue& a) noexcept {
+    if (a.stream)
+        SDL_DestroyAudioStream(a.stream);
+    if (a.audio_init)
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    a = {};
+}
+bool open_audio_queue(VideoAudioQueue& a, const VideoPcm& p, const VideoAudioControl& c) noexcept {
+    const SDL_AudioSpec format{SDL_AUDIO_F32, int(p.channels), int(p.sample_rate)};
+    if (!a.audio_init && !(a.audio_init = SDL_InitSubSystem(SDL_INIT_AUDIO)))
+        return false;
+    if (c.output_device) {
+        a.stream = SDL_CreateAudioStream(&format, &format);
+        if (!a.stream || !SDL_BindAudioStream(c.output_device, a.stream))
+            return false;
+    } else {
+        a.stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &format, nullptr, nullptr);
+        if (!a.stream || !SDL_ResumeAudioStreamDevice(a.stream))
+            return false;
+    }
+    a.channels = p.channels;
+    a.sample_rate = p.sample_rate;
+    a.output = c.output_device;
+    a.rate = a.gain = -1.f;
+    return true;
+}
+} // namespace
+VideoAudioState video_surface_audio(VideoSurface* s, const VideoAudioControl& c) noexcept {
+    if (!s || !(c.rate >= 0.0625f && c.rate <= 16.f && c.volume >= 0.f && c.volume <= 1.f) ||
+        c.position_ms > uint64_t(INT64_MAX) / 1000)
+        return VideoAudioState::Error;
+    auto& a = s->audio;
+    if (!c.playing || c.muted || !c.volume || s->ctx->reduced_motion) {
+        if (a.active && a.stream)
+            SDL_ClearAudioStream(a.stream);
+        if (a.failed)
+            close_audio_queue(a);
+        a.active = a.ended = false;
+        return VideoAudioState::Paused;
+    }
+    if (!s->backend.pcm)
+        return VideoAudioState::Unsupported;
+    if (a.absent)
+        return VideoAudioState::NoTrack;
+    if (a.failed && !c.discontinuity)
+        return VideoAudioState::Error;
+    const uint64_t now = c.position_ms * 1000;
+    bool reset = c.discontinuity || !a.active || a.failed;
+    if (a.stream && a.output != c.output_device) {
+        close_audio_queue(a);
+        reset = true;
+    }
+    if (a.deferred_us && !reset) {
+        if (now + uint64_t(90000 * c.rate) < a.deferred_us)
+            return VideoAudioState::Active;
+        reset = true;
+    }
+    if (a.active && a.stream && !a.ended && !reset) {
+        const auto bytes = SDL_GetAudioStreamQueued(a.stream);
+        const uint64_t buffered =
+            bytes > 0 ? uint64_t(bytes) * 1000000 / (sizeof(float) * a.channels * a.sample_rate) : 0;
+        const uint64_t cursor = a.written_us > buffered ? a.written_us - buffered : 0;
+        const uint64_t tolerance = uint64_t(100000 * c.rate) + 30000;
+        if (cursor > now + tolerance || now > cursor + tolerance)
+            reset = true;
+    }
+    if (reset) {
+        if (a.failed)
+            close_audio_queue(a); // discard incomplete device bindings before an explicit retry
+        if (a.stream)
+            SDL_ClearAudioStream(a.stream);
+        a.written_us = now;
+        a.deferred_us = 0;
+        a.ended = a.failed = a.primed = false;
+    }
+    a.active = true;
+    auto fail = [&]() {
+        if (a.stream)
+            SDL_ClearAudioStream(a.stream);
+        a.failed = true;
+        return VideoAudioState::Error;
+    };
+    auto configure = [&]() {
+        if (c.rate != a.rate && !SDL_SetAudioStreamFrequencyRatio(a.stream, c.rate))
+            return false;
+        if (c.volume != a.gain && !SDL_SetAudioStreamGain(a.stream, c.volume))
+            return false;
+        a.rate = c.rate;
+        a.gain = c.volume;
+        return true;
+    };
+    if (a.stream && !configure())
+        return fail();
+    // Bound both queue lookahead and per-call decoder work. The host never decodes on the device thread.
+    for (unsigned n = 0; !a.ended && n < 16 && a.written_us < now + uint64_t(90000 * c.rate); ++n) {
+        VideoPcm p{};
+        const auto result = s->backend.pcm(s->backend.user_data, reset ? int64_t(now) : -1, &p);
+        reset = false;
+        if (result == VideoPcmRead::Again)
+            break;
+        if (result == VideoPcmRead::NoTrack) {
+            a.absent = true;
+            return VideoAudioState::NoTrack;
+        }
+        if (result == VideoPcmRead::End) {
+            a.ended = true;
+            if (a.stream)
+                SDL_FlushAudioStream(a.stream);
+            break;
+        }
+        if (result != VideoPcmRead::Data || !p.data || !p.frames || p.frames > 65536 || !p.channels ||
+            p.channels > 8 || p.sample_rate < 8000 || p.sample_rate > 192000)
+            return fail();
+        if (!a.stream) {
+            if (!open_audio_queue(a, p, c) || !configure())
+                return fail();
+        }
+        if (a.channels != p.channels || a.sample_rate != p.sample_rate)
+            return fail();
+        // No preroll before a seek. Preserve authored timeline offsets as silence instead of playing early.
+        const uint64_t target = std::max(now, a.written_us);
+        const auto skip = target > p.start_us
+                              ? std::min<uint64_t>(p.frames, (target - p.start_us) * p.sample_rate / 1000000)
+                              : 0;
+        if (skip == p.frames)
+            continue;
+        if (p.start_us > target + 2000) {
+            const uint64_t gap = (p.start_us - target) * p.sample_rate / 1000000;
+            if (gap > p.sample_rate / 4u) {
+                if (a.stream)
+                    SDL_ClearAudioStream(a.stream);
+                a.deferred_us = p.start_us;
+                return VideoAudioState::Active;
+            }
+            const float zeros[256]{};
+            for (uint64_t left = gap * p.channels; left;) {
+                const unsigned count = unsigned(std::min<uint64_t>(left, 256));
+                if (!SDL_PutAudioStreamData(a.stream, zeros, int(sizeof(float) * count)))
+                    return fail();
+                left -= count;
+            }
+        }
+        const uint32_t count = p.frames - uint32_t(skip);
+        if (!SDL_PutAudioStreamData(a.stream, p.data + skip * p.channels, int(count * p.channels * sizeof(float))))
+            return fail();
+        a.primed = true;
+        a.written_us = p.start_us + uint64_t(p.frames) * 1000000 / p.sample_rate;
+    }
+    if (!a.primed && !a.ended)
+        return VideoAudioState::Buffering;
+    return a.ended && (!a.stream || SDL_GetAudioStreamQueued(a.stream) == 0) ? VideoAudioState::Ended
+                                                                             : VideoAudioState::Active;
+}
 void destroy_video_surface(VideoSurface* s) noexcept {
     if (!s)
         return;
@@ -376,6 +538,7 @@ void destroy_video_surface(VideoSurface* s) noexcept {
         SDL_WaitForGPUIdle(s->ctx->device);
         s->backend.reset_device(s->backend.user_data, s->ctx->device);
     }
+    close_audio_queue(s->audio);
     if (s->backend.close)
         s->backend.close(s->backend.user_data);
     std::free(s);

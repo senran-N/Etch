@@ -8,12 +8,168 @@ struct GstMedia {
     NativeVideoBridge bridge;
     GstElement* player;
     GstAppSink* sink;
+    gchar* audio_uri; // owned; playbin clears its pending URI once playback starts
+    GstElement* audio_player;
+    GstElement* audio_convert;
+    gint audio_linked, audio_discovered;
+    GstAppSink* audio_sink;
+    GstSample* audio_sample;
+    GstMapInfo audio_map;
+    int64_t audio_seek;
+    bool audio_started;
     uint64_t next;
     bool positioned, exhausted;
     uint64_t duration;
 };
+void gst_audio_unpin(GstMedia& v) {
+    if (v.audio_sample) {
+        gst_buffer_unmap(gst_sample_get_buffer(v.audio_sample), &v.audio_map);
+        gst_sample_unref(v.audio_sample);
+        v.audio_sample = nullptr;
+    }
+}
+// This is a decoder feeding an appsink, not a second playback device or clock.
+// Reject compressed video at the demux boundary; only the existing video path decodes pictures.
+gboolean gst_audio_autoplug(GstElement*, GstPad*, GstCaps* caps, gpointer) {
+    if (!caps || gst_caps_is_empty(caps) || gst_caps_is_any(caps))
+        return TRUE;
+    const char* name = gst_structure_get_name(gst_caps_get_structure(caps, 0));
+    if (!g_str_has_prefix(name, "video/") && !g_str_has_prefix(name, "image/"))
+        return TRUE;
+    // Container caps such as video/quicktime carry BOTH tracks; do not reject the demuxer itself.
+    GList* demuxers = gst_element_factory_list_get_elements(GST_ELEMENT_FACTORY_TYPE_DEMUXER, GST_RANK_MARGINAL);
+    GList* candidates = gst_element_factory_list_filter(demuxers, caps, GST_PAD_SINK, FALSE);
+    const bool container = candidates != nullptr;
+    gst_plugin_feature_list_free(candidates);
+    gst_plugin_feature_list_free(demuxers);
+    return container;
+}
+void gst_audio_pad(GstElement*, GstPad* pad, gpointer user) {
+    auto& v = *static_cast<GstMedia*>(user);
+    GstCaps* caps = gst_pad_get_current_caps(pad);
+    if (!caps)
+        caps = gst_pad_query_caps(pad, nullptr);
+    if (caps && !gst_caps_is_empty(caps) && !gst_caps_is_any(caps) &&
+        g_str_has_prefix(gst_structure_get_name(gst_caps_get_structure(caps, 0)), "audio/x-raw")) {
+        GstPad* input = gst_element_get_static_pad(v.audio_convert, "sink");
+        if (input && !gst_pad_is_linked(input) && gst_pad_link(pad, input) == GST_PAD_LINK_OK)
+            g_atomic_int_set(&v.audio_linked, 1);
+        if (input)
+            gst_object_unref(input);
+    }
+    if (caps)
+        gst_caps_unref(caps);
+}
+void gst_audio_pads_done(GstElement*, gpointer user) {
+    g_atomic_int_set(&static_cast<GstMedia*>(user)->audio_discovered, 1);
+}
+bool gst_start_pcm(GstMedia& v) {
+    auto* pipe = gst_pipeline_new(nullptr);
+    auto* demux = gst_element_factory_make("uridecodebin", nullptr);
+    auto* convert = gst_element_factory_make("audioconvert", nullptr);
+    auto* sink = gst_element_factory_make("appsink", nullptr);
+    if (!pipe || !demux || !convert || !sink || !v.audio_uri) {
+        if (pipe)
+            gst_object_unref(pipe);
+        if (demux)
+            gst_object_unref(demux);
+        if (convert)
+            gst_object_unref(convert);
+        if (sink)
+            gst_object_unref(sink);
+        return false;
+    }
+    gst_bin_add_many(GST_BIN(pipe), demux, convert, sink, nullptr);
+    v.audio_player = pipe;
+    v.audio_convert = convert;
+    v.audio_sink = GST_APP_SINK(sink); // borrowed children of pipe
+    if (!gst_element_link(convert, sink))
+        return false;
+#if G_BYTE_ORDER == G_LITTLE_ENDIAN
+    auto* caps = gst_caps_from_string("audio/x-raw,format=F32LE,layout=interleaved");
+#else
+    auto* caps = gst_caps_from_string("audio/x-raw,format=F32BE,layout=interleaved");
+#endif
+    gst_app_sink_set_caps(v.audio_sink, caps);
+    gst_caps_unref(caps);
+    g_object_set(sink, "sync", FALSE, "max-buffers", 2u, "enable-last-sample", FALSE, "wait-on-eos", FALSE,
+                 nullptr);
+    g_object_set(demux, "uri", v.audio_uri, nullptr);
+    g_signal_connect(demux, "autoplug-continue", G_CALLBACK(gst_audio_autoplug), &v);
+    g_signal_connect(demux, "pad-added", G_CALLBACK(gst_audio_pad), &v);
+    g_signal_connect(demux, "no-more-pads", G_CALLBACK(gst_audio_pads_done), &v);
+    return gst_element_set_state(pipe, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE;
+}
+VideoPcmRead gst_audio_pcm(void* user, int64_t seek, VideoPcm* out) {
+    auto& v = *static_cast<GstMedia*>(user);
+    gst_audio_unpin(v);
+    if (seek >= 0)
+        v.audio_seek = seek;
+    if (!v.audio_player && !gst_start_pcm(v))
+        return VideoPcmRead::Error;
+    if (g_atomic_int_get(&v.audio_discovered) && !g_atomic_int_get(&v.audio_linked))
+        return VideoPcmRead::NoTrack;
+    auto* bus = gst_element_get_bus(v.audio_player);
+    auto* error = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR);
+    gst_object_unref(bus);
+    if (error) {
+        GError* why = nullptr;
+        gst_message_parse_error(error, &why, nullptr);
+        SDL_SetError("GStreamer audio: %s", why ? why->message : "unknown error");
+        if (why)
+            g_error_free(why);
+        gst_message_unref(error);
+        return VideoPcmRead::Error;
+    }
+    GstState state;
+    const auto status = gst_element_get_state(v.audio_player, &state, nullptr, 0);
+    if (status == GST_STATE_CHANGE_FAILURE)
+        return VideoPcmRead::Error;
+    if (status == GST_STATE_CHANGE_ASYNC && state < GST_STATE_PAUSED)
+        return VideoPcmRead::Again;
+    if (!g_atomic_int_get(&v.audio_linked))
+        return VideoPcmRead::Again;
+    if (v.audio_seek >= 0) {
+        if (v.audio_seek > INT64_MAX / 1000)
+            return VideoPcmRead::Error;
+        if (v.audio_seek > 0 || v.audio_started) {
+            if (!gst_element_seek_simple(v.audio_player, GST_FORMAT_TIME,
+                                         GstSeekFlags(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE),
+                                         v.audio_seek * 1000))
+                return VideoPcmRead::Error;
+        }
+        v.audio_seek = -1;
+        v.audio_started = true;
+    }
+    auto* sample = gst_app_sink_try_pull_sample(v.audio_sink, 0);
+    if (!sample)
+        return gst_app_sink_is_eos(v.audio_sink) ? VideoPcmRead::End : VideoPcmRead::Again;
+    auto* buf = gst_sample_get_buffer(sample);
+    auto* caps = gst_sample_get_caps(sample);
+    int ch = 0, rate = 0;
+    auto* st = caps ? gst_caps_get_structure(caps, 0) : nullptr;
+    if (!st || !buf || !GST_BUFFER_PTS_IS_VALID(buf) || !gst_structure_get_int(st, "channels", &ch) || ch < 1 ||
+        ch > 8 || !gst_structure_get_int(st, "rate", &rate) || rate < 8000 || rate > 192000 ||
+        !gst_buffer_map(buf, &v.audio_map, GST_MAP_READ)) {
+        gst_sample_unref(sample);
+        return VideoPcmRead::Error;
+    }
+    v.audio_sample = sample;
+    const size_t size = v.audio_map.size;
+    if (!size || size % (sizeof(float) * ch) || size / (sizeof(float) * ch) > 65536)
+        return VideoPcmRead::Error;
+    *out = {reinterpret_cast<const float*>(v.audio_map.data), GST_BUFFER_PTS(buf) / 1000,
+            uint32_t(size / (sizeof(float) * ch)), uint32_t(ch), uint32_t(rate)};
+    return VideoPcmRead::Data;
+}
 void gst_media_close(void* user) {
     auto* v = static_cast<GstMedia*>(user);
+    gst_audio_unpin(*v);
+    g_free(v->audio_uri);
+    if (v->audio_player) {
+        gst_element_set_state(v->audio_player, GST_STATE_NULL);
+        gst_object_unref(v->audio_player);
+    }
     if (v->player) {
         gst_element_set_state(v->player, GST_STATE_NULL);
         gst_object_unref(v->player);
@@ -148,11 +304,12 @@ VideoSurface* open_platform_video(Context* ctx, const NativeVideoDesc& desc) noe
                      nullptr);
         g_object_set(v->player, "uri", uri, "video-sink", v->sink, "flags", 1u, nullptr);
     }
-    g_free(uri);
+    v->audio_uri = uri;
     VideoSurface* s = nullptr;
     if (v->player && v->sink && gst_element_set_state(v->player, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE) {
         v->positioned = true;
-        s = create_video_surface(ctx, {v, gst_media_frame, gst_media_reset, gst_media_close, gst_media_timing});
+        s = create_video_surface(
+            ctx, {v, gst_media_frame, gst_media_reset, gst_media_close, gst_media_timing, gst_audio_pcm});
     }
     if (!s)
         gst_media_close(v);

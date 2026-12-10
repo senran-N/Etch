@@ -1953,6 +1953,14 @@ ETCH_API EtchMediaFrame etch_video_surface_frame(EtchVideoSurface* surface, uint
     const auto f = etch::video_surface_frame(reinterpret_cast<etch::VideoSurface*>(surface), pos, visible);
     return {f.texture, f.width, f.height, f.starts_ms, f.next_ms};
 }
+ETCH_API EtchVideoAudioState etch_video_surface_audio(EtchVideoSurface* surface, const EtchVideoAudioControl* c) {
+    if (!c || c->struct_size < sizeof(*c))
+        return ETCH_VIDEO_AUDIO_ERROR;
+    const auto result = etch::video_surface_audio(
+        reinterpret_cast<etch::VideoSurface*>(surface),
+        {c->position_ms, c->rate, c->volume, c->playing, c->muted, c->discontinuity, c->output_device});
+    return static_cast<EtchVideoAudioState>(result);
+}
 ETCH_API void etch_destroy_video_surface(EtchVideoSurface* surface) {
     etch::destroy_video_surface(reinterpret_cast<etch::VideoSurface*>(surface));
 }
