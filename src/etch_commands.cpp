@@ -29,9 +29,7 @@ struct CommandRegistry {
     uint32_t cap = 0u;
     uint32_t recent[kMaxRecent] = {};
     uint32_t recent_count = 0u;
-    uint16_t pending_chord_mods = 0u;
-    uint32_t pending_chord_keycode = 0u;
-    uint64_t pending_chord_tick = 0u;
+    uint32_t binding_revision = 0u;
 };
 
 namespace {
@@ -43,12 +41,6 @@ bool cmd_is_modifier_key(uint32_t keycode) noexcept {
            keycode == SDLK_LSHIFT || keycode == SDLK_RSHIFT ||
            keycode == SDLK_LALT || keycode == SDLK_RALT ||
            keycode == SDLK_LGUI || keycode == SDLK_RGUI;
-}
-
-void cmd_clear_pending_chord(CommandRegistry* reg) noexcept {
-    reg->pending_chord_mods = 0u;
-    reg->pending_chord_keycode = 0u;
-    reg->pending_chord_tick = 0u;
 }
 
 char* cmd_dup_str(Str s, uint32_t* out_len) noexcept {
@@ -152,6 +144,10 @@ bool register_command(Context* ctx, const CommandDesc& desc) noexcept {
     }
 
     CommandRecord* slot = cmd_find(reg, desc.id);
+    const bool changed_binding = !slot ||
+        slot->shortcut_mods != (desc.shortcut_mods & kCommandModMask) || slot->shortcut_keycode != desc.shortcut_keycode ||
+        slot->chord_mods != (desc.chord_mods & kCommandModMask) || slot->chord_keycode != desc.chord_keycode ||
+        slot->scope_id != desc.scope_id || slot->allow_when_typing != desc.allow_when_typing || slot->enabled != desc.enabled;
     if (!slot) {
         if (reg->count == reg->cap) {
             const uint32_t next_cap = reg->cap ? (reg->cap * 2u) : 16u;
@@ -185,6 +181,7 @@ bool register_command(Context* ctx, const CommandDesc& desc) noexcept {
     slot->chord_keycode = desc.chord_keycode;
     slot->enabled = desc.enabled;
     slot->allow_when_typing = desc.allow_when_typing;
+    if (changed_binding) ++reg->binding_revision;
     return true;
 }
 
@@ -201,7 +198,7 @@ bool unregister_command(Context* ctx, uint32_t command_id) noexcept {
         std::memmove(reg->records + idx, reg->records + idx + 1u, size_t(tail) * sizeof(CommandRecord));
     }
     --reg->count;
-    cmd_clear_pending_chord(reg);
+    ++reg->binding_revision;
     return true;
 }
 
@@ -210,6 +207,7 @@ bool set_command_enabled(Context* ctx, uint32_t command_id, bool enabled) noexce
     if (!c || !c->commands || command_id == 0u) return false;
     CommandRecord* rec = cmd_find(c->commands, command_id);
     if (!rec) return false;
+    if (rec->enabled != enabled) ++c->commands->binding_revision;
     rec->enabled = enabled;
     return true;
 }
@@ -238,7 +236,7 @@ bool rebind_command_shortcut(
     rec->shortcut_keycode = keycode;
     rec->chord_mods = static_cast<uint16_t>(chord_mods & kCommandModMask);
     rec->chord_keycode = chord_keycode;
-    cmd_clear_pending_chord(reg);
+    ++reg->binding_revision;
     return true;
 }
 
@@ -266,16 +264,21 @@ uint32_t poll_triggered_command(Context* ctx) noexcept {
     Context* c = ctx ? ctx : current_context();
     if (!c || !c->commands || !c->active_ui) return 0u;
     WindowUiState* ui = c->active_ui;
-    if (ui->ime_preedit.count > 0u) return 0u;
+    auto& pending = ui->command_chord;
+    if (ui->ime_preedit.count > 0u) { pending = {}; return 0u; }
 
     CommandRegistry* reg = c->commands;
     const uint64_t now_ms = SDL_GetTicks();
-    if (reg->pending_chord_keycode != 0u &&
-        (now_ms < reg->pending_chord_tick || (now_ms - reg->pending_chord_tick) > CommandRegistry::kChordTimeoutMs)) {
-        cmd_clear_pending_chord(reg);
-    }
-
+    if (pending.prefix_key && (reg->binding_revision != pending.binding_revision ||
+        now_ms < pending.started_ms || now_ms - pending.started_ms > CommandRegistry::kChordTimeoutMs)) pending = {};
     const WidgetState* focused_ws = (ui->focus_id != 0u) ? state_map_find(&ui->states, ui->focus_id) : nullptr;
+    // Scope stacks are rebuilt per view. Compare their ordered identities only
+    // while arming/finishing a chord, not when another window merely renders.
+    const auto chord_scope = [&]() noexcept -> CommandChordScope {
+        return {fnv1a_64(ui->focus_scopes, sizeof(uint32_t)*ui->focus_scope_depth),
+                fnv1a_64(ui->command_scopes.data, sizeof(uint32_t)*ui->command_scopes.count),
+                ui->focus_id, ui->modal_scope, ui->focus_scope, focused_ws ? focused_ws->focus_scope : 0u};
+    };
     const bool typing = focused_ws != nullptr && focused_ws->is_text_input_writable &&
                         (focused_ws->last_seen_frame + 1u >= ui->frame_index);
     const bool modal_in_scope = (ui->modal_scope == 0u) ||
@@ -312,7 +315,8 @@ uint32_t poll_triggered_command(Context* ctx) noexcept {
         if (ev.consumed || ev.repeat || ev.key == 0u || cmd_is_modifier_key(ev.key)) continue;
         const uint16_t ev_mods = static_cast<uint16_t>(ev.mods & kCommandModMask);
 
-        if (reg->pending_chord_keycode != 0u) {
+        if (pending.prefix_key && !(pending.scope == chord_scope())) pending = {};
+        if (pending.prefix_key) {
             uint32_t best_chord_id = 0u;
             int32_t best_chord_rank = kUnmatchedScopeRank;
             for (uint32_t i = 0u; i < reg->count; ++i) {
@@ -321,8 +325,8 @@ uint32_t poll_triggered_command(Context* ctx) noexcept {
                 if (typing && !r.allow_when_typing) continue;
                 const int32_t rk = scope_rank(r.scope_id);
                 if (rk < kGlobalScopeRank) continue;
-                if (r.shortcut_mods == reg->pending_chord_mods &&
-                    r.shortcut_keycode == reg->pending_chord_keycode &&
+                if (r.shortcut_mods == pending.prefix_mods &&
+                    r.shortcut_keycode == pending.prefix_key &&
                     r.chord_mods == ev_mods &&
                     r.chord_keycode == ev.key) {
                     if (rk > best_chord_rank) {
@@ -331,7 +335,7 @@ uint32_t poll_triggered_command(Context* ctx) noexcept {
                     }
                 }
             }
-            cmd_clear_pending_chord(reg);
+            pending = {};
             if (best_chord_id != 0u) {
                 ev.consumed = true;
                 cmd_push_recent(reg, best_chord_id);
@@ -352,6 +356,7 @@ uint32_t poll_triggered_command(Context* ctx) noexcept {
             if (r.shortcut_mods != ev_mods || r.shortcut_keycode != ev.key) continue;
 
             if (r.chord_keycode != 0u) {
+                if (ev.before_focus_loss) continue;
                 if (rk > best_prefix_rank) best_prefix_rank = rk;
             } else {
                 if (rk > best_single_rank) {
@@ -362,9 +367,7 @@ uint32_t poll_triggered_command(Context* ctx) noexcept {
         }
 
         if (best_prefix_rank >= kGlobalScopeRank && best_prefix_rank >= best_single_rank) {
-            reg->pending_chord_mods = ev_mods;
-            reg->pending_chord_keycode = ev.key;
-            reg->pending_chord_tick = now_ms;
+            pending = {now_ms, reg->binding_revision, ev.key, ev_mods, chord_scope()};
             ev.consumed = true;
             return 0u;
         }

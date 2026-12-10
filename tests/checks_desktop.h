@@ -1355,3 +1355,62 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
     const auto stats=frame_stats(test);check(stats.draw_call_count>0 && stats.draw_call_count<=32 && stats.idle_sleeping,__LINE__);
     std::remove("etch_desktop_check.png");destroy_context(test);set_current_context(restore);return ok;
 }
+
+// Private, hidden SDL windows; events go directly to this Etch instance, never to
+// the desktop queue. Rendering another window is not equivalent to losing focus.
+inline bool verify_command_chord_ownership() noexcept {
+    using namespace etch;
+    SDL_Window* a=SDL_CreateWindow("Etch chord A",96,64,SDL_WINDOW_HIDDEN);
+    SDL_Window* b=SDL_CreateWindow("Etch chord B",96,64,SDL_WINDOW_HIDDEN);
+    Context* ctx=create_context({.headless=true});
+    bool ok=ctx && a && b;
+    const auto expect=[&](bool condition, const char* label){
+        if (!condition) {ok=false; std::fprintf(stderr,"command chord: %s\n",label);}
+    };
+    if (ok) {
+        constexpr uint32_t cmd=7301, pane_a=7302, pane_b=7303;
+        expect(register_command(ctx,{.id=cmd,.name=str_lit("review.chord"),.shortcut_mods=Mod_Ctrl,
+            .shortcut_keycode=SDLK_K,.chord_mods=Mod_Ctrl,.chord_keycode=SDLK_C}),"register");
+        const auto send_key=[&](SDL_Window* w,SDL_Keycode key) {
+            SDL_Event e{}; e.type=SDL_EVENT_KEY_DOWN;e.key.windowID=SDL_GetWindowID(w);
+            e.key.key=key;e.key.mod=SDL_KMOD_CTRL;process_event(ctx,e);
+        };
+        const auto frame=[&](SDL_Window* w,uint32_t scope=0u,uint32_t inner=0u) {
+            begin_window_frame(ctx,w,1.f/60.f);
+            if (!frame_in_progress(ctx)) {expect(false,"private window frame");return uint32_t(0);}
+            if (scope) push_command_scope(scope);
+            if (inner) push_command_scope(inner);
+            const auto result=poll_triggered_command(ctx);
+            if (inner) pop_command_scope();
+            if (scope) pop_command_scope();
+            end_window_frame(ctx); return result;
+        };
+        const auto key=[&](SDL_Window* w,SDL_Keycode k,uint32_t scope=0u) {
+            send_key(w,k);return frame(w,scope);
+        };
+        const auto blur=[&](SDL_Window* w) {
+            SDL_Event e{};e.type=SDL_EVENT_WINDOW_FOCUS_LOST;e.window.windowID=SDL_GetWindowID(w);process_event(ctx,e);
+        };
+        frame(a);frame(b);
+        expect(key(a,SDLK_K)==0 && key(a,SDLK_C)==cmd,"same-window chord");
+        expect(key(a,SDLK_K)==0 && key(b,SDLK_C)==0,"other window cannot finish A's chord");
+        expect(key(a,SDLK_C)==cmd,"unrelated B polling does not clear A's chord");
+        expect(key(a,SDLK_K)==0 && key(b,SDLK_K)==0,"two windows independently arm");
+        blur(a);
+        expect(key(a,SDLK_C)==0 && key(b,SDLK_C)==cmd,"focus loss cancels only its window");
+        send_key(a,SDLK_K);blur(a);frame(a);
+        expect(key(a,SDLK_C)==0,"a queued pre-blur prefix cannot rearm the window");
+        expect(key(a,SDLK_K,pane_a)==0 && key(a,SDLK_C,pane_b)==0,"changed active command scope");
+        expect(key(a,SDLK_K,pane_a)==0 && key(a,SDLK_C,pane_a)==cmd,"rebuilt identical scope remains valid");
+        send_key(a,SDLK_K); expect(frame(a,pane_a,7304)==0,"arm in nested scope");
+        send_key(a,SDLK_C); expect(frame(a,pane_b,7304)==0,"different ancestor behind the same inner scope");
+        expect(key(a,SDLK_K)==0,"arm before rebind");
+        expect(rebind_command_shortcut(ctx,cmd,Mod_Ctrl,SDLK_K,Mod_Ctrl,SDLK_X) && key(a,SDLK_X)==0,
+               "a changed binding cannot finish an old prefix");
+        release_window(ctx,b);release_window(ctx,a);
+    }
+    if(ctx)destroy_context(ctx);
+    if(b)SDL_DestroyWindow(b);
+    if(a)SDL_DestroyWindow(a);
+    return ok;
+}

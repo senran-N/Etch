@@ -15,6 +15,8 @@ only when an explicit release is cut.
 
 ### Fixed
 
+- Keep two-step command shortcuts in the window and focus scope where they began. Losing focus cancels an unfinished shortcut, including a first key still waiting in the input queue.
+
 - Incoming drags no longer highlight the top-left control before SDL supplies a position. File and text events update the highlighted target.
 
 - Fixed-height controls now stay in their percentage and fractional Grid rows as the window resizes; pointer targets follow the displayed positions.

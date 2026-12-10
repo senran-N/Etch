@@ -907,6 +907,11 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             request_redraw(ctx);
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
+            ctx->active_ui->command_chord = {};
+            // Keys already queued before this blur may still go to ordinary
+            // input consumers, but cannot arm a new chord after focus is gone.
+            for (uint32_t i=0; i<ctx->active_ui->pending_key_count; ++i) ctx->active_ui->pending_keys[i].before_focus_loss=true;
+            for (uint32_t i=0; i<ctx->active_ui->frame_key_count; ++i) ctx->active_ui->frame_keys[i].before_focus_loss=true;
             ctx->active_ui->event_pointer_down = false;
             ctx->active_ui->event_middle_down = false;
             ctx->active_ui->event_right_down = false;
@@ -1320,6 +1325,7 @@ uint32_t focused_id() noexcept {
 void request_focus(uint32_t element_id) noexcept {
     if (Context* ctx = current_context()) {
         if (element_id != ctx->active_ui->focus_id) {
+            ctx->active_ui->command_chord = {};
             clear_ime_composition(ctx);
         }
         ctx->active_ui->focus_id = element_id;

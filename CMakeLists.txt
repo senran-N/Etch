@@ -616,7 +616,7 @@ if (ETCH_BUILD_TESTS)
                     $<$<BOOL:$<TARGET_RUNTIME_DLLS:etch_tests>>:$<TARGET_FILE_DIR:etch_tests>>
             COMMAND_EXPAND_LISTS)
     endif ()
-    foreach(suite mobile_core mobile_interactions motion_layers_presence arena_and_elasticity unicode_bidi_grapheme layout_clay_flex_grid fenwick_virtual_list_1m widgets_and_dockspace text_buffer_and_code_editor a11y_semantic_tree property_invariants headless_gpu_invariants)
+    foreach(suite command_chords mobile_core mobile_interactions motion_layers_presence arena_and_elasticity unicode_bidi_grapheme layout_clay_flex_grid fenwick_virtual_list_1m widgets_and_dockspace text_buffer_and_code_editor a11y_semantic_tree property_invariants headless_gpu_invariants)
         add_test(NAME ${suite} COMMAND etch_tests --suite=${suite})
     endforeach()
 

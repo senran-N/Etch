@@ -1858,8 +1858,22 @@ SDL_GPUTexture* filter_tex_sentinel(uint32_t slice, uint32_t level) noexcept;
 struct KeyEventEntry {
     uint32_t key = 0;
     uint16_t mods = 0;
-    bool     repeat = false;
-    bool     consumed = false;
+    bool     repeat : 1 = false;
+    bool     consumed : 1 = false;
+    bool     before_focus_loss : 1 = false;
+};
+
+struct CommandChordScope {
+    uint64_t focus_path, command_path;
+    uint32_t focused, modal, focus_scope, focused_scope;
+    bool operator==(const CommandChordScope&) const = default;
+};
+
+struct PendingCommandChord {
+    uint64_t started_ms;
+    uint32_t binding_revision, prefix_key;
+    uint16_t prefix_mods;
+    CommandChordScope scope;
 };
 
 struct TextUndoRecord {
@@ -2124,6 +2138,7 @@ struct WindowUiState {
     uint32_t focus_scope = 0;
     uint32_t focus_scopes[32] = {};
     uint32_t focus_scope_depth = 0;
+    PendingCommandChord command_chord = {};
     PodBuf<uint32_t> command_scopes = {};
     uint32_t command_scope_overflow = 0;
     uint32_t focus_restore_stack[16] = {};
