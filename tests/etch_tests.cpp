@@ -788,6 +788,42 @@ static int finish_tests(int rc) noexcept {
     return rc;
 }
 
+static bool os_drag_source_without_window() noexcept {
+    const char* const valid_path[] = {"C:\\Etch\\note.txt"};
+    const char* const empty_path[] = {""};
+    const uint8_t malformed_png[] = {0, 1, 2, 3};
+    const bool without_context = start_os_drag_text(str_lit("export")) == OsDragResult::Unavailable &&
+           etch_start_os_drag_files(valid_path, 1) == ETCH_OS_DRAG_UNAVAILABLE &&
+           etch_start_os_drag_text({"a\0b", 3, false}) == ETCH_OS_DRAG_FAILED &&
+           etch_start_os_drag_files(nullptr, 1) == ETCH_OS_DRAG_FAILED &&
+           etch_start_os_drag_files(empty_path, 1) == ETCH_OS_DRAG_FAILED &&
+           etch_start_os_drag_image(nullptr, 8) == ETCH_OS_DRAG_FAILED &&
+           start_os_drag_image(malformed_png) == OsDragResult::Failed;
+    if (!without_context) return false;
+    // A headless app can have an active context. Valid exports must still never
+    // enter the platform drag loop, including when called through the C99 API.
+    constexpr uint8_t pixel_png[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+        0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+        0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82
+    };
+    Context* ctx = create_context({.headless = true, .enable_os_a11y = false});
+    if (!ctx) return false;
+    set_current_context(ctx);
+    const bool headless = start_os_drag_text(str_lit("fixture")) == OsDragResult::Unavailable &&
+        etch_start_os_drag_text({"fixture", 7, false}) == ETCH_OS_DRAG_UNAVAILABLE &&
+        start_os_drag_files(valid_path) == OsDragResult::Unavailable &&
+        etch_start_os_drag_files(valid_path, 1) == ETCH_OS_DRAG_UNAVAILABLE &&
+        start_os_drag_image(pixel_png) == OsDragResult::Unavailable &&
+        etch_start_os_drag_image(pixel_png, sizeof(pixel_png)) == ETCH_OS_DRAG_UNAVAILABLE;
+    destroy_context(ctx);
+    set_current_context(nullptr);
+    return headless;
+}
+
 static bool gpu_suite() noexcept {
     ensure_test_video();
     const auto checked = [](bool ok, const char* name) noexcept {
@@ -912,6 +948,8 @@ static bool gpu_suite() noexcept {
     return ok;
 }
 int main(int argc,char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--suite=os_drag_source") == 0)
+        return os_drag_source_without_window() ? 0 : 1;
     if (argc == 2 && std::strcmp(argv[1], "--suite=mobile_interactions") == 0)
         return finish_tests(verify_mobile_interactions() ? 0 : 1);
     if (argc == 2 && std::strcmp(argv[1], "--suite=mobile_core") == 0) {

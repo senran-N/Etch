@@ -2769,6 +2769,17 @@ ETCH_API void etch_end_cached_subtree(void) { etch::end_cached_subtree(); }
 ETCH_API void etch_invalidate_cached_subtree(uint32_t id, EtchContext* ctx) { etch::invalidate_cached_subtree(id, to_ctx(ctx)); }
 ETCH_API bool etch_should_close_popover(uint32_t popover_id, uint32_t trigger_id) { return etch::should_close_popover(popover_id, trigger_id); }
 
+ETCH_API EtchOsDragResult etch_start_os_drag_files(const char* const* paths, uint32_t count) {
+    if (!paths && count) return ETCH_OS_DRAG_FAILED;
+    return static_cast<EtchOsDragResult>(etch::start_os_drag_files({paths, count}));
+}
+ETCH_API EtchOsDragResult etch_start_os_drag_text(EtchStr text) {
+    return static_cast<EtchOsDragResult>(etch::start_os_drag_text(to_cpp(text)));
+}
+ETCH_API EtchOsDragResult etch_start_os_drag_image(const uint8_t* png, size_t size) {
+    if (!png && size) return ETCH_OS_DRAG_FAILED;
+    return static_cast<EtchOsDragResult>(etch::start_os_drag_image({png, size}));
+}
 ETCH_API uint32_t etch_dropped_file_count(void) { return static_cast<uint32_t>(etch::dropped_files().size()); }
 ETCH_API EtchStr etch_dropped_file_at(uint32_t index) {
     const auto s = etch::dropped_files();

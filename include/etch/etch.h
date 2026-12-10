@@ -3421,6 +3421,12 @@ bool double_clicked(uint32_t element_id) noexcept;
 bool dragging(uint32_t element_id, float threshold_px = 3.0f) noexcept;
 bool should_close_popover(uint32_t popover_id, uint32_t trigger_id = 0) noexcept;
 
+// Start from the current native window while the left pointer is held. The
+// Windows call returns the drop outcome. AppKit starts a nonblocking session.
+enum class OsDragResult : uint8_t { Unavailable, Failed, Started, Dropped, Cancelled };
+OsDragResult start_os_drag_files(std::span<const char* const> absolute_utf8_paths) noexcept;
+OsDragResult start_os_drag_text(Str text) noexcept;
+OsDragResult start_os_drag_image(std::span<const uint8_t> encoded_png) noexcept;
 std::span<const Str> dropped_files() noexcept;
 bool is_os_dragging() noexcept;
 Vec2 os_drop_pos() noexcept;

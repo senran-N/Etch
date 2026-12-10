@@ -1023,6 +1023,31 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
     }
 }
 
+void release_os_drag_pointer(Context* ctx) noexcept {
+    auto& ui = *ctx->active_ui;
+    if (ctx->mouse_capture_window == ctx->active_window) {
+        SDL_CaptureMouse(false);
+        ctx->mouse_capture_window = nullptr;
+    }
+    ui.mouse_captured = false;
+    ui.event_pointer_down = ui.prev_pointer_down = false;
+    ui.event_left_pressed_edge = ui.event_left_released_edge = false;
+    ui.left_pressed_this_frame = ui.left_released_this_frame = false;
+    ui.has_event_left_press_pos = ui.has_event_left_release_pos = false;
+    ui.has_left_press_pos = ui.has_left_release_pos = false;
+    ui.has_event_pointer = ui.has_pointer = false;
+    if (WidgetState* source = state_map_find(&ui.states, ui.active_id)) {
+        source->pressed_down = false;
+        source->pressed_this_frame = false;
+        source->clicked_this_frame = false;
+    }
+    ui.active_id = ui.topmost_hovered_id = 0;
+    ui.pointer_state.pressure = 0.0f;
+    ctx->drag.active = false;
+    ctx->drag.clear_drop();
+    request_redraw(ctx);
+}
+
 bool begin_drag_payload(
     uint32_t source_id,
     uint32_t kind_hash,

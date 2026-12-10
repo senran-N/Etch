@@ -3192,6 +3192,15 @@ ETCH_API void etch_end_cached_subtree(void);
 ETCH_API void etch_invalidate_cached_subtree(uint32_t id, EtchContext* ctx);
 ETCH_API bool etch_should_close_popover(uint32_t popover_id, uint32_t trigger_id);
 
+/* File paths are absolute, NUL-terminated UTF-8. Windows returns the outcome
+   after the drag finishes. macOS returns STARTED for a native session. */
+typedef enum EtchOsDragResult {
+    ETCH_OS_DRAG_UNAVAILABLE, ETCH_OS_DRAG_FAILED, ETCH_OS_DRAG_STARTED,
+    ETCH_OS_DRAG_DROPPED, ETCH_OS_DRAG_CANCELLED
+} EtchOsDragResult;
+ETCH_API EtchOsDragResult etch_start_os_drag_files(const char* const* paths, uint32_t count);
+ETCH_API EtchOsDragResult etch_start_os_drag_text(EtchStr text);
+ETCH_API EtchOsDragResult etch_start_os_drag_image(const uint8_t* png, size_t size);
 ETCH_API uint32_t etch_dropped_file_count(void);
 ETCH_API EtchStr etch_dropped_file_at(uint32_t index);
 ETCH_API bool etch_is_os_dragging(void);

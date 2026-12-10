@@ -387,6 +387,7 @@ set(_etch_modular_core_sources
     src/etch_emoji.cpp
     src/etch_render_cmd.cpp
     src/etch_window.cpp
+    src/etch_drag_os.cpp
     src/etch_mobile_ios.cpp
     src/etch_mobile_android.cpp
     src/etch_a11y_ios.cpp
@@ -450,7 +451,7 @@ if (EMSCRIPTEN)
 endif ()
 target_compile_definitions(etch PRIVATE ETCH_ENABLE_OS_A11Y=$<BOOL:${ETCH_ENABLE_OS_A11Y}>)
 if (WIN32)
-    target_link_libraries(etch PRIVATE user32 dwmapi comctl32 shell32)
+    target_link_libraries(etch PRIVATE user32 dwmapi comctl32 shell32 ole32)
 endif ()
 if (WIN32 AND ETCH_ENABLE_OS_A11Y)
     target_link_libraries(etch PRIVATE oleaut32)
@@ -461,6 +462,13 @@ if (APPLE)
         "-framework CoreText"
         "-framework CoreGraphics"
         "-framework CoreFoundation")
+endif ()
+if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    enable_language(OBJCXX)
+    target_sources(etch PRIVATE src/etch_drag_macos.mm)
+    set_target_properties(etch PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED ON)
+    set_source_files_properties(src/etch_drag_macos.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    target_link_libraries(etch PRIVATE "-framework AppKit")
 endif ()
 if (IOS)
     target_link_libraries(etch PRIVATE
@@ -617,7 +625,7 @@ if (ETCH_BUILD_TESTS)
                     $<$<BOOL:$<TARGET_RUNTIME_DLLS:etch_tests>>:$<TARGET_FILE_DIR:etch_tests>>
             COMMAND_EXPAND_LISTS)
     endif ()
-    foreach(suite command_chords mobile_core mobile_interactions motion_layers_presence arena_and_elasticity unicode_bidi_grapheme layout_clay_flex_grid fenwick_virtual_list_1m widgets_and_dockspace text_buffer_and_code_editor a11y_semantic_tree property_invariants headless_gpu_invariants)
+    foreach(suite command_chords mobile_core mobile_interactions motion_layers_presence arena_and_elasticity unicode_bidi_grapheme layout_clay_flex_grid fenwick_virtual_list_1m widgets_and_dockspace text_buffer_and_code_editor a11y_semantic_tree property_invariants headless_gpu_invariants os_drag_source)
         add_test(NAME ${suite} COMMAND etch_tests --suite=${suite})
     endforeach()
 

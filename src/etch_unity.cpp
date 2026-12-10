@@ -16,6 +16,7 @@
 #include "etch_emoji.cpp"
 #include "etch_render_cmd.cpp"
 #include "etch_window.cpp"
+#include "etch_drag_os.cpp"
 #include "etch_mobile_ios.cpp"
 #include "etch_mobile_android.cpp"
 #include "etch_a11y_ios.cpp"

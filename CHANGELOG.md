@@ -11,6 +11,7 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+- Add native OS drag sources for UTF-8 text, files, and encoded PNG images on Windows and macOS (`start_os_drag_*` / `etch_start_os_drag_*`).
 - Add explicit grid row and column starts, overlapping cells ordered by z-index, dense auto-placement, `A11yRole::Grid`/`GridCell`, `emit_a11y_range_node`, and `take_a11y_action` to the C++ and C APIs while preserving `etch_box_desc_default` binary compatibility.
 - Experimental wasm32 WebGPU rendering for the built-in Etch pipelines, with an installed-SDK first-frame check. The native showcase and Inlay Web packaging are not part of this change.
 - Add opt-in file-dialog result inboxes (`FileDialogInbox` / `etch_create_file_dialog_inbox`) for independent clients of one context. Existing host dialog functions keep their default destination; retiring a private inbox discards pending and late native completions without affecting other owners.

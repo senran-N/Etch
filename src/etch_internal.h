@@ -1784,6 +1784,17 @@ void emit_utf8_glyph_run(Context*, uint16_t, const char*, uint32_t, float, float
     float, Color, float, float, float, float, const ClipEntry&, float, bool, bool, float*, float*, uint32_t = 4u,
     std::span<const TextInputHighlight> = {}, uint32_t = 0u) noexcept;
 void clear_ime_composition(Context*) noexcept;
+void release_os_drag_pointer(Context*) noexcept;
+enum class OsDragFormat : uint8_t { Text, Files, Png };
+struct OsDragOffer {
+    OsDragFormat format;
+    Str text = {};
+    std::span<const char* const> paths = {};
+    std::span<const uint8_t> png = {};
+};
+#if defined(SDL_PLATFORM_MACOS)
+OsDragResult start_cocoa_drag(Context*, const OsDragOffer&) noexcept;
+#endif
 struct ScrollbarGeom;
 ScrollbarGeom compute_vscrollbar_geom(const WidgetState*, bool rtl = false) noexcept;
 void emit_scrollbar_overlay(Context* ctx, uint32_t widget_id, const ScrollbarGeom& sb, bool horizontal, const ClipEntry& clip, Color track_col, Color thumb_col, Color hover_col, Color drag_col, float dpi) noexcept;
