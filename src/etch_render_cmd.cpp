@@ -180,6 +180,7 @@ void measure_line_segment_x(
     float* out_xb,
     float* out_total_w,
     uint32_t tab_width,
+    CaretAffinity affinity,
     LineClusterVisitor visit,
     void* visit_data) noexcept
 {
@@ -280,13 +281,21 @@ void measure_line_segment_x(
         return;
     }
 
+    uint8_t level_a = 0u, level_b = 0u;
     uint32_t pos = 0u;
     while (pos < seg_len) {
         if (seg[pos] == '\t') {
             const float adv = static_cast<float>(tab_width) * primary_space_adv_em * base_px + next_spacing();
             if (visit) visit(visit_data, pos, pos + 1u, total_w, adv, false);
-            if (pos < stop_a) xa = total_w + adv;
-            if (pos < stop_b) xb = total_w + adv;
+            const auto tab_stop = [&](uint32_t stop, float& x, uint8_t& rank) noexcept {
+                if (stop == pos && affinity == CaretAffinity::Downstream) x = total_w;
+                if (stop == pos + 1u) {
+                    x = total_w + adv;
+                    if (affinity == CaretAffinity::Upstream) rank = UINT8_MAX;
+                }
+            };
+            if (out_xa) tab_stop(stop_a, xa, level_a);
+            if (out_xb) tab_stop(stop_b, xb, level_b);
             total_w += adv;
             ++pos;
             continue;
@@ -297,9 +306,8 @@ void measure_line_segment_x(
             ++run_end;
         }
         const uint32_t run_len = run_end - pos;
-        bool is_rtl = false;
         const size_t run_mark = ctx->frame_arena.mark();
-        const std::span<const ShapedGlyph> glyphs = shape_utf8_run(ctx, slot_idx, seg + pos, run_len, &is_rtl);
+        const std::span<const ShapedGlyph> glyphs = shape_utf8_run(ctx, slot_idx, seg + pos, run_len);
         const uint32_t gcount = static_cast<uint32_t>(glyphs.size());
         uint32_t gi = 0u;
         while (gi < gcount) {
@@ -312,20 +320,25 @@ void measure_line_segment_x(
             for (uint32_t k = gi; k < gi_end; ++k) {
                 cluster_adv += glyphs[k].x_advance_1px * base_px + next_spacing();
             }
-            is_rtl = glyphs[gi].is_rtl != 0;
+            const bool is_rtl = glyphs[gi].is_rtl != 0;
             const uint32_t c1 = glyphs[gi].cluster_end;
             const uint32_t abs_c0 = pos + c0;
             const uint32_t abs_c1 = pos + c1;
-            const auto stop_x = [&](uint32_t stop, float* x) noexcept {
+            const auto stop_x = [&](uint32_t stop, float& x, uint8_t& level) noexcept {
                 if (stop < abs_c0 || stop > abs_c1) return;
+                const bool preferred = (stop == abs_c1 && affinity == CaretAffinity::Upstream) ||
+                                       (stop == abs_c0 && affinity == CaretAffinity::Downstream);
+                const uint8_t rank = preferred ? UINT8_MAX : glyphs[gi].bidi_level;
+                if (rank < level) return;
+                level = rank;
                 const uint32_t count = count_utf8_cps(seg + abs_c0, abs_c1 - abs_c0);
                 const uint32_t before = count_utf8_cps(seg + abs_c0, stop - abs_c0);
                 const float fraction = count ? static_cast<float>(before) / static_cast<float>(count) : 0;
-                *x = total_w + cluster_adv * (is_rtl ? 1.0f-fraction : fraction);
+                x = total_w + cluster_adv * (is_rtl ? 1.0f-fraction : fraction);
             };
             if (visit) visit(visit_data, abs_c0, abs_c1, total_w, cluster_adv, is_rtl);
-            if (out_xa) stop_x(stop_a, &xa);
-            if (out_xb) stop_x(stop_b, &xb);
+            if (out_xa) stop_x(stop_a, xa, level_a);
+            if (out_xb) stop_x(stop_b, xb, level_b);
             total_w += cluster_adv;
             gi = gi_end;
         }

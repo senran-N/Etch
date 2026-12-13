@@ -902,7 +902,8 @@ WrappedSubline locate_wrapped_offset(
     uint32_t tab_width,
     float wrap_w,
     float* out_x,
-    std::span<const WrappedInlineInset> insets) noexcept {
+    std::span<const WrappedInlineInset> insets,
+    CaretAffinity affinity) noexcept {
     const uint32_t clamped = (rel_offset <= len) ? rel_offset : len;
     WrappedSubline found = {};
     bool matched = false;
@@ -925,7 +926,7 @@ WrappedSubline locate_wrapped_offset(
             measure_line_segment_x(
                 ctx, font_id, s + found.start, found.end - found.start,
                 (clamped > found.start) ? (clamped - found.start) : 0u, 0u,
-                font_size_px, letter_spacing, password, false, &x, nullptr, nullptr, tab_width);
+                font_size_px, letter_spacing, password, false, &x, nullptr, nullptr, tab_width, affinity);
             *out_x = x;
         } else {
             *out_x = 0.0f;
@@ -944,7 +945,8 @@ uint32_t hit_line_segment_x(
     bool password,
     uint32_t tab_width,
     float local_x,
-    bool* out_past_end) noexcept {
+    bool* out_past_end,
+    CaretAffinity* affinity) noexcept {
     if (out_past_end) {
         *out_past_end = false;
     }
@@ -982,8 +984,10 @@ uint32_t hit_line_segment_x(
     while (pos < seg_len) {
         if (seg[pos] == '\t') {
             const float adv = static_cast<float>(tab_width) * primary_space_adv_em * base_px + letter_spacing;
-            if (local_x < pen_x + 0.5f * adv) {
-                return pos;
+            if (local_x < pen_x + adv) {
+                const bool after = local_x >= pen_x + 0.5f * adv;
+                if (affinity) *affinity = after ? CaretAffinity::Upstream : CaretAffinity::Downstream;
+                return after ? pos + 1u : pos;
             }
             pen_x += adv;
             last_run_rtl = false;
@@ -1035,6 +1039,7 @@ uint32_t hit_line_segment_x(
                 for (uint32_t k = 0u; k < target; ++k) {
                     hit = grapheme_end_from_start({seg, end}, hit);
                 }
+                if (affinity) *affinity = hit == start ? CaretAffinity::Downstream : CaretAffinity::Upstream;
                 ctx->frame_arena.rewind(run_mark);
                 return hit;
             }
@@ -1058,7 +1063,8 @@ TextVisualPos text_byte_to_visual(
     Str text,
     uint32_t byte_pos,
     float wrap_w = 0.0f,
-    bool wrap_affinity = false) noexcept
+    bool wrap_affinity = false,
+    CaretAffinity affinity = CaretAffinity::Automatic) noexcept
 {
     const float base_px = (desc.font_size_px > 0.0f) ? desc.font_size_px : 14.0f;
     const float line_adv = text_input_line_advance_logical(ctx, desc);
@@ -1070,7 +1076,7 @@ TextVisualPos text_byte_to_visual(
     if (!desc.multiline) {
         measure_line_segment_x(
             ctx, desc.font_id, text.chars, text.length, clamped, 0u,
-            base_px, desc.letter_spacing, desc.password, false, &out.x, nullptr, nullptr);
+            base_px, desc.letter_spacing, desc.password, false, &out.x, nullptr, nullptr, 4u, affinity);
         return out;
     }
 
@@ -1085,7 +1091,7 @@ TextVisualPos text_byte_to_visual(
             if (clamped <= line_end) {
                 measure_line_segment_x(
                     ctx, desc.font_id, text.chars + line_start, line_len, clamped - line_start, 0u,
-                    base_px, desc.letter_spacing, desc.password, false, &out.x, nullptr, nullptr);
+                    base_px, desc.letter_spacing, desc.password, false, &out.x, nullptr, nullptr, 4u, affinity);
                 return out;
             }
             out.y += line_adv;
@@ -1101,7 +1107,7 @@ TextVisualPos text_byte_to_visual(
                             measure_line_segment_x(
                                 ctx, desc.font_id, text.chars + line_start + sub.start, sub.end - sub.start,
                                 (rel > sub.start) ? (rel - sub.start) : 0u, 0u,
-                                base_px, desc.letter_spacing, desc.password, false, &out.x, nullptr, nullptr);
+                                base_px, desc.letter_spacing, desc.password, false, &out.x, nullptr, nullptr, 4u, affinity);
                             found = true;
                             return false;
                         }
@@ -1128,10 +1134,12 @@ uint32_t visual_point_to_byte(
     float local_x,
     float local_y,
     float wrap_w = 0.0f,
-    bool* out_affinity = nullptr) noexcept
+    bool* out_wrap_affinity = nullptr,
+    CaretAffinity* affinity = nullptr) noexcept
 {
-    if (out_affinity) {
-        *out_affinity = false;
+    if (affinity) *affinity = CaretAffinity::Automatic;
+    if (out_wrap_affinity) {
+        *out_wrap_affinity = false;
     }
     if (!text.chars || text.length == 0u) {
         return 0u;
@@ -1163,7 +1171,7 @@ uint32_t visual_point_to_byte(
         }
         return line_start + hit_line_segment_x(
             ctx, desc.font_id, text.chars + line_start, line_end - line_start,
-            base_px, desc.letter_spacing, desc.password, 4u, local_x, nullptr);
+            base_px, desc.letter_spacing, desc.password, 4u, local_x, nullptr, affinity);
     }
 
     uint32_t line_start = 0u;
@@ -1182,10 +1190,10 @@ uint32_t visual_point_to_byte(
                     bool past_end = false;
                     const uint32_t rel = hit_line_segment_x(
                         ctx, desc.font_id, text.chars + line_start + sub.start, sub.end - sub.start,
-                        base_px, desc.letter_spacing, desc.password, 4u, local_x, &past_end);
+                        base_px, desc.letter_spacing, desc.password, 4u, local_x, &past_end, affinity);
                     found_byte = line_start + sub.start + rel;
-                    if (out_affinity) {
-                        *out_affinity = (sub.start + rel == sub.end) && (sub.end < line_len) && past_end;
+                    if (out_wrap_affinity) {
+                        *out_wrap_affinity = (sub.start + rel == sub.end) && (sub.end < line_len) && past_end;
                     }
                     matched = true;
                     return false;
@@ -1308,7 +1316,8 @@ void measure_text_content_and_ime(
     float* out_caret_x,
     float* out_caret_y,
     float wrap_w = 0.0f,
-    bool wrap_affinity = false) noexcept
+    bool wrap_affinity = false,
+    CaretAffinity affinity = CaretAffinity::Automatic) noexcept
 {
     const float base_px = (desc.font_size_px > 0.0f) ? desc.font_size_px : 13.0f;
     const float line_h = text_input_line_height_logical(ctx, desc);
@@ -1458,7 +1467,7 @@ void measure_text_content_and_ime(
     } else if (!desc.multiline) {
         measure_line_segment_x(
             ctx, desc.font_id, s, len, c_byte, 0u,
-            base_px, desc.letter_spacing, desc.password, false, &cx, nullptr, &max_w);
+            base_px, desc.letter_spacing, desc.password, false, &cx, nullptr, &max_w, 4u, affinity);
     } else {
         uint32_t line_start = 0u;
         bool first_visual = true;
@@ -1478,7 +1487,7 @@ void measure_text_content_and_ime(
                     cy = pen_y;
                     measure_line_segment_x(
                         ctx, desc.font_id, s + line_start, line_len, c_byte - line_start, 0u,
-                        base_px, desc.letter_spacing, desc.password, false, &cx, nullptr, &line_w);
+                        base_px, desc.letter_spacing, desc.password, false, &cx, nullptr, &line_w, 4u, affinity);
                 } else {
                     measure_line_segment_x(
                         ctx, desc.font_id, s + line_start, line_len, 0u, 0u,
@@ -1508,7 +1517,7 @@ void measure_text_content_and_ime(
                                 measure_line_segment_x(
                                     ctx, desc.font_id, s + line_start + sub.start, sub.end - sub.start,
                                     (rel > sub.start) ? (rel - sub.start) : 0u, 0u,
-                                    base_px, desc.letter_spacing, desc.password, false, &cx, nullptr, nullptr);
+                                    base_px, desc.letter_spacing, desc.password, false, &cx, nullptr, nullptr, 4u, affinity);
                             }
                         }
                         return true;
@@ -1530,7 +1539,7 @@ void measure_text_content_and_ime(
     if (out_caret_y) *out_caret_y = cy;
 }
 
-void update_text_scroll_and_ime(
+Vec2 update_text_scroll_and_ime(
     Context* ctx,
     WidgetState* ws,
     const TextInputDesc& desc,
@@ -1554,7 +1563,8 @@ void update_text_scroll_and_ime(
     float caret_y = 0.0f;
     measure_text_content_and_ime(
         ctx, desc, committed, cursor_byte, composing,
-        &total_w, &total_h, &comp_x, &comp_y, &comp_w, &caret_x, &caret_y, wrap_w, wrap_aff);
+        &total_w, &total_h, &comp_x, &comp_y, &comp_w, &caret_x, &caret_y, wrap_w, wrap_aff,
+        c ? c->edit_affinity : CaretAffinity::Automatic);
 
     const float view_w = geom.clip_logical.w;
     const float view_h = geom.clip_logical.h;
@@ -1621,6 +1631,7 @@ void update_text_scroll_and_ime(
             ctx->active_ui->ime_cursor_offset_win = 0;
         }
     }
+    return {caret_x, caret_y};
 }
 
 void emit_utf8_glyph_run(
@@ -1779,7 +1790,7 @@ void emit_selection_bands(
         measure_line_segment_x(
             ctx, font_id, seg, seg_len, 0u, 0u,
             base_px, letter_spacing, mask_bullets, spacing_between_glyphs_only,
-            nullptr, nullptr, &total_w, tab_width,
+            nullptr, nullptr, &total_w, tab_width, CaretAffinity::Automatic,
             (sel_b > sel_a)
                 ? +[](void* data, uint32_t a, uint32_t b, float pen, float advance, bool rtl) noexcept {
                       auto& visual = *static_cast<SelBandState*>(data);
@@ -1887,7 +1898,7 @@ void emit_text_input_command(
 
     float scroll_x = 0.0f;
     float scroll_y = 0.0f;
-    update_text_scroll_and_ime(
+    const Vec2 measured_caret = update_text_scroll_and_ime(
         ctx, ws, desc, geom, ti->committed_text, ti->cursor_byte, is_focused, composing, &scroll_x, &scroll_y);
 
     const Rect inner_px = {
@@ -1932,7 +1943,6 @@ void emit_text_input_command(
     const uint32_t a_byte = utf8_clamp_boundary(s, len, ti->sel_anchor_byte);
     const uint32_t sel_min = (c_byte < a_byte) ? c_byte : a_byte;
     const uint32_t sel_max = (c_byte < a_byte) ? a_byte : c_byte;
-    const bool wrap_aff = (c && wrap_w > 0.0f) ? c->edit_wrap_affinity : false;
 
     const auto highlights = desc.highlights;
     const auto emit_highlights = [&](uint32_t start, uint32_t end, float x, float y) noexcept {
@@ -1957,7 +1967,7 @@ void emit_text_input_command(
             };
             HighlightRun run{pill, s + start, lo - start, hi - start};
             measure_line_segment_x(ctx, desc.font_id, run.text, end - start, 0u, 0u,
-                base_px, desc.letter_spacing, desc.password, false, nullptr, nullptr, nullptr, 4u,
+                base_px, desc.letter_spacing, desc.password, false, nullptr, nullptr, nullptr, 4u, CaretAffinity::Automatic,
                 [](void* data, uint32_t a, uint32_t b, float pen, float advance, bool rtl) noexcept {
                     auto& visual = *static_cast<HighlightRun*>(data);
                     if (visual.first >= b || visual.last <= a || advance <= 0.0f) return;
@@ -2040,8 +2050,8 @@ void emit_text_input_command(
     }
 
     // 2. Emit placeholder or committed text + inline IME preedit composition
-    float caret_vx = 0.0f;
-    float caret_vy = 0.0f;
+    float caret_vx = measured_caret.x;
+    float caret_vy = measured_caret.y;
     if (len == 0u && !composing) {
         if (desc.placeholder.chars && desc.placeholder.length > 0u) {
             if (wrap_w <= 0.0f) {
@@ -2283,9 +2293,6 @@ void emit_text_input_command(
             ctx, desc.font_id, s, len, base_px, desc.letter_spacing, ascender_px, geom.line_adv,
             desc.text_color, geom.origin_x, geom.origin_y, scroll_x, scroll_y,
             inner_clip, dpi, desc.multiline, desc.password, &pen_x, &pen_y, 4u, highlights);
-        const TextVisualPos cpos = text_byte_to_visual(ctx, desc, ti->committed_text, c_byte);
-        caret_vx = cpos.x;
-        caret_vy = cpos.y;
     } else {
         uint32_t pos = 0u;
         float py = 0.0f;
@@ -2310,9 +2317,6 @@ void emit_text_input_command(
             }
             pos = le + 1u;
         }
-        const TextVisualPos cpos = text_byte_to_visual(ctx, desc, ti->committed_text, c_byte, wrap_w, wrap_aff);
-        caret_vx = cpos.x;
-        caret_vy = cpos.y;
     }
 
     // 2b. Emit inline predictive ghost text after caret (never mutates caller buffer)
@@ -2607,121 +2611,96 @@ BidiVisualStep bidi_visual_step_line(
     uint32_t line_len,
     uint32_t col_byte,
     bool move_right,
-    bool word_mod) noexcept
+    bool word_mod,
+    CaretAffinity affinity) noexcept
 {
     const LayoutDirection fallback_dir = ctx ? ctx->effective_layout_direction : LayoutDirection::Ltr;
     if (!line || line_len == 0u) return {0u, false, fallback_dir == LayoutDirection::Rtl};
     if (col_byte > line_len) col_byte = line_len;
-    if (fallback_dir != LayoutDirection::Rtl && !line_has_rtl_chars(line, line_len)) {
-        if (move_right) {
-            if (col_byte >= line_len) return {line_len, false, false};
-            return {word_mod ? utf8_word_right(line, line_len, col_byte) : utf8_next_grapheme(line, line_len, col_byte), true, false};
+    const auto logical_step = [&](bool rtl) noexcept -> BidiVisualStep {
+        if (move_right != rtl) {
+            if (col_byte >= line_len) return {line_len, false, rtl};
+            return {word_mod ? utf8_word_right(line, line_len, col_byte) : utf8_next_grapheme(line, line_len, col_byte), true, rtl};
         }
-        if (col_byte == 0u) return {0u, false, false};
-        return {word_mod ? utf8_word_left(line, line_len, col_byte) : utf8_prev_grapheme(line, line_len, col_byte), true, false};
-    }
+        if (col_byte == 0u) return {0u, false, rtl};
+        return {word_mod ? utf8_word_left(line, line_len, col_byte) : utf8_prev_grapheme(line, line_len, col_byte), true, rtl};
+    };
+    if (fallback_dir != LayoutDirection::Rtl && !line_has_rtl_chars(line, line_len)) return logical_step(false);
 
     const size_t mark = ctx->frame_arena.mark();
-    BidiRun* runs = nullptr;
-    uint32_t nr = 0u;
-    uint8_t base = 0u;
-    if (!bidi_resolve_visual_runs(ctx, line, line_len, &runs, &nr, &base) || nr == 0u) {
+    const auto fallback = [&]() noexcept {
         ctx->frame_arena.rewind(mark);
-        const bool brtl = line_is_base_rtl(line, line_len, fallback_dir);
-        const bool logical_forward = (move_right != brtl);
-        if (logical_forward) {
-            if (col_byte >= line_len) return {line_len, false, brtl};
-            return {word_mod ? utf8_word_right(line, line_len, col_byte) : utf8_next_grapheme(line, line_len, col_byte), true, brtl};
-        }
-        if (col_byte == 0u) return {0u, false, brtl};
-        return {word_mod ? utf8_word_left(line, line_len, col_byte) : utf8_prev_grapheme(line, line_len, col_byte), true, brtl};
-    }
-    const bool base_rtl = (base & 1u) != 0u;
-
-    if (word_mod) {
-        bool run_rtl = base_rtl;
-        for (uint32_t ri = 0u; ri < nr; ++ri) {
-            if (col_byte > runs[ri].first && col_byte < runs[ri].end) {
-                run_rtl = (runs[ri].level & 1u) != 0u;
-                break;
-            }
-        }
-        ctx->frame_arena.rewind(mark);
-        const bool logical_forward = (move_right != run_rtl);
-        if (logical_forward) {
-            if (col_byte >= line_len) return {line_len, false, base_rtl};
-            return {utf8_word_right(line, line_len, col_byte), true, base_rtl};
-        }
-        if (col_byte == 0u) return {0u, false, base_rtl};
-        return {utf8_word_left(line, line_len, col_byte), true, base_rtl};
-    }
-
-    uint32_t* stops = ctx->frame_arena.alloc_uninit<uint32_t>(line_len + 2u);
-    uint32_t* run_g = ctx->frame_arena.alloc_uninit<uint32_t>(line_len + 2u);
-    const uint32_t seen_bytes = (line_len + 8u) / 8u;
-    uint8_t* seen = ctx->frame_arena.alloc<uint8_t>(seen_bytes);
-    if (!stops || !run_g || !seen) {
-        ctx->frame_arena.rewind(mark);
-        const bool logical_forward = (move_right != base_rtl);
-        if (logical_forward) {
-            if (col_byte >= line_len) return {line_len, false, base_rtl};
-            return {utf8_next_grapheme(line, line_len, col_byte), true, base_rtl};
-        }
-        if (col_byte == 0u) return {0u, false, base_rtl};
-        return {utf8_prev_grapheme(line, line_len, col_byte), true, base_rtl};
-    }
-
-    uint32_t stop_n = 0u;
-    const auto push_stop = [&](uint32_t b) noexcept {
-        if (b > line_len) return;
-        const uint8_t mask = static_cast<uint8_t>(1u << (b & 7u));
-        if ((seen[b >> 3] & mask) != 0u) return;
-        seen[b >> 3] |= mask;
-        stops[stop_n++] = b;
+        return logical_step(line_is_base_rtl(line, line_len, fallback_dir));
     };
-
-    for (uint32_t ri = 0u; ri < nr; ++ri) {
-        const BidiRun& r = runs[ri];
-        uint32_t gn = 0u;
-        uint32_t p = r.first;
-        run_g[gn++] = p;
-        while (p < r.end) {
-            uint32_t np = p == r.first ? utf8_next_grapheme(line, line_len, p) : grapheme_end_from_start({line, line_len}, p);
-            if (np > r.end) np = r.end;
-            if (np <= p) break;
-            p = np;
-            run_g[gn++] = p;
+    struct VisualGrapheme {
+        uint32_t first, end;
+        uint8_t level;
+    };
+    uint32_t* ends = ctx->frame_arena.alloc<uint32_t>(line_len);
+    if (!ends) return fallback();
+    uint32_t count = 0u;
+    for (uint32_t p = 0u; p < line_len; p = ends[p]) {
+        ends[p] = grapheme_end_from_start({line, line_len}, p);
+        ++count;
+    }
+    auto* graphemes = ctx->frame_arena.alloc_uninit<VisualGrapheme>(count);
+    if (!graphemes) return fallback();
+    uint32_t n = 0u;
+    bool base_rtl = false;
+    for (uint32_t start = 0u; start < line_len;) {
+        uint32_t end = start;
+        while (end < line_len && line[end] != '\t') ++end;
+        if (end > start) {
+            const size_t run_mark = ctx->frame_arena.mark();
+            BidiRun* runs = nullptr;
+            uint32_t nr = 0u;
+            uint8_t base = 0u;
+            if (!bidi_resolve_visual_runs(ctx, line + start, end - start, &runs, &nr, &base)) return fallback();
+            if (start == 0u && end == line_len) base_rtl = (base & 1u) != 0u;
+            for (const BidiRun& run : std::span(runs, nr)) {
+                const uint32_t first = n;
+                for (uint32_t p = start + run.first; p < start + run.end; ++p) {
+                    if (ends[p]) graphemes[n++] = {p, ends[p], run.level};
+                }
+                if (run.level & 1u) std::reverse(graphemes + first, graphemes + n);
+            }
+            ctx->frame_arena.rewind(run_mark);
         }
-        if ((r.level & 1u) == 0u) {
-            for (uint32_t k = 0u; k < gn; ++k) push_stop(run_g[k]);
-        } else {
-            for (uint32_t k = gn; k > 0u; --k) push_stop(run_g[k - 1u]);
-        }
+        if (end < line_len) graphemes[n++] = {end, end + 1u, 0u};
+        start = end + 1u;
     }
 
-    uint32_t cur_idx = UINT32_MAX;
-    for (uint32_t i = 0u; i < stop_n; ++i) {
-        if (stops[i] == col_byte) { cur_idx = i; break; }
+    const uint32_t col = utf8_grapheme_start_at(line, line_len, col_byte);
+    uint32_t edge = 0u;
+    uint8_t level = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const auto& g = graphemes[i];
+        if (col != g.first && col != g.end) continue;
+        const bool at_end = col == g.end;
+        const bool preferred = affinity == (at_end ? CaretAffinity::Upstream : CaretAffinity::Downstream);
+        if (!preferred && g.level < level) continue;
+        edge = i + (at_end != ((g.level & 1u) != 0u));
+        if (preferred) break;
+        level = g.level;
     }
-    if (cur_idx == UINT32_MAX && stop_n > 0u) {
-        uint32_t best_d = UINT32_MAX;
-        for (uint32_t i = 0u; i < stop_n; ++i) {
-            const uint32_t d = (stops[i] > col_byte) ? (stops[i] - col_byte) : (col_byte - stops[i]);
-            if (d < best_d) { best_d = d; cur_idx = i; }
+    BidiVisualStep result{col_byte, false, base_rtl, affinity};
+    uint8_t word_class = 0u;
+    while (move_right ? edge < n : edge > 0u) {
+        const auto& g = graphemes[move_right ? edge : edge - 1u];
+        if (word_mod) {
+            const uint8_t cls = utf8_char_class(utf8_decode_at(line, line_len, g.first));
+            if (word_class && word_class != cls) break;
+            word_class = cls;
         }
-    }
-    BidiVisualStep res = {col_byte, false, base_rtl};
-    if (cur_idx != UINT32_MAX) {
-        if (move_right && cur_idx + 1u < stop_n) {
-            res.col_byte = stops[cur_idx + 1u];
-            res.moved = true;
-        } else if (!move_right && cur_idx > 0u) {
-            res.col_byte = stops[cur_idx - 1u];
-            res.moved = true;
-        }
+        const bool forward = move_right != ((g.level & 1u) != 0u);
+        result.col_byte = forward ? g.end : g.first;
+        result.affinity = forward ? CaretAffinity::Upstream : CaretAffinity::Downstream;
+        result.moved = true;
+        if (!word_mod) break;
+        edge = move_right ? edge + 1u : edge - 1u;
     }
     ctx->frame_arena.rewind(mark);
-    return res;
+    return result;
 }
 
 void set_text_selection(uint32_t element_id, uint32_t anchor_byte, uint32_t cursor_byte) noexcept {
@@ -2759,6 +2738,7 @@ void set_text_selection(uint32_t element_id, uint32_t anchor_byte, uint32_t curs
     if (valid_backing && c->edit_cursor == c->edit_sel_anchor)
         c->edit_cursor = c->edit_sel_anchor = utf8_grapheme_start_at(c->sel_text_ptr, c->sel_text_len, c->edit_cursor);
     c->edit_preferred_x = -1.0f;
+    c->edit_affinity = CaretAffinity::Automatic;
     request_redraw(ctx);
 }
 
@@ -3140,6 +3120,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
             } else {
                 const TextUndoRecord& cur_rec = undo_slot->entries[(undo_slot->head + undo_slot->cur) % undo_slot->entries_cap];
                 if (cur_rec.length != len || cur_rec.hash != cur_hash) {
+                    if (cold) cold->edit_affinity = CaretAffinity::Automatic;
                     undo_reset_slot(undo_slot);
                     undo_push_snapshot(undo_slot, buf, len, cursor, anchor, ctx->active_ui->elapsed_seconds, 0u);
                 }
@@ -3277,13 +3258,14 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                 if (!ui.prev_pointer_down || ui.touch_used_multiple_fingers) ui.touch_handle_drag_id = 0u;
             }
             cold->edit_wrap_affinity = false;
+            cold->edit_affinity = CaretAffinity::Automatic;
             cold->edit_preferred_x = -1.0f;
         } else if (ws->pressed_this_frame) {
             ctx->active_ui->caret_blink_on = true;
             ctx->active_ui->caret_blink_cycles = 0u;
             ctx->active_ui->caret_blink_tick = SDL_GetTicks();
             bool hit_aff = false;
-            uint32_t hit_byte = visual_point_to_byte(ctx, desc, cur_text, local_x, local_y, ptr_wrap_w, &hit_aff);
+            uint32_t hit_byte = visual_point_to_byte(ctx, desc, cur_text, local_x, local_y, ptr_wrap_w, &hit_aff, &cold->edit_affinity);
             if (hit_byte && hit_byte < len) {
                 const uint32_t previous = utf8_prev_grapheme(buf, len, hit_byte);
                 if (utf8_next_grapheme(buf, len, previous) != hit_byte) {
@@ -3363,7 +3345,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                 ((ptr_wrap_w > 0.0f) ? 0.0f : cold->edit_scroll_x);
             const float drag_local_y = ptr_y - prev_geom.origin_y + cold->edit_scroll_y;
             bool drag_aff = false;
-            cursor = visual_point_to_byte(ctx, desc, cur_text, drag_local_x, drag_local_y, ptr_wrap_w, &drag_aff);
+            cursor = visual_point_to_byte(ctx, desc, cur_text, drag_local_x, drag_local_y, ptr_wrap_w, &drag_aff, &cold->edit_affinity);
             if (cursor && cursor < len) {
                 const uint32_t previous = utf8_prev_grapheme(buf, len, cursor);
                 if (utf8_next_grapheme(buf, len, previous) != cursor) {
@@ -3382,9 +3364,11 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         }
     }
 
+    uint32_t affinity_byte = cursor;
     bool changed = false;
     const auto record_edit = [&](uint8_t op_group) noexcept {
         changed = true;
+        if (cold) cold->edit_affinity = CaretAffinity::Automatic;
         if (undo_slot) {
             if (len <= 262144u) {
                 undo_push_snapshot(undo_slot, buf, len, cursor, anchor, ctx->active_ui->elapsed_seconds, op_group);
@@ -3436,6 +3420,8 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     if (has_sel || len != prev_len) {
                         const uint8_t grp = (!has_sel && is_single_nonbreak_utf8_codepoint(ins)) ? 1u : 0u;
                         record_edit(grp);
+                        if (cold) cold->edit_affinity = CaretAffinity::Upstream;
+                        affinity_byte = cursor;
                     }
                     if (cold) {
                         cold->edit_preferred_x = -1.0f;
@@ -3557,14 +3543,16 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     uint32_t ls = 0u, le = len;
                     if (desc.multiline) line_bounds_at(buf, len, cursor, &ls, &le);
                     const uint32_t line_len = le - ls;
+                    CaretAffinity next_affinity = CaretAffinity::Automatic;
                     if (has_sel && !shift && !word_mod) {
                         const Str line = { buf + ls, line_len };
-                        const bool reversed = !desc.password && bidi_selection_reversed(
-                            ctx->effective_layout_direction, line, ls, sel_min, sel_max, [&](uint32_t col) noexcept {
-                                return text_byte_to_visual(ctx, desc, line, col, active_wrap_w);
-                            });
-                        cursor = (move_right != reversed) ? sel_max : sel_min;
-                        anchor = cursor;
+                        const CaretPosition target = desc.password ? CaretPosition{move_right ? sel_max : sel_min}
+                            : collapse_visual_selection(ctx->effective_layout_direction, line, ls, sel_min, sel_max, move_right,
+                                [&](uint32_t col, CaretAffinity side) noexcept {
+                                    return text_byte_to_visual(ctx, desc, line, col, active_wrap_w, false, side);
+                                });
+                        cursor = anchor = target.byte;
+                        next_affinity = target.affinity;
                     } else {
                         const uint32_t prev_cursor = cursor;
                         if (desc.password) {
@@ -3572,7 +3560,9 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                                 ? (word_mod ? utf8_word_right(buf, len, cursor) : utf8_next_grapheme(buf, len, cursor))
                                 : (word_mod ? utf8_word_left(buf, len, cursor) : utf8_prev_grapheme(buf, len, cursor));
                         } else {
-                            const BidiVisualStep st = bidi_visual_step_line(ctx, buf + ls, line_len, cursor - ls, move_right, word_mod);
+                            const BidiVisualStep st = bidi_visual_step_line(ctx, buf + ls, line_len, cursor - ls, move_right, word_mod,
+                                cold ? cold->edit_affinity : CaretAffinity::Automatic);
+                            next_affinity = st.affinity;
                             if (st.moved) {
                                 cursor = ls + st.col_byte;
                             } else if (desc.multiline) {
@@ -3597,6 +3587,8 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     if (cold) {
                         cold->edit_preferred_x = -1.0f;
                         cold->edit_wrap_affinity = false;
+                        cold->edit_affinity = next_affinity;
+                        affinity_byte = cursor;
                     }
                     break;
                 }
@@ -3775,6 +3767,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         if (ws->accept_ghost_on_tab) track_widget_input_edges(*ctx->active_ui, *ws);
     }
     if (cold) {
+        if (cursor != affinity_byte) cold->edit_affinity = CaretAffinity::Automatic;
         cold->edit_cursor = cursor;
         cold->edit_sel_anchor = anchor;
         if (active_wrap_w > 0.0f) {
@@ -3811,7 +3804,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
             measure_text_content_and_ime(
                 ctx, desc, committed_slice, cursor, false,
                 nullptr, nullptr, nullptr, nullptr, nullptr, &cx, &cy, wrap_w,
-                (cold && wrap_w > 0.0f) ? cold->edit_wrap_affinity : false);
+                cold && cold->edit_wrap_affinity, cold ? cold->edit_affinity : CaretAffinity::Automatic);
             const float sx = cold ? cold->edit_scroll_x : 0.0f;
             const float sy = cold ? cold->edit_scroll_y : 0.0f;
             caret_rect = { pre_geom.origin_x + cx - sx, pre_geom.origin_y + cy - sy, 2.0f, pre_geom.line_h };

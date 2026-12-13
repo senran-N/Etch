@@ -193,6 +193,26 @@ static bool unicode_suite() noexcept {
         set_text_selection(g_id, 6u, 9u);
         const auto digits_left = ti_step(SDLK_LEFT);
         ucheck(digits_left.cursor_byte == 6u && digits_left.selection_anchor_byte == 6u, __LINE__);
+        const auto digit_start = ti_step(SDLK_LEFT);
+        set_text_selection(g_id, 5u, 10u);
+        const auto digit_end = ti_step(SDLK_RIGHT);
+        ucheck(digit_start.cursor_byte == 5u && digit_end.cursor_byte == 10u &&
+               digit_end.selection_anchor_byte == 10u && digit_start.caret_rect.x < digit_end.caret_rect.x, __LINE__);
+
+        const Vec2 outside = {digit_start.caret_rect.x - 1.0f, digit_start.caret_rect.y + digit_start.caret_rect.h * 0.5f};
+        begin_frame(c, {.viewport_w = 400, .viewport_h = 200, .pointer_pos = outside, .pointer_down = true});
+        text_input({.id = g_id, .buffer = buf, .capacity = sizeof(buf), .width = Sizing::fixed(300)});
+        end_frame(c);
+        const auto clicked = ti_step();
+        const auto inside = ti_step(SDLK_RIGHT);
+        ucheck(clicked.cursor_byte == 10u && std::fabs(clicked.caret_rect.x - digit_start.caret_rect.x) < 0.5f &&
+               inside.cursor_byte == 6u, __LINE__);
+
+        set_text_selection(g_id, 11u, 11u);
+        const auto space = ti_step(SDLK_RIGHT, Mod_Shift);
+        const auto space_end = ti_step(SDLK_RIGHT);
+        ucheck(space.selection_anchor_byte == 11u && space.cursor_byte == 10u && space_end.cursor_byte == 10u &&
+               std::fabs(space_end.caret_rect.x - clicked.caret_rect.x) < 0.5f, __LINE__);
 
         // CJK punctuation stops Ctrl+Right word movement.
         std::strcpy(buf, "\xE4\xB8\xAD\xE6\x96\x87\xEF\xBC\x8C\xE6\xB5\x8B\xE8\xAF\x95"); // "中文，测试" (15B)

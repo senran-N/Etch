@@ -969,6 +969,8 @@ inline constexpr uint32_t kMaxKeyEventsPerFrame = 32u;
 inline constexpr uint32_t kMaxChromeClientRects = 16384u;
 inline constexpr uint32_t kMaxDragLabelBytes = 64u;
 
+enum class CaretAffinity : uint8_t { Automatic, Upstream, Downstream };
+
 struct WidgetCold {
     // Layout / hero / presence / tween animation state
     Rect     anim_rect = {};
@@ -1033,6 +1035,7 @@ struct WidgetCold {
     bool     edit_initialized = false;
     bool     edit_wrap_affinity = false;
     bool     sel_text_static = false;
+    CaretAffinity edit_affinity = CaretAffinity::Automatic;
 
     // Table / Column / Split
     uint32_t table_focus_row = UINT32_MAX, table_anchor_row = UINT32_MAX;
@@ -1198,7 +1201,7 @@ struct ShapedGlyph {
     uint32_t cluster = 0;
     uint16_t font_slot = 0;
     uint8_t is_rtl = 0;
-    uint8_t flags = 0;
+    uint8_t bidi_level = 0;
     uint32_t cluster_end = 0;
     float    x_advance_1px = 0.0f;
     float    x_offset_em = 0.0f;
@@ -1793,7 +1796,7 @@ void utf8_word_bounds_at(const char*, uint32_t, uint32_t, uint32_t*, uint32_t*) 
 using LineClusterVisitor = void (*)(void*, uint32_t, uint32_t, float, float, bool) noexcept;
 void measure_line_segment_x(Context*, uint16_t, const char*, uint32_t, uint32_t, uint32_t,
     float, float, bool, bool, float*, float*, float*, uint32_t = 4u,
-    LineClusterVisitor = nullptr, void* = nullptr) noexcept;
+    CaretAffinity = CaretAffinity::Automatic, LineClusterVisitor = nullptr, void* = nullptr) noexcept;
 void emit_utf8_glyph_run(Context*, uint16_t, const char*, uint32_t, float, float, float,
     float, Color, float, float, float, float, const ClipEntry&, float, bool, bool, float*, float*, uint32_t = 4u,
     std::span<const TextInputHighlight> = {}, uint32_t = 0u) noexcept;
@@ -3344,6 +3347,7 @@ struct BidiVisualStep {
     uint32_t col_byte = 0u;
     bool     moved = false;
     bool     base_rtl = false;
+    CaretAffinity affinity = CaretAffinity::Automatic;
 };
 
 // ============================================================================
@@ -3710,26 +3714,35 @@ inline void for_each_wrapped_subline(Context* ctx, uint16_t font_id, const char*
     for_each_wrapped_subline_cb(ctx, font_id, s, len, font_size_px, letter_spacing, password, tab_width, wrap_w, thunk, fn, insets);
 }
 uint32_t count_wrapped_sublines( Context* ctx, uint16_t font_id, const char* s, uint32_t len, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w, std::span<const WrappedInlineInset> insets = {}) noexcept;
-WrappedSubline locate_wrapped_offset( Context* ctx, uint16_t font_id, const char* s, uint32_t len, uint32_t rel_offset, bool wrap_affinity, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w, float* out_x = nullptr, std::span<const WrappedInlineInset> insets = {}) noexcept;
-uint32_t hit_line_segment_x( Context* ctx, uint16_t font_id, const char* seg, uint32_t seg_len, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float local_x, bool* out_past_end = nullptr) noexcept;
+WrappedSubline locate_wrapped_offset( Context* ctx, uint16_t font_id, const char* s, uint32_t len, uint32_t rel_offset, bool wrap_affinity, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float wrap_w, float* out_x = nullptr, std::span<const WrappedInlineInset> insets = {}, CaretAffinity affinity = CaretAffinity::Automatic) noexcept;
+uint32_t hit_line_segment_x( Context* ctx, uint16_t font_id, const char* seg, uint32_t seg_len, float font_size_px, float letter_spacing, bool password, uint32_t tab_width, float local_x, bool* out_past_end = nullptr, CaretAffinity* affinity = nullptr) noexcept;
 void emit_selection_bands( Context* ctx, uint16_t font_id, const char* seg, uint32_t seg_len, uint32_t sel_a, uint32_t sel_b, float base_px, float letter_spacing, bool mask_bullets, bool spacing_between_glyphs_only, uint32_t tab_width, float origin_x, float y_px, float h_px, float scroll_x, float dpi, const Rect& clip_rect, Color color, float radius_px, float nl_extra_logical) noexcept;
 void emit_text_input_command( Context* ctx, const TextInputExtra* ti, Rect bounds_logical, Rect box_px, const ClipEntry& outer_clip, float dpi) noexcept;
 WidgetState* find_topmost_user_element( Context* ctx, std::span<const uint32_t> over, uint32_t hovered_span_id) noexcept;
 bool is_single_nonbreak_utf8_codepoint(Str ins) noexcept;
 bool line_is_base_rtl(const char* line, uint32_t line_len, LayoutDirection fallback_dir = LayoutDirection::Ltr) noexcept;
 bool line_has_rtl_chars(const char* line, uint32_t line_len) noexcept;
+struct CaretPosition {
+    uint32_t byte;
+    CaretAffinity affinity = CaretAffinity::Automatic;
+};
+
 template <typename CaretAt>
-inline bool bidi_selection_reversed(LayoutDirection dir, Str line, uint32_t start, uint32_t lo, uint32_t hi, CaretAt&& caret_at) noexcept {
+inline CaretPosition collapse_visual_selection(LayoutDirection dir, Str line, uint32_t start,
+    uint32_t lo, uint32_t hi, bool right, CaretAt&& caret_at) noexcept {
     const uint32_t end = start + line.length;
     if (lo >= start && hi <= end && (lo != start || hi != end)) {
-        if (dir != LayoutDirection::Rtl && !line_has_rtl_chars(line.chars, line.length)) return false;
-        const TextVisualPos first = caret_at(lo - start);
-        const TextVisualPos last = caret_at(hi - start);
-        if (first.line_idx == last.line_idx && first.x != last.x) return first.x > last.x;
+        if (dir != LayoutDirection::Rtl && !line_has_rtl_chars(line.chars, line.length)) return {right ? hi : lo};
+        const TextVisualPos first = caret_at(lo - start, CaretAffinity::Downstream);
+        const TextVisualPos last = caret_at(hi - start, CaretAffinity::Upstream);
+        if (first.line_idx == last.line_idx && first.x != last.x) {
+            return right == (last.x > first.x) ? CaretPosition{hi, CaretAffinity::Upstream}
+                                              : CaretPosition{lo, CaretAffinity::Downstream};
+        }
     }
-    return line_is_base_rtl(line.chars, line.length, dir);
+    return {right != line_is_base_rtl(line.chars, line.length, dir) ? hi : lo};
 }
-BidiVisualStep bidi_visual_step_line( Context* ctx, const char* line, uint32_t line_len, uint32_t col_byte, bool move_right, bool word_mod) noexcept;
+BidiVisualStep bidi_visual_step_line( Context* ctx, const char* line, uint32_t line_len, uint32_t col_byte, bool move_right, bool word_mod, CaretAffinity affinity = CaretAffinity::Automatic) noexcept;
 struct TextInputMenuResult {
     uint32_t key = 0u;
     bool enter_consumed = false;
