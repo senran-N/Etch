@@ -1168,19 +1168,55 @@ static Vec2 scroll_rect_into_view(WindowUiState& ui, uint32_t id, Rect view, Rec
     return scroll_offset(id) - before;
 }
 
+static Rect tab_focus_view(const LayoutEngine* layout, const LayoutNode& parent,
+                           const LayoutNode& branch, Rect target) noexcept {
+    const Rect view = parent.bounds;
+    if (!parent.has_sticky_children) return view;
+
+    float left = view.x, right = view.x + view.w;
+    float top = view.y, bottom = view.y + view.h;
+    const bool inside = target.x >= left && target.y >= top &&
+                        target.x + target.w <= right && target.y + target.h <= bottom;
+    uint32_t remaining = layout_cold(layout, parent)->sticky_child_count;
+    for (uint32_t i = parent.first_child; remaining && i != kLayoutInvalidNode; i = layout->nodes.data[i].next_sibling) {
+        const LayoutNode& child = layout->nodes.data[i];
+        const LayoutNodeCold* cold = layout_cold(layout, child);
+        if (!cold || cold->position_mode != PositionMode::Sticky) continue;
+        --remaining;
+        const Rect b = child.bounds;
+        if (&child == &branch || !view.intersects(b) || (inside && !target.intersects(b))) continue;
+        const Insets& inset = cold->insets;
+        if (parent.scroll_y && b.x < target.x + target.w && target.x < b.x + b.w) {
+            if ((inset.mask & InsetFlag_Top) && b.y == view.y + inset.top)
+                top = std::max(top, b.y + b.h);
+            if ((inset.mask & InsetFlag_Bottom) && b.y == view.y + view.h - b.h - inset.bottom)
+                bottom = std::min(bottom, b.y);
+        }
+        if (parent.scroll_x && b.y < target.y + target.h && target.y < b.y + b.h) {
+            if ((inset.mask & InsetFlag_Left) && b.x == view.x + inset.left)
+                left = std::max(left, b.x + b.w);
+            if ((inset.mask & InsetFlag_Right) && b.x == view.x + view.w - b.w - inset.right)
+                right = std::min(right, b.x);
+        }
+    }
+    return {left, top, right - left, bottom - top};
+}
+
 static void reveal_tab_focus(WindowUiState& ui, uint32_t id) noexcept {
     const LayoutNode* node = layout_engine_find_completed_node(ui.layout, id);
     if (!node) return;
     Rect target = node->bounds;
     while (!node->is_floating && node->parent_idx != kLayoutInvalidNode && !target.is_empty()) {
         const LayoutNode& parent = ui.layout->nodes.data[node->parent_idx];
+        Rect view = parent.bounds;
         if ((parent.scroll_x || parent.scroll_y) &&
             (!node->is_absolute || layout_cold(ui.layout, *node)->absolute_scrolls_with_parent)) {
-            const Vec2 moved = scroll_rect_into_view(ui, parent.id, parent.bounds, target, 0.0f, true);
+            view = tab_focus_view(ui.layout, parent, *node, target);
+            const Vec2 moved = scroll_rect_into_view(ui, parent.id, view, target, 0.0f, true);
             target.x -= moved.x;
             target.y -= moved.y;
         }
-        if (parent.clip_x || parent.clip_y) target = rect_intersect(target, parent.bounds);
+        if (parent.clip_x || parent.clip_y) target = rect_intersect(target, view);
         node = &parent;
     }
 }
