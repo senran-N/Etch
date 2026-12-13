@@ -11,6 +11,7 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+- Keep the focused control in view when Tab or Shift+Tab moves through a scrollable form, including nested scroll areas.
 - Save headless PNG screenshots at the requested UTF-8 path on Windows. Non-ASCII filenames could previously be garbled, and existing directories with non-ASCII names could fail to open.
 - Keep the caret on the clicked side of a writing-direction boundary. Arrow keys now move through embedded words and numbers without jumping backward or collapsing both ends of the selection to the same position.
 - In text inputs and code editors, Left and Right now collapse a selection within a mixed-direction line to the corresponding visual endpoint. This fixes reversed cursor placement in Hebrew or Arabic passages inside English text, and in numbers inside right-to-left text.
