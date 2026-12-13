@@ -1168,35 +1168,42 @@ static Vec2 scroll_rect_into_view(WindowUiState& ui, uint32_t id, Rect view, Rec
     return scroll_offset(id) - before;
 }
 
-static Rect tab_focus_view(const LayoutEngine* layout, const LayoutNode& parent,
-                           const LayoutNode& branch, Rect target) noexcept {
-    const Rect view = parent.bounds;
-    if (!parent.has_sticky_children) return view;
-
+static Rect tab_focus_view(const LayoutEngine* layout, const LayoutNode& scroll,
+                           const LayoutNode* branch, Rect target) noexcept {
+    const Rect view = scroll.bounds;
     float left = view.x, right = view.x + view.w;
     float top = view.y, bottom = view.y + view.h;
     const bool inside = target.x >= left && target.y >= top &&
                         target.x + target.w <= right && target.y + target.h <= bottom;
-    uint32_t remaining = layout_cold(layout, parent)->sticky_child_count;
-    for (uint32_t i = parent.first_child; remaining && i != kLayoutInvalidNode; i = layout->nodes.data[i].next_sibling) {
-        const LayoutNode& child = layout->nodes.data[i];
-        const LayoutNodeCold* cold = layout_cold(layout, child);
-        if (!cold || cold->position_mode != PositionMode::Sticky) continue;
-        --remaining;
-        const Rect b = child.bounds;
-        if (&child == &branch || !view.intersects(b) || (inside && !target.intersects(b))) continue;
-        const Insets& inset = cold->insets;
-        if (parent.scroll_y && b.x < target.x + target.w && target.x < b.x + b.w) {
-            if ((inset.mask & InsetFlag_Top) && b.y == view.y + inset.top)
-                top = std::max(top, b.y + b.h);
-            if ((inset.mask & InsetFlag_Bottom) && b.y == view.y + view.h - b.h - inset.bottom)
-                bottom = std::min(bottom, b.y);
-        }
-        if (parent.scroll_x && b.y < target.y + target.h && target.y < b.y + b.h) {
-            if ((inset.mask & InsetFlag_Left) && b.x == view.x + inset.left)
-                left = std::max(left, b.x + b.w);
-            if ((inset.mask & InsetFlag_Right) && b.x == view.x + view.w - b.w - inset.right)
-                right = std::min(right, b.x);
+    while (branch != &scroll) {
+        const LayoutNode* path_child = branch;
+        branch = &layout->nodes.data[branch->parent_idx];
+        if (!branch->has_sticky_children) continue;
+        uint32_t remaining = layout_cold(layout, *branch)->sticky_child_count;
+        for (uint32_t i = branch->first_child; remaining && i != kLayoutInvalidNode; i = layout->nodes.data[i].next_sibling) {
+            const LayoutNode& child = layout->nodes.data[i];
+            const LayoutNodeCold* cold = layout_cold(layout, child);
+            if (!cold || cold->position_mode != PositionMode::Sticky) continue;
+            --remaining;
+            const Rect b = child.bounds;
+            if (&child == path_child || (inside && !target.intersects(b))) continue;
+            const Insets& inset = cold->insets;
+            if (scroll.scroll_y && b.x < target.x + target.w && target.x < b.x + b.w) {
+                const float y0 = view.y + inset.top;
+                const float y1 = view.y + view.h - b.h - inset.bottom;
+                if ((inset.mask & InsetFlag_Top) && b.y <= y0 && view.intersects({b.x, y0, b.w, b.h}))
+                    top = std::max(top, y0 + b.h);
+                if ((inset.mask & InsetFlag_Bottom) && b.y >= y1 && view.intersects({b.x, y1, b.w, b.h}))
+                    bottom = std::min(bottom, y1);
+            }
+            if (scroll.scroll_x && b.y < target.y + target.h && target.y < b.y + b.h) {
+                const float x0 = view.x + inset.left;
+                const float x1 = view.x + view.w - b.w - inset.right;
+                if ((inset.mask & InsetFlag_Left) && b.x <= x0 && view.intersects({x0, b.y, b.w, b.h}))
+                    left = std::max(left, x0 + b.w);
+                if ((inset.mask & InsetFlag_Right) && b.x >= x1 && view.intersects({x1, b.y, b.w, b.h}))
+                    right = std::min(right, x1);
+            }
         }
     }
     return {left, top, right - left, bottom - top};
@@ -1205,16 +1212,19 @@ static Rect tab_focus_view(const LayoutEngine* layout, const LayoutNode& parent,
 static void reveal_tab_focus(WindowUiState& ui, uint32_t id) noexcept {
     const LayoutNode* node = layout_engine_find_completed_node(ui.layout, id);
     if (!node) return;
+    const LayoutNode* branch = node;
     Rect target = node->bounds;
     while (!node->is_floating && node->parent_idx != kLayoutInvalidNode && !target.is_empty()) {
         const LayoutNode& parent = ui.layout->nodes.data[node->parent_idx];
         Rect view = parent.bounds;
-        if ((parent.scroll_x || parent.scroll_y) &&
-            (!node->is_absolute || layout_cold(ui.layout, *node)->absolute_scrolls_with_parent)) {
-            view = tab_focus_view(ui.layout, parent, *node, target);
-            const Vec2 moved = scroll_rect_into_view(ui, parent.id, view, target, 0.0f, true);
-            target.x -= moved.x;
-            target.y -= moved.y;
+        if (parent.scroll_x || parent.scroll_y) {
+            if (!node->is_absolute || layout_cold(ui.layout, *node)->absolute_scrolls_with_parent) {
+                view = tab_focus_view(ui.layout, parent, branch, target);
+                const Vec2 moved = scroll_rect_into_view(ui, parent.id, view, target, 0.0f, true);
+                target.x -= moved.x;
+                target.y -= moved.y;
+            }
+            branch = &parent;
         }
         if (parent.clip_x || parent.clip_y) target = rect_intersect(target, view);
         node = &parent;
