@@ -14,17 +14,6 @@
 namespace etch {
 
 namespace {
-void emit_frame_box_background(Context* ctx, const BoxExtra* extra, Rect box, const ClipEntry& clip, float dpi, bool use_hover) noexcept {
-    if (use_hover && extra->cold) {
-        BoxExtra painted = *extra;
-        if (extra->cold->hover_background.a) painted.background = extra->cold->hover_background;
-        if (extra->cold->hover_border_color.a) painted.border_color = extra->cold->hover_border_color;
-        emit_box_background_and_shadow(ctx, &painted, box, clip, dpi);
-    } else {
-        emit_box_background_and_shadow(ctx, extra, box, clip, dpi);
-    }
-}
-
 bool capture_subtree_layout(SubtreeCacheEntry& entry, const LayoutEngine* le, std::span<const LayoutNode> nodes,
     const LayoutTextData* text_data, const LayoutWrappedLine* lines, Rect origin, size_t metadata_bytes) noexcept
 {
@@ -125,10 +114,12 @@ bool capture_subtree_layout(SubtreeCacheEntry& entry, const LayoutEngine* le, st
             entry.paint.data[entry.paint.count++] = {.bounds = local, .payload_index = entry.box_paint.count};
             entry.box_paint.data[entry.box_paint.count++] = {
                 .id = extra.id,
-                .background = extra.background,
-                .border_color = extra.border_color,
+                // Capture resting endpoints, not this frame's transient wash.
+                .background = extra.retain_hover && extra.cold ? extra.cold->desc.background : extra.background,
+                .border_color = extra.retain_hover && extra.cold ? extra.cold->desc.border_color : extra.border_color,
                 .hover_background = (extra.retain_hover && extra.cold) ? extra.cold->hover_background : Color{},
                 .hover_border_color = (extra.retain_hover && extra.cold) ? extra.cold->hover_border_color : Color{},
+                .transition = extra.retain_hover && extra.cold ? extra.cold->desc.transition : SpringSpec::snappy(),
                 .radius = extra.radius,
                 .border_width = extra.border_width,
                 .border_align = extra.border_align,
@@ -199,11 +190,15 @@ void replay_subtree_layout(Context* ctx, const SubtreeCacheEntry& entry, Rect or
             extra.border_align = typed.border_align;
             extra.blend_mode = typed.blend_mode;
             extra.continuous_corners = typed.continuous_corners;
-            extra.retain_hover = typed.hover_background.a || typed.hover_border_color.a;
-            const bool use_hover = extra.retain_hover && hovered(typed.id);
-            if (use_hover) {
-                if (typed.hover_background.a) extra.background = typed.hover_background;
-                if (typed.hover_border_color.a) extra.border_color = typed.hover_border_color;
+            if (typed.hover_background.a || typed.hover_border_color.a) {
+                auto& ui = *ctx->active_ui;
+                if (auto* ws = state_map_get_or_insert(ui, typed.id)) {
+                    const auto t = sample_feedback(ctx, *ws, typed.transition);
+                    if (typed.hover_background.a)
+                        extra.background = Color::lerp_oklab(typed.background, typed.hover_background, t.hover);
+                    if (typed.hover_border_color.a)
+                        extra.border_color = Color::lerp_oklab(typed.border_color, typed.hover_border_color, t.hover);
+                }
             }
             emit_box_background_and_shadow(ctx, &extra, box, clip, dpi);
         }
@@ -963,7 +958,6 @@ void end_frame(Context* ctx_arg) noexcept {
                 BoxExtra* extra = static_cast<BoxExtra*>(cmd->custom_data);
                 if (extra) {
                     const BoxExtraCold* cold = extra->cold;
-                    const bool use_hover = extra->retain_hover && hovered(extra->id);
                     const Rect visual = layer_rect(ctx, raw_box_px);
                     const Rect visible = rect_intersect(visual, cur_clip.rect);
                     const auto* layer = ctx->active_render_layer;
@@ -976,7 +970,7 @@ void end_frame(Context* ctx_arg) noexcept {
                                 (cold->desc.gradient.kind != GradientKind::None && cold->desc.gradient.stop_count >= 2u) ||
                                 cold->desc.backdrop_blur > 0.0f)));
                         const bool opaque_surface = !is_wire && (
-                            (use_hover && cold && cold->hover_background.a ? cold->hover_background.a : extra->background.a) > 0u ||
+                            extra->background.a > 0u ||
                             has_cold_opaque ||
                             extra->kind == CustomCmdKind::Icon);
                         const uint32_t hb_idx = ctx->active_ui->hitboxes.count;
@@ -1060,7 +1054,7 @@ void end_frame(Context* ctx_arg) noexcept {
                                 idesc.secondary_color, op, !scaled, idesc.tertiary_color, idesc.quaternary_color);
                         }
                     } else {
-                        emit_frame_box_background(ctx, extra, box_px, cur_clip, dpi, use_hover);
+                        emit_box_background_and_shadow(ctx, extra, box_px, cur_clip, dpi);
                         if (extra->keyboard_focus_ring && cold) {
                             push_prim(
                                 ctx,
@@ -1172,8 +1166,7 @@ void end_frame(Context* ctx_arg) noexcept {
                 if (cold && cold->fg_draw_head) {
                     emit_draw_list_command(ctx, cold->fg_draw_head, raw_box_px, cur_clip, dpi);
                 }
-                const Color border_color = extra->retain_hover && cold && cold->hover_border_color.a && hovered(extra->id)
-                    ? cold->hover_border_color : extra->border_color;
+                const Color border_color = extra->border_color;
                 const bool is_scroll = extra->scroll_x || extra->scroll_y || extra->is_virtual_list;
                 const bool any_clip = extra->clip_children || is_scroll || extra->shrink_width || extra->shrink_height;
 

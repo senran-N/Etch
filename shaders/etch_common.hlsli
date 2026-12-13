@@ -177,27 +177,73 @@ float erf_approx(float x)
     return (x < 0.0f) ? -e : e;
 }
 
-float etch_sd_rounded_box(float2 p, float2 half_size, float4 radii, bool continuous)
+// Keep partially covered hairlines legible on white and the counters of
+// reversed type open on dark surfaces. A monotone transfer has fixed endpoints
+// and finite slopes, including at zero (no amplification of faint fringes).
+// Both the outline and grayscale atlas paths use the same optical response.
+float etch_ink_coverage(float coverage, float srgb_luma)
 {
-    // radii: x = tl (-x,-y), y = tr (+x,-y), z = br (+x,+y), w = bl (-x,+y)
+    float c = saturate(coverage);
+    float polarity = 1.0f - 2.0f * srgb_luma;
+    float weight = (polarity >= 0.0f ? 0.76f : 0.46f) * polarity;
+    float slope = 0.42f * (c - 0.5f);
+    return c + c * (1.0f - c) * (weight + slope);
+}
+
+// xy: absolute unit normal, z: curvature. A sharp straight side keeps the
+// one-pixel ramp; curved subpixels use the projected pixel's trapezoidal CDF.
+float etch_pixel_coverage(float d, float4 edge)
+{
+    if (edge.z == 0.0f || abs(d) >= 0.75f) return saturate(0.5f - d);
+    float a = max(edge.x, edge.y);
+    float b = min(edge.x, edge.y);
+    float extent = 0.5f * (a + b);
+    float ab = max(a * b, 1e-8f);
+    // Integrate the quadratic departure from the tangent along the segment
+    // inside this pixel. Important for small, high-curvature superellipses.
+    float chord = min(1.0f / a, max(extent - abs(d), 0.0f) / ab);
+    float mid = (0.5f - b * abs(d)) / a - 0.5f * chord;
+    d += 0.5f * edge.z * (chord * chord / 12.0f + mid * mid) * saturate(chord * 64.0f);
+    float x = max(extent - abs(d), 0.0f);
+    float tail = (x < b) ? x * x / (2.0f * ab) : (x - 0.5f * b) / a;
+    return d < 0.0f ? 1.0f - tail : tail;
+}
+
+float etch_rounded_edge(float2 p, float2 half_size, float4 radii, bool continuous, out float4 edge)
+{
     float2 pair = (p.x > 0.0f) ? radii.zy : radii.wx;
-    float r = (p.y > 0.0f) ? pair.x : pair.y;
-    r = max(min(r, min(half_size.x, half_size.y)), 0.0f);
+    float r = clamp((p.y > 0.0f) ? pair.x : pair.y, 0.0f, min(half_size.x, half_size.y));
     float2 q = abs(p) - half_size + r;
-    if (continuous && r > 0.0f)
+    edge = float4(1.0f, 0.0f, 0.0f, 0.0f);
+    if (min(q.x, q.y) <= 0.0f) return max(q.x, q.y) - r;
+    if (r == 0.0f) return length(q);
+    float inv_radius = 1.0f / max(r, 1.0f);
+    if (continuous)
     {
-        float2 v = max(q, 0.0f);
-        float n = sqrt(length(v * v));
-        float gradient = (n > 1e-4f) ? (length(v * v * v) / (n * n * n)) : 1.0f;
-        return (min(max(q.x, q.y), 0.0f) + n - r) / max(gradient, 1e-4f);
+        float n = sqrt(length(q * q));
+        if (n < 0.001f) return n - r;
+        float2 u = q / n;
+        float2 g = u * u * u;
+        float inv = rsqrt(dot(g, g));
+        float k = 3.0f * inv_radius * (u.x * u.x * u.y * u.y) * inv * inv * inv;
+        edge = float4(g * inv, k, 0.0f);
+        return (n - r) * inv;
     }
-    return min(max(q.x, q.y), 0.0f) + length(max(q, 0.0f)) - r;
+    float len = length(q);
+    if (len > 1e-5f) edge = float4(q / len, inv_radius, 0.0f);
+    return len - r;
+}
+
+float etch_rounded_coverage(float2 p, float2 half_size, float4 radii, bool continuous)
+{
+    float4 edge;
+    float d = etch_rounded_edge(p, half_size, radii, continuous, edge);
+    return etch_pixel_coverage(d, edge);
 }
 
 float etch_eval_inset_shadow_cov(float2 p_local, float2 half_size, float4 radii, float2 offset, float spread, float inv_s2, bool continuous)
 {
-    float d_outer = etch_sd_rounded_box(p_local, half_size, radii, continuous);
-    float outer_cov = saturate(0.5f - d_outer);
+    float outer_cov = etch_rounded_coverage(p_local, half_size, radii, continuous);
     float2 raw_inner_hs = half_size - spread;
     if (raw_inner_hs.x <= 0.0f || raw_inner_hs.y <= 0.0f)
     {
@@ -209,10 +255,11 @@ float etch_eval_inset_shadow_cov(float2 p_local, float2 half_size, float4 radii,
         outer_r.y > 0.0f ? max(outer_r.y - spread, 0.0f) : 0.0f,
         outer_r.z > 0.0f ? max(outer_r.z - spread, 0.0f) : 0.0f,
         outer_r.w > 0.0f ? max(outer_r.w - spread, 0.0f) : 0.0f);
-    float d_inner = etch_sd_rounded_box(p_local - offset, raw_inner_hs, inner_r, continuous);
+    float4 edge;
+    float d_inner = etch_rounded_edge(p_local - offset, raw_inner_hs, inner_r, continuous, edge);
     if (inv_s2 < 0.0f)
     {
-        return max(outer_cov - saturate(0.5f - d_inner), 0.0f);
+        return max(outer_cov - etch_pixel_coverage(d_inner, edge), 0.0f);
     }
     return outer_cov * saturate(0.5f * (1.0f + erf_approx(d_inner * inv_s2)));
 }
@@ -241,17 +288,16 @@ float etch_eval_clip_chain(
     float2 clip_half   = 0.5f * max(clip_rect.zw - clip_rect.xy, 0.0f);
     float2 clip_center = 0.5f * (clip_rect.xy + clip_rect.zw);
     float2 clip_rel    = px - clip_center;
-    float clip_d;
+    float clip_cov;
     if (rounded_clip && clip_r != 0.0f)
     {
-        clip_d = etch_sd_rounded_box(clip_rel, clip_half, abs(clip_r).xxxx, clip_r < 0.0f);
+        clip_cov = etch_rounded_coverage(clip_rel, clip_half, abs(clip_r).xxxx, clip_r < 0.0f);
     }
     else
     {
         float2 cq = abs(clip_rel) - clip_half;
-        clip_d = max(cq.x, cq.y);
+        clip_cov = saturate(0.5f - max(cq.x, cq.y));
     }
-    float clip_cov = saturate(0.5f - clip_d);
     float fade_cov = 1.0f;
     [loop] while (clip_index != 0u)
     {
@@ -263,8 +309,7 @@ float etch_eval_clip_chain(
         {
             float2 half_shape = shape.bounds.zw * 0.5f;
             float2 relative = px - shape.bounds.xy - half_shape;
-            float distance = etch_sd_rounded_box(relative, half_shape, shape.radii, (meta_y & 1u) != 0u);
-            float shape_cov = saturate(0.5f - distance);
+            float shape_cov = etch_rounded_coverage(relative, half_shape, shape.radii, (meta_y & 1u) != 0u);
             if (invert) shape_cov = 1.0f - shape_cov;
             clip_cov = min(clip_cov, shape_cov);
             float2 tb = unpack_f16x2_custom(shape.meta.z);

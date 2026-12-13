@@ -703,6 +703,56 @@ inline bool verify_elastic_restraint_gpu() noexcept {
         check(pc.dash_on1 && pc.dash_off && pc.dash_on2, __LINE__);
     }
 
+    // A fully covered underpaint must not leak through a rounded cutout.
+    // Compare against a single paint on the same target, including near-black
+    // pixels where a single incorrect alpha sample is visible as a bright fleck.
+    struct EdgeCase { float radius; bool continuous, faded; };
+    for (EdgeCase sample : {EdgeCase{15.f,false,false}, EdgeCase{3.f,true,false}, EdgeCase{15.f,false,true}}) {
+        begin_frame(ctx, {.viewport_w = 192, .viewport_h = 64, .dpi_scale = 1.f});
+        if (sample.faded) push_layer({.opacity = .5f});
+        begin_box({.width = Sizing::fixed(192), .height = Sizing::fixed(64)});
+        for (int i = 0; i < 3; ++i) {
+            begin_box({.width = Sizing::fixed(64), .height = Sizing::fixed(64),
+                       .radius = Corners::all(sample.radius), .clip_children = true, .continuous_corners = sample.continuous});
+            if (i > 0) draw_rect({.rect = {-5,-5,74,74}, .fill = Color::rgba8(255,0,0)});
+            draw_rect({.rect = {0,0,64,64}, .fill = i == 2 ? Color::white() : Color::rgb_hex(0x243653)});
+            end_box();
+        }
+        end_box();
+        if (sample.faded) pop_layer();
+        end_frame(ctx);
+        const bool ok_edges = render_headless_pixels(ctx, {
+            .frame_width = 192, .frame_height = 64, .clear_color = Color::black(),
+            .receive = [](const uint8_t* rgba, uint32_t, uint32_t, uint32_t pitch, void* data) noexcept -> bool {
+                const auto& ref = *static_cast<EdgeCase*>(data);
+                const bool half = ref.faded;
+                unsigned mixed = 0;
+                for (unsigned y = 0; y < 64; ++y) for (unsigned x = 0; x < 64; ++x) {
+                    const auto* p = rgba + y * pitch + x * 4;
+                    for (unsigned c = 0; c < 3; ++c)
+                        if (std::abs(int(p[c]) - int(p[64 * 4 + c])) > 2) return false;
+                    const auto* q = p + 128 * 4;
+                    if (q[0] != q[1] || q[1] != q[2]) return false;
+                    if (q[0] > 0 && q[0] < (half ? 186 : 255)) ++mixed;
+                    if (!half && float(x) < ref.radius && float(y) < ref.radius) {
+                        unsigned inside = 0;
+                        for (int a = 0; a < 32; ++a) for (int b = 0; b < 32; ++b) {
+                            const float dx = (float(x) + (float(a) + .5f) / 32.f) / ref.radius - 1.f;
+                            const float dy = (float(y) + (float(b) + .5f) / 32.f) / ref.radius - 1.f;
+                            const float x2 = dx * dx, y2 = dy * dy;
+                            inside += (ref.continuous ? x2*x2 + y2*y2 : x2 + y2) < 1.f;
+                        }
+                        const float linear = std::pow((q[0]/255.f + .055f)/1.055f, 2.4f);
+                        if (std::fabs(linear - float(inside) / 1024.f) > .015f) return false;
+                    }
+                    if (x == 32 && y == 32 && (std::abs(int(q[0]) - (half ? 188 : 255)) > 1 || p[2] < 55)) return false;
+                }
+                return mixed >= 4;
+            },
+            .user_data = &sample,
+        });
+        check(ok_edges && frame_stats(ctx).blur_pass_count == 0, __LINE__);
+    }
     // 2. >8 FilterBlurGroup layers (10 blurred cards) with pixel readback verifying zero slice collision.
     {
         begin_frame(ctx, {.viewport_w = 360, .viewport_h = 100, .dpi_scale = 1.0f});

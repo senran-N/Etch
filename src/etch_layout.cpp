@@ -533,6 +533,90 @@ void emit_vector_fill(Context* ctx, const FilledPathDesc& desc, Vec2 origin, flo
     ctx->frame_arena.rewind(mark);
 }
 
+// Conservative local paint bounds. Control points bound a Bezier's convex hull;
+// raw SVG is not decoded twice just to decide whether to isolate it.
+static Rect area_paint_bounds(const DrawCmdNode& node, Rect box, float dpi) noexcept {
+    const float scale = node.world_scale * dpi;
+    Rect r;
+    switch (node.kind) {
+        case DrawCmdKind::Rect:
+            r = node.rect.rect;
+            if (node.rect.angle_rad != 0.f) r = rotated_aabb(r, node.rect.angle_rad);
+            break;
+        case DrawCmdKind::Image: r = node.image_cmd.rect; break;
+        case DrawCmdKind::Mesh: r = node.mesh.rect; break;
+        case DrawCmdKind::Fill: {
+            const auto& path = node.fill_cmd;
+            if (!path.fill.a && !path.fill_end.a) return {};
+            if (path.commands.empty()) return box;
+            float l = INFINITY, t = INFINITY, b = -INFINITY, right = -INFINITY;
+            const auto include = [&](Vec2 p) {
+                l = std::fmin(l, p.x); t = std::fmin(t, p.y);
+                right = std::fmax(right, p.x); b = std::fmax(b, p.y);
+            };
+            for (const auto& c : path.commands) {
+                if (c.verb == PathVerb::Close) continue;
+                include(c.p1);
+                if (c.verb >= PathVerb::QuadTo) include(c.p2);
+                if (c.verb == PathVerb::CubicTo) include(c.p3);
+            }
+            const float pad = path.stroke_width;
+            r = {path.offset.x + (l - pad) * path.scale, path.offset.y + (t - pad) * path.scale,
+                 (right - l + pad * 2.f) * path.scale, (b - t + pad * 2.f) * path.scale};
+            break;
+        }
+        default: return {};
+    }
+    return {box.x + r.x * scale, box.y + r.y * scale, r.w * scale, r.h * scale};
+}
+
+static unsigned touched_corners(const ClipShapeGpu& shape, Rect area) noexcept {
+    const auto b = shape.bounds, r = shape.radii;
+    const float l = area.x - b.x, top = area.y - b.y;
+    const float right = b.x + b.z - area.x - area.w, bottom = b.y + b.w - area.y - area.h;
+    return ((l < r.x && top < r.x) ? 1u : 0u) | ((right < r.y && top < r.y) ? 2u : 0u) |
+           ((right < r.z && bottom < r.z) ? 4u : 0u) | ((l < r.w && bottom < r.w) ? 8u : 0u);
+}
+
+// Clipping each paint separately makes the effective coverage 1-(1-c)^n.
+// Composite overlapping canvas paints first, then apply the rounded mask once.
+// A list without an area fill, a single primitive or an interior chart never
+// needs an intermediate. Punch-through operations depend on the destination.
+static bool isolate_draw_list(Context* ctx, const DrawCmdNode* head, Rect box, const ClipEntry& clip) noexcept {
+    if (!head || !head->next || !clip.shape || ctx->active_filter_group) return false;
+    if (head->layer) {
+        resolve_layer_chain(ctx, head->layer, ctx->active_ui->dpi_scale);
+        if (head->layer->resolved_blend_mode != BlendMode::Normal || head->layer->resolved_has_alpha_mask) return false;
+    }
+    const Rect bounds = layer_rect(ctx, box);
+    const Rect visible = rect_intersect(bounds, clip.rect);
+    if (visible.w <= 0.f || visible.h <= 0.f) return false;
+    // Reject interior charts without walking their paths. Different corners
+    // may be painted independently without a second render target.
+    bool overlap = false;
+    for (uint32_t i = clip.shape; i && !overlap; i = ctx->clip_shapes[i].meta.x) {
+        const auto& shape = ctx->clip_shapes[i];
+        if (!touched_corners(shape, visible)) continue;
+        unsigned covered = 0;
+        for (auto* node = head; node; node = node->next) {
+            if (node->kind == DrawCmdKind::Hole || node->layer != head->layer) return false;
+            if (overlap) continue;
+            const auto paint = area_paint_bounds(*node, box, ctx->active_ui->dpi_scale);
+            if (paint.w <= 0.f || paint.h <= 0.f) continue;
+            const auto clipped = rect_intersect(layer_rect(ctx, paint), clip.rect);
+            if (clipped.w <= 0.f || clipped.h <= 0.f) continue;
+            const unsigned corners = touched_corners(shape, clipped);
+            overlap = (covered & corners) != 0;
+            covered |= corners;
+        }
+    }
+    if (!overlap) return false;
+    begin_filter_group(ctx, nullptr, clip, ctx->render_clip_depth);
+    if (!ctx->active_filter_group) return false;
+    if (head->layer) ctx->active_filter_group->opacity = head->layer->resolved_opacity;
+    return true;
+}
+
 void emit_draw_list_command(
     Context* ctx,
     const DrawCmdNode* head,
@@ -540,6 +624,7 @@ void emit_draw_list_command(
     const ClipEntry& clip,
     float dpi) noexcept
 {
+    const bool isolated = isolate_draw_list(ctx, head, box_px, clip);
     const uint32_t previous_clip=ctx->render_clip_index;
     const uint32_t previous_shape=ctx->render_clip_shape;
     ctx->render_clip_index=clip.indexed ? clip.shape : 0;
@@ -822,6 +907,7 @@ void emit_draw_list_command(
             }
         }
     }
+    if (isolated) finalize_filter_group(ctx);
     ctx->render_clip_index=previous_clip;
     ctx->render_clip_shape=previous_shape;
     ctx->active_render_layer=previous_layer;
@@ -2165,9 +2251,11 @@ void begin_box(const BoxDesc& desc_in) noexcept {
 
     bool eff_animate_layout = desc_in.animate_layout;
     SpringSpec eff_transition = SpringSpec::snappy();
+    const bool has_press = desc_in.press_background.a || desc_in.press_border_color.a;
+    const bool has_feedback = desc_in.hover_background.a || desc_in.hover_border_color.a || has_press;
     const bool need_transition = desc_in.animate_children || desc_in.animate_layout || desc_in.hero_id != 0u ||
         (parent_build && parent_build->animate_direct_children && desc_in.id != 0u) ||
-        desc_in.hover_background.a != 0u || desc_in.hover_border_color.a != 0u ||
+        has_feedback ||
         desc_in.hover_scale != 1.0f || desc_in.press_scale != 1.0f;
     if (need_transition) {
         eff_transition = valid_spring_spec(desc_in.transition);
@@ -2219,7 +2307,7 @@ void begin_box(const BoxDesc& desc_in) noexcept {
     const bool need_box_state = (desc_in.id != 0u) && (
         desc_in.scroll_x || desc_in.scroll_y || desc_in.focusable ||
         desc_in.pointer_passthrough || desc_in.window_drag_passthrough ||
-        desc_in.hover_background.a != 0u || desc_in.hover_border_color.a != 0u ||
+        has_feedback ||
         eff_hover_scale != 1.0f || eff_press_scale != 1.0f ||
         eff_animate_layout || desc_in.hero_id != 0u ||
         ui.popup_depth > 0u || ui.canvas_depth > 0u ||
@@ -2328,14 +2416,16 @@ void begin_box(const BoxDesc& desc_in) noexcept {
     const float eff_border_w = scaled ? (desc_in.border_width * wscale) : desc_in.border_width;
 
     SubtreeMeta* subtree = ui.subtree_capture;
-    const bool retain_hover = subtree && subtree->retain_layout && desc_in.id &&
-        eff_hover_scale == 1.0f && eff_press_scale == 1.0f &&
+    const Color rest_bg = eff_bg, rest_border = eff_border;
+    const bool retain_hover = subtree && subtree->retain_layout && desc_in.id && !desc_in.focusable && !has_cold_visual &&
+        eff_hover_scale == 1.f && eff_press_scale == 1.f && !has_press &&
         (desc_in.hover_background.a || desc_in.hover_border_color.a);
-    if (box_ws && !retain_hover && (desc_in.hover_background.a || desc_in.hover_border_color.a || eff_hover_scale != 1.0f || eff_press_scale != 1.0f)) {
-        advance_motion(ctx, &box_ws->hover_t, &box_ws->hover_vel, ui.pointer_state.kind != PointerKind::Touch && hovered(desc_in.id) ? 1.f : 0.f, eff_transition);
-        advance_motion(ctx, &box_ws->press_t, &box_ws->press_vel, pressed(desc_in.id) ? 1.f : 0.f, eff_transition);
-        if (desc_in.hover_background.a) eff_bg = Color::lerp_oklab(eff_bg, desc_in.hover_background, box_ws->hover_t);
-        if (desc_in.hover_border_color.a) eff_border = Color::lerp_oklab(eff_border, desc_in.hover_border_color, box_ws->hover_t);
+    if (box_ws && (has_feedback || eff_hover_scale != 1.f || eff_press_scale != 1.f)) {
+        const auto t = sample_feedback(ctx, *box_ws, eff_transition);
+        if (desc_in.hover_background.a) eff_bg = Color::lerp_oklab(eff_bg, desc_in.hover_background, t.hover);
+        if (desc_in.hover_border_color.a) eff_border = Color::lerp_oklab(eff_border, desc_in.hover_border_color, t.hover);
+        if (desc_in.press_background.a) eff_bg = Color::lerp_oklab(eff_bg, desc_in.press_background, t.press);
+        if (desc_in.press_border_color.a) eff_border = Color::lerp_oklab(eff_border, desc_in.press_border_color, t.press);
     }
 
     const bool any_clip = desc_in.clip_children || is_scroll || desc_in.shrink_width || desc_in.shrink_height;
@@ -2365,7 +2455,7 @@ void begin_box(const BoxDesc& desc_in) noexcept {
         {
             sm->tainted = true;
         }
-        if (sm->retain_layout && (desc_in.focusable || eff_hover_scale != 1.0f || eff_press_scale != 1.0f)) {
+        if (sm->retain_layout && (desc_in.focusable || has_press || eff_hover_scale != 1.0f || eff_press_scale != 1.0f)) {
             sm->tainted = true;
         }
     }
@@ -2405,6 +2495,11 @@ void begin_box(const BoxDesc& desc_in) noexcept {
             if (has_cold_visual || has_anim_layer || focus_ring || has_scrollbar || has_fade || retain_hover) {
                 if (BoxExtraCold* c = ensure_box_extra_cold(ctx->frame_arena, extra)) {
                     const Theme& thm = thm_ptr ? *thm_ptr : active_theme(ctx);
+                    if (retain_hover) {
+                        c->desc.transition = eff_transition;
+                        c->desc.background = rest_bg;
+                        c->desc.border_color = rest_border;
+                    }
                     c->hover_background = desc_in.hover_background;
                     c->hover_border_color = desc_in.hover_border_color;
                     c->scroll_fade_px = eff_scroll_fade_px;

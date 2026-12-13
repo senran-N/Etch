@@ -534,6 +534,7 @@ WidgetState* state_map_get_or_insert(WindowUiState& ui, uint32_t key) noexcept {
         slot->last_seen_frame = frame_index;
     }
     if (first_seen) {
+        slot->feedback_sampled = false;
         const uint32_t index = static_cast<uint32_t>(slot - map.entries);
         StateMap::seen_storage(map.entries, map.capacity)[index / 64u] |= uint64_t{1} << (index % 64u);
     }

@@ -778,6 +778,7 @@ struct CachedSubtreePaint {
 struct CachedSubtreeBox {
     uint32_t id = 0;
     Color background = {}, border_color = {}, hover_background = {}, hover_border_color = {};
+    SpringSpec transition = SpringSpec::snappy();
     Corners radius = {};
     float border_width = 0;
     BorderAlign border_align = BorderAlign::Inside;
@@ -978,6 +979,7 @@ struct WidgetCold {
     bool     anim_handoff_active = false;
     float    presence_pos = 0.0f, presence_vel = 0.0f;
     uint32_t presence_frame = 0;
+    uint32_t reveal_revision = 0;
     float    tween_start = 0.0f, tween_target = 0.0f, tween_elapsed = 0.0f;
     float    tween_duration = 0.0f, tween_delay = 0.0f, tween_value = 0.0f;
     uint32_t tween_frame = 0u;
@@ -1123,6 +1125,7 @@ struct WidgetState {
     bool     is_canvas_node : 1 = false;
     bool     is_text_span : 1 = false;
     bool     span_hovered : 1 = false;
+    bool     feedback_sampled : 1 = false;
     bool     input_edges_pending : 1 = false;
     bool     editor_borrow_tracked : 1 = false;
 };
@@ -1269,6 +1272,8 @@ struct FontSlot {
     uint64_t       source_hash = 0;
     uint32_t       metric_hash = 0;
     uint16_t       preferred_fallback = kInvalidFont;
+    uint16_t       strong_fallback = kInvalidFont; // Self: no real heavier face. Invalid: not probed.
+    bool           strong = false;
     uint8_t        generation = 0;
     bool           loaded = false;
     bool tabular_numbers = false;
@@ -1325,6 +1330,8 @@ struct HintedShelf {
     uint16_t x0 = 0, y = 0, max_x = 0, h = 0, cursor_x = 0, live_count = 0;
     uint32_t last_used_frame = 0;
 };
+inline constexpr float kGridFitEmPx = 20.f;
+
 struct FontAtlas {
     Arena* scratch = nullptr;
     SlugGlyphEntry*   slug_glyphs = nullptr; // Open-addressed table (power-of-2 capacity)
@@ -1370,6 +1377,7 @@ struct FontAtlas {
     bool hinted_gc_pending = false;
     bool hinted_atlas_full = false;
     void* dwrite_factory = nullptr;
+    void* dwrite_factory2 = nullptr;
     void* dwrite_module = nullptr;
     bool dwrite_probed = false;
     bool hinted_small_text = false;
@@ -1836,7 +1844,8 @@ struct FilterSliceTargets {
 };
 
 struct FilterBlurGroup {
-    const VisualLayerNode* blur_root = nullptr;
+    const VisualLayerNode* blur_root = nullptr; // null: isolated rounded paint list, no blur pyramid
+    float opacity = 1.f;
     uint32_t first_batch = 0;
     uint32_t end_batch = 0;
     uint32_t slice = 0;
@@ -2735,6 +2744,7 @@ struct Context {
     bool enable_gpu_debug = false;
     bool prefer_high_performance_gpu = false;
     bool gpu_init_failed = false;
+    bool borrowed_device = false;
     SDL_GPUShaderFormat      gpu_shader_fmt = SDL_GPU_SHADERFORMAT_INVALID;
     SDL_GPUDevice*           device = nullptr;
     SDL_Window*              window = nullptr;
@@ -3108,6 +3118,18 @@ inline uint16_t to_u16_round(float v) noexcept {
     return static_cast<uint16_t>(v + 0.5f);
 }
 
+inline Rect rotated_aabb(Rect r, float angle_rad) noexcept {
+    const float ac = std::fabs(std::cos(angle_rad));
+    const float as = std::fabs(std::sin(angle_rad));
+    const float hx = 0.5f * r.w;
+    const float hy = 0.5f * r.h;
+    const float ex = ac * hx + as * hy;
+    const float ey = as * hx + ac * hy;
+    const float cx = r.x + hx;
+    const float cy = r.y + hy;
+    return { cx - ex, cy - ey, 2.0f * ex, 2.0f * ey };
+}
+
 inline Rect rect_intersect(Rect a, Rect b) noexcept {
     const float x0 = (a.x > b.x) ? a.x : b.x;
     const float y0 = (a.y > b.y) ? a.y : b.y;
@@ -3421,6 +3443,7 @@ bool os_a11y_provider_active(const Context* ctx) noexcept;
 #if defined(_WIN32)
 bool win32_a11y_provider_active(const Context* ctx) noexcept;
 IDWriteFactory* ensure_dwrite_factory(FontAtlas* a) noexcept;
+IDWriteFontFace* ensure_dwrite_face(FontAtlas* a, FontSlot* slot) noexcept;
 #endif
 void init_context_locale(Context* ctx) noexcept;
 inline Str resolve_ui_string(const char (&buf)[64], Str fallback) noexcept {
@@ -3570,7 +3593,10 @@ void subtree_cache_destroy_all(SubtreeCache& cache) noexcept;
 
 // Cross-TU internals (etch_motion.cpp)
 SpringSpec valid_spring_spec(SpringSpec spec) noexcept;
+InteractionFeedback sample_feedback(Context* ctx, WidgetState& ws, SpringSpec spec) noexcept;
 bool advance_motion(Context* ctx, float* pos, float* vel, float target, SpringSpec spec) noexcept;
+bool advance_feedback(Context* ctx, float& pos, float& vel, float target, SpringSpec spec) noexcept;
+void elevation_layers(const Theme& theme, Elevation level, ShadowLayer (&layers)[2]) noexcept;
 void resolve_layer_chain(Context* ctx, const VisualLayerNode* node, float dpi) noexcept;
 Rect layer_rect(Context* ctx, Rect r) noexcept;
 

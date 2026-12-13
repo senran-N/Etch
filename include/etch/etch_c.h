@@ -9,7 +9,7 @@
 #ifndef ETCH_VERSION_MAJOR
 #define ETCH_VERSION_MAJOR 0
 #define ETCH_VERSION_MINOR 2
-#define ETCH_VERSION_PATCH 1
+#define ETCH_VERSION_PATCH 2
 #define ETCH_VERSION_STR_DETAIL(x) #x
 #define ETCH_VERSION_STR(x) ETCH_VERSION_STR_DETAIL(x)
 #define ETCH_VERSION_STRING ETCH_VERSION_STR(ETCH_VERSION_MAJOR) "." ETCH_VERSION_STR(ETCH_VERSION_MINOR) "." ETCH_VERSION_STR(ETCH_VERSION_PATCH)
@@ -390,6 +390,19 @@ typedef enum EtchWindowHit {
     ETCH_WIN_HIT_RESIZE_LEFT = 10,
     ETCH_WIN_HIT_MAXIMIZE = 11
 } EtchWindowHit;
+
+typedef enum EtchControlSize {
+    ETCH_CONTROL_REGULAR = 0, ETCH_CONTROL_SMALL = 1, ETCH_CONTROL_LARGE = 2
+} EtchControlSize;
+
+typedef struct EtchControlMetrics {
+    float height, font, inset_x, inset_y, gap;
+    float indicator, switch_width, switch_height, min_target;
+} EtchControlMetrics;
+
+typedef struct EtchControlRow {
+    float min_width, min_height, gap;
+} EtchControlRow;
 
 typedef enum EtchButtonVariant {
     ETCH_BUTTON_DEFAULT = 0,
@@ -978,6 +991,32 @@ typedef enum EtchElevation {
     ETCH_ELEVATION_XL = 4
 } EtchElevation;
 
+typedef enum EtchTypeRole {
+    ETCH_TYPE_DISPLAY, ETCH_TYPE_TITLE, ETCH_TYPE_HEADING, ETCH_TYPE_BODY, ETCH_TYPE_LABEL,
+    ETCH_TYPE_CAPTION, ETCH_TYPE_DETAIL, ETCH_TYPE_CODE, ETCH_TYPE_METRIC
+} EtchTypeRole;
+typedef struct EtchTypeMetrics { float size, line_height; uint16_t face; } EtchTypeMetrics;
+typedef enum EtchTone { ETCH_TONE_NEUTRAL, ETCH_TONE_ACCENT, ETCH_TONE_SUCCESS, ETCH_TONE_WARNING, ETCH_TONE_DANGER } EtchTone;
+typedef struct EtchToneColors { EtchColor surface, ink; } EtchToneColors;
+typedef enum EtchMaterial {
+    ETCH_MATERIAL_INSET, ETCH_MATERIAL_PANEL, ETCH_MATERIAL_RAISED, ETCH_MATERIAL_FLOATING, ETCH_MATERIAL_DIALOG
+} EtchMaterial;
+typedef struct EtchSurfaceStyle {
+    EtchColor fill, border;
+    float radius, rim;
+    EtchElevation elevation;
+} EtchSurfaceStyle;
+typedef enum EtchMotionRole {
+    ETCH_MOTION_FEEDBACK, ETCH_MOTION_LAYOUT, ETCH_MOTION_VIEW, ETCH_MOTION_OVERLAY, ETCH_MOTION_NOTICE
+} EtchMotionRole;
+typedef struct EtchMotionRecipe { EtchSpringSpec spring; float scale, offset_y; } EtchMotionRecipe;
+ETCH_API EtchTypeMetrics etch_type_metrics(EtchTypeRole role);
+ETCH_API EtchToneColors etch_tone_colors(const EtchTheme* theme, EtchTone tone);
+ETCH_API EtchSurfaceStyle etch_surface_style(const EtchTheme* theme, EtchMaterial material);
+ETCH_API float etch_color_contrast(EtchColor foreground, EtchColor opaque_background);
+ETCH_API EtchMotionRecipe etch_motion_recipe(EtchMotionRole role);
+ETCH_API float etch_reveal_progress(uint32_t slot_id, uint32_t revision, EtchMotionRole role);
+
 typedef struct EtchShadowLayer {
     EtchVec2 offset;
     float blur_px;
@@ -1193,6 +1232,8 @@ typedef struct EtchBoxDesc {
     int16_t grid_col_start;
     int16_t grid_row_start;
     bool grid_auto_dense;
+    uint8_t reserved_feedback_padding[3]; /* Previous tail padding, never read as a color. */
+    EtchColor press_background, press_border_color;
 } EtchBoxDesc;
 
 typedef struct EtchTextDesc {
@@ -2370,6 +2411,7 @@ ETCH_API EtchTheme etch_theme_dark(void);
 ETCH_API EtchTheme etch_theme_light(void);
 ETCH_API EtchColor etch_color_oklch(float L, float C, float hue_deg, float alpha);
 ETCH_API EtchColor etch_color_lerp_oklab(EtchColor a, EtchColor b, float t);
+ETCH_API EtchColor etch_color_readable_on(EtchColor opaque_background);
 ETCH_API EtchTheme etch_theme_from_seed(EtchColor seed, bool dark_mode, float chroma_scale);
 ETCH_API EtchTheme etch_theme_lerp_oklab(const EtchTheme* a, const EtchTheme* b, float t);
 ETCH_API EtchSpringSpec etch_spring_spec_snappy(void);
@@ -2547,6 +2589,10 @@ ETCH_API void etch_destroy_context(EtchContext* ctx);
 ETCH_API EtchContext* etch_current_context(void);
 ETCH_API void etch_set_current_context(EtchContext* ctx);
 ETCH_API struct SDL_GPUDevice* etch_gpu_device(EtchContext* ctx);
+/* Attach a caller-owned device before the headless context's first GPU use.
+   Keep the device alive until the context is destroyed. Only the owner can
+   recreate it; destroy borrowers first. Each context owns its GPU resources. */
+ETCH_API bool etch_borrow_gpu_device(EtchContext* ctx, struct SDL_GPUDevice* device);
 typedef enum EtchGpuStatus {
     ETCH_GPU_UNINITIALIZED = 0,
     ETCH_GPU_READY = 1,
@@ -3193,9 +3239,17 @@ ETCH_API void etch_code_editor_clear_overview_markers(uint32_t editor_id);
  * Desktop Widgets
  * ============================================================================ */
 
+ETCH_API EtchControlMetrics etch_control_metrics(EtchControlSize size, bool touch);
+/* Returns the foreground and initializes a composable shell. Use etch_color_theme_auto()
+ * for the variant background. Call behavior once inside the open box, before its content. */
+ETCH_API EtchColor etch_button_base_init(EtchBoxDesc* out, uint32_t size, const EtchButtonDesc* desc, EtchColor background);
+ETCH_API bool etch_button_behavior(uint32_t id, EtchStr label, bool disabled);
 ETCH_API bool etch_button(const EtchButtonDesc* desc);
 ETCH_API bool etch_checkbox(const EtchCheckboxDesc* desc);
 ETCH_API bool etch_toggle_switch(const EtchToggleSwitchDesc* desc);
+/* Size the interactive row separately from the visible mark or track. */
+ETCH_API bool etch_checkbox_in_row(const EtchCheckboxDesc* desc, EtchControlRow row);
+ETCH_API bool etch_toggle_switch_in_row(const EtchToggleSwitchDesc* desc, EtchControlRow row);
 ETCH_API void etch_progress_bar(const EtchProgressBarDesc* desc);
 ETCH_API bool etch_begin_tab_bar(const EtchTabBarDesc* desc);
 ETCH_API EtchTabItemResult etch_tab_item(const EtchTabItemDesc* desc);
@@ -3227,6 +3281,10 @@ ETCH_API void etch_end_sub_menu(void);
  * Interaction, Input, OS Drops, Drag Payload, Springs & Containers
  * ============================================================================ */
 
+/* First sample or box per frame sets the shared spring. Both weights are in [0,1]. */
+typedef struct EtchInteractionFeedback { float hover, press; } EtchInteractionFeedback;
+ETCH_API EtchInteractionFeedback etch_interaction_feedback(uint32_t element_id, EtchSpringSpec spec);
+ETCH_API float etch_choice_progress(uint32_t element_id, bool selected);
 ETCH_API bool etch_hovered(uint32_t element_id);
 ETCH_API bool etch_pressed(uint32_t element_id);
 ETCH_API bool etch_clicked(uint32_t element_id);

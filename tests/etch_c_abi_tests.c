@@ -143,6 +143,32 @@ static bool test_layout_widgets_and_a11y(EtchContext* ctx) {
     const EtchStr combo_items[2] = { ETCH_STR_LIT("Alpha"), ETCH_STR_LIT("Beta") };
     char input_buf[128] = "Soft wrap test text inside a narrow C99 container";
 
+    const EtchToneColors warning = etch_tone_colors(&dark, ETCH_TONE_WARNING);
+    if (etch_color_contrast(warning.ink, warning.surface) < 4.5f ||
+        etch_type_metrics(ETCH_TYPE_DISPLAY).size <= etch_type_metrics(ETCH_TYPE_TITLE).size ||
+        etch_surface_style(&dark, ETCH_MATERIAL_PANEL).elevation != ETCH_ELEVATION_NONE ||
+        etch_motion_recipe(ETCH_MOTION_VIEW).scale != 1.f) return false;
+    const EtchControlMetrics regular = etch_control_metrics(ETCH_CONTROL_REGULAR, false);
+    EtchButtonDesc b = etch_button_desc_default();
+    EtchBoxDesc shell;
+    if (regular.height != b.height.value || regular.height != etch_text_input_desc_default().height.value ||
+        etch_control_metrics(ETCH_CONTROL_SMALL, true).height < regular.height) return false;
+    b.variant = ETCH_BUTTON_GHOST;
+    const EtchColor ink = etch_button_base_init(&shell, sizeof(shell), &b, dark.accent);
+    if (shell.struct_size != sizeof(shell) || !shell.focusable || shell.border_width != 0.f ||
+        etch_color_pack_rgba8(shell.background) != etch_color_pack_rgba8(dark.accent) ||
+        etch_color_pack_rgba8(ink) != etch_color_pack_rgba8(etch_color_readable_on(dark.accent)) ||
+        etch_color_readable_on(etch_rgba8(255,255,255,255)).r != 0 ||
+        etch_color_readable_on(etch_rgba8(0,0,0,255)).r != 255) return false;
+    b.disabled = true;
+    (void)etch_button_base_init(&shell, sizeof(shell), &b, dark.accent);
+    if (shell.background.a || shell.hover_background.a || shell.press_background.a || shell.focusable) return false;
+    b.disabled = false;
+    shell.press_background = etch_rgba8(1,2,3,4);
+    const uint32_t prev_size = (uint32_t)offsetof(EtchBoxDesc, press_background);
+    (void)etch_button_base_init(&shell, prev_size, &b, dark.accent);
+    if (shell.struct_size != prev_size || shell.press_background.a != 4) return false;
+
     const uint32_t btn_id = etch_id("c_btn");
     const uint32_t chk_id = etch_id("c_chk");
 
@@ -1466,14 +1492,14 @@ static bool test_versioned_c_abi(EtchContext* ctx) {
 
         char c_ti_buf[32] = "hello";
         EtchTextInputDesc tid = etch_text_input_desc_default();
-        if (tid.focus_glow_blur != 10.0f || !tid.continuous_corners || tid.disabled || tid.leading_icon_id != ETCH_INVALID_ICON) {
+        if (tid.focus_glow_blur != 0.0f || !tid.continuous_corners || tid.disabled || tid.leading_icon_id != ETCH_INVALID_ICON) {
             etch_end_frame(ctx);
             return false;
         }
         tid.id = etch_id("c_ti_craft");
         tid.buffer = c_ti_buf;
         tid.capacity = sizeof(c_ti_buf);
-        tid.focus_glow_blur = 0.0f;
+        tid.focus_glow_blur = 10.0f;
         tid.leading_icon_id = duo_id;
         tid.disabled = true;
         etch_text_input(&tid);
@@ -1767,6 +1793,49 @@ static bool test_hybrid_text_c_abi(EtchContext* ctx) {
     return true;
 }
 
+static bool verify_borrow_pixels(const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void* data) {
+    (void)data;
+    if (w != 9 || h != 4 || pitch < w * 4u) return false;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint8_t* px = rgba + y * pitch + x * 4u;
+            if (px[0] || px[1] != 255u || px[2] || px[3] != 255u) return false;
+        }
+    }
+    return true;
+}
+
+static bool test_borrowed_device(EtchContext* owner) {
+    struct SDL_GPUDevice* gpu = etch_gpu_device(owner);
+    EtchContextDesc desc = etch_context_desc_default();
+    desc.headless = true;
+    EtchContext* view = etch_create_context(&desc);
+    if (!view) return false;
+    EtchFrameDesc frame = etch_frame_desc_default();
+    frame.viewport_w = 9u;
+    frame.viewport_h = 4u;
+    etch_begin_frame(view, &frame);
+    bool ok = !etch_borrow_gpu_device(view, gpu);
+    etch_end_frame(view);
+    ok = ok && !etch_borrow_gpu_device(view, NULL) && etch_borrow_gpu_device(view, gpu) &&
+         !etch_borrow_gpu_device(view, gpu) && etch_gpu_device(view) == gpu &&
+         etch_gpu_device_generation(view) == 1u && etch_gpu_status(view) == ETCH_GPU_READY;
+    EtchReadPixelsDesc pixels = etch_read_pixels_desc_default();
+    pixels.frame_width = frame.viewport_w;
+    pixels.frame_height = frame.viewport_h;
+    pixels.clear_color = etch_rgba8(0u, 255u, 0u, 255u);
+    pixels.receive = verify_borrow_pixels;
+    ok = ok && etch_render_headless_pixels(view, &pixels);
+    etch_mark_gpu_device_lost(view);
+    ok = ok && !etch_recreate_gpu_device(view, NULL) && etch_gpu_status(view) == ETCH_GPU_LOST;
+    etch_destroy_context(view);
+    etch_set_current_context(owner);
+    etch_begin_frame(owner, &frame);
+    etch_end_frame(owner);
+    return ok && etch_gpu_status(owner) == ETCH_GPU_READY && etch_gpu_device(owner) == gpu &&
+           etch_render_headless_pixels(owner, &pixels);
+}
+
 static bool test_desktop_tooling_c_abi(EtchContext* ctx) {
     /* System preferences application, active text scale & layout direction */
     {
@@ -1890,6 +1959,7 @@ static bool test_desktop_tooling_c_abi(EtchContext* ctx) {
         const bool has_gpu = (etch_gpu_device(lost_ctx) != NULL);
         bool lost_ok = true;
         if (has_gpu) {
+            if (!test_borrowed_device(lost_ctx)) { etch_destroy_context(lost_ctx); return false; }
             etch_mark_gpu_device_lost(lost_ctx);
             lost_ok = (etch_gpu_status(lost_ctx) == ETCH_GPU_LOST);
             lost_ok = lost_ok && etch_recreate_gpu_device(lost_ctx, NULL) &&

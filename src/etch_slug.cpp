@@ -305,6 +305,8 @@ SlugColrLayers slug_get_colr_layers(const FontSlot& s, uint32_t glyph) noexcept 
 
 namespace {
 void update_font_slot_scaled_metrics(FontSlot* slot, uint16_t slot_idx) noexcept {
+    slot->strong = slot_idx == kFontBold || slot_idx == kFontSemiBold ||
+        (slot_idx != kFontMedium && hb_style_get_value(slot->hb_font, HB_STYLE_TAG_WEIGHT) >= 600.f);
     slot->ascent_em = static_cast<float>(slot->font_ascent) * slot->scale_1px;
     slot->descent_em = static_cast<float>(slot->font_descent) * slot->scale_1px;
     const float raw_lh_em = static_cast<float>(slot->font_ascent - slot->font_descent + slot->font_line_gap) * slot->scale_1px;
@@ -456,6 +458,8 @@ bool init_font_slot_from_owned_bytes(
     }
 
     for (uint16_t ci = 0u; ci < atlas->slot_cap; ++ci) {
+        const uint16_t sibling = atlas->slots[ci].strong_fallback;
+        if (sibling < atlas->slot_cap && dead[sibling]) atlas->slots[ci].strong_fallback = kInvalidFont;
         if (dead[ci] && ci != slot_idx) {
             if (ci == kFontBold) atlas->bold_probed = false;
             else if (ci == kFontMedium) atlas->weighted_probed &= static_cast<uint8_t>(~1u);
@@ -570,13 +574,11 @@ bool try_load_font_file_into_slot(
     return true;
 }
 
-bool font_has_source_hash(const FontAtlas* atlas, uint64_t source_hash) noexcept {
-    for (uint16_t i = 0u; i < atlas->slot_cap; ++i) {
-        if (atlas->slots[i].loaded && atlas->slots[i].source_hash == source_hash) {
-            return true;
-        }
+uint16_t find_font_source(const FontAtlas* atlas, uint64_t source_hash) noexcept {
+    for (uint16_t i = 0; i < atlas->slot_cap; ++i) {
+        if (atlas->slots[i].loaded && atlas->slots[i].source_hash == source_hash) return i;
     }
-    return false;
+    return kInvalidFont;
 }
 
 template <typename Fn>
@@ -809,7 +811,7 @@ void apple_load_font_cascade(FontAtlas* atlas, bool emoji) noexcept {
                     CFRelease(matched);
                 }
             }
-            if (found && !font_has_source_hash(atlas, hash_font_path(path, face)) &&
+            if (found && find_font_source(atlas, hash_font_path(path, face)) == kInvalidFont &&
                 try_load_font_file_into_slot(atlas, slot, path, face) && emoji) break;
         }
         CFRelease(cascade);
@@ -825,7 +827,7 @@ bool try_load_system_font(FontAtlas* atlas, uint16_t slot_idx, const char* filen
         : (slot_idx == kFontSemiBold ? 600u : (slot_idx == kFontMedium ? 500u : 400u));
     return probe_system_font_paths(filename, [&](const char* path) noexcept -> bool {
         if (slot_idx >= 3u && slot_idx != kFontMedium && slot_idx != kFontSemiBold && slot_idx != kFontItalic &&
-            font_has_source_hash(atlas, hash_font_path(path, 0))) {
+            find_font_source(atlas, hash_font_path(path, 0)) != kInvalidFont) {
             return true;
         }
         return try_load_font_file_into_slot(atlas, slot_idx, path, 0, slot_idx == kFontItalic, target_w);
@@ -919,6 +921,7 @@ bool init_variation_into_slot(
 
     FontSlot next = root;
     next.hb_font = var_font;
+    next.strong_fallback = kInvalidFont;
     next.dwrite_face = nullptr;
     next.dwrite_probed = false;
     next.ascii_fast = nullptr;
@@ -1110,7 +1113,7 @@ void ensure_system_fallbacks_loaded(FontAtlas* atlas) noexcept {
             std::strstr(path, "Greek") ||
             (locale && locale[0] != '\0' && std::strncmp(locale, "en", 2u) != 0);
         if (!script_match) return false;
-        if (font_has_source_hash(atlas, hash_font_path(path, face))) return false;
+        if (find_font_source(atlas, hash_font_path(path, face)) != kInvalidFont) return false;
         const uint16_t slot = resolve_target_font_slot(atlas, kInvalidFont);
         if (slot == kInvalidFont) return true;
         try_load_font_file_into_slot(atlas, slot, path, face);
@@ -1154,7 +1157,7 @@ void ensure_emoji_fallback_loaded(FontAtlas* atlas) noexcept {
         visit_android_system_fonts([&](const char* path, int32_t face, uint16_t, bool, const char*) noexcept {
             if (!std::strstr(path, "Emoji")) return false;
             const uint16_t slot = resolve_target_font_slot(atlas, kInvalidFont);
-            return slot == kInvalidFont || font_has_source_hash(atlas, hash_font_path(path, face)) ||
+            return slot == kInvalidFont || find_font_source(atlas, hash_font_path(path, face)) != kInvalidFont ||
                 try_load_font_file_into_slot(atlas, slot, path, face);
         });
     }
@@ -1966,6 +1969,11 @@ void maybe_gc_slug_cache(Context* ctx) noexcept {
 
 namespace {
 
+bool covers_codepoint(const FontAtlas* atlas, uint16_t slot, uint32_t cp) noexcept {
+    hb_codepoint_t glyph;
+    return slot != kInvalidFont && hb_font_get_nominal_glyph(atlas->slots[slot].hb_font, cp, &glyph);
+}
+
 bool wants_emoji(const char* utf8, uint32_t len) noexcept {
     const char* p=utf8;const char* end=utf8+len;bool emoji=false;
     while(p<end) {
@@ -1976,6 +1984,15 @@ bool wants_emoji(const char* utf8, uint32_t len) noexcept {
     return emoji;
 }
 #if defined(_WIN32) || !defined(__APPLE__)
+uint16_t load_fallback_face(FontAtlas* atlas, const char* path, int32_t index) noexcept {
+    const uint16_t loaded = find_font_source(atlas, hash_font_path(path, index));
+    if (loaded != kInvalidFont) return loaded;
+    const uint16_t slot = resolve_target_font_slot(atlas, kInvalidFont);
+    if (slot == kInvalidFont || !try_load_font_file_into_slot(atlas, slot, path, index)) return kInvalidFont;
+    rebuild_fallback_order(atlas);
+    return slot;
+}
+
 bool fallback_miss_contains(const FontAtlas* atlas, uint32_t cp) noexcept {
     if (cp == 0u || atlas->fallback_miss_count == 0u) return false;
     constexpr uint32_t mask = FontAtlas::kFallbackMissCap - 1u;
@@ -2010,6 +2027,59 @@ void fallback_miss_insert(FontAtlas* atlas, uint32_t cp) noexcept {
 }
 
 #if defined(_WIN32)
+// A collection face can be in a TTC. Use its real file/index for shaping,
+// outlines and the hinted atlas, whether the request came from MapCharacters
+// or a weight match. The factory owns no references to the returned slot.
+uint16_t load_collection_face(FontAtlas* atlas, IDWriteFont* font) noexcept {
+    IDWriteFontFace* face = nullptr;
+    if (FAILED(font->CreateFontFace(&face))) return kInvalidFont;
+    UINT32 count = 0;
+    IDWriteFontFile* file = nullptr;
+    const int32_t index = static_cast<int32_t>(face->GetIndex());
+    if (SUCCEEDED(face->GetFiles(&count, nullptr)) && count == 1u) face->GetFiles(&count, &file);
+    face->Release();
+    if (!file) return kInvalidFont;
+
+    IDWriteFontFileLoader* loader = nullptr;
+    IDWriteLocalFontFileLoader* local = nullptr;
+    const void* key = nullptr;
+    UINT32 key_size = 0, length = 0;
+    wchar_t wide[1024];
+    char path[1024];
+    const bool ok = SUCCEEDED(file->GetLoader(&loader)) &&
+        SUCCEEDED(loader->QueryInterface(__uuidof(IDWriteLocalFontFileLoader), reinterpret_cast<void**>(&local))) &&
+        SUCCEEDED(file->GetReferenceKey(&key, &key_size)) &&
+        SUCCEEDED(local->GetFilePathLengthFromKey(key, key_size, &length)) && length < ETCH_COUNTOF(wide) &&
+        SUCCEEDED(local->GetFilePathFromKey(key, key_size, wide, length + 1u)) &&
+        WideCharToMultiByte(CP_UTF8, 0, wide, -1, path, sizeof(path), nullptr, nullptr) > 1;
+    if (local) local->Release();
+    if (loader) loader->Release();
+    file->Release();
+    return ok ? load_fallback_face(atlas, path, index) : kInvalidFont;
+}
+
+uint16_t match_strong_face(FontAtlas* atlas, uint16_t regular) noexcept {
+    IDWriteFontFace* face = ensure_dwrite_face(atlas, &atlas->slots[regular]);
+    if (!face) return kInvalidFont;
+    IDWriteFontCollection* collection = nullptr;
+    IDWriteFont* base = nullptr;
+    IDWriteFontFamily* family = nullptr;
+    IDWriteFont* match = nullptr;
+    uint16_t result = kInvalidFont;
+    if (SUCCEEDED(ensure_dwrite_factory(atlas)->GetSystemFontCollection(&collection, FALSE)) &&
+        SUCCEEDED(collection->GetFontFromFontFace(face, &base)) &&
+        SUCCEEDED(base->GetFontFamily(&family)) &&
+        SUCCEEDED(family->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_BOLD, base->GetStretch(), base->GetStyle(), &match)) &&
+        match->GetSimulations() == DWRITE_FONT_SIMULATIONS_NONE && match->GetWeight() >= DWRITE_FONT_WEIGHT_SEMI_BOLD) {
+        result = load_collection_face(atlas, match);
+    }
+    if (match) match->Release();
+    if (family) family->Release();
+    if (base) base->Release();
+    if (collection) collection->Release();
+    return result;
+}
+
 class EtchDWriteFallbackSource final : public IDWriteTextAnalysisSource {
 public:
     EtchDWriteFallbackSource(const wchar_t* text, UINT32 len, const wchar_t* locale) noexcept
@@ -2070,12 +2140,8 @@ private:
 uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const char* locale) noexcept {
     if (cp < 0x80u || fallback_miss_contains(atlas, cp)) return kInvalidFont;
     IDWriteFactory* factory = ensure_dwrite_factory(atlas);
-    if (!factory) {
-        fallback_miss_insert(atlas, cp);
-        return kInvalidFont;
-    }
-    IDWriteFactory2* factory2 = nullptr;
-    if (FAILED(factory->QueryInterface(__uuidof(IDWriteFactory2), reinterpret_cast<void**>(&factory2))) || !factory2) {
+    auto* factory2 = static_cast<IDWriteFactory2*>(atlas->dwrite_factory2);
+    if (!factory2) {
         fallback_miss_insert(atlas, cp);
         return kInvalidFont;
     }
@@ -2112,74 +2178,14 @@ uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const
                     &mapped_len, &mapped_font, &scale)) &&
                 mapped_font)
             {
-                IDWriteFontFace* face = nullptr;
-                if (SUCCEEDED(mapped_font->CreateFontFace(&face)) && face) {
-                    const int32_t face_index = static_cast<int32_t>(face->GetIndex());
-                    UINT32 file_count = 0u;
-                    if (SUCCEEDED(face->GetFiles(&file_count, nullptr)) && file_count == 1u) {
-                        IDWriteFontFile* font_file = nullptr;
-                        if (SUCCEEDED(face->GetFiles(&file_count, &font_file)) && font_file) {
-                            IDWriteFontFileLoader* loader = nullptr;
-                            if (SUCCEEDED(font_file->GetLoader(&loader)) && loader) {
-                                IDWriteLocalFontFileLoader* local_loader = nullptr;
-                                if (SUCCEEDED(loader->QueryInterface(__uuidof(IDWriteLocalFontFileLoader),
-                                        reinterpret_cast<void**>(&local_loader))) && local_loader)
-                                {
-                                    const void* ref_key = nullptr;
-                                    UINT32 ref_key_size = 0u;
-                                    UINT32 path_len = 0u;
-                                    if (SUCCEEDED(font_file->GetReferenceKey(&ref_key, &ref_key_size)) &&
-                                        SUCCEEDED(local_loader->GetFilePathLengthFromKey(ref_key, ref_key_size, &path_len)) &&
-                                        path_len > 0u && path_len < 1020u)
-                                    {
-                                        wchar_t wpath[1024] = {};
-                                        if (SUCCEEDED(local_loader->GetFilePathFromKey(ref_key, ref_key_size, wpath, path_len + 1u))) {
-                                            char path[1024] = {};
-                                            const int utf8_len = WideCharToMultiByte(
-                                                CP_UTF8, 0u, wpath, -1, path, static_cast<int>(sizeof(path)), nullptr, nullptr);
-                                            if (utf8_len > 1) {
-                                                const uint64_t sh = hash_font_path(path, face_index);
-                                                hb_codepoint_t dummy = 0u;
-                                                bool already_loaded = false;
-                                                for (uint16_t i = 0u; i < atlas->slot_cap; ++i) {
-                                                    if (atlas->slots[i].loaded && atlas->slots[i].source_hash == sh) {
-                                                        already_loaded = true;
-                                                        if (hb_font_get_nominal_glyph(atlas->slots[i].hb_font, cp, &dummy)) {
-                                                            result_slot = i;
-                                                        }
-                                                        break;
-                                                    }
-                                                }
-                                                if (!already_loaded) {
-                                                    const uint16_t free_slot = resolve_target_font_slot(atlas, kInvalidFont);
-                                                    if (free_slot != kInvalidFont &&
-                                                        try_load_font_file_into_slot(atlas, free_slot, path, face_index))
-                                                    {
-                                                        rebuild_fallback_order(atlas);
-                                                        if (hb_font_get_nominal_glyph(atlas->slots[free_slot].hb_font, cp, &dummy)) {
-                                                            result_slot = free_slot;
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    local_loader->Release();
-                                }
-                                loader->Release();
-                            }
-                            font_file->Release();
-                        }
-                    }
-                    face->Release();
-                }
+                const uint16_t slot = load_collection_face(atlas, mapped_font);
+                if (covers_codepoint(atlas, slot, cp)) result_slot = slot;
                 mapped_font->Release();
             }
         }
     }
     if (collection) collection->Release();
     if (fallback) fallback->Release();
-    factory2->Release();
     if (result_slot == kInvalidFont) {
         fallback_miss_insert(atlas, cp);
     }
@@ -2243,29 +2249,8 @@ uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const
             const char* path = am.get_path(matched);
             const int32_t face_index = static_cast<int32_t>(am.get_index(matched));
             if (path && path[0] != '\0') {
-                const uint64_t sh = hash_font_path(path, face_index);
-                hb_codepoint_t dummy = 0u;
-                bool already_loaded = false;
-                for (uint16_t i = 0u; i < atlas->slot_cap; ++i) {
-                    if (atlas->slots[i].loaded && atlas->slots[i].source_hash == sh) {
-                        already_loaded = true;
-                        if (hb_font_get_nominal_glyph(atlas->slots[i].hb_font, cp, &dummy)) {
-                            result_slot = i;
-                        }
-                        break;
-                    }
-                }
-                if (!already_loaded) {
-                    const uint16_t free_slot = resolve_target_font_slot(atlas, kInvalidFont);
-                    if (free_slot != kInvalidFont &&
-                        try_load_font_file_into_slot(atlas, free_slot, path, face_index))
-                    {
-                        rebuild_fallback_order(atlas);
-                        if (hb_font_get_nominal_glyph(atlas->slots[free_slot].hb_font, cp, &dummy)) {
-                            result_slot = free_slot;
-                        }
-                    }
-                }
+                const uint16_t slot = load_fallback_face(atlas, path, face_index);
+                if (covers_codepoint(atlas, slot, cp)) result_slot = slot;
             }
             am.font_close(matched);
         }
@@ -2351,29 +2336,8 @@ uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const
             if (fc.pat_get_str(matched, "file", 0, &file) == 0 && file && file[0] != '\0') {
                 (void)fc.pat_get_int(matched, "index", 0, &face_index);
                 const char* path = reinterpret_cast<const char*>(file);
-                const uint64_t sh = hash_font_path(path, face_index);
-                hb_codepoint_t dummy = 0u;
-                bool already_loaded = false;
-                for (uint16_t i = 0u; i < atlas->slot_cap; ++i) {
-                    if (atlas->slots[i].loaded && atlas->slots[i].source_hash == sh) {
-                        already_loaded = true;
-                        if (hb_font_get_nominal_glyph(atlas->slots[i].hb_font, cp, &dummy)) {
-                            result_slot = i;
-                        }
-                        break;
-                    }
-                }
-                if (!already_loaded) {
-                    const uint16_t free_slot = resolve_target_font_slot(atlas, kInvalidFont);
-                    if (free_slot != kInvalidFont &&
-                        try_load_font_file_into_slot(atlas, free_slot, path, face_index))
-                    {
-                        rebuild_fallback_order(atlas);
-                        if (hb_font_get_nominal_glyph(atlas->slots[free_slot].hb_font, cp, &dummy)) {
-                            result_slot = free_slot;
-                        }
-                    }
-                }
+                const uint16_t slot = load_fallback_face(atlas, path, face_index);
+                if (covers_codepoint(atlas, slot, cp)) result_slot = slot;
             }
             fc.pat_destroy(matched);
         }
@@ -2386,6 +2350,46 @@ uint16_t try_load_os_fallback_for_codepoint(FontAtlas* atlas, uint32_t cp, const
     return result_slot;
 }
 #endif
+#endif
+
+#if !defined(__APPLE__)
+#if !defined(_WIN32)
+uint16_t match_strong_face(FontAtlas* atlas, uint16_t regular) noexcept {
+    const FontSlot& face = atlas->slots[regular];
+    const char* name = std::strrchr(face.font_file_path, '/');
+    name = name ? name + 1 : face.font_file_path;
+    // Android and Linux ship Noto collections with parallel locale indices.
+    const char* suffix = std::strstr(name, "-Regular.");
+    if (std::strncmp(name, "Noto", 4) || !suffix) return kInvalidFont;
+    char sibling[sizeof(face.font_file_path)];
+    std::snprintf(sibling, sizeof(sibling), "%.*s-Bold%s", int(suffix - name), name, suffix + 8);
+    const int32_t index = face.face_index;
+    uint16_t result = kInvalidFont;
+    probe_system_font_paths(sibling, [&](const char* path) noexcept {
+        result = load_fallback_face(atlas, path, index);
+        return result != kInvalidFont;
+    });
+    return result;
+}
+#endif
+
+// Prefer explicit chains and the script's normal family before matching weight.
+// Never keep a slot reference across a probe: loading can relocate the atlas.
+uint16_t weighted_fallback(FontAtlas* atlas, uint16_t primary, uint16_t regular,
+                           const uint32_t* cps, uint32_t count) noexcept {
+    const auto& base = atlas->slots[regular];
+    if (!atlas->slots[primary].strong || base.strong || base.has_color_emoji) return regular;
+    uint16_t sibling = base.strong_fallback;
+    if (sibling == kInvalidFont) {
+        sibling = match_strong_face(atlas, regular);
+        atlas->slots[regular].strong_fallback = sibling == kInvalidFont ? regular : sibling;
+    }
+    if (sibling == kInvalidFont || sibling == regular) return regular;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!covers_codepoint(atlas, sibling, cps[i])) return regular;
+    }
+    return sibling;
+}
 #endif
 
 uint16_t pick_fallback_slot_for_cluster(
@@ -2441,95 +2445,53 @@ uint16_t pick_fallback_slot_for_cluster(
             if(covers)return finish(idx);
         }
     }
-    hb_codepoint_t dummy = 0u;
-    if (!(emoji && !text_presentation)) {
-        uint16_t pref_chain[16] = {};
-        uint32_t pref_count = 0u;
+    // Favor complete cluster coverage but remember the first base-only hit.
+    // This applies to explicit chains and the automatic order alike.
+    auto select_face = [&](const uint16_t* order, uint32_t count) noexcept {
+        uint16_t partial = kInvalidFont;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint16_t slot = order[i];
+            if (slot == primary_slot || !atlas->slots[slot].loaded || !covers_codepoint(atlas, slot, cps[0])) continue;
+            if (partial == kInvalidFont) partial = slot;
+            uint32_t n = 1;
+            while (n < cp_count && covers_codepoint(atlas, slot, cps[n])) ++n;
+            if (n == cp_count) return slot;
+        }
+        return partial;
+    };
+    if (!emoji || text_presentation) {
+        uint16_t chain[16];
+        uint32_t count = 0;
         uint16_t cur = atlas->slots[primary_slot].preferred_fallback;
-        while (pref_count < 16u && cur < atlas->slot_cap && cur != primary_slot) {
-            bool seen = false;
-            for (uint32_t pi = 0u; pi < pref_count; ++pi) {
-                if (pref_chain[pi] == cur) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (seen || !atlas->slots[cur].loaded) {
-                break;
-            }
-            pref_chain[pref_count++] = cur;
+        while (count < ETCH_COUNTOF(chain) && cur < atlas->slot_cap && cur != primary_slot && atlas->slots[cur].loaded) {
+            if (std::find(chain, chain + count, cur) != chain + count) break;
+            chain[count++] = cur;
             cur = atlas->slots[cur].preferred_fallback;
         }
-        for (uint32_t pi = 0u; pi < pref_count; ++pi) {
-            const uint16_t s = pref_chain[pi];
-            bool covers_all = true;
-            for (uint32_t ci = 0u; ci < cp_count; ++ci) {
-                if (!hb_font_get_nominal_glyph(atlas->slots[s].hb_font, cps[ci], &dummy)) {
-                    covers_all = false;
-                    break;
-                }
-            }
-            if (covers_all) {
-                return finish(s);
-            }
-        }
-        for (uint32_t pi = 0u; pi < pref_count; ++pi) {
-            const uint16_t s = pref_chain[pi];
-            if (hb_font_get_nominal_glyph(atlas->slots[s].hb_font, cps[0], &dummy)) {
-                return finish(s);
-            }
-        }
+        const uint16_t preferred = select_face(chain, count);
+        if (preferred != kInvalidFont) return finish(preferred);
     }
-    auto search_loaded_fallbacks = [&]() noexcept -> uint16_t {
-        for (uint32_t fi = 0u; fi < atlas->fallback_count; ++fi) {
-            const uint16_t s = atlas->fallback_order[fi];
-            if (s == primary_slot || !atlas->slots[s].loaded) {
-                continue;
-            }
-            bool covers_all = true;
-            for (uint32_t ci = 0u; ci < cp_count; ++ci) {
-                if (!hb_font_get_nominal_glyph(atlas->slots[s].hb_font, cps[ci], &dummy)) {
-                    covers_all = false;
-                    break;
-                }
-            }
-            if (covers_all) {
-                return s;
-            }
-        }
-        for (uint32_t fi = 0u; fi < atlas->fallback_count; ++fi) {
-            const uint16_t s = atlas->fallback_order[fi];
-            if (s == primary_slot || !atlas->slots[s].loaded) {
-                continue;
-            }
-            if (hb_font_get_nominal_glyph(atlas->slots[s].hb_font, cps[0], &dummy)) {
-                return s;
-            }
-        }
-        return kInvalidFont;
-    };
-    const uint16_t found = search_loaded_fallbacks();
-    if (found != kInvalidFont) return finish(found);
-    if (!atlas->emoji_fallback_probed) {
+    auto automatic = [&]() noexcept { return select_face(atlas->fallback_order, atlas->fallback_count); };
+    uint16_t found = automatic();
+    if (found == kInvalidFont && !atlas->emoji_fallback_probed) {
         ensure_emoji_fallback_loaded(atlas);
-        const uint16_t found_emoji = search_loaded_fallbacks();
-        if (found_emoji != kInvalidFont) return finish(found_emoji);
+        found = automatic();
     }
-#if defined(_WIN32) || !defined(__APPLE__)
-    for (uint32_t ci = 0u; ci < cp_count; ++ci) {
-        const uint32_t cp = cps[ci];
-        if (cp < 0x80u) continue;
-        if (hb_font_get_nominal_glyph(atlas->slots[primary_slot].hb_font, cp, &dummy)) continue;
-        const uint16_t dyn_slot = try_load_os_fallback_for_codepoint(atlas, cp, locale);
-        if (dyn_slot != kInvalidFont) {
-            const uint16_t found_dyn = search_loaded_fallbacks();
-            return finish(found_dyn != kInvalidFont ? found_dyn : dyn_slot);
+#if !defined(__APPLE__)
+    for (uint32_t i = 0; found == kInvalidFont && i < cp_count; ++i) {
+        const uint32_t cp = cps[i];
+        if (cp < 0x80u || covers_codepoint(atlas, primary_slot, cp)) continue;
+        const uint16_t dynamic = try_load_os_fallback_for_codepoint(atlas, cp, locale);
+        if (dynamic != kInvalidFont) {
+            found = automatic();
+            if (found == kInvalidFont) found = dynamic;
         }
     }
+    if (found != kInvalidFont) found = weighted_fallback(atlas, primary_slot, found, cps, cp_count);
 #else
     (void)locale;
 #endif
-    return finish(primary_slot);
+    return finish(found != kInvalidFont ? found : primary_slot);
 }
 
 std::span<const ShapedGlyph> store_shaped_glyphs(

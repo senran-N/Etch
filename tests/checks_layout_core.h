@@ -1155,7 +1155,8 @@ inline bool verify_cached_subtree_gpu() noexcept {
         const auto run = [&](float offset, bool down, uint64_t revision, bool cached,
                              bool unsupported = false, bool override_label = false) noexcept {
             set_scroll_offset(scroll, {0.0f, offset});
-            begin_frame(ctx, {.viewport_w=140u, .viewport_h=120u, .pointer_pos={4.0f, 62.0f}, .pointer_down=down});
+            begin_frame(ctx, {.viewport_w=140u, .viewport_h=120u, .dt_seconds=1.f/60.f,
+                              .pointer_pos={4.0f, 62.0f}, .pointer_down=down});
             begin_box({.id=scroll, .axis=Axis::Col, .width=Sizing::fixed(120.0f), .height=Sizing::fixed(80.0f),
                 .background=Color::black(), .radius=Corners::all(8.0f), .scroll_y=true, .show_scrollbar=false});
             if (!cached || begin_cached_layout(cache, revision)) {
@@ -1164,8 +1165,7 @@ inline bool verify_cached_subtree_gpu() noexcept {
                     const uint32_t row = id_index(first, i);
                     begin_box({.id=row, .width=Sizing::fixed(120.0f), .height=Sizing::fixed(20.0f),
                         .padding={.left=16.0f},
-                        .background=!cached && hovered(row) ? highlight : normal,
-                        .hover_background=cached ? highlight : Color{},
+                        .background=normal, .hover_background=highlight,
                         .position_mode=unsupported && i == 0u ? PositionMode::Sticky : PositionMode::Flow});
                     text(i == row_count - 1u ? "Last visible order" : "Order", {.color=Color::white()});
                     end_box();
@@ -1194,7 +1194,7 @@ inline bool verify_cached_subtree_gpu() noexcept {
         run(bottom, false, 1u, true);
         run(bottom, true, 1u, true);
         run(bottom, false, 1u, true, false, true);
-        const uint64_t cached_pixels = pixels();
+        const uint64_t mid_hover = pixels();
         check(declarations == 1u && clicked(target) && hovered(target), __LINE__);
         ElementGeometry g = {};
         check(element_geometry(target, &g) && g.bounds.y == 60.0f && g.visible_bounds.h == 20.0f, __LINE__);
@@ -1209,6 +1209,10 @@ inline bool verify_cached_subtree_gpu() noexcept {
         check(row && tail && row < tail && row->bounds.y == 60.0f &&
               (row->state_flags & A11yState_Hovered) && row->first_child_idx < nodes.size() &&
               row->label.length == 14u && nodes[row->first_child_idx].label.length == 18u, __LINE__);
+        // A cache hit must animate rather than snapping directly to the final color.
+        for (unsigned i = 0; i < 24; ++i) run(bottom, false, 1u, true);
+        const uint64_t cached_pixels = pixels();
+        check(declarations == 1u && (system_preferences(ctx).reduced_motion || mid_hover != cached_pixels), __LINE__);
         run(bottom, false, 1u, false);
         check(cached_pixels == pixels(), __LINE__);
         run(bottom, false, 1u, true);

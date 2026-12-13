@@ -1,4 +1,4 @@
-// HLSL source SHA-256 656131a7ff1a10a08a83d9b832c899eb8036b23a5ac763a426516953a90969a5
+// HLSL source SHA-256 9ea5c22aa81f7c2a1b98437772fc2c27e863bfb352afd46d16037349bad2fb72
 struct Prim {
     bounds: vec4<f32>,
     clip: vec4<f32>,
@@ -6,15 +6,15 @@ struct Prim {
     style: vec4<u32>,
 }
 
-struct typeStructuredBufferPrim {
+struct type_u002e_StructuredBuffer_u002e_Prim {
     member: array<Prim>,
 }
 
-struct typeStructuredBufferuint {
+struct type_u002e_StructuredBuffer_u002e_uint {
     member: array<u32>,
 }
 
-struct typeGlobalsVS {
+struct type_u002e_GlobalsVS {
     g_viewport_size: vec2<f32>,
     g_inv_viewport_size: vec2<f32>,
     g_dpi_scale: f32,
@@ -37,23 +37,23 @@ struct VertexOutput {
 }
 
 @group(0) @binding(0)
-var<storage> g_prims: typeStructuredBufferPrim;
+var<storage> g_prims: type_u002e_StructuredBuffer_u002e_Prim;
 @group(0) @binding(1)
-var<storage> g_prim_depths: typeStructuredBufferuint;
+var<storage> g_prim_depths: type_u002e_StructuredBuffer_u002e_uint;
 @group(1) @binding(0)
-var<uniform> GlobalsVS: typeGlobalsVS;
+var<uniform> GlobalsVS: type_u002e_GlobalsVS;
 var<private> global: u32;
 var<private> global_1: u32;
 var<private> global_2: vec4<f32> = vec4<f32>(0f, 0f, 0f, 1f);
-var<private> outvarTEXCOORD0_: vec2<f32>;
-var<private> outvarTEXCOORD1_: vec4<f32>;
-var<private> outvarTEXCOORD2_: vec4<f32>;
-var<private> outvarTEXCOORD3_: vec4<f32>;
-var<private> outvarTEXCOORD4_: vec4<f32>;
-var<private> outvarTEXCOORD5_: vec4<f32>;
-var<private> outvarTEXCOORD6_: vec4<u32>;
-var<private> outvarTEXCOORD7_: vec2<f32>;
-var<private> outvarTEXCOORD8_: vec2<u32>;
+var<private> out_u002e_var_u002e_TEXCOORD0_: vec2<f32>;
+var<private> out_u002e_var_u002e_TEXCOORD1_: vec4<f32>;
+var<private> out_u002e_var_u002e_TEXCOORD2_: vec4<f32>;
+var<private> out_u002e_var_u002e_TEXCOORD3_: vec4<f32>;
+var<private> out_u002e_var_u002e_TEXCOORD4_: vec4<f32>;
+var<private> out_u002e_var_u002e_TEXCOORD5_: vec4<f32>;
+var<private> out_u002e_var_u002e_TEXCOORD6_: vec4<u32>;
+var<private> out_u002e_var_u002e_TEXCOORD7_: vec2<f32>;
+var<private> out_u002e_var_u002e_TEXCOORD8_: vec2<u32>;
 
 fn vs_main_1() {
     var kCorners: array<vec2<f32>, 6>;
@@ -90,16 +90,16 @@ fn vs_main_1() {
     let _e81 = g_prims.member[_e73].payload;
     let _e83 = g_prims.member[_e73].style;
     let _e85 = (_e83.x & 15u);
-    let _e87 = (_e83.x >> bitcast<u32>(4u));
+    let _e87 = (_e83.x >> u32(4u));
     let _e90 = ((_e83.x & 262144u) != 0u);
     if _e90 {
         phi_135_ = 0f;
     } else {
-        phi_135_ = (f32(((_e83.x >> bitcast<u32>(20u)) & 4095u)) * select(0.25f, -0.25f, ((_e83.x & 524288u) != 0u)));
+        phi_135_ = (f32(((_e83.x >> u32(20u)) & 4095u)) * select(0.25f, -0.25f, ((_e83.x & 524288u) != 0u)));
     }
     let _e100 = phi_135_;
     if _e90 {
-        phi_144_ = ((_e83.x >> bitcast<u32>(20u)) | (((_e83.x >> bitcast<u32>(14u)) & 15u) << bitcast<u32>(12u)));
+        phi_144_ = ((_e83.x >> u32(20u)) | (((_e83.x >> u32(14u)) & 15u) << u32(12u)));
     } else {
         phi_144_ = 0u;
     }
@@ -140,7 +140,7 @@ fn vs_main_1() {
             phi_369_ = vec4<f32>(0f, 1f, 0f, 0f);
             phi_370_ = vec4<f32>(0f, 0f, 0f, 0f);
             if ((_e87 & 1u) != 0u) {
-                let _e263 = (vec4<f32>(f32((_e83.z & 255u)), f32(((_e83.z >> bitcast<u32>(8u)) & 255u)), f32(((_e83.z >> bitcast<u32>(16u)) & 255u)), f32(((_e83.z >> bitcast<u32>(24u)) & 255u))) * 0.003921569f);
+                let _e263 = (vec4<f32>(f32((_e83.z & 255u)), f32(((_e83.z >> u32(8u)) & 255u)), f32(((_e83.z >> u32(16u)) & 255u)), f32(((_e83.z >> u32(24u)) & 255u))) * 0.003921569f);
                 if (_e263.x <= 0.04045f) {
                     phi_313_ = (_e263.x * 0.07739938f);
                 } else {
@@ -159,8 +159,8 @@ fn vs_main_1() {
                     phi_335_ = pow(max(((_e263.z + 0.055f) * 0.94786733f), 0f), 2.4f);
                 }
                 let _e290 = phi_335_;
-                let _e311 = (_e81.w >> bitcast<u32>(16u));
-                phi_369_ = vec4<f32>(bitcast<f32>(select(bitcast<u32>(unpack2x16float((_e81.w & 65535u)).x), ((((_e81.w & 32768u) << bitcast<u32>(16u)) | 2139095040u) | ((_e81.w & 1023u) << bitcast<u32>(13u))), ((_e81.w & 32767u) > 31744u))), bitcast<f32>(select(bitcast<u32>(unpack2x16float((_e311 & 65535u)).x), ((((_e311 & 32768u) << bitcast<u32>(16u)) | 2139095040u) | ((_e311 & 1023u) << bitcast<u32>(13u))), ((_e311 & 32767u) > 31744u))), 0f, 0f);
+                let _e311 = (_e81.w >> u32(16u));
+                phi_369_ = vec4<f32>(bitcast<f32>(select(bitcast<u32>(unpack2x16float((_e81.w & 65535u)).x), ((((_e81.w & 32768u) << u32(16u)) | 2139095040u) | ((_e81.w & 1023u) << u32(13u))), ((_e81.w & 32767u) > 31744u))), bitcast<f32>(select(bitcast<u32>(unpack2x16float((_e311 & 65535u)).x), ((((_e311 & 32768u) << u32(16u)) | 2139095040u) | ((_e311 & 1023u) << u32(13u))), ((_e311 & 32767u) > 31744u))), 0f, 0f);
                 phi_370_ = vec4<f32>(_e272, _e281, _e290, _e263.w);
             }
             let _e330 = phi_369_;
@@ -176,7 +176,7 @@ fn vs_main_1() {
         phi_278_ = vec4<f32>(0f, 1f, 0f, 0f);
         phi_279_ = vec4<f32>(0f, 0f, 0f, 0f);
         if ((_e87 & 3u) != 0u) {
-            let _e173 = (vec4<f32>(f32((_e81.z & 255u)), f32(((_e81.z >> bitcast<u32>(8u)) & 255u)), f32(((_e81.z >> bitcast<u32>(16u)) & 255u)), f32(((_e81.z >> bitcast<u32>(24u)) & 255u))) * 0.003921569f);
+            let _e173 = (vec4<f32>(f32((_e81.z & 255u)), f32(((_e81.z >> u32(8u)) & 255u)), f32(((_e81.z >> u32(16u)) & 255u)), f32(((_e81.z >> u32(24u)) & 255u))) * 0.003921569f);
             if (_e173.x <= 0.04045f) {
                 phi_222_ = (_e173.x * 0.07739938f);
             } else {
@@ -195,8 +195,8 @@ fn vs_main_1() {
                 phi_244_ = pow(max(((_e173.z + 0.055f) * 0.94786733f), 0f), 2.4f);
             }
             let _e200 = phi_244_;
-            let _e221 = (_e81.w >> bitcast<u32>(16u));
-            phi_278_ = vec4<f32>(bitcast<f32>(select(bitcast<u32>(unpack2x16float((_e81.w & 65535u)).x), ((((_e81.w & 32768u) << bitcast<u32>(16u)) | 2139095040u) | ((_e81.w & 1023u) << bitcast<u32>(13u))), ((_e81.w & 32767u) > 31744u))), bitcast<f32>(select(bitcast<u32>(unpack2x16float((_e221 & 65535u)).x), ((((_e221 & 32768u) << bitcast<u32>(16u)) | 2139095040u) | ((_e221 & 1023u) << bitcast<u32>(13u))), ((_e221 & 32767u) > 31744u))), 0f, 0f);
+            let _e221 = (_e81.w >> u32(16u));
+            phi_278_ = vec4<f32>(bitcast<f32>(select(bitcast<u32>(unpack2x16float((_e81.w & 65535u)).x), ((((_e81.w & 32768u) << u32(16u)) | 2139095040u) | ((_e81.w & 1023u) << u32(13u))), ((_e81.w & 32767u) > 31744u))), bitcast<f32>(select(bitcast<u32>(unpack2x16float((_e221 & 65535u)).x), ((((_e221 & 32768u) << u32(16u)) | 2139095040u) | ((_e221 & 1023u) << u32(13u))), ((_e221 & 32767u) > 31744u))), 0f, 0f);
             phi_279_ = vec4<f32>(_e182, _e191, _e200, _e173.w);
         }
         let _e240 = phi_278_;
@@ -215,7 +215,7 @@ fn vs_main_1() {
     let _e356 = phi_391_;
     let _e360 = GlobalsVS.g_inv_viewport_size[0i];
     let _e367 = GlobalsVS.g_inv_viewport_size[1i];
-    let _e388 = (vec4<f32>(f32((_e83.y & 255u)), f32(((_e83.y >> bitcast<u32>(8u)) & 255u)), f32(((_e83.y >> bitcast<u32>(16u)) & 255u)), f32(((_e83.y >> bitcast<u32>(24u)) & 255u))) * 0.003921569f);
+    let _e388 = (vec4<f32>(f32((_e83.y & 255u)), f32(((_e83.y >> u32(8u)) & 255u)), f32(((_e83.y >> u32(16u)) & 255u)), f32(((_e83.y >> u32(24u)) & 255u))) * 0.003921569f);
     if (_e388.x <= 0.04045f) {
         phi_429_ = (_e388.x * 0.07739938f);
     } else {
@@ -235,15 +235,15 @@ fn vs_main_1() {
     }
     let _e415 = phi_451_;
     global_2 = vec4<f32>((((_e154.x * _e360) * 2f) - 1f), (1f - ((_e154.y * _e367) * 2f)), _e356, 1f);
-    outvarTEXCOORD0_ = _e154;
-    outvarTEXCOORD1_ = _e77;
-    outvarTEXCOORD2_ = _e79;
-    outvarTEXCOORD3_ = vec4<f32>(_e397, _e406, _e415, _e388.w);
-    outvarTEXCOORD4_ = _e345;
-    outvarTEXCOORD5_ = _e343;
-    outvarTEXCOORD6_ = vec4<u32>(_e85, ((_e87 & 63u) | (_e71 & 2147483648u)), _e110, bitcast<u32>(_e100));
-    outvarTEXCOORD7_ = vec2<f32>(_e124, _e125);
-    outvarTEXCOORD8_ = vec2<u32>(_e81.x, _e81.y);
+    out_u002e_var_u002e_TEXCOORD0_ = _e154;
+    out_u002e_var_u002e_TEXCOORD1_ = _e77;
+    out_u002e_var_u002e_TEXCOORD2_ = _e79;
+    out_u002e_var_u002e_TEXCOORD3_ = vec4<f32>(_e397, _e406, _e415, _e388.w);
+    out_u002e_var_u002e_TEXCOORD4_ = _e345;
+    out_u002e_var_u002e_TEXCOORD5_ = _e343;
+    out_u002e_var_u002e_TEXCOORD6_ = vec4<u32>(_e85, ((_e87 & 63u) | (_e71 & 2147483648u)), _e110, bitcast<u32>(_e100));
+    out_u002e_var_u002e_TEXCOORD7_ = vec2<f32>(_e124, _e125);
+    out_u002e_var_u002e_TEXCOORD8_ = vec2<u32>(_e81.x, _e81.y);
     return;
 }
 
@@ -253,14 +253,14 @@ fn vs_main(@builtin(vertex_index) param: u32, @builtin(instance_index) param_1: 
     global_1 = param_1;
     vs_main_1();
     let _e14 = global_2;
-    let _e15 = outvarTEXCOORD0_;
-    let _e16 = outvarTEXCOORD1_;
-    let _e17 = outvarTEXCOORD2_;
-    let _e18 = outvarTEXCOORD3_;
-    let _e19 = outvarTEXCOORD4_;
-    let _e20 = outvarTEXCOORD5_;
-    let _e21 = outvarTEXCOORD6_;
-    let _e22 = outvarTEXCOORD7_;
-    let _e23 = outvarTEXCOORD8_;
+    let _e15 = out_u002e_var_u002e_TEXCOORD0_;
+    let _e16 = out_u002e_var_u002e_TEXCOORD1_;
+    let _e17 = out_u002e_var_u002e_TEXCOORD2_;
+    let _e18 = out_u002e_var_u002e_TEXCOORD3_;
+    let _e19 = out_u002e_var_u002e_TEXCOORD4_;
+    let _e20 = out_u002e_var_u002e_TEXCOORD5_;
+    let _e21 = out_u002e_var_u002e_TEXCOORD6_;
+    let _e22 = out_u002e_var_u002e_TEXCOORD7_;
+    let _e23 = out_u002e_var_u002e_TEXCOORD8_;
     return VertexOutput(_e14, _e15, _e16, _e17, _e18, _e19, _e20, _e21, _e22, _e23);
 }

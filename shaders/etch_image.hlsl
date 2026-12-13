@@ -200,12 +200,13 @@ float4 ps_main(VSOut input) : SV_Target0
         float2 uv_span = input.uv_rect.zw - input.uv_rect.xy;
         float4 texel   = sample_slot_grad(tex_slot, uv, float2(uv_span.x / size.x, 0.0f), float2(0.0f, uv_span.y / size.y));
 
-        float d         = etch_sd_rounded_box(p_rel, half_size, input.radii, (flags & ETCH_FLAG_LINEAR_GRAD) != 0u);
+        float4 edge;
+        float d = etch_rounded_edge(p_rel, half_size, input.radii, (flags & ETCH_FLAG_LINEAR_GRAD) != 0u, edge);
         float border_w  = input.grad_params.z;
         float softness  = input.grad_params.w;
         float inv_aa    = 1.0f / max(softness, 0.5f);
-        float outer_cov = saturate(0.5f - d * inv_aa);
-        float inner_cov = (border_w > 0.0f) ? saturate(0.5f - (d + border_w) * inv_aa) : outer_cov;
+        float outer_cov = etch_pixel_coverage(d * inv_aa, edge);
+        float inner_cov = (border_w > 0.0f) ? etch_pixel_coverage((d + border_w) * inv_aa, edge) : outer_cov;
         float border_t  = max(outer_cov - inner_cov, 0.0f);
 
         float4 b_pm = float4(input.border_color.rgb, 1.0f) * (input.border_color.a * border_t);
@@ -256,12 +257,13 @@ float4 ps_main(VSOut input) : SV_Target0
             glass_pm.rgb      = srgb_to_linear(straight_srgb).rgb * glass_pm.a;
         }
 
-        float d         = etch_sd_rounded_box(p_rel, half_size, input.radii, (flags & ETCH_FLAG_ROUND_CAP) != 0u);
+        float4 edge;
+        float d = etch_rounded_edge(p_rel, half_size, input.radii, (flags & ETCH_FLAG_ROUND_CAP) != 0u, edge);
         float border_w  = input.grad_params.z;
         float softness  = input.grad_params.w;
         float inv_aa    = 1.0f / max(softness, 0.5f);
-        float outer_cov = saturate(0.5f - d * inv_aa);
-        float inner_cov = (border_w > 0.0f) ? saturate(0.5f - (d + border_w) * inv_aa) : outer_cov;
+        float outer_cov = etch_pixel_coverage(d * inv_aa, edge);
+        float inner_cov = (border_w > 0.0f) ? etch_pixel_coverage((d + border_w) * inv_aa, edge) : outer_cov;
         float border_t  = max(outer_cov - inner_cov, 0.0f);
 
         float4 b_pm = float4(input.border_color.rgb, 1.0f) * (input.border_color.a * border_t);
@@ -273,13 +275,14 @@ float4 ps_main(VSOut input) : SV_Target0
         float2 layer_uv = saturate(input.pixel_pos * input.uv_rect.xy);
         float4 c_lo = sample_slot(tex_slot, layer_uv);
         float4 c_hi = sample_slot(uint(input.uv_rect.w + 0.5f), layer_uv);
-        out_pm = lerp(c_lo, c_hi, saturate(input.uv_rect.z));
+        out_pm = lerp(c_lo, c_hi, saturate(input.uv_rect.z)) * input.color0.a;
     }
     else
     {
         // ETCH_PRIM_PUNCH_HOLE
-        float d = etch_sd_rounded_box(p_rel, half_size, input.radii, (flags & ETCH_FLAG_ROUND_CAP) != 0u);
-        float coverage = saturate(0.5f - d / max(input.grad_params.w, 0.5f)) * input.color0.a;
+        float4 edge;
+        float d = etch_rounded_edge(p_rel, half_size, input.radii, (flags & ETCH_FLAG_ROUND_CAP) != 0u, edge);
+        float coverage = etch_pixel_coverage(d / max(input.grad_params.w, 0.5f), edge) * input.color0.a;
         out_pm = float4(0.0f, 0.0f, 0.0f, coverage);
     }
 

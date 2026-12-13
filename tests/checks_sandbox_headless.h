@@ -998,12 +998,23 @@ int run_headless(const char* out_png_path, const char* renderer) noexcept {
                 etch::end_frame(v13ctx);
                 const bool ra = etch::render_window(v13ctx, etch::Color::rgb_hex(0x0E1014), win_a);
                 const bool rb = etch::render_window(v13ctx, etch::Color::rgb_hex(0x0E1014), win_b);
-                const uint32_t cnt2 = etch::claimed_window_count(v13ctx);
-                etch::release_window(v13ctx, win_b);
-                const uint32_t cnt1 = etch::claimed_window_count(v13ctx);
+                SDL_GPUDevice* device = etch::gpu_device(v13ctx);
+                const auto composition_ok = [device](SDL_Window* window) noexcept {
+                    const auto fmt = SDL_GetGPUSwapchainTextureFormat(device, window);
+                    const bool srgb = fmt == SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB ||
+                                      fmt == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
+                    const bool linear = SDL_WindowSupportsGPUSwapchainComposition(
+                        device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR);
+                    return fmt != SDL_GPU_TEXTUREFORMAT_INVALID && srgb == linear &&
+                           !SDL_HasProperty(SDL_GetWindowProperties(window), "Etch.gpu.linearPresentMode");
+                };
+                multi_win_ok = ra && rb && etch::claimed_window_count(v13ctx) == 2u &&
+                               composition_ok(win_a) && composition_ok(win_b);
+                // Promote the secondary. Its rendering format must survive the switch to VSYNC.
                 etch::release_window(v13ctx, win_a);
-                const uint32_t cnt0 = etch::claimed_window_count(v13ctx);
-                multi_win_ok = ra && rb && (cnt2 == 2u) && (cnt1 == 1u) && (cnt0 == 0u);
+                multi_win_ok = multi_win_ok && etch::claimed_window_count(v13ctx) == 1u && composition_ok(win_b);
+                etch::release_window(v13ctx, win_b);
+                multi_win_ok = multi_win_ok && etch::claimed_window_count(v13ctx) == 0u;
             }
 
             // 13c. Box-local draw_text/draw_image/measure_text, Custom Chrome HitTest, Drag-Drop & Canvas Marquee

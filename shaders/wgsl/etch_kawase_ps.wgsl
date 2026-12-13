@@ -1,5 +1,5 @@
 // HLSL source SHA-256 c22ec3e24b917c21eaf3d97a8857b599a244f095e875c1a7ea03c7e7add80112
-struct typeKawaseFS {
+struct type_u002e_KawaseFS {
     g_texel_size: vec2<f32>,
     g_offset: f32,
     g_mode: u32,
@@ -11,9 +11,9 @@ var g_src_tex: texture_2d<f32>;
 @group(2) @binding(1)
 var g_src_smp: sampler;
 @group(3) @binding(0)
-var<uniform> KawaseFS: typeKawaseFS;
-var<private> invarTEXCOORD0_1: vec2<f32>;
-var<private> outvarSV_Target0_: vec4<f32>;
+var<uniform> KawaseFS: type_u002e_KawaseFS;
+var<private> in_u002e_var_u002e_TEXCOORD0_1: vec2<f32>;
+var<private> out_u002e_var_u002e_SV_Target0_: vec4<f32>;
 
 fn ps_main_1() {
     var phi_242_: f32;
@@ -22,8 +22,8 @@ fn ps_main_1() {
     var phi_267_: vec3<f32>;
     var phi_272_: vec4<f32>;
 
-    let _e33 = invarTEXCOORD0_1;
-    switch bitcast<i32>(0u) {
+    let _e33 = in_u002e_var_u002e_TEXCOORD0_1;
+    switch i32(0u) {
         default: {
             let _e36 = KawaseFS.g_mode;
             if (_e36 == 3u) {
@@ -102,14 +102,14 @@ fn ps_main_1() {
         }
     }
     let _e186 = phi_272_;
-    outvarSV_Target0_ = _e186;
+    out_u002e_var_u002e_SV_Target0_ = _e186;
     return;
 }
 
 @fragment
-fn ps_main(@location(0) invarTEXCOORD0_: vec2<f32>) -> @location(0) vec4<f32> {
-    invarTEXCOORD0_1 = invarTEXCOORD0_;
+fn ps_main(@location(0) in_u002e_var_u002e_TEXCOORD0_: vec2<f32>) -> @location(0) vec4<f32> {
+    in_u002e_var_u002e_TEXCOORD0_1 = in_u002e_var_u002e_TEXCOORD0_;
     ps_main_1();
-    let _e3 = outvarSV_Target0_;
+    let _e3 = out_u002e_var_u002e_SV_Target0_;
     return _e3;
 }

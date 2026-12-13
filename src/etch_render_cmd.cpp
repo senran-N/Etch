@@ -571,18 +571,6 @@ Rect snap_pixel_rect(Rect r) noexcept {
     return w > 0 && h > 0 ? Rect{x, y, w, h} : r;
 }
 
-inline Rect rotated_aabb(Rect r, float angle_rad) noexcept {
-    const float ac = std::fabs(std::cos(angle_rad));
-    const float as = std::fabs(std::sin(angle_rad));
-    const float hx = 0.5f * r.w;
-    const float hy = 0.5f * r.h;
-    const float ex = ac * hx + as * hy;
-    const float ey = as * hx + ac * hy;
-    const float cx = r.x + hx;
-    const float cy = r.y + hy;
-    return { cx - ex, cy - ey, 2.0f * ex, 2.0f * ey };
-}
-
 bool ensure_clip_shape_capacity(Context* ctx) noexcept {
     if (ctx->clip_shape_count < ctx->clip_shape_capacity && ctx->clip_shape_capacity > 0u) {
         return true;
@@ -766,6 +754,7 @@ ClipEntry make_box_clip(Context* ctx,const ClipEntry& parent,Rect bounds,Corners
         } else {
             const auto offset=layer->resolved_offset_px;
             bounds={bounds.x*scale.x+offset.x,bounds.y*scale.y+offset.y,bounds.w*scale.x,bounds.h*scale.y};
+            if (ctx->active_ui->pixel_snap && !layer->resolved_animating) bounds = snap_pixel_rect(bounds);
         }
         const float k=.5f*(scale.x+scale.y);
         radii={radii.tl*k,radii.tr*k,radii.br*k,radii.bl*k};
@@ -788,7 +777,10 @@ ClipEntry make_box_clip(Context* ctx,const ClipEntry& parent,Rect bounds,Corners
         {parent.shape,continuous ? 1u : 0u,pack_f16x2(fade.x,fade.y),pack_f16x2(fade.z,fade.w)},{}};
     ctx->clip_mask_textures[index]=nullptr;
     result.shape=index;
-    result.indexed=parent.shape!=0 || radii.tl!=radii.tr || radii.tr!=radii.br || radii.br!=radii.bl || fade.x>0 || fade.y>0 || fade.z>0 || fade.w>0;
+    // A clipped bounding rectangle is no longer the original corner geometry.
+    // Keep the full shape so a scroll viewport cannot invent new round ends.
+    result.indexed=result.rect.x!=bounds.x || result.rect.y!=bounds.y || result.rect.w!=bounds.w || result.rect.h!=bounds.h ||
+        parent.shape!=0 || radii.tl!=radii.tr || radii.tr!=radii.br || radii.br!=radii.bl || fade.x>0 || fade.y>0 || fade.z>0 || fade.w>0;
     return result;
 }
 
@@ -877,7 +869,7 @@ bool alloc_grad_stops(
     float layer_opacity = 1.0f;
     if (const auto* layer = ctx->active_render_layer) {
         resolve_layer_chain(ctx, layer, ctx->active_ui->dpi_scale);
-        layer_opacity = layer->resolved_opacity;
+        if (!ctx->active_filter_group || ctx->active_filter_group->blur_root) layer_opacity = layer->resolved_opacity;
     }
 
     const uint32_t offset = ctx->grad_stop_count;
@@ -1108,12 +1100,14 @@ void push_prim(
             const Vec2 offset=layer->resolved_offset_px;
             prim.bounds={prim.bounds.x*scale.x+offset.x,prim.bounds.y*scale.y+offset.y,prim.bounds.z*scale.x,prim.bounds.w*scale.y};
         }
-        const auto fade=[&](uint32_t c) noexcept {return (c&0xFFFFFFu) | (uint32_t(float(c>>24)*layer->resolved_opacity+.5f)<<24);};
+        const auto* group = ctx->active_filter_group;
+        const float opacity = group && !group->blur_root ? 1.f : layer->resolved_opacity;
+        const auto fade=[&](uint32_t c) noexcept {return (c&0xFFFFFFu) | (uint32_t(float(c>>24)*opacity+.5f)<<24);};
         const PrimKind kind=static_cast<PrimKind>(prim.style.x&15u);
-        if(kind==PrimKind::BlurGlass) prim.payload.x=std::bit_cast<uint32_t>(1.f-layer->resolved_opacity);
+        if(kind==PrimKind::BlurGlass) prim.payload.x=std::bit_cast<uint32_t>(1.f-opacity);
         else if(kind==PrimKind::BorderBeam) {
             prim.style.y=fade(prim.style.y);prim.style.z=fade(prim.style.z);
-            prim.style.w=(prim.style.w&0xFFFF0000u)|pack_f16(unpack_f16_cpu(uint16_t(prim.style.w))*layer->resolved_opacity);
+            prim.style.w=(prim.style.w&0xFFFF0000u)|pack_f16(unpack_f16_cpu(uint16_t(prim.style.w))*opacity);
         }
         else prim.style.y=fade(prim.style.y);
         if(kind==PrimKind::Rect || kind==PrimKind::RotatedRect || kind==PrimKind::BezierWire || kind==PrimKind::RingArc || kind==PrimKind::Texture || kind==PrimKind::BlurGlass || kind==PrimKind::CanvasGrid || kind==PrimKind::MeshGrad) prim.style.z=fade(prim.style.z);
@@ -1278,7 +1272,7 @@ void push_prim(
             if (explicit_blend != BlendMode::Normal) {
                 child_bm = explicit_blend;
             } else if (layer && layer->resolved_blend_mode != BlendMode::Normal &&
-                       layer->resolved_blend_mode != fg->blur_root->resolved_blend_mode)
+                       layer->resolved_blend_mode != fg->blend_mode)
             {
                 child_bm = layer->resolved_blend_mode;
             }
@@ -1339,7 +1333,7 @@ void push_prim(
 }
 
 void begin_filter_group(Context* ctx, const VisualLayerNode* blur_root, const ClipEntry& ancestor_clip, uint32_t clip_depth) noexcept {
-    if (!ctx || !blur_root || ctx->active_filter_group) return;
+    if (ctx->active_filter_group) return;
     if (ctx->filter_group_count == ctx->filter_group_cap) {
         const uint32_t cap = ctx->filter_group_cap ? ctx->filter_group_cap * 2u : 16u;
         void* p = std::realloc(ctx->filter_groups, size_t(cap) * sizeof(FilterBlurGroup));
@@ -1354,8 +1348,8 @@ void begin_filter_group(Context* ctx, const VisualLayerNode* blur_root, const Cl
         .end_batch = ctx->filter_batch_count,
         .slice = 0u,
         .max_level = 3u,
-        .blur_px = blur_root->resolved_blur_px,
-        .blend_mode = blur_root->resolved_blend_mode,
+        .blur_px = blur_root ? blur_root->resolved_blur_px : 0.f,
+        .blend_mode = blur_root ? blur_root->resolved_blend_mode : BlendMode::Normal,
         .raw_bounds = {},
         .has_bounds = false,
         .padded_bounds = {},
@@ -1376,7 +1370,8 @@ void finalize_filter_group(Context* ctx) noexcept {
         --ctx->filter_group_count;
         return;
     }
-    const float pad = std::ceil(g.blur_px * 2.5f + 8.0f);
+    // Unfiltered groups share the full-resolution slice; no blur pyramid.
+    const float pad = g.blur_px > 0.f ? std::ceil(g.blur_px * 2.5f + 8.0f) : 1.f;
     const float vp_w = static_cast<float>(ctx->active_ui->viewport_w);
     const float vp_h = static_cast<float>(ctx->active_ui->viewport_h);
     const float px0 = std::fmax(0.0f, std::floor(g.raw_bounds.x - pad));
@@ -1391,6 +1386,10 @@ void finalize_filter_group(Context* ctx) noexcept {
         return;
     }
 
+    if (!g.blur_root) {
+        const float x = std::floor(clipped.x), y = std::floor(clipped.y);
+        g.padded_bounds = {x, y, std::ceil(clipped.x + clipped.w) - x, std::ceil(clipped.y + clipped.h) - y};
+    }
     uint32_t chosen_slice = 0u;
     bool found_clean = false;
     float best_overlap = 1.0e30f;
@@ -1418,7 +1417,9 @@ void finalize_filter_group(Context* ctx) noexcept {
     const float b = clamp_range(g.blur_px, 0.0f, 64.0f);
     uint32_t lo = 0u, hi = 1u;
     float blend_t = 0.0f;
-    if (b <= 2.0f) {
+    if (b == 0.f) {
+        hi = 0u;
+    } else if (b <= 2.0f) {
         lo = 0u; hi = 1u; blend_t = b * 0.5f;
     } else if (b <= 5.0f) {
         lo = 1u; hi = 2u; blend_t = (b - 2.0f) / 3.0f;
@@ -1443,9 +1444,11 @@ void finalize_filter_group(Context* ctx) noexcept {
     }
     ctx->render_clip_index = composite_clip;
     ctx->render_clip_shape = composite_clip ? composite_clip : g.ancestor_clip_shape;
+    auto composite = Prim::make_layer_blur(g.padded_bounds, g.ancestor_clip.rect, blend_t, 0u, g.ancestor_clip.radius);
+    composite.style.y = Color::rgba8(255, 255, 255, uint8_t(g.opacity * 255.f + .5f)).pack_rgba8();
     push_prim(
         ctx,
-        Prim::make_layer_blur(g.padded_bounds, g.ancestor_clip.rect, blend_t, 0u, g.ancestor_clip.radius),
+        composite,
         filter_tex_sentinel(g.slice, lo),
         0.0f,
         filter_tex_sentinel(g.slice, hi),
@@ -1886,50 +1889,9 @@ void emit_box_background_and_shadow(
 
     if (!has_custom_drop_shadow && d.elevation != Elevation::None) {
         const Theme& thm = active_theme(ctx);
-        const uint32_t bg_luma = (77u * thm.bg_canvas.r + 150u * thm.bg_canvas.g + 29u * thm.bg_canvas.b) >> 8;
-        const bool dark = bg_luma < 128u;
         const float es = dpi * extra->world_scale;
         ShadowLayer preset[2] = {};
-        switch (d.elevation) {
-            case Elevation::Sm:
-                if (dark) {
-                    preset[0] = {{0.0f, 3.0f}, 8.0f, -1.0f, Color::rgba8(0, 0, 0, 72), false};
-                    preset[1] = {{0.0f, 1.0f}, 2.0f, 0.0f, Color::rgba8(0, 0, 0, 108), false};
-                } else {
-                    preset[0] = {{0.0f, 2.0f}, 6.0f, -1.0f, Color::rgba8(16, 16, 18, 16), false};
-                    preset[1] = {{0.0f, 1.0f}, 2.0f, 0.0f, Color::rgba8(16, 16, 18, 22), false};
-                }
-                break;
-            case Elevation::Md:
-                if (dark) {
-                    preset[0] = {{0.0f, 8.0f}, 20.0f, -3.0f, Color::rgba8(0, 0, 0, 118), false};
-                    preset[1] = {{0.0f, 1.0f}, 2.5f, 0.0f, Color::rgba8(0, 0, 0, 128), false};
-                } else {
-                    preset[0] = {{0.0f, 8.0f}, 18.0f, -3.0f, Color::rgba8(16, 16, 18, 24), false};
-                    preset[1] = {{0.0f, 1.0f}, 2.0f, 0.0f, Color::rgba8(16, 16, 18, 20), false};
-                }
-                break;
-            case Elevation::Lg:
-                if (dark) {
-                    preset[0] = {{0.0f, 16.0f}, 34.0f, -5.0f, Color::rgba8(0, 0, 0, 150), false};
-                    preset[1] = {{0.0f, 2.0f}, 4.0f, -1.0f, Color::rgba8(0, 0, 0, 136), false};
-                } else {
-                    preset[0] = {{0.0f, 14.0f}, 30.0f, -5.0f, Color::rgba8(16, 16, 18, 32), false};
-                    preset[1] = {{0.0f, 1.0f}, 2.0f, 0.0f, Color::rgba8(16, 16, 18, 22), false};
-                }
-                break;
-            case Elevation::Xl:
-                if (dark) {
-                    preset[0] = {{0.0f, 26.0f}, 56.0f, -8.0f, Color::rgba8(0, 0, 0, 186), false};
-                    preset[1] = {{0.0f, 3.0f}, 6.0f, -1.0f, Color::rgba8(0, 0, 0, 148), false};
-                } else {
-                    preset[0] = {{0.0f, 24.0f}, 52.0f, -8.0f, Color::rgba8(16, 16, 18, 44), false};
-                    preset[1] = {{0.0f, 1.0f}, 2.0f, 0.0f, Color::rgba8(16, 16, 18, 24), false};
-                }
-                break;
-            default:
-                break;
-        }
+        elevation_layers(thm, d.elevation, preset);
         for (uint32_t pi = 0u; pi < 2u; ++pi) {
             if (preset[pi].color.a > 0u && preset[pi].blur_px > 0.0f) {
                 emit_shadow(preset[pi].offset * es, preset[pi].blur_px * es, preset[pi].spread_px * es, preset[pi].color, false);
@@ -2020,11 +1982,37 @@ void emit_box_background_and_shadow(
     }
 }
 
+// R8 quads sample one texel per output pixel. Quantize in device space even
+// inside a translated layer, then take out the transform push_prim applies.
+// A transformed baseline is shared by plain, rich, and per-glyph text paths.
+struct TextRasterGrid {
+    Vec2 offset;
+    bool aligned;
+
+    float baseline(float y) const noexcept {
+        return aligned ? std::round(y + offset.y) - offset.y : y;
+    }
+    bool hinted(const Context* ctx, float logical_size) const noexcept {
+        return aligned && ctx->atlas.hinted_small_text && logical_size <= 24.5f &&
+            (!ctx->active_filter_group || ctx->atlas.subpixel_is_r8);
+    }
+};
+
+static TextRasterGrid text_raster_grid(Context* ctx) noexcept {
+    const auto* layer = ctx->active_render_layer;
+    if (!layer) return {{}, ctx->active_ui->pixel_snap};
+    resolve_layer_chain(ctx, layer, ctx->active_ui->dpi_scale);
+    return {layer->resolved_offset_px, ctx->active_ui->pixel_snap && !layer->resolved_animating &&
+        std::fabs(layer->resolved_rotation_rad) <= 1e-4f &&
+        std::fabs(layer->resolved_scale.x - 1.f) <= 1e-5f && std::fabs(layer->resolved_scale.y - 1.f) <= 1e-5f};
+}
+
 static bool emit_hinted_glyph_quad(
     Context* ctx, uint64_t key_prefix, uint32_t glyph_id, float raw_x, float y,
     const ClipEntry& clip_px, Color tint, const TextWipeParams* wipe = nullptr) noexcept
 {
-    const float qx = std::round(raw_x * 4.0f);
+    const auto offset = ctx->active_render_layer ? ctx->active_render_layer->resolved_offset_px : Vec2{};
+    const float qx = std::round((raw_x + offset.x) * 4.0f);
     if (!(qx >= static_cast<float>(INT32_MIN) && qx < static_cast<float>(INT32_MAX))) return false;
     const int32_t quarter_px = static_cast<int32_t>(qx);
     const float floor_x = static_cast<float>(quarter_px >> 2);
@@ -2036,8 +2024,8 @@ static bool emit_hinted_glyph_quad(
     const Vec2 uv0 = {static_cast<float>(glyph->tile_x) * inv_aw, static_cast<float>(glyph->tile_y) * inv_ah};
     const Vec2 uv1 = {static_cast<float>(glyph->tile_x + glyph->width_px) * inv_aw,
                       static_cast<float>(glyph->tile_y + glyph->height_px) * inv_ah};
-    const float gx = floor_x + glyph->bearing_x;
-    const float gy = y - glyph->bearing_y_top;
+    const float gx = floor_x + glyph->bearing_x - offset.x;
+    const float gy = std::round(y + offset.y) - offset.y - glyph->bearing_y_top;
     const float gw = static_cast<float>(glyph->width_px);
     const float gh = static_cast<float>(glyph->height_px);
     Prim p = Prim::make_glyph({gx, gy, gw, gh}, clip_px.rect, tint, uv0, uv1, 0u, clip_px.radius, PrimFlag_StemDarken);
@@ -2109,21 +2097,14 @@ static void emit_slug_outline_quad(
     float baseline_y_px, float x_offset_em, float y_offset_em, const ClipEntry& clip_px,
     Color tint, bool color_layer, const TextWipeParams* wipe) noexcept
 {
-    const auto* layer = ctx->active_render_layer;
-    if (layer) resolve_layer_chain(ctx, layer, ctx->active_ui->dpi_scale);
-    const bool layer_rotated = layer && std::fabs(layer->resolved_rotation_rad) > 1e-4f;
-    const bool snap_glyph = ctx->active_ui->pixel_snap && !(layer && (layer->resolved_animating || layer_rotated));
-    if (snap_glyph) baseline_y_px = std::round(baseline_y_px);
+    const TextRasterGrid grid = text_raster_grid(ctx);
+    baseline_y_px = grid.baseline(baseline_y_px);
     const float scale_px = ctx->atlas.slots[slot_idx].scale_1px * phys_px;
-    const float dpi = ctx->active_ui->dpi_scale > 0.0f ? ctx->active_ui->dpi_scale : 1.0f;
-    const bool layer_scaled = layer && (std::fabs(layer->resolved_scale.x - 1.0f) > 1e-3f ||
-                                       std::fabs(layer->resolved_scale.y - 1.0f) > 1e-3f);
-    const bool filter_allows_hinted = !ctx->active_filter_group || ctx->atlas.subpixel_is_r8;
-    if (ctx->atlas.hinted_small_text && filter_allows_hinted && !color_layer && phys_px / dpi <= 24.5f && snap_glyph && !layer_scaled) {
+    if (!color_layer && grid.hinted(ctx, phys_px / ctx->active_ui->dpi_scale)) {
         const uint64_t key_prefix = prepare_hinted_glyph_key(ctx->atlas, slot_idx, phys_px);
         if (key_prefix &&
             emit_hinted_glyph_quad(ctx, key_prefix, glyph_id, pen_x_px + x_offset_em * scale_px,
-                                  std::round(baseline_y_px - y_offset_em * scale_px), clip_px, tint, wipe)) return;
+                                  baseline_y_px - y_offset_em * scale_px, clip_px, tint, wipe)) return;
     }
     emit_unhinted_outline_quad(ctx, slot_idx, glyph_id, scale_px, pen_x_px, baseline_y_px,
                               x_offset_em, y_offset_em, clip_px, tint, color_layer, wipe);
@@ -2425,10 +2406,9 @@ void emit_rich_text_command(
     const float top_lead = (content_h > 0.0f) ? (0.5f * (cmd->bounds.h - content_h)) : 0.0f;
     const float line_top_px = cmd->bounds.y * dpi;
     const float line_bot_px = (cmd->bounds.y + cmd->bounds.h) * dpi;
-    const bool snap_text = ctx->active_ui->pixel_snap &&
-        !(ctx->active_render_layer && ctx->active_render_layer->resolved_animating);
+    const TextRasterGrid grid = text_raster_grid(ctx);
     const float raw_baseline_y = (cmd->bounds.y + top_lead + rich->max_ascent_px) * dpi;
-    const float baseline_y_px = snap_text ? std::round(raw_baseline_y) : raw_baseline_y;
+    const float baseline_y_px = grid.baseline(raw_baseline_y);
 
     struct RichLineSeg {
         const RichSpanInternal* sp = nullptr;
@@ -2754,10 +2734,7 @@ void emit_rich_text_command(
             const bool has_kern = af->has_kern_table != 0u;
             const float scale_1px = slot.scale_1px;
             const float scale_px = scale_1px * phys_px;
-            const bool flat_hinted = !ctx->active_render_layer && snap_text &&
-                ctx->atlas.hinted_small_text && (!ctx->active_filter_group || ctx->atlas.subpixel_is_r8) &&
-                (phys_px / dpi <= 24.5f);
-            const uint64_t key_prefix = flat_hinted
+            const uint64_t key_prefix = grid.hinted(ctx, phys_px / dpi)
                 ? prepare_hinted_glyph_key(ctx->atlas, ch.ascii_slot, phys_px)
                 : 0ull;
             ellipsis_span = sp;
@@ -2768,11 +2745,7 @@ void emit_rich_text_command(
                 const uint8_t a = static_cast<uint8_t>(static_cast<uint8_t>(ch.ascii_ptr[ci]) - AsciiFastFont::kFirst);
                 if (a != 0u) {
                     const uint32_t gid = af->glyph_id[a];
-                    if (key_prefix) {
-                        if (!emit_hinted_glyph_quad(ctx, key_prefix, gid, gx, baseline_y_px, effective_clip, sp->color)) {
-                            emit_unhinted_outline_quad(ctx, ch.ascii_slot, gid, scale_px, gx, baseline_y_px, 0.0f, 0.0f, effective_clip, sp->color);
-                        }
-                    } else {
+                    if (!key_prefix || !emit_hinted_glyph_quad(ctx, key_prefix, gid, gx, baseline_y_px, effective_clip, sp->color)) {
                         emit_unhinted_outline_quad(ctx, ch.ascii_slot, gid, scale_px, gx, baseline_y_px, 0.0f, 0.0f, effective_clip, sp->color);
                     }
                 }
@@ -2908,13 +2881,11 @@ void emit_text_command(
     const float phys_px = logical_font_px * dpi;
     const float ascender_px = primary.ascent_em * phys_px;
     const float line_top_px = cmd->bounds.y * dpi;
-    const bool snap_text = ctx->active_ui->pixel_snap &&
-        !(ctx->active_render_layer && ctx->active_render_layer->resolved_animating);
-    const float baseline_y = snap_text ? std::round(line_top_px + ascender_px) : (line_top_px + ascender_px);
+    const TextRasterGrid grid = text_raster_grid(ctx);
+    const float baseline_y = grid.baseline(line_top_px + ascender_px);
     const float letter_spacing_px = td.letter_spacing * dpi;
     const float tab_advance_px = 4.0f * primary.space_advance_em * phys_px + letter_spacing_px;
-    const bool flat_hinted = !ctx->active_render_layer && snap_text && ctx->atlas.hinted_small_text &&
-        (!ctx->active_filter_group || ctx->atlas.subpixel_is_r8) && phys_px / dpi <= 24.5f;
+    const bool flat_hinted = grid.hinted(ctx, logical_font_px);
 
     const Color tint = td.text_color;
 
@@ -2939,7 +2910,8 @@ void emit_text_command(
         ctx->active_ot_feature_count = prev_ot_count;
         return;
     }
-    float pen_x = snap_text ? std::round(cmd->bounds.x * dpi) : (cmd->bounds.x * dpi);
+    float pen_x = cmd->bounds.x * dpi;
+    if (grid.aligned) pen_x = std::round(pen_x + grid.offset.x) - grid.offset.x;
     const uint32_t ulen = static_cast<uint32_t>(len);
     if (flat_hinted && !primary.has_color_emoji && td.opentype_flags == 0u && td.font_feature_count == 0u) {
         if (AsciiFastFont* af = ascii_fast_font_for_run(ctx, primary_slot, chars, ulen)) {
@@ -3015,7 +2987,7 @@ void emit_text_command(
             ? prepare_hinted_glyph_key(ctx->atlas, primary_slot, phys_px) : 0u;
         for (const ShapedGlyph& g : glyphs) {
             if (key_prefix && g.font_slot == primary_slot) {
-                const float y = g.y_offset_em == 0.0f ? baseline_y : std::round(baseline_y - g.y_offset_em * scale_px);
+                const float y = baseline_y - g.y_offset_em * scale_px;
                 if (!emit_hinted_glyph_quad(ctx, key_prefix, g.glyph_id, pen_x + g.x_offset_em * scale_px, y, clip, tint)) {
                     emit_unhinted_outline_quad(ctx, g.font_slot, g.glyph_id, scale_px, pen_x, baseline_y,
                                               g.x_offset_em, g.y_offset_em, clip, tint);

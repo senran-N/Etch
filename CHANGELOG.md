@@ -11,6 +11,29 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-13
+
+Patch release (`ETCH_ABI_VERSION = 1`). Rebuild C++ consumers with the updated control descriptors.
+
+- Negotiate linear SDR and presentation mode when the Windows SDK first claims a window. Reuse a matching live Vulkan swapchain and reconfigure secondary windows when promoted.
+- Let a fresh headless context borrow a caller-owned SDL GPU device without sharing UI state or changing the C descriptor layout. Destroy borrowers before resetting or destroying the device.
+- Reuse validated D3D12 graphics pipeline blobs across executable locations in the Windows SDK. Bound disk slots, validate adapter/driver and shader state, and release serialized root signatures after use.
+- Size GPU streams from the first recorded frame, keep device-only access free of frame buffers and atlases, and reserve the white fallback upload for shader surfaces with unresolved inputs.
+- Build Windows CI against the pinned SDL SDK. Match D3D12 probe and renderer power preferences, grow shader-visible heaps with demand, and release Vulkan loader and instance ownership on failed probes as well as normal shutdown.
+- Shorten the shared critically damped overlay transition so dialogs and menus become readable sooner, with the same first-frame wake protection and reduced-motion behavior.
+
+- Align plain text, rich ASCII runs and clip bounds after layer translation. Match real system weights for custom primary fonts and invalidate sibling lookups when a font slot is replaced.
+- Rasterize Windows grayscale text directly to R8, keep single-channel coverage consistent with moving outlines and icons, and resolve strong fallback faces for supported system families. Restore clear control edges, remove the default focus glow, and keep color-only hover from changing text rasterizers.
+- Integrate rounded edge coverage over the pixel footprint in linear light. Composite overlapping canvas fills before clipping, retain the original radii under scrolling, and share unblurred intermediates between disjoint lists. Regenerate native and WebGPU shader artifacts.
+
+- Add type metrics, contrast-checked tone pairs, themed surfaces and role-based motion recipes for native and C99 callers. Derive ambient and contact shadows from the actual theme. Reveal changing content in stable slots; bound wake-up travel for layout and presence animations.
+
+- Separate checkbox and switch target geometry from their painted indicators. Control metrics now include mark, track and minimum target dimensions. Share binary selection progress via `choice_progress` / `etch_choice_progress`, sampled once per ID and frame. Retain intrinsic control entry points.
+
+- Interpolate hover and press fills in premultiplied Oklab, preserve velocity on reversal, and animate retained layout rows. A tooltip chooses its own foreground and skips blank labels. Add `press_background` and `press_border_color` to the versioned box descriptor and expose `interaction_feedback` for synchronized custom content.
+
+- Split standard buttons into a composable shell and native behavior, shared by C++ and C99 consumers. Expose `Color::readable_on` / `etch_color_readable_on` for high-contrast foregrounds on opaque fills. Add coordinated control metrics for fields and actions, soften dark hairlines and distinguish enabled placeholders from disabled text.
+
 ## [0.2.1] - 2026-12-10
 
 Patch release (`ETCH_ABI_VERSION = 1`, C99 ABI binary-compatible with `0.2.0`).

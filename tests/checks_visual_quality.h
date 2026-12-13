@@ -13,6 +13,67 @@ inline bool verify_visual_quality_cpu() noexcept {
     const auto check = [&](bool pass, int line) noexcept {
         if (!pass) { ok=false; std::fprintf(stderr,"visual quality line %d failed\n",line); }
     };
+    // Subpixel layout must not resample a stationary UI glyph, even while the
+    // parent is tweening color. Geometric motion uses vectors until it rests.
+    for (float dpi : {1.f, 1.25f, 1.5f, 2.f}) {
+        for (int phase = 0; phase < 4; ++phase) {
+            begin_frame(ctx, {.viewport_w=520, .viewport_h=120, .dpi_scale=dpi, .dt_seconds=1.f/60.f,
+                              .pointer_pos=phase ? Vec2{22,12} : Vec2{-1,-1}});
+            const bool moving = phase == 2;
+            if (moving) push_layer({.translate={.25f,.4f}, .animating=true});
+            begin_box({.id=id("quality.ink"), .width=Sizing::fixed(220), .height=Sizing::fixed(32),
+                       .padding=Padding::xy(8.f,0.f), .align_y=AlignY::Center,
+                       .background=Color::white(), .border_color=Color::black(), .border_width=1.f,
+                       .radius=Corners::all(6), .hover_background=Color::rgb_hex(0xE5EBFA), .animate_layout=true});
+            text(str_lit("Library 018"), {.font_size_px=14, .wrap=false});
+            end_box();
+            if (moving) pop_layer();
+            end_frame(ctx);
+            unsigned bitmaps = 0, outlines = 0;
+            for (const auto& p : frame_prims(ctx)) {
+                const auto kind = static_cast<PrimKind>(p.style.x & 15u);
+                if (kind == PrimKind::Glyph) {
+                    ++bitmaps;
+                    check(p.bounds.x == std::round(p.bounds.x) && p.bounds.y == std::round(p.bounds.y), __LINE__);
+                }
+                if (kind == PrimKind::SlugGlyph) ++outlines;
+            }
+            check(moving ? outlines > 0 && !bitmaps : bitmaps > 0 && !outlines, __LINE__);
+        }
+    }
+    // A static fractional translation and its equivalent in layout space
+    // must produce the same glyph quads and clip edges. Include rich ASCII:
+    // its fast path must follow the same raster policy as a shaped run.
+    for (float dpi : {1.f, 1.25f, 1.5f, 2.f}) {
+        Vec4 quads[24]{};
+        unsigned before = 0;
+        for (bool layer : {false, true}) {
+            begin_frame(ctx, {.viewport_w=540,.viewport_h=128,.dpi_scale=dpi});
+            constexpr float left = 7.375f;
+            box({.width=Sizing::fixed(layer ? 0.f : left),.height=Sizing::fixed(1)});
+            if (layer) push_layer({.translate={left,0}});
+            begin_box({.width=Sizing::fixed(240),.height=Sizing::fixed(44),.clip_children=true});
+            text(str_lit("Read"), {.font_size_px=14,.wrap=false});
+            text_spans({{.text=str_lit("Inbox"),.font_size_px=14}});
+            end_box();
+            if (layer) pop_layer();
+            end_frame(ctx);
+            unsigned count = 0;
+            for (const auto& p : frame_prims(ctx)) {
+                const auto kind = static_cast<PrimKind>(p.style.x & 15u);
+                if (kind == PrimKind::SlugGlyph) check(false, __LINE__);
+                if (kind != PrimKind::Glyph) continue;
+                if (count >= 24u) { check(false, __LINE__); break; }
+                if (!layer) quads[count] = p.bounds;
+                check(p.bounds.x == std::round(p.bounds.x) && p.bounds.y == std::round(p.bounds.y), __LINE__);
+                check(p.clip.x == std::round(left*dpi), __LINE__);
+                check(p.bounds.x == quads[count].x && p.bounds.y == quads[count].y, __LINE__);
+                ++count;
+            }
+            if (!layer) before = count;
+            check(count == 9u && count == before, __LINE__);
+        }
+    }
     check(!set_font_tabular_numbers(nullptr,kFontSans,true),__LINE__);
     check(!set_font_tabular_numbers(ctx,kMaxFontSlots,true),__LINE__);
     // The bundled metric-only font is deliberately proportional with tnum off.

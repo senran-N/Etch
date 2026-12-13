@@ -49,14 +49,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\vcpkg_installed
-          key: vcpkg-win-x64-sdl3-harfbuzz-v1
+          key: vcpkg-win-x64-harfbuzz-v2
 
-      - name: Install SDL3 and HarfBuzz via vcpkg
+      - name: Install HarfBuzz via vcpkg
         if: steps.cache-vcpkg.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install sdl3 harfbuzz `
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install harfbuzz `
             --vcpkg-root "$env:VCPKG_INSTALLATION_ROOT" `
             --triplet x64-windows `
             --x-install-root=C:\vcpkg_installed
@@ -64,9 +64,14 @@ jobs:
       - name: Configure (Release)
         shell: pwsh
         run: |
+          cmake -S tools/windows-sdl3 -B build-sdl -G Ninja -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-sdl --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $vcpkgRoot = ($env:VCPKG_INSTALLATION_ROOT -replace '\\', '/')
           cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DSDL3_DIR="$PWD/build-sdl/install/cmake" `
             -DCMAKE_TOOLCHAIN_FILE="$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_INSTALLED_DIR="C:/vcpkg_installed" `
             -DVCPKG_TARGET_TRIPLET=x64-windows `

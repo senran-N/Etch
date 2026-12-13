@@ -15,43 +15,67 @@ For declarative TypeScript/TSX authoring with instant hot reload, streaming Mark
 ```cpp
 #include <etch/etch.h>
 #include <SDL3/SDL.h>
+#include <cstdio>
 
 int main() {
     if (!SDL_Init(SDL_INIT_VIDEO)) return 1;
-
-    SDL_Window* win = etch::create_desktop_window("Hello Etch", 720, 460, SDL_WINDOW_RESIZABLE);
-    etch::Context* ctx = etch::create_context({.window = win});
-    int count = 0;
+    SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN;
+#if !defined(__APPLE__)
+    flags |= SDL_WINDOW_BORDERLESS;
+#endif
+    auto* win = etch::create_desktop_window("Notebook", 720, 460, flags);
+    if (!win) return 1;
+    auto* ctx = etch::create_context({.window = win});
+    if (!ctx) return 1;
+    etch::set_window_chrome({.enabled = true}, win);
+    etch::set_desktop_window_min_size(win, 320, 200);
+    bool first = true;
+    unsigned count = 0;
     uint64_t prev = SDL_GetTicksNS();
-
     for (bool running = true; running;) {
         SDL_Event ev;
-        if (!etch::wait_events(ctx, &ev)) break; // Sleeps at 0% CPU when idle
-        do {
-            etch::process_event(ctx, ev);
-            if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
-                running = false;
-        } while (SDL_PollEvent(&ev));
-        if (!running) break;
-
-        uint64_t now = SDL_GetTicksNS();
-        float dt = float(double(now - prev) / 1e9);
+        // A tooltip deadline or an animation can wake us without a new event.
+        if (!first && etch::wait_events(ctx, &ev)) {
+            do {
+                etch::process_event(ctx, ev);
+                if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+                    running = false;
+            } while (SDL_PollEvent(&ev));
+        }
+        if (!running || (!first && !etch::needs_redraw(ctx))) continue;
+        const uint64_t now = SDL_GetTicksNS();
+        etch::begin_window_frame(ctx, win, float(double(now - prev) / 1e9));
         prev = now;
-
-        etch::begin_window_frame(ctx, win, dt);
+        const auto surface = etch::theme().bg_surface;
         ETCH_BOX({.axis = etch::Axis::Col, .width = etch::Sizing::grow(),
-                  .height = etch::Sizing::grow(), .padding = etch::Padding::all(24), .gap = 12}) {
-            etch::text(etch::str_lit("Native GPU UI, Zero Browser Overhead"),
-                       {.font_size_px = 20, .font_id = etch::kFontSemiBold});
-            if (etch::button({.id = etch::id("inc"), .label = etch::str_lit("Increment"),
-                              .variant = etch::ButtonVariant::Primary})) {
-                ++count;
+                  .height = etch::Sizing::grow(), .background = surface}) {
+            if (etch::begin_title_bar({.background = surface, .show_bottom_border = false})) {
+                etch::text("Notebook", {.font_size_px = 13, .font_id = etch::kFontMedium});
+                etch::box({.width = etch::Sizing::grow()});
+#if !defined(__APPLE__)
+                etch::window_caption_buttons();
+#endif
+                etch::end_title_bar();
+            }
+            ETCH_BOX({.width = etch::Sizing::grow(), .padding = etch::Padding::all(24),
+                      .gap = 12, .align_y = etch::AlignY::Center}) {
+                const auto action = etch::id("add");
+                if (etch::button({.id = action, .label = "Add", .variant = etch::ButtonVariant::Primary}))
+                    ++count;
+                etch::set_tooltip(action, etch::str_lit("Add another note"));
+                char status[64];
+                std::snprintf(status, sizeof(status), "Notes: %u", count);
+                etch::text(etch::str_cstr(status));
             }
         }
         etch::end_window_frame(ctx);
-        etch::render_window(ctx);
+        if (!etch::render_window(ctx, surface)) break;
+        if (first) {
+            if (!SDL_ShowWindow(win)) break;
+            first = false;
+            etch::request_redraw(ctx);
+        }
     }
-
     etch::destroy_context(ctx);
     SDL_DestroyWindow(win);
     SDL_Quit();
@@ -82,6 +106,8 @@ flowchart LR
 
 ### Core Capabilities
 
+- **Composable controls**: Use `button()` directly or compose content over `button_base()` and `button_behavior()`. Fields and actions share `control_metrics()`; custom opaque button fills receive a contrast-aware foreground. See the [control example](docs/QUICKSTART.md).
+
 - **Layout & True Occlusion**: Two-pass Flexbox (wrapping, proportional `flex_grow`, typographic baseline alignment), 2D CSS-style Grid tracks (explicit `col_start`/`row_start`, `z_index`-ordered overlapping cells, dense auto-placement), out-of-flow `Absolute` / `Fixed` / `Sticky` inset positioning, floating anchors, dirty-subtree replay caching, and a single 2×3 inverse-affine hitbox tree governing pointer events, OS drop targets, and custom window chrome.
 - **Adaptive Hybrid Typography, Vectors & Native Media**: HarfBuzz OpenType shaping, variable-font axes, UAX #9 BiDi with visual caret movement, Unicode 17 GB9c grapheme clusters, CJK/Kinsoku line breaking, color emoji, animated GIF/WebP image playback (frame deadlines, reduced-motion freeze, hidden-surface suspension), and `VideoSurface` / opt-in native video decoders (`ETCH_ENABLE_NATIVE_VIDEO=ON`: Media Foundation, AVFoundation, GStreamer) with synchronized native PCM audio output (`video_surface_audio` / `etch_video_surface_audio`). Small axis-aligned UI text batches across colors in a single draw call via a hinted grayscale atlas (with opt-in LCD subpixel rendering); large, scaled, or rotated text, SVG icons, built-in Lucide icons, and stroked/even-odd paths evaluate directly on the GPU via Slug quadratic Beziers.
 - **Materials & Physical Motion**: Perceptual Oklch/Oklab themes, multi-layer and inset analytic shadows, multi-stop Oklab gradients, optical Kawase backdrop blur (`BlurGlass`), custom `ShaderSurface` passes, and analytic damped springs with pointer-velocity handoff, shared-element `hero_id` glides, `<Presence>` exit motion, and container-level FLIP (`animate_children`).
@@ -96,9 +122,17 @@ Requires **CMake 3.24+**, a **C++20** compiler, **Ninja**, **SDL3 (3.4.0+)**, an
 
 ### Windows (VS 2022 x64 Native Tools Command Prompt)
 
+The Windows release workflow uses Etch's SDL SDK. Build it once and pass the
+same `SDL3_DIR` to Etch and Inlay. Git applies the GPU changes to the verified
+SDL source archive. For offline builds, pass `-DETCH_SDL_SOURCE=C:/path/to/SDL.tar.gz`
+to the first CMake command. The archive must match the pinned SHA-256.
+
 ```bat
-vcpkg install sdl3:x64-windows harfbuzz:x64-windows
+vcpkg install harfbuzz:x64-windows
+cmake -S tools/windows-sdl3 -B .ci/windows-sdl3 -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build .ci/windows-sdl3 --parallel
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release ^
+  -DSDL3_DIR="%CD%/.ci/windows-sdl3/install/cmake" ^
   -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake" ^
   -DVCPKG_TARGET_TRIPLET=x64-windows -DETCH_BUILD_EXAMPLES=ON -DETCH_BUILD_TESTS=ON
 cmake --build build --parallel
@@ -106,21 +140,28 @@ ctest --test-dir build --output-on-failure
 build\etch_showcase.exe
 ```
 
-The patched SDL 3.4.22 package reduces D3D12 startup work, starts Vulkan
-memory pools with smaller allocations, and skips busy Vulkan swapchain images
-when acquiring for a secondary window. Build it and select it with `SDL3_DIR`
-in a fresh Etch build. The package uses Git and downloads the pinned SDL
-source. Use the same HarfBuzz setup as above.
+The SDK reuses a compatible D3D12 probe device and grows the descriptor pool
+with command-buffer demand. Vulkan balances loader references, grows memory
+pages on demand and skips busy secondary-window images. Etch requests a linear
+SDR swapchain and the window's preferred presentation mode at first claim. The
+SDK selects supported settings before allocating render-target views. The
+ordinary SDL configuration path also handles existing claims and promotion of
+a secondary window to the main window.
 
-```bat
-cmake -S tools/windows-sdl3 -B .ci/windows-sdl3 -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build .ci/windows-sdl3 --parallel
-cmake -S . -B .ci/etch-gpu -G Ninja -DCMAKE_BUILD_TYPE=Release ^
-  -DSDL3_DIR="%CD%/.ci/windows-sdl3/install/cmake" ^
-  -DCMAKE_TOOLCHAIN_FILE="%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake" ^
-  -DVCPKG_TARGET_TRIPLET=x64-windows
-cmake --build .ci/etch-gpu --parallel
-```
+To use an external SDL SDK, point `SDL3_DIR` to its CMake package instead. CMake caches this path;
+reconfigure each build directory when switching SDKs.
+
+On supported Windows D3D12 devices, the Etch SDK stores driver-produced graphics
+pipeline blobs in `%LOCALAPPDATA%\Etch.D3D12`. An empty store still compiles
+pipelines. Later processes can reuse matching entries after moving an application
+or updating its executable. The cache key covers the adapter and driver, compiled
+shaders, serialized root signature and rendering state. A miss, rejected blob,
+unsupported layout or unwritable directory falls back to native creation. Debug
+and custom Agility SDK sessions bypass the store. Set `ETCH_D3D12_CACHE_DIR` to an
+existing absolute local directory to use a private store there, or `0` to disable
+it. Cache files are local to the machine and are not part of an app bundle.
+
+For offscreen batches, [borrow a device](docs/QUICKSTART.md) across fresh headless contexts with `etch_borrow_gpu_device`. The caller retains ownership.
 
 ### Linux (Debian / Ubuntu)
 

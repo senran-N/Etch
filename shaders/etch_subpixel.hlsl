@@ -141,12 +141,7 @@ float4 ps_main(VSOut input) : SV_Target0
         }
         if ((flags & ETCH_FLAG_STEM_DARKEN) != 0u && cov > 0.0f)
         {
-            // Polarity-calibrated stem darkening: prevents thin/spindly dark-on-light text in linear blending
-            // and gently trims light-on-dark halo bloat.
-            float dark_factor = saturate(1.0f - 2.0f * srgb_luma);
-            float light_trim = saturate(2.0f * srgb_luma - 1.0f) * 0.16f;
-            cov = lerp(cov, pow(cov, 0.74f), dark_factor * 0.85f);
-            cov = lerp(cov, cov * cov, light_trim);
+            cov = etch_ink_coverage(cov, srgb_luma);
         }
         float a = saturate(cov * glyph_col.a * clip_cov);
         float3 rgb = ((flags & ETCH_GLOBAL_MANUAL_SRGB) != 0u)

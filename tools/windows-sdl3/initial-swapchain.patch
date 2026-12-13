@@ -1,0 +1,260 @@
+--- a/src/gpu/SDL_sysgpu.h
++++ b/src/gpu/SDL_sysgpu.h
+@@ -38,6 +38,18 @@
+ #define MAX_COLOR_TARGET_BINDINGS      8
+ #define MAX_PRESENT_COUNT              16
+ #define MAX_FRAMES_IN_FLIGHT           3
++
++// Etch's optional window-scoped request is valid only during the initial claim.
++// Unrecognized values retain SDL's normal SDR + VSYNC defaults.
++static inline bool SDL_GPU_GetLinearPresentPreference(SDL_Window *window, SDL_GPUPresentMode *mode)
++{
++    const Sint64 value = SDL_GetNumberProperty(SDL_GetWindowProperties(window), "Etch.gpu.linearPresentMode", -1);
++    if (value != SDL_GPU_PRESENTMODE_VSYNC && value != SDL_GPU_PRESENTMODE_MAILBOX) {
++        return false;
++    }
++    *mode = (SDL_GPUPresentMode)value;
++    return true;
++}
+
+ // Common Structs
+
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -6616,20 +6616,15 @@
+     return true;
+ }
+
+-static bool D3D12_SupportsSwapchainComposition(
+-    SDL_GPURenderer *driverData,
+-    SDL_Window *window,
++#if !defined(SDL_PLATFORM_XBOXONE) && !defined(SDL_PLATFORM_XBOXSERIES)
++static bool D3D12_INTERNAL_SupportsComposition(
++    D3D12Renderer *renderer,
++    IDXGISwapChain3 *swapchain,
+     SDL_GPUSwapchainComposition swapchainComposition)
+ {
+-#if defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES)
+-    // FIXME: HDR support would be nice to add, but it seems complicated...
+-    return swapchainComposition == SDL_GPU_SWAPCHAINCOMPOSITION_SDR ||
+-           swapchainComposition == SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR;
+-#else
+-    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+     DXGI_FORMAT format;
+     D3D12_FEATURE_DATA_FORMAT_SUPPORT formatSupport;
+-    Uint32 colorSpaceSupport;
++    Uint32 colorSpaceSupport = 0;
+     HRESULT res;
+
+     format = SwapchainCompositionToTextureFormat[swapchainComposition];
+@@ -6649,25 +6644,39 @@
+         return false;
+     }
+
++    // Check the color space support if necessary
++    if (swapchainComposition != SDL_GPU_SWAPCHAINCOMPOSITION_SDR) {
++        res = IDXGISwapChain3_CheckColorSpaceSupport(
++            swapchain,
++            SwapchainCompositionToColorSpace[swapchainComposition],
++            &colorSpaceSupport);
++
++        if (FAILED(res) || !(colorSpaceSupport & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
++            return false;
++        }
++    }
++    return true;
++}
++#endif
++
++static bool D3D12_SupportsSwapchainComposition(
++    SDL_GPURenderer *driverData,
++    SDL_Window *window,
++    SDL_GPUSwapchainComposition swapchainComposition)
++{
++#if defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES)
++    // FIXME: HDR support would be nice to add, but it seems complicated...
++    return swapchainComposition == SDL_GPU_SWAPCHAINCOMPOSITION_SDR ||
++           swapchainComposition == SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR;
++#else
++    D3D12Renderer *renderer = (D3D12Renderer *)driverData;
+     D3D12WindowData *windowData = D3D12_INTERNAL_FetchWindowData(window);
+     if (windowData == NULL) {
+         SET_STRING_ERROR_AND_RETURN("Must claim window before querying swapchain composition support!", false);
+     }
+
+-    // Check the color space support if necessary
+-    if (swapchainComposition != SDL_GPU_SWAPCHAINCOMPOSITION_SDR) {
+-        IDXGISwapChain3_CheckColorSpaceSupport(
+-            windowData->swapchain,
+-            SwapchainCompositionToColorSpace[swapchainComposition],
+-            &colorSpaceSupport);
+-
+-        if (!(colorSpaceSupport & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) {
+-            return false;
+-        }
+-    }
++    return D3D12_INTERNAL_SupportsComposition(renderer, windowData->swapchain, swapchainComposition);
+ #endif
+-
+-    return true;
+ }
+
+ static bool D3D12_SupportsPresentMode(
+@@ -7066,6 +7075,14 @@
+         (void **)&swapchain3);
+     IDXGISwapChain1_Release(swapchain);
+     CHECK_D3D12_ERROR_AND_RETURN("Could not create IDXGISwapChain3", false);
++
++    // SDR and SDR_LINEAR use the same DXGI buffer format. Check the real
++    // swapchain before choosing the render-target view and blit pipelines.
++    if (swapchainComposition == SDL_GPU_SWAPCHAINCOMPOSITION_SDR &&
++        SDL_GPU_GetLinearPresentPreference(windowData->window, &presentMode) &&
++        D3D12_INTERNAL_SupportsComposition(renderer, swapchain3, SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR)) {
++        swapchainComposition = SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR;
++    }
+
+     if (swapchainComposition != SDL_GPU_SWAPCHAINCOMPOSITION_SDR) {
+         // Support already verified if we hit this block
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -4656,6 +4656,41 @@
+     return false;
+ }
+
++static VkFormat VULKAN_INTERNAL_SurfaceFormat(
++    SDL_GPUSwapchainComposition composition,
++    const SwapchainSupportDetails *support)
++{
++    const VkColorSpaceKHR space = SwapchainCompositionToColorSpace[composition];
++    VkFormat format = SwapchainCompositionToFormat[composition];
++    if (VULKAN_INTERNAL_VerifySwapSurfaceFormat(format, space, support->formats, support->formatsLength)) {
++        return format;
++    }
++    format = SwapchainCompositionToFallbackFormat[composition];
++    if (format != VK_FORMAT_UNDEFINED &&
++        VULKAN_INTERNAL_VerifySwapSurfaceFormat(format, space, support->formats, support->formatsLength)) {
++        return format;
++    }
++    return VK_FORMAT_UNDEFINED;
++}
++
++static void VULKAN_INTERNAL_SelectInitialParameters(WindowData *windowData, const SwapchainSupportDetails *support)
++{
++    SDL_GPUPresentMode preferred;
++    if (!SDL_GPU_GetLinearPresentPreference(windowData->window, &preferred)) {
++        return;
++    }
++    if (VULKAN_INTERNAL_SurfaceFormat(SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR, support) != VK_FORMAT_UNDEFINED) {
++        windowData->swapchainComposition = SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR;
++    }
++    if (preferred == SDL_GPU_PRESENTMODE_MAILBOX) {
++        if (VULKAN_INTERNAL_VerifySwapPresentMode(VK_PRESENT_MODE_MAILBOX_KHR, support->presentModes, support->presentModesLength)) {
++            windowData->presentMode = SDL_GPU_PRESENTMODE_MAILBOX;
++        } else if (VULKAN_INTERNAL_VerifySwapPresentMode(VK_PRESENT_MODE_IMMEDIATE_KHR, support->presentModes, support->presentModesLength)) {
++            windowData->presentMode = SDL_GPU_PRESENTMODE_IMMEDIATE;
++        }
++    }
++}
++
+ /* It would be nice if VULKAN_INTERNAL_CreateSwapchain could return a bool.
+  * Unfortunately, some Win32 NVIDIA drivers are stupid
+  * and will return surface extents of (0, 0)
+@@ -4668,7 +4703,8 @@
+
+ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
+     VulkanRenderer *renderer,
+-    WindowData *windowData)
++    WindowData *windowData,
++    bool initialClaim)
+ {
+     VkResult vulkanResult;
+     VkSwapchainCreateInfoKHR swapchainCreateInfo;
+@@ -4689,28 +4725,14 @@
+         return false;
+     }
+
+-    // Verify that we can use the requested composition and present mode
+-    windowData->format = SwapchainCompositionToFormat[windowData->swapchainComposition];
++    if (initialClaim) {
++        VULKAN_INTERNAL_SelectInitialParameters(windowData, &swapchainSupportDetails);
++    }
++    windowData->format = VULKAN_INTERNAL_SurfaceFormat(windowData->swapchainComposition, &swapchainSupportDetails);
+     windowData->colorSpace = SwapchainCompositionToColorSpace[windowData->swapchainComposition];
+     windowData->swapchainSwizzle = SwapchainCompositionSwizzle[windowData->swapchainComposition];
+-    windowData->usingFallbackFormat = false;
+-
+-    hasValidSwapchainComposition = VULKAN_INTERNAL_VerifySwapSurfaceFormat(
+-        windowData->format,
+-        windowData->colorSpace,
+-        swapchainSupportDetails.formats,
+-        swapchainSupportDetails.formatsLength);
+-
+-    if (!hasValidSwapchainComposition) {
+-        // Let's try again with the fallback format...
+-        windowData->format = SwapchainCompositionToFallbackFormat[windowData->swapchainComposition];
+-        windowData->usingFallbackFormat = true;
+-        hasValidSwapchainComposition = VULKAN_INTERNAL_VerifySwapSurfaceFormat(
+-            windowData->format,
+-            windowData->colorSpace,
+-            swapchainSupportDetails.formats,
+-            swapchainSupportDetails.formatsLength);
+-    }
++    windowData->usingFallbackFormat = windowData->format != SwapchainCompositionToFormat[windowData->swapchainComposition];
++    hasValidSwapchainComposition = windowData->format != VK_FORMAT_UNDEFINED;
+
+     hasValidPresentMode = VULKAN_INTERNAL_VerifySwapPresentMode(
+         SDLToVK_PresentMode[windowData->presentMode],
+@@ -9881,21 +9903,7 @@
+             surface,
+             &supportDetails)) {
+
+-        result = VULKAN_INTERNAL_VerifySwapSurfaceFormat(
+-            SwapchainCompositionToFormat[swapchainComposition],
+-            SwapchainCompositionToColorSpace[swapchainComposition],
+-            supportDetails.formats,
+-            supportDetails.formatsLength);
+-
+-        if (!result) {
+-            // Let's try again with the fallback format...
+-            result = VULKAN_INTERNAL_VerifySwapSurfaceFormat(
+-                SwapchainCompositionToFallbackFormat[swapchainComposition],
+-                SwapchainCompositionToColorSpace[swapchainComposition],
+-                supportDetails.formats,
+-                supportDetails.formatsLength);
+-        }
+-
++        result = VULKAN_INTERNAL_SurfaceFormat(swapchainComposition, &supportDetails) != VK_FORMAT_UNDEFINED;
+         SDL_free(supportDetails.formats);
+         SDL_free(supportDetails.presentModes);
+     }
+@@ -9991,7 +9999,7 @@
+             return false;
+         }
+
+-        Uint32 createSwapchainResult = VULKAN_INTERNAL_CreateSwapchain(renderer, windowData);
++        Uint32 createSwapchainResult = VULKAN_INTERNAL_CreateSwapchain(renderer, windowData, true);
+         if (createSwapchainResult == 1 ||
+             createSwapchainResult == VULKAN_INTERNAL_TRY_AGAIN) {
+             SDL_SetPointerProperty(SDL_GetWindowProperties(window), WINDOW_PROPERTY_DATA, windowData);
+@@ -10113,7 +10121,7 @@
+ #else
+     VULKAN_INTERNAL_DestroySwapchainImage(renderer, windowData);
+ #endif
+-    return VULKAN_INTERNAL_CreateSwapchain(renderer, windowData);
++    return VULKAN_INTERNAL_CreateSwapchain(renderer, windowData, false);
+ }
+
+ static bool VULKAN_WaitForSwapchain(
+@@ -10420,6 +10428,12 @@
+
+     if (windowData == NULL) {
+         SET_STRING_ERROR_AND_RETURN("Cannot set swapchain parameters on unclaimed window!", false);
++    }
++
++    // An unchanged live chain needs neither a device wait nor another allocation.
++    if (windowData->swapchainComposition == swapchainComposition && windowData->presentMode == presentMode &&
++        windowData->textureContainers && !windowData->needsSwapchainRecreate && !windowData->needsSurfaceRecreate) {
++        return true;
+     }
+
+     if (!VULKAN_SupportsSwapchainComposition(driverData, window, swapchainComposition)) {

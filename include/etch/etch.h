@@ -14,7 +14,7 @@
 #ifndef ETCH_VERSION_MAJOR
 #define ETCH_VERSION_MAJOR 0
 #define ETCH_VERSION_MINOR 2
-#define ETCH_VERSION_PATCH 1
+#define ETCH_VERSION_PATCH 2
 #define ETCH_VERSION_STR_DETAIL(x) #x
 #define ETCH_VERSION_STR(x) ETCH_VERSION_STR_DETAIL(x)
 #define ETCH_VERSION_STRING ETCH_VERSION_STR(ETCH_VERSION_MAJOR) "." ETCH_VERSION_STR(ETCH_VERSION_MINOR) "." ETCH_VERSION_STR(ETCH_VERSION_PATCH)
@@ -114,6 +114,9 @@ struct Rect {
 struct Color {
     static Color oklch(float L, float C, float hue_deg, float alpha = 1.0f) noexcept;
     static Color lerp_oklab(Color a, Color b, float t) noexcept;
+    // Pick black or white by contrast on the given opaque sRGB background.
+    static Color readable_on(Color background) noexcept;
+    static float contrast(Color foreground, Color opaque_background) noexcept;
     uint8_t r = 0;
     uint8_t g = 0;
     uint8_t b = 0;
@@ -1178,11 +1181,11 @@ struct Theme {
     Color focus_ring = Color::rgb_hex(0x6B93FF);
     Color danger = Color::rgb_hex(0xDC4C46);
     Color warning = Color::rgb_hex(0xD99B38);
-    Color border_subtle = Color::rgba8(255, 255, 255, 18);
-    Color border_line = Color::rgba8(255, 255, 255, 14);
-    Color border_input = Color::rgba8(255, 255, 255, 22);
+    Color border_subtle = Color::rgba8(255, 255, 255, 7);
+    Color border_line = Color::rgba8(255, 255, 255, 6);
+    Color border_input = Color::rgba8(255, 255, 255, 18);
     Color border_node = Color::rgba8(255, 255, 255, 26);
-    Color border_control = Color::rgba8(255, 255, 255, 22);
+    Color border_control = Color::rgba8(255, 255, 255, 14);
     Color border_tooltip = Color::rgba8(255, 255, 255, 32);
     Color selection = Color::rgba8(82, 130, 255, 68);
     Color selection_hover = Color::rgba8(82, 130, 255, 22);
@@ -1532,6 +1535,37 @@ enum class Elevation : uint8_t {
     Xl = 4,
 };
 
+// A tone always supplies its own foreground. The pair is opaque, so a badge
+// stays readable on a selected row, a tinted panel or a custom theme.
+enum class Tone : uint8_t { Neutral, Accent, Success, Warning, Danger };
+struct ToneColors { Color surface, ink; };
+ToneColors tone_colors(const Theme& theme, Tone tone) noexcept;
+
+enum class Material : uint8_t { Inset, Panel, Raised, Floating, Dialog };
+struct SurfaceStyle {
+    Color fill, border;
+    float radius, rim;
+    Elevation elevation;
+};
+SurfaceStyle surface_style(const Theme& theme, Material material) noexcept;
+
+enum class MotionRole : uint8_t { Feedback, Layout, View, Overlay, Notice };
+struct MotionRecipe { SpringSpec spring; float scale, offset_y; };
+constexpr MotionRecipe motion_recipe(MotionRole role) noexcept {
+    switch (role) {
+        case MotionRole::Layout:  return {{.25f, 1.f}, 1.f, 0.f};
+        case MotionRole::View:    return {{.28f, 1.f}, 1.f, 7.f};
+        // Overlays intercept input immediately. Reach readable opacity within
+        // 100 ms without overshoot or skipping the first frame after idle.
+        case MotionRole::Overlay: return {{.13f, 1.f}, .975f, 6.f};
+        case MotionRole::Notice:  return {{.24f, 1.f}, 1.f, 10.f};
+        default: return {SpringSpec::snappy(), .98f, 4.f};
+    }
+}
+// Reveal replacement content in a stable slot, without replaying the first
+// frame of a window or retaining an ever-growing history of keys.
+float reveal_progress(uint32_t slot_id, uint32_t revision, MotionRole role = MotionRole::View) noexcept;
+
 enum class GradientKind : uint8_t {
     None = 0,
     Linear = 1,
@@ -1631,6 +1665,7 @@ struct BoxDesc {
     int16_t grid_col_start = 0; // 0 auto, positive from first track, negative from last track.
     int16_t grid_row_start = 0; // Negative starts count back from the last explicit row.
     bool grid_auto_dense = false; // Fill earlier gaps when placing this grid's children.
+    Color press_background = {}, press_border_color = {}; // Optional endpoints over the hover wash.
 };
 
 inline constexpr uint16_t kFontSans       = 0u;
@@ -1638,6 +1673,23 @@ inline constexpr uint16_t kFontBold       = 1u;
 inline constexpr uint16_t kFontMono       = 2u;
 inline constexpr uint16_t kFontMedium = 14u, kFontSemiBold = 15u; // Lazy optical variable/system faces (500/600); missing faces fall back to Sans.
 inline constexpr uint16_t kFontItalic = 16u;
+
+enum class TypeRole : uint8_t { Display, Title, Heading, Body, Label, Caption, Detail, Code, Metric };
+struct TypeMetrics { float size, line_height; uint16_t face; };
+constexpr TypeMetrics type_metrics(TypeRole role) noexcept {
+    switch (role) {
+        case TypeRole::Display: return {32, 40, kFontSemiBold};
+        case TypeRole::Title:   return {24, 31, kFontSemiBold};
+        case TypeRole::Heading: return {18, 24, kFontSemiBold};
+        case TypeRole::Label:   return {13, 18, kFontMedium};
+        case TypeRole::Caption: return {12, 17, kFontSans};
+        case TypeRole::Detail:  return {14, 21, kFontSans};
+        case TypeRole::Code:    return {12, 18, kFontMono};
+        case TypeRole::Metric:  return {26, 32, kFontSemiBold};
+        default: return {15, 22, kFontSans};
+    }
+}
+
 inline constexpr uint16_t kMaxFontSlots   = 256u;
 inline constexpr uint16_t kInvalidFont    = 0xFFFFu;
 inline constexpr uint16_t kMaxVectorIcons = 4096u;
@@ -2279,15 +2331,38 @@ struct TextInputHighlight {
 enum class TextInputKind : uint8_t { Text, Email, Number, Phone, Url, Search, Password };
 enum class TextCapitalization : uint8_t { None, Sentences, Words, Letters };
 
+// One row rhythm for labels, fields and actions. Explicit descriptor values win.
+enum class ControlSize : uint8_t { Regular, Small, Large };
+struct ControlMetrics {
+    float height, font, inset_x, inset_y, gap;
+    // Painted geometry is independent of the minimum pointer target.
+    float indicator, switch_width, switch_height, min_target;
+};
+constexpr ControlMetrics control_metrics(ControlSize size = ControlSize::Regular, bool touch = false) noexcept {
+    if (touch) {
+        if (size == ControlSize::Small) return {44, 14, 12, 8, 6, 18, 38, 20, 44};
+        if (size == ControlSize::Large) return {52, 17, 20, 12, 10, 24, 52, 28, 44};
+        return {46, 15, 16, 10, 8, 20, 46, 24, 44};
+    }
+    if (size == ControlSize::Small) return {26, 12, 10, 4, 6, 16, 30, 16, 0};
+    if (size == ControlSize::Large) return {40, 15, 16, 8, 10, 20, 46, 24, 0};
+    return {32, 13, 12, 6, 8, 18, 38, 20, 0};
+}
+
+// Optional row bounds for a mark or track. Zero keeps the intrinsic footprint.
+struct ControlRow {
+    float min_width = 0.f, min_height = 0.f, gap = control_metrics().gap;
+};
+
 struct TextInputDesc {
     uint32_t id = 0;
     char* buffer = nullptr;            // Writable NUL-terminated UTF-8; read_only permits bounded, unterminated memory.
     uint32_t capacity = 0;             // Total byte capacity of `buffer` (including trailing '\0')
     Str placeholder = {};              // Displayed when buffer & IME preedit are both empty
     Sizing width = Sizing::grow();
-    Sizing height = Sizing::fixed(36.0f);
-    Padding padding = Padding::xy(12.0f, 8.0f);
-    float font_size_px = 13.0f;
+    Sizing height = Sizing::fixed(control_metrics().height);
+    Padding padding = Padding::xy(control_metrics().inset_x, control_metrics().inset_y);
+    float font_size_px = control_metrics().font;
     uint16_t font_id = 0;
     float letter_spacing = 0.0f;
     Color text_color = Color::theme_auto();
@@ -2315,7 +2390,7 @@ struct TextInputDesc {
     bool accept_ghost_on_tab = false;
     bool submit_on_enter = false; // When multiline: bare Enter submits; Shift/Alt+Enter inserts newline.
     Color hover_border_color = Color::theme_auto();
-    float focus_glow_blur = 10.0f;
+    float focus_glow_blur = 0.0f; // The accent border provides focus; glow is opt-in.
     uint16_t leading_icon_id = kInvalidIcon;
     Color leading_icon_color = Color::theme_auto();
     bool continuous_corners = true;
@@ -2348,19 +2423,22 @@ enum class ButtonVariant : uint8_t { Default = 0, Primary = 1, Ghost = 2, Danger
 struct ButtonDesc {
     uint32_t id = 0; Str label = {}; uint16_t icon_id = kInvalidIcon;
     ButtonVariant variant = ButtonVariant::Default;
-    Sizing width = Sizing::fit(); Sizing height = Sizing::fixed(32);
-    Padding padding = Padding::xy(14, 0); float font_size_px = 13; uint16_t font_id = kFontSans;
+    Sizing width = Sizing::fit(); Sizing height = Sizing::fixed(control_metrics().height);
+    Padding padding = Padding::xy(control_metrics().inset_x, 0);
+    float font_size_px = control_metrics().font; uint16_t font_id = kFontSans;
     Corners radius = Corners::theme_auto(); bool disabled = false; Str shortcut_hint = {};
     AlignX align_x = AlignX::Center;
 };
 struct CheckboxDesc {
     uint32_t id = 0; Str label = {}; bool* checked = nullptr; bool indeterminate = false;
-    bool disabled = false; float box_size_px = 18; float font_size_px = 13;
+    bool disabled = false; float box_size_px = control_metrics().indicator; float font_size_px = control_metrics().font;
     uint16_t font_id = kFontSans; Color accent = Color::theme_auto();
+    ControlRow row = {};
 };
 struct ToggleSwitchDesc {
     uint32_t id = 0; Str label = {}; bool* value = nullptr; bool disabled = false;
-    float track_width_px = 38; float track_height_px = 20; float font_size_px = 13;
+    float track_width_px = control_metrics().switch_width, track_height_px = control_metrics().switch_height;
+    float font_size_px = control_metrics().font;
     uint16_t font_id = kFontSans; Color on_color = Color::theme_auto();
     Color off_color = Color::theme_auto();
     Color thumb_color = Color::theme_auto();
@@ -2369,6 +2447,7 @@ struct ToggleSwitchDesc {
     Corners thumb_radius = Corners::theme_auto();
     float thumb_padding_px = 2.0f;
     float border_width = 1.0f;
+    ControlRow row = {};
 };
 struct ProgressBarDesc {
     uint32_t id = 0; float fraction = 0; Str overlay_text = {};
@@ -2433,6 +2512,10 @@ struct MenuItemDesc {
 struct SubMenuDesc {
     uint32_t id = 0; Str label = {}; uint16_t icon_id = kInvalidIcon; bool disabled = false;
 };
+// Resolve the shell without drawing. Override box properties, begin_box, call
+// button_behavior once inside it, then draw arbitrary contents and end_box.
+Color button_base(const ButtonDesc& desc, BoxDesc& box, Color background = Color::theme_auto()) noexcept;
+bool button_behavior(uint32_t id, Str label, bool disabled = false) noexcept;
 bool button(const ButtonDesc& desc) noexcept;
 bool checkbox(const CheckboxDesc& desc) noexcept;
 bool toggle_switch(const ToggleSwitchDesc& desc) noexcept;
@@ -2743,6 +2826,9 @@ void set_current_context(Context* ctx) noexcept;
 
 Arena* frame_arena(Context* ctx) noexcept;
 SDL_GPUDevice* gpu_device(Context* ctx) noexcept;
+// Headless only, before first GPU use. Destroy borrowers before resetting or
+// destroying the caller-owned device. Resources remain local to each context.
+bool borrow_gpu_device(Context* ctx, SDL_GPUDevice* device) noexcept;
 enum class GpuStatus : uint8_t { Uninitialized = 0, Ready = 1, Failed = 2, Lost = 3 };
 GpuStatus gpu_status(const Context* ctx) noexcept;
 const char* gpu_driver_name(const Context* ctx) noexcept;
@@ -2832,7 +2918,7 @@ bool set_font_fallback(Context* ctx, uint16_t primary_font_id, uint16_t fallback
 // Optical font size multiplier (like CSS @font-face size-adjust), clamped to [0.5, 2.0]. Default 1.0.
 bool set_font_scale_adjust(Context* ctx, uint16_t font_id, float scale_factor) noexcept;
 float font_scale_adjust(const Context* ctx, uint16_t font_id) noexcept;
-// Optional platform-native hinted bitmap glyph cache for small UI text (<= 22px physical).
+// Platform-native hinted bitmap cache for small, axis-aligned UI text at rest.
 // Larger sizes, rotated runs, and zoomed canvas layers remain pure-GPU Slug vector outlines.
 void set_hinted_small_text(Context* ctx, bool enabled) noexcept;
 bool hinted_small_text(const Context* ctx) noexcept;
@@ -3444,6 +3530,12 @@ bool set_native_menu_bar(Context* ctx, SDL_Window* window, std::span<const MenuB
 uint32_t poll_native_menu_item(Context* ctx = nullptr) noexcept;
 
 // Interaction, pointer capture, focus navigation, cursor & layout queries
+// Sample once per ID per frame; the first call or box sets the shared spring.
+// Use these [0,1] weights for custom content that tracks an interactive shell.
+struct InteractionFeedback { float hover = 0.f, press = 0.f; };
+InteractionFeedback interaction_feedback(uint32_t element_id, SpringSpec spec = SpringSpec::snappy()) noexcept;
+// Use one selection weight for mark, fill and text. Snaps on mount or after a gap.
+float choice_progress(uint32_t element_id, bool selected) noexcept;
 bool hovered(uint32_t element_id) noexcept;
 uint32_t topmost_hovered_id() noexcept;
 bool pressed(uint32_t element_id) noexcept;
@@ -3455,7 +3547,7 @@ bool begin_cached_subtree(uint32_t id, uint64_t content_hash) noexcept;
 // Reuse solved layout for a revisioned subtree of flow boxes and plain text.
 // Returns true to declare its contents and call end_cached_subtree(). A cache hit
 // returns false. Update revision when declarations or parent sizing change.
-// Handle input and app state outside the scope. Box hover colors switch at paint
+// Handle input and app state outside the scope. Box hover colors animate at paint
 // time. Unsupported contents fall back to ordinary declaration each frame.
 bool begin_cached_layout(uint32_t id, uint64_t revision) noexcept;
 void end_cached_subtree() noexcept;

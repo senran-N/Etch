@@ -74,6 +74,57 @@ bool advance_motion(Context* ctx, float* pos, float* vel, float target, SpringSp
     return moving;
 }
 
+// An event which wakes a sleeping window did not start at the previous frame.
+// Charge a single frame to the first sample, preserving velocity on reversal.
+bool advance_feedback(Context* ctx, float& pos, float& vel, float target, SpringSpec spec) noexcept {
+    if (ctx->reduced_motion) { pos = target; vel = 0.f; return false; }
+    float dt = ctx->active_ui->sim_dt;
+    if (vel == 0.f && pos != target) dt = std::fmin(dt, ctx->time_scale / 60.f);
+    const bool moving = step_spring_scalar(&pos, &vel, target, dt, spec);
+    if (moving && ctx->time_scale > 0.f) ++ctx->active_ui->active_anim_count;
+    return moving;
+}
+
+// Color, opacity and content can all ask for the same sample, even before
+// begin_box. Advance at most once per element and frame, never per property.
+InteractionFeedback sample_feedback(Context* ctx, WidgetState& ws, SpringSpec spec) noexcept {
+    if (!ws.feedback_sampled) {
+        ws.feedback_sampled = true;
+        const bool hot = ctx->active_ui->pointer_state.kind != PointerKind::Touch && hovered(ws.key);
+        advance_feedback(ctx, ws.hover_t, ws.hover_vel, hot ? 1.f : 0.f, spec);
+        advance_feedback(ctx, ws.press_t, ws.press_vel, ws.pressed_down ? 1.f : 0.f, spec);
+    }
+    return {clamp_range(ws.hover_t, 0.f, 1.f), clamp_range(ws.press_t, 0.f, 1.f)};
+}
+
+InteractionFeedback interaction_feedback(uint32_t id, SpringSpec spec) noexcept {
+    auto* ctx = current_context();
+    if (!ctx || !ctx->in_frame || !id) return {};
+    auto* ws = state_map_get_or_insert(*ctx->active_ui, id);
+    return ws ? sample_feedback(ctx, *ws, valid_spring_spec(spec)) : InteractionFeedback{};
+}
+
+// Like hover, changes to a binary value may arrive after a long idle period.
+// Start at the supplied value on mount; a hidden row must not animate stale state.
+float choice_progress(uint32_t id, bool selected) noexcept {
+    auto* ctx = current_context();
+    const float target = selected ? 1.f : 0.f;
+    if (!ctx || !ctx->in_frame || !id) return target;
+    auto& ui = *ctx->active_ui;
+    auto* state = state_map_get_or_insert(ui, id_index(id, 0x2301u));
+    if (!state) return target;
+    if (state->feedback_sampled) return clamp_range(state->spring_pos, 0.f, 1.f);
+    state->feedback_sampled = true;
+    if (!state->spring_initialized || state->prev_seen_frame + 1u != ui.frame_index) {
+        state->spring_initialized = true;
+        state->spring_pos = target;
+        state->spring_vel = 0.f;
+    } else {
+        advance_feedback(ctx, state->spring_pos, state->spring_vel, target, SpringSpec::snappy());
+    }
+    return clamp_range(state->spring_pos, 0.f, 1.f);
+}
+
 void push_layer(const LayerDesc& desc) noexcept {
     Context* ctx=current_context();
     if(!ctx || !ctx->in_frame) return;
@@ -205,22 +256,17 @@ void resolve_layer_chain(Context* ctx, const VisualLayerNode* node, float dpi) n
                                 cold->anim_vel_size={};
                                 cold->anim_handoff_active=true;
                             }
-                            moving |= advance_motion(ctx,&cold->anim_rect.x,&cold->anim_vel_pos.x,target.x,spec);
-                            moving |= advance_motion(ctx,&cold->anim_rect.y,&cold->anim_vel_pos.y,target.y,spec);
-                            moving |= advance_motion(ctx,&cold->anim_rect.w,&cold->anim_vel_size.x,target.w,spec);
-                            moving |= advance_motion(ctx,&cold->anim_rect.h,&cold->anim_vel_size.y,target.h,spec);
-                            cold->anim_seen_frame=ctx->active_ui->frame_index;
-                            if(!moving) cold->anim_handoff_active=false;
-                        } else {
-                            if(!cold->anim_seen_frame) cold->anim_rect=target;
-                            if(cold->anim_seen_frame!=ctx->active_ui->frame_index) {
-                                moving |= advance_motion(ctx,&cold->anim_rect.x,&cold->anim_vel_pos.x,target.x,spec);
-                                moving |= advance_motion(ctx,&cold->anim_rect.y,&cold->anim_vel_pos.y,target.y,spec);
-                                moving |= advance_motion(ctx,&cold->anim_rect.w,&cold->anim_vel_size.x,target.w,spec);
-                                moving |= advance_motion(ctx,&cold->anim_rect.h,&cold->anim_vel_size.y,target.h,spec);
-                                cold->anim_seen_frame=ctx->active_ui->frame_index;
-                                if(!moving) cold->anim_handoff_active=false;
-                            }
+                        } else if (!cold->anim_seen_frame || (!bdesc.hero_id && cold->anim_seen_frame + 1u < ctx->active_ui->frame_index)) {
+                            cold->anim_rect = target;
+                            cold->anim_vel_pos = cold->anim_vel_size = {};
+                        }
+                        if (cold->anim_seen_frame != ctx->active_ui->frame_index) {
+                            moving |= advance_feedback(ctx, cold->anim_rect.x, cold->anim_vel_pos.x, target.x, spec);
+                            moving |= advance_feedback(ctx, cold->anim_rect.y, cold->anim_vel_pos.y, target.y, spec);
+                            moving |= advance_feedback(ctx, cold->anim_rect.w, cold->anim_vel_size.x, target.w, spec);
+                            moving |= advance_feedback(ctx, cold->anim_rect.h, cold->anim_vel_size.y, target.h, spec);
+                            cold->anim_seen_frame = ctx->active_ui->frame_index;
+                            if (!moving) cold->anim_handoff_active = false;
                         }
                         Rect animated=cold->anim_rect;
                         if(animated_parent && animated_parent->cold) {
@@ -244,7 +290,10 @@ void resolve_layer_chain(Context* ctx, const VisualLayerNode* node, float dpi) n
                 const float interaction_scale=(1+(bdesc.hover_scale-1)*hover)*(1+(bdesc.press_scale-1)*press);
                 d.scale={d.scale.x*interaction_scale,d.scale.y*interaction_scale};
                 inherited.scale={inherited.scale.x*interaction_scale,inherited.scale.y*interaction_scale};
-                d.animating |= moving || interaction_moving;
+                // A color-only transition must never move text from its hinted
+                // atlas into the animated vector path and back on hover.
+                const bool scaled_feedback = bdesc.hover_scale != 1.f || bdesc.press_scale != 1.f;
+                d.animating |= moving || (scaled_feedback && interaction_moving);
             }
         }
         }
@@ -496,6 +545,30 @@ void set_time_scale(Context* ctx, float scale) noexcept {
     if(!ctx || !std::isfinite(scale) || scale<0 || scale>16) return;
     if(ctx->time_scale!=scale) {ctx->time_scale=scale;request_redraw(ctx);}
 }
+float reveal_progress(uint32_t slot_id, uint32_t revision, MotionRole role) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || !ctx->in_frame || !slot_id) return 1.f;
+    auto& ui = *ctx->active_ui;
+    auto* ws = state_map_get_or_insert(ui, id_index(slot_id, 0xA317u));
+    auto* c = ensure_widget_cold(ws);
+    if (!c) return 1.f;
+    if (c->presence_frame != ui.frame_index) {
+        c->presence_frame = ui.frame_index;
+        if (!c->presence_initialized || ws->prev_seen_frame + 1u != ui.frame_index || ctx->reduced_motion) {
+            c->presence_initialized = true;
+            c->presence_pos = 1.f;
+            c->presence_vel = 0.f;
+        } else {
+            if (c->reveal_revision != revision && c->presence_vel == 0.f) c->presence_pos = 0.f;
+            // Rapid keyboard selection retargets the content without flashing it
+            // back to zero while an earlier reveal is still in flight.
+            advance_feedback(ctx, c->presence_pos, c->presence_vel, 1.f, motion_recipe(role).spring);
+        }
+        c->reveal_revision = revision;
+    }
+    return clamp_range(c->presence_pos, 0.f, 1.f);
+}
+
 PresenceResult presence(uint32_t id, bool mounted, SpringSpec spec) noexcept {
     Context* ctx=current_context();
     if(!ctx || !ctx->in_frame || !id) return {};
@@ -510,7 +583,7 @@ PresenceResult presence(uint32_t id, bool mounted, SpringSpec spec) noexcept {
     }
     if(c->presence_frame!=ctx->active_ui->frame_index) {
         c->presence_frame=ctx->active_ui->frame_index;
-        advance_motion(ctx,&c->presence_pos,&c->presence_vel,mounted ? 1.f : 0.f,spec);
+        advance_feedback(ctx, c->presence_pos, c->presence_vel, mounted ? 1.f : 0.f, spec);
     }
     const float opacity=std::fmin(1.f,std::fmax(0.f,c->presence_pos));
     return {mounted || c->presence_pos!=0 || c->presence_vel!=0,opacity,!mounted && (c->presence_pos!=0 || c->presence_vel!=0)};
@@ -631,14 +704,15 @@ Color spring_color(uint32_t anim_id, Color target, SpringSpec spec) noexcept {
         return target;
     }
     const Vec4 tgt = color_to_oklab_internal(target);
-    const float L = spring(id_index(anim_id, 0xC01001u), tgt.x, spec);
-    const float a = spring(id_index(anim_id, 0xC01002u), tgt.y, spec);
-    const float b = spring(id_index(anim_id, 0xC01003u), tgt.z, spec);
+    const float L = spring(id_index(anim_id, 0xC01001u), tgt.x * tgt.w, spec);
+    const float a = spring(id_index(anim_id, 0xC01002u), tgt.y * tgt.w, spec);
+    const float b = spring(id_index(anim_id, 0xC01003u), tgt.z * tgt.w, spec);
     const float alpha = spring(id_index(anim_id, 0xC01004u), tgt.w, spec);
-    if (L == tgt.x && a == tgt.y && b == tgt.z && alpha == tgt.w) {
+    if (L == tgt.x * tgt.w && a == tgt.y * tgt.w && b == tgt.z * tgt.w && alpha == tgt.w) {
         return target;
     }
-    return color_from_oklab_internal(Vec4{ L, a, b, alpha });
+    if (alpha <= 0.f) return {};
+    return color_from_oklab_internal(Vec4{ L / alpha, a / alpha, b / alpha, alpha });
 }
 
 float spring_angle(uint32_t anim_id, float target_rad, SpringSpec spec) noexcept {

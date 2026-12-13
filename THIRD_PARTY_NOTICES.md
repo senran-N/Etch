@@ -17,9 +17,9 @@ Commercial use, modification, and redistribution are permitted. Do not
 misrepresent origin; mark altered source versions and preserve the notice in
 source distributions.
 
-The optional Windows SDL3 build in the source tree (`tools/windows-sdl3`) downloads SDL 3.4.22
-and applies Etch's D3D12 adapter-probe, Vulkan memory-allocation, and Vulkan
-nonblocking swapchain acquisition patches.
+The Windows release build uses `tools/windows-sdl3` to verify SDL 3.4.22 and
+apply Etch's D3D12 probe, descriptor pool and pipeline cache changes, plus Vulkan
+loader lifetime, allocation and nonblocking swapchain changes. Video texture import is optional.
 Its installed binaries are built from modified SDL source under the same zlib
 license.
 

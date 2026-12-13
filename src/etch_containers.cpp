@@ -173,8 +173,8 @@ SplitResult begin_split(const SplitDesc& desc) noexcept {
         ctx->active_ui->desired_cursor = (desc.axis == Axis::Row) ? Cursor::ResizeEW : Cursor::ResizeNS;
     }
 
-    advance_motion(ctx, &ws_div->hover_t, &ws_div->hover_vel, (hovered_div || dragging_div) ? 1.0f : 0.0f, SpringSpec::snappy());
-    advance_motion(ctx, &ws_div->press_t, &ws_div->press_vel, dragging_div ? 1.0f : 0.0f, SpringSpec::snappy());
+    advance_feedback(ctx, ws_div->hover_t, ws_div->hover_vel, (hovered_div || dragging_div) ? 1.0f : 0.0f, SpringSpec::snappy());
+    advance_feedback(ctx, ws_div->press_t, ws_div->press_vel, dragging_div ? 1.0f : 0.0f, SpringSpec::snappy());
 
     const Theme& thm = active_theme(ctx);
     const float ratio = sc->split_ratio;

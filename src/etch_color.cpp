@@ -60,11 +60,58 @@ Color harmonize_syntax_token(Color original, float seed_hue, float chroma_scale)
     const float syn_c = (chroma_scale <= 0.0f) ? 0.0f : std::fmin(c * std::fmin(chroma_scale, 1.35f), 0.24f);
     return Color::oklch(lab.L, syn_c, orig_hue + delta * 0.15f, original.a / 255.0f);
 }
-Color readable_on(Color background) noexcept {
-    const float y=.2126f*color_linear(background.r/255.f)+.7152f*color_linear(background.g/255.f)+.0722f*color_linear(background.b/255.f);
-    return y > .179f ? Color::black() : Color::white();
-}
 } // namespace
+static float relative_luminance(Color c) noexcept {
+    return .2126f*color_linear(c.r/255.f) + .7152f*color_linear(c.g/255.f) + .0722f*color_linear(c.b/255.f);
+}
+float Color::contrast(Color foreground, Color background) noexcept {
+    // The renderer composites in linear light, not encoded sRGB.
+    const float back = relative_luminance(background);
+    const float front = back + (relative_luminance(foreground) - back) * (foreground.a / 255.f);
+    return (std::fmax(front, back) + .05f) / (std::fmin(front, back) + .05f);
+}
+Color Color::readable_on(Color background) noexcept {
+    return relative_luminance(background) > .17912878f ? Color::black() : Color::white();
+}
+
+ToneColors tone_colors(const Theme& theme, Tone tone) noexcept {
+    if (theme.id == ThemeId::HighContrast) return {theme.bg_surface, theme.text_primary};
+    Color base = theme.bg_surface;
+    base.a = 255;
+    Color signal = theme.text_secondary;
+    switch (tone) {
+        case Tone::Accent:  signal = theme.accent; break;
+        case Tone::Success: signal = Color::rgb_hex(0x15976D); break;
+        case Tone::Warning: signal = theme.warning; break;
+        case Tone::Danger:  signal = theme.danger; break;
+        default: tone = Tone::Neutral; break;
+    }
+    signal.a = 255;
+    // Only two colors influence the pair; cache by value, not a theme pointer.
+    // A long list pays the gamut and contrast search once per distinct tone.
+    struct Entry { uint32_t base, signal; ToneColors pair; };
+    static thread_local Entry memo[5] = {};
+    auto& e = memo[static_cast<unsigned>(tone)];
+    if (e.base == base.pack_rgba8() && e.signal == signal.pack_rgba8()) return e.pair;
+    const bool dark = relative_luminance(base) < .18f;
+    const float tint = tone == Tone::Neutral ? .09f : (dark ? .22f : .115f);
+    const Color surface = Color::lerp_oklab(base, signal, tint);
+    Color ink = signal;
+    if (Color::contrast(signal, surface) < 4.5f) {
+        const auto extreme = Color::readable_on(surface);
+        ink = extreme;
+        float lo = 0.f, hi = 1.f;
+        for (int i = 0; i < 8; ++i) {
+            const float t = (lo + hi) * .5f;
+            const auto candidate = Color::lerp_oklab(signal, extreme, t);
+            if (Color::contrast(candidate, surface) >= 4.5f) { hi = t; ink = candidate; }
+            else lo = t;
+        }
+    }
+    e = {base.pack_rgba8(), signal.pack_rgba8(), {surface, ink}};
+    return e.pair;
+}
+
 Color Color::oklch(float L, float C, float hue_deg, float alpha) noexcept {
     if (!std::isfinite(L) || !std::isfinite(C) || !std::isfinite(hue_deg) || !std::isfinite(alpha)) return {};
     L=std::fmin(1.f,std::fmax(0.f,L)); C=std::fmin(1.f,std::fmax(0.f,C));
@@ -75,8 +122,17 @@ Color Color::lerp_oklab(Color a, Color b, float t) noexcept {
     if (!std::isfinite(t)) return a;
     if (t<=0) return a;
     if (t>=1) return b;
-    const auto x=color_to_lab(a), y=color_to_lab(b);
-    return color_from_lab({x.L+(y.L-x.L)*t,x.a+(y.a-x.a)*t,x.b+(y.b-x.b)*t},(a.a+(b.a-a.a)*t)/255.f);
+    // Interpolate premultiplied perceptual components. Transparent black must
+    // not tint a light hover wash before it has reached its target opacity.
+    const float alpha = a.a + (b.a - a.a) * t;
+    if (!a.a || !b.a) {
+        Color c = a.a ? a : b;
+        c.a = static_cast<uint8_t>(alpha + .5f);
+        return c;
+    }
+    const float u = b.a * t / alpha;
+    const auto x = color_to_lab(a), y = color_to_lab(b);
+    return color_from_lab({x.L+(y.L-x.L)*u, x.a+(y.a-x.a)*u, x.b+(y.b-x.b)*u}, alpha/255.f);
 }
 Theme Theme::from_seed(Color seed, bool dark_mode, float chroma_scale) noexcept {
     if (!std::isfinite(chroma_scale)) chroma_scale=1;
@@ -141,9 +197,9 @@ Theme Theme::from_seed(Color seed, bool dark_mode, float chroma_scale) noexcept 
     result.syntax_string=harmonize_syntax_token(result.syntax_string,hue,chroma_scale);
     result.syntax_number=harmonize_syntax_token(result.syntax_number,hue,chroma_scale);
     result.syntax_keyword=seed_token(result.syntax_keyword,hue,chroma);
-    result.text_primary=readable_on(result.bg_canvas);
-    result.on_primary=readable_on(result.accent_primary);
-    result.on_error=readable_on(result.danger);
+    result.text_primary=Color::readable_on(result.bg_canvas);
+    result.on_primary=Color::readable_on(result.accent_primary);
+    result.on_error=Color::readable_on(result.danger);
     return result;
 }
 Vec4 color_to_oklab_internal(Color c) noexcept {

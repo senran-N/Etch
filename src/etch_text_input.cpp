@@ -3059,7 +3059,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
     if (desc.capitalization > TextCapitalization::Letters) desc.capitalization = TextCapitalization::None;
     desc.password = desc.password || desc.input_kind == TextInputKind::Password;
     desc.text_color = resolve_theme_color(desc.text_color, desc.disabled ? thm.text_disabled : thm.text_body);
-    desc.placeholder_color = resolve_theme_color(desc.placeholder_color, thm.text_disabled);
+    desc.placeholder_color = resolve_theme_color(desc.placeholder_color, desc.disabled ? thm.text_disabled : thm.text_muted);
     desc.ghost_color = resolve_theme_color(desc.ghost_color, thm.text_disabled);
     desc.selection_color = resolve_theme_color(desc.selection_color, thm.selection);
     desc.caret_color = resolve_theme_color(desc.caret_color, thm.accent);
@@ -3073,7 +3073,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
     desc.leading_icon_color = resolve_theme_color(
         desc.leading_icon_color,
         desc.disabled ? thm.text_disabled : thm.text_muted);
-    desc.focus_glow_blur = std::isfinite(desc.focus_glow_blur) ? std::fmax(0.0f, desc.focus_glow_blur) : 10.0f;
+    desc.focus_glow_blur = std::isfinite(desc.focus_glow_blur) ? std::fmax(0.0f, desc.focus_glow_blur) : 0.0f;
     desc.radius = resolve_theme_corners(desc.radius, Corners::all(thm.radius_input_px));
 
     WidgetState* ws = nullptr;
@@ -3192,7 +3192,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
             ws->hover_t = 0.0f;
             ws->hover_vel = 0.0f;
         } else {
-            advance_motion(ctx, &ws->hover_t, &ws->hover_vel, is_hovered ? 1.0f : 0.0f, SpringSpec::snappy());
+            (void)sample_feedback(ctx, *ws, SpringSpec::snappy());
         }
     }
 

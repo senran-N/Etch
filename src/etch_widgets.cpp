@@ -28,14 +28,7 @@ Color desktop_bg(uint32_t id, Color bg, bool disabled) noexcept {
     const Theme& thm = active_theme(current_context());
     if (disabled) return bg.a > 0u ? thm.surface_disabled : Color{};
     if (hovered(id)) set_cursor(Cursor::Hand);
-    Context* ctx=current_context();
-    auto* ws=state_map_get_or_insert(*ctx->active_ui, id);
-    float hover=(ctx->active_ui->pointer_state.kind != PointerKind::Touch && hovered(id)) ? 1.f : 0.f, press=pressed(id) ? 1.f : 0.f;
-    if(ws) {
-        advance_motion(ctx,&ws->hover_t,&ws->hover_vel,hover,SpringSpec::snappy());
-        advance_motion(ctx,&ws->press_t,&ws->press_vel,press,SpringSpec::snappy());
-        hover=ws->hover_t;press=ws->press_t;
-    }
+    const auto [hover, press] = interaction_feedback(id);
     Color overlay = thm.text_primary;
     overlay.a = uint8_t(std::fmin(51.f,std::fmax(0.f,26*hover+25*press)));
     return Color::blend_over(bg, overlay);
@@ -166,24 +159,13 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
         const bool prs = !disabled && (pressed(id) || active(id));
         if (hov || prs) set_cursor(Cursor::Hand);
 
-        float ht = 0.0f, pt = 0.0f;
-        if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, id)) {
-            if (disabled) {
-                ws->hover_t = 0.0f; ws->hover_vel = 0.0f;
-                ws->press_t = 0.0f; ws->press_vel = 0.0f;
-            } else {
-                advance_motion(ctx, &ws->hover_t, &ws->hover_vel, (hov || prs) ? 1.0f : 0.0f, SpringSpec::snappy());
-                advance_motion(ctx, &ws->press_t, &ws->press_vel, prs ? 1.0f : 0.0f, SpringSpec::snappy());
-                ht = clamp_range(ws->hover_t, 0.0f, 1.0f);
-                pt = clamp_range(ws->press_t, 0.0f, 1.0f);
-            }
-        }
-        const float thumb_scale = disabled ? 1.0f : (1.0f + 0.12f * ht - 0.16f * pt);
+        const auto feedback = disabled ? InteractionFeedback{} : interaction_feedback(id);
+        const float thumb_scale = 1.f + .12f * feedback.hover - .16f * feedback.press;
         const float track_area_h = std::fmax(thumb_sz + 6.0f, 18.0f);
         const float total_h = has_header ? std::fmax(height, track_area_h + 16.0f) : std::fmax(height, track_area_h);
 
         begin_box({.id=id,.axis=Axis::Col,.width=width,.height=Sizing::fixed(total_h),.gap=2.0f,.focusable=!disabled});
-        a11y_semantic(id,A11yRole::Slider,label,disabled?A11yState_Disabled:0u,141u,*value,lo,hi);
+        a11y_semantic(id,A11yRole::Slider,label,disabled?A11yState_Disabled:0u,disabled?0u:141u,*value,lo,hi);
         if (has_header) {
             begin_box({.axis=Axis::Row,.width=Sizing::grow(),.height=Sizing::fixed(14.0f),.align_y=AlignY::Center});
             if (has_label) desktop_label(label,12,kFontSans,fg);
@@ -219,7 +201,7 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
                 .track_col = track_col,
                 .fill_col = disabled ? thm.surface_disabled : fill,
                 .thumb_col = thumb_col,
-                .thumb_border = thm.border_subtle,
+                .thumb_border = thm.border_control,
                 .shadow_col = sh,
                 .focus_col = fc,
                 .show_focus = !disabled && focused(id),
@@ -284,55 +266,109 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
             },paint);
         }
     }
-    a11y_semantic(id,is_slider?A11yRole::Slider:A11yRole::SpinButton,label,disabled?A11yState_Disabled:0u,141u,*value,lo,hi);
+    a11y_semantic(id,is_slider?A11yRole::Slider:A11yRole::SpinButton,label,disabled?A11yState_Disabled:0u,disabled?0u:141u,*value,lo,hi);
     desktop_label(label,12,kFontSans,fg);
     desktop_label(str_cstr(number),12,kFontMono,fg); end_box();
     return *value != before;
 }
 }
+Color button_base(const ButtonDesc& d, BoxDesc& box, Color background) noexcept {
+    const Theme& t = theme();
+    const bool ghost = d.variant == ButtonVariant::Ghost;
+    const bool primary = d.variant == ButtonVariant::Primary;
+    const bool danger = d.variant == ButtonVariant::Danger;
+    const bool raised = !ghost && !d.disabled;
+    const Color ink = !d.disabled && background.a == 255u ? Color::readable_on(background)
+                    : primary ? t.on_primary : danger ? t.on_error : t.text_primary;
+    const Color fill = primary ? t.accent_primary : danger ? t.danger : ghost ? Color{} : t.surface_control;
+    const Color bg = d.disabled ? (ghost ? Color{} : t.surface_disabled) : resolve_theme_color(background, fill);
+    // A pale stroke and a second glossy rim washed out the primary silhouette.
+    const Color edge = (primary || danger) ? Color::rgba8(0, 0, 0, 24) : t.border_control;
+    // The shell describes stable endpoints; begin_box owns the motion clock.
+    const bool feedback = !d.disabled && pointer_state().kind != PointerKind::Touch;
+    const auto wash = [&](uint8_t alpha) noexcept {
+        return feedback ? Color::blend_over(bg, Color::rgba8(ink.r, ink.g, ink.b, alpha)) : Color{};
+    };
+    box = {.id = d.id, .width = d.width, .height = d.height, .padding = d.padding,
+           .gap = control_metrics().gap, .align_x = d.align_x, .align_y = AlignY::Center,
+           .background = bg, .border_color = raised ? edge : Color{}, .border_width = raised ? 1.f : 0.f,
+           .radius = resolve_theme_corners(d.radius, Corners::all(t.radius_control_px)),
+           .focusable = !d.disabled, .continuous_corners = true,
+           .hover_background = wash(16),
+           .elevation = raised ? Elevation::Sm : Elevation::None, .press_background = wash(32)};
+    return d.disabled ? t.text_disabled : ink;
+}
+
+bool button_behavior(uint32_t id, Str label, bool disabled) noexcept {
+    if (!desktop_frame(id)) return false;
+    if (disabled && focused(id)) request_focus(0);
+    a11y_semantic(id, A11yRole::Button, label, disabled ? A11yState_Disabled : 0u, disabled ? 0u : 3u);
+    return desktop_activate(id, disabled);
+}
+
 bool button(const ButtonDesc& d) noexcept {
     if (!desktop_frame(d.id)) return false;
-    if (d.disabled && focused(d.id)) request_focus(0);
-    const Theme& thm = active_theme(current_context());
-    const Color bg = d.variant == ButtonVariant::Primary ? thm.accent_primary
-        : d.variant == ButtonVariant::Danger ? thm.danger
-        : d.variant == ButtonVariant::Ghost ? Color{}
-        : thm.surface_control;
-    const Color label_col = d.disabled
-        ? thm.text_disabled
-        : (d.variant == ButtonVariant::Primary ? thm.on_primary : d.variant == ButtonVariant::Danger ? thm.on_error : thm.text_primary);
-    const bool surface_btn = !d.disabled && d.variant != ButtonVariant::Ghost;
-    const Color border_col = surface_btn
-        ? (d.variant == ButtonVariant::Default ? thm.border_control : Color::rgba8(255, 255, 255, 28))
-        : Color{};
-    const float border_w = surface_btn ? 1.0f : 0.0f;
-    const float rim_alpha = surface_btn ? 0.10f : 0.0f;
-    const Elevation elev = surface_btn ? Elevation::Sm : Elevation::None;
-    begin_box({.id=d.id,.width=d.width,.height=d.height,.padding=d.padding,.gap=8,.align_x=d.align_x,.align_y=AlignY::Center,
-        .background=desktop_bg(d.id,bg,d.disabled),.border_color=border_col,.border_width=border_w,
-        .radius=resolve_theme_corners(d.radius,Corners::all(thm.radius_control_px)),.focusable=!d.disabled,
-        .continuous_corners=true,.top_rim_alpha=rim_alpha,.elevation=elev});
-    a11y_semantic(d.id,A11yRole::Button,d.label,d.disabled?A11yState_Disabled:0u,3u);
-    if (d.icon_id != kInvalidIcon) icon({.icon_id=d.icon_id,.size_px=d.font_size_px,.color=label_col});
-    desktop_label(d.label,d.font_size_px,d.font_id,label_col);
-    desktop_label(d.shortcut_hint,d.font_size_px,d.font_id,thm.text_muted); end_box();
-    return desktop_activate(d.id,d.disabled);
+    BoxDesc box;
+    const Color ink = button_base(d, box);
+    begin_box(box);
+    const bool activated = button_behavior(d.id, d.label, d.disabled);
+    if (d.icon_id != kInvalidIcon) icon({.icon_id=d.icon_id, .size_px=d.font_size_px, .color=ink});
+    desktop_label(d.label, d.font_size_px, d.font_id, ink);
+    desktop_label(d.shortcut_hint, d.font_size_px, d.font_id, theme().text_muted);
+    end_box();
+    return activated;
 }
+
+namespace {
+void begin_choice_row(uint32_t id, Str label, bool disabled, float visual_height, ControlRow row) noexcept {
+    const bool labeled = label.chars && label.length;
+    if (!std::isfinite(row.min_width) || !std::isfinite(row.min_height) || !std::isfinite(row.gap) ||
+        row.min_width < 0.f || row.min_height < 0.f || row.gap < 0.f) row = {};
+    begin_box({.id = id, .width = Sizing::fit(row.min_width),
+               .height = Sizing::fit(std::fmax(visual_height, row.min_height)),
+               .gap = labeled ? row.gap : 0.f, .align_x = labeled ? AlignX::Left : AlignX::Center,
+               .align_y = AlignY::Center, .focusable = !disabled});
+}
+} // namespace
+
 bool checkbox(const CheckboxDesc& d) noexcept {
     if (!desktop_frame(d.id) || !d.checked || !std::isfinite(d.box_size_px) || d.box_size_px <= 0) return false;
-    const Theme& thm = active_theme(current_context());
-    const Color accent = resolve_theme_color(d.accent, thm.accent);
-    const bool change = desktop_activate(d.id,d.disabled); if (change) *d.checked = !*d.checked;
-    begin_box({.id=d.id,.height=Sizing::fixed(d.box_size_px+8),.gap=8,.align_y=AlignY::Center,.focusable=!d.disabled});
-    a11y_semantic(d.id,A11yRole::Checkbox,d.label,(d.disabled?A11yState_Disabled:0u)|(*d.checked?A11yState_Checked:0u),3u);
-    begin_box({.width=Sizing::fixed(d.box_size_px),.height=Sizing::fixed(d.box_size_px),.background=(*d.checked || d.indeterminate) ? accent : thm.surface_control,.radius=Corners::all(thm.radius_small_px * 0.6f)});
-    const float b=d.box_size_px;
-    if (d.indeterminate) draw_line({.from={b*.25f,b*.5f},.to={b*.75f,b*.5f},.color=thm.on_primary,.thickness=2});
-    else if (*d.checked) {
-        draw_line({.from={b*.22f,b*.5f},.to={b*.43f,b*.72f},.color=thm.on_primary,.thickness=2});
-        draw_line({.from={b*.43f,b*.72f},.to={b*.8f,b*.28f},.color=thm.on_primary,.thickness=2});
+    const auto& thm = active_theme(current_context());
+    const auto accent = resolve_theme_color(d.accent, thm.accent);
+    const bool change = desktop_activate(d.id, d.disabled);
+    if (change) *d.checked = !*d.checked;
+    const float b = d.box_size_px;
+    const float t = choice_progress(d.id, *d.checked || d.indeterminate);
+    const auto feedback = d.disabled ? InteractionFeedback{} : interaction_feedback(d.id);
+    const auto idle = d.disabled ? thm.surface_disabled : thm.surface_control;
+    const auto selected = d.disabled ? thm.text_disabled : accent;
+    const auto rest = Color::lerp_oklab(idle, thm.surface_hover, feedback.hover);
+    const auto fill = Color::lerp_oklab(Color::lerp_oklab(rest, selected, t), thm.surface_active, feedback.press * .18f);
+    // The outline is the entire affordance of an empty, unlabeled checkbox.
+    const auto edge = d.disabled ? thm.border_control : Color::lerp_oklab(thm.text_muted, accent, feedback.hover);
+    const auto border = Color::lerp_oklab(edge, selected, t);
+    const float h = d.row.min_height > 0.f ? b : b + 8.f;
+    begin_choice_row(d.id, d.label, d.disabled, h, d.row);
+    a11y_semantic(d.id, A11yRole::Checkbox, d.label,
+                  (d.disabled ? A11yState_Disabled : 0u) | (*d.checked ? A11yState_Checked : 0u), d.disabled ? 0u : 3u);
+    begin_box({.width = Sizing::fixed(b), .height = Sizing::fixed(b), .background = fill,
+               .border_color = border, .border_width = 1.f, .radius = Corners::all(thm.radius_small_px * .75f),
+               .continuous_corners = true});
+    if (t > 0.f) {
+        const auto ink = Color::readable_on(Color::blend_over(thm.bg_surface, selected));
+        const auto mark = Color::lerp_oklab({}, ink, t);
+        const float stroke = b * .115f;
+        if (d.indeterminate) {
+            draw_line({.from = {b*.25f,b*.5f}, .to = {b*.75f,b*.5f}, .color = mark, .thickness = stroke});
+        } else {
+            draw_line({.from = {b*.22f,b*.5f}, .to = {b*.43f,b*.72f}, .color = mark, .thickness = stroke});
+            draw_line({.from = {b*.43f,b*.72f}, .to = {b*.8f,b*.28f}, .color = mark, .thickness = stroke});
+        }
     }
-    end_box(); desktop_label(d.label,d.font_size_px,d.font_id,d.disabled ? thm.text_disabled : thm.text_primary); end_box(); return change;
+    end_box();
+    if (d.label.length) desktop_label(d.label, d.font_size_px, d.font_id, d.disabled ? thm.text_disabled : thm.text_primary);
+    end_box();
+    return change;
 }
 bool toggle_switch(const ToggleSwitchDesc& d) noexcept {
     if (!desktop_frame(d.id) || !d.value || !std::isfinite(d.track_width_px) || !std::isfinite(d.track_height_px) || d.track_height_px < 4 || d.track_width_px < d.track_height_px) return false;
@@ -342,21 +378,16 @@ bool toggle_switch(const ToggleSwitchDesc& d) noexcept {
     const Color off_c = resolve_theme_color(d.off_color, thm.surface_hover);
     const Color thumb_base = resolve_theme_color(d.thumb_color, Color::white());
     const Color thumb_c = d.disabled ? Color::lerp_oklab(thumb_base, thm.surface_disabled, 0.35f) : thumb_base;
-    const Color off_border = resolve_theme_color(d.border_color, thm.border_subtle);
+    const Color off_border = resolve_theme_color(d.border_color, thm.border_control);
     const Corners pill = Corners::all(thm.radius_pill_px);
     const Corners track_rad = resolve_theme_corners(d.track_radius, pill);
     const Corners thumb_rad = resolve_theme_corners(d.thumb_radius, pill);
     const bool change = desktop_activate(d.id, d.disabled);
     if (change) *d.value = !*d.value;
-    const float t = clamp_range(spring(id_index(d.id, 0x2301u), *d.value ? 1.0f : 0.0f, SpringSpec::snappy()), 0.0f, 1.0f);
+    const float t = choice_progress(d.id, *d.value);
     const bool has_label = (d.label.chars != nullptr && d.label.length > 0u);
     const Color track_bg = desktop_bg(d.id, Color::lerp_oklab(off_c, on_c, t), d.disabled);
-    float press_t = 0.0f;
-    if (!d.disabled) {
-        if (const WidgetState* ws = state_map_find(&ctx->active_ui->states, d.id)) {
-            press_t = clamp_range(ws->press_t, 0.0f, 1.0f);
-        }
-    }
+    const float press_t = d.disabled ? 0.f : interaction_feedback(d.id).press;
     Color track_border = off_border;
     track_border.a = static_cast<uint8_t>(std::round(static_cast<float>(off_border.a) * (1.0f - t)));
     const float bw_in = (std::isfinite(d.border_width) && d.border_width >= 0.0f) ? d.border_width : 1.0f;
@@ -375,8 +406,9 @@ bool toggle_switch(const ToggleSwitchDesc& d) noexcept {
     Color sh_col = thm.shadow;
     sh_col.a = d.disabled ? static_cast<uint8_t>(sh_col.a / 3u) : static_cast<uint8_t>(std::min<uint32_t>(95u, sh_col.a));
 
-    begin_box({.id=d.id,.height=Sizing::fixed(has_label ? (d.track_height_px + 8.0f) : d.track_height_px),.gap=has_label ? 8.0f : 0.0f,.align_y=AlignY::Center,.focusable=!d.disabled});
-    a11y_semantic(d.id,A11yRole::Switch,d.label,(d.disabled?A11yState_Disabled:0u)|(*d.value?A11yState_Checked:0u),3u);
+    const float h = d.track_height_px + (has_label && d.row.min_height <= 0.f ? 8.f : 0.f);
+    begin_choice_row(d.id, d.label, d.disabled, h, d.row);
+    a11y_semantic(d.id,A11yRole::Switch,d.label,(d.disabled?A11yState_Disabled:0u)|(*d.value?A11yState_Checked:0u),d.disabled?0u:3u);
     begin_box({.width=Sizing::fixed(d.track_width_px),.height=Sizing::fixed(d.track_height_px),.background=track_bg,.border_color=track_border,.border_width=track_bw,.radius=track_rad});
     draw_shadow_internal(thumb_rect, thumb_rad, sh_col, 6.0f, Vec2{0.0f, 1.5f});
     draw_rect({.rect=thumb_rect,.fill=thumb_c,.radius=thumb_rad});
@@ -1041,11 +1073,17 @@ static bool point_in_tooltip_bridge(Vec2 p, Rect target_b, Rect tip_b) noexcept 
     return false;
 }
 void set_tooltip(uint32_t target, const TooltipDesc& d) noexcept {
-    if (!desktop_frame(target) || !d.text.chars || !std::isfinite(d.delay_seconds) || !std::isfinite(d.max_width_px) || d.max_width_px <= 0.0f) return;
+    if (!desktop_frame(target) || !d.text.chars || !d.text.length) return;
+    uint32_t first = 0;
+    while (first < d.text.length && static_cast<unsigned char>(d.text.chars[first]) <= ' ') ++first;
+    if (first == d.text.length) return;
+    const TooltipDesc defaults{};
+    const float max_width = std::isfinite(d.max_width_px) && d.max_width_px > 0.f ? d.max_width_px : defaults.max_width_px;
+    const float font_size = std::isfinite(d.font_size_px) && d.font_size_px > 0.f ? d.font_size_px : defaults.font_size_px;
     Context* ctx = current_context();
     auto& ui = *ctx->active_ui;
     const uint32_t tip_id = id_index(target, 0x2305u);
-    const bool by_hover = hovered(target);
+    const bool by_hover = ui.pointer_state.kind != PointerKind::Touch && hovered(target);
     bool by_tip_hover = (ui.tooltip_target == target) && hovered(tip_id);
     if (!by_tip_hover && ui.tooltip_target == target && ui.has_pointer) {
         const Rect tip_b = element_bounds(tip_id);
@@ -1081,7 +1119,8 @@ void set_tooltip(uint32_t target, const TooltipDesc& d) noexcept {
         ui.tooltip_start_tick = SDL_GetTicks();
         ui.tooltip_wake_tick = 0u;
     }
-    const float eff_delay = (by_focus || by_tip_hover) ? 0.0f : d.delay_seconds;
+    const float eff_delay = (by_focus || by_tip_hover) ? 0.f :
+        std::isfinite(d.delay_seconds) ? std::fmax(0.f, d.delay_seconds) : defaults.delay_seconds;
     const float frame_elapsed = ui.elapsed_seconds - ui.tooltip_start;
     const float elapsed = ctx->headless
         ? frame_elapsed
@@ -1104,7 +1143,7 @@ void set_tooltip(uint32_t target, const TooltipDesc& d) noexcept {
     const Theme& thm = active_theme(ctx);
     begin_box({
         .id = tip_id,
-        .width = Sizing::fit(0.0f, d.max_width_px),
+        .width = Sizing::fit(0.0f, max_width),
         .padding = Padding::all(8.0f),
         .background = thm.bg_tooltip,
         .border_color = thm.border_tooltip,
@@ -1117,10 +1156,13 @@ void set_tooltip(uint32_t target, const TooltipDesc& d) noexcept {
         .floating_offset = {0.0f, 6.0f},
         .z_index = d.z_index,
         .clamp_to_viewport = true,
+        .continuous_corners = true,
         .flip_on_overflow = true,
+        .elevation = Elevation::Sm,
     });
     a11y_semantic(tip_id, A11yRole::Tooltip, d.text);
-    text(d.text, {.color = thm.text_primary, .font_size_px = d.font_size_px});
+    const Color surface = Color::blend_over(thm.bg_canvas, thm.bg_tooltip);
+    text(d.text, {.color = Color::readable_on(surface), .font_size_px = font_size});
     end_box();
 }
 void set_tooltip(uint32_t target, Str text_value) noexcept {set_tooltip(target,TooltipDesc{.text=text_value});}
@@ -1248,16 +1290,7 @@ WindowCaptionButtonsResult window_caption_buttons(const WindowCaptionButtonsDesc
     };
 
     const auto resolve_btn_colors = [&](uint32_t btn_id, bool is_close, Color* out_bg, Color* out_fg) noexcept {
-        const bool hov = ctx->active_ui->pointer_state.kind != PointerKind::Touch && hovered(btn_id);
-        const bool prs = pressed(btn_id);
-        float ht = hov ? 1.0f : 0.0f;
-        float pt = prs ? 1.0f : 0.0f;
-        if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, btn_id)) {
-            advance_motion(ctx, &ws->hover_t, &ws->hover_vel, ht, SpringSpec::snappy());
-            advance_motion(ctx, &ws->press_t, &ws->press_vel, pt, SpringSpec::snappy());
-            ht = clamp_range(ws->hover_t, 0.0f, 1.0f);
-            pt = clamp_range(ws->press_t, 0.0f, 1.0f);
-        }
+        const auto [ht, pt] = interaction_feedback(btn_id);
         const float hi = std::fmax(ht, pt);
         if (is_close) {
             const Color base = Color::lerp(close_hov, close_act, pt);

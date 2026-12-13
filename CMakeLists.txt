@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(etch VERSION 0.2.1 LANGUAGES C CXX)
+project(etch VERSION 0.2.2 LANGUAGES C CXX)
 
 set(_etch_build_programs_default ${PROJECT_IS_TOP_LEVEL})
 if (CMAKE_CROSSCOMPILING)
@@ -568,59 +568,48 @@ endif ()
 set_source_files_properties(examples/sandbox.cpp examples/etch_studio.cpp examples/etch_showcase.cpp tests/etch_tests.cpp tests/etch_internal_checks.cpp
     PROPERTIES OBJECT_DEPENDS "${_etch_header_dependencies};${_etch_check_dependencies}")
 
+# Keep staging local to executables: an imported SDK target may be invisible
+# to the parent project, and a changed DLL need not change its import library.
+function(etch_add_executable target)
+    add_executable(${target} ${ARGN})
+    if (WIN32)
+        set(dlls "$<TARGET_RUNTIME_DLLS:${target}>")
+        set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${dlls}")
+        add_custom_command(TARGET ${target} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E $<IF:$<BOOL:${dlls}>,copy_if_different,true>
+                ${dlls} $<$<BOOL:${dlls}>:$<TARGET_FILE_DIR:${target}>>
+            COMMAND_EXPAND_LISTS VERBATIM)
+    endif ()
+endfunction()
+
 if (ETCH_BUILD_EXAMPLES)
-    add_executable(etch_showcase examples/etch_showcase.cpp)
+    etch_add_executable(etch_showcase examples/etch_showcase.cpp)
     etch_configure_orthodox_cpp(etch_showcase)
     target_link_libraries(etch_showcase PRIVATE etch)
     target_include_directories(etch_showcase PRIVATE src/shaders_gen)
     if (ETCH_COMPILE_SHADERS AND ETCH_DXC_EXE)
         etch_compile_hlsl_surface(TARGET etch_showcase SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/etch_surface_demo.hlsl" NAME etch_surface_demo)
     endif ()
-    if (WIN32)
-        add_custom_command(TARGET etch_showcase POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:etch_showcase>>,copy_if_different,true>
-                    $<TARGET_RUNTIME_DLLS:etch_showcase>
-                    $<$<BOOL:$<TARGET_RUNTIME_DLLS:etch_showcase>>:$<TARGET_FILE_DIR:etch_showcase>>
-            COMMAND_EXPAND_LISTS VERBATIM)
-    endif ()
-    add_executable(sandbox
+    etch_add_executable(sandbox
         examples/sandbox.cpp
     )
     etch_configure_orthodox_cpp(sandbox)
     target_include_directories(sandbox PRIVATE src tests "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
     target_link_libraries(sandbox PRIVATE etch)
 
-    if (WIN32)
-        add_custom_command(TARGET sandbox POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:sandbox>>,copy_if_different,true>
-                    $<TARGET_RUNTIME_DLLS:sandbox>
-                    $<$<BOOL:$<TARGET_RUNTIME_DLLS:sandbox>>:$<TARGET_FILE_DIR:sandbox>>
-            COMMAND_EXPAND_LISTS
-            COMMENT "Syncing runtime DLLs for sandbox"
-        )
-    endif ()
 
-    add_executable(etch_studio
+    etch_add_executable(etch_studio
         examples/etch_studio.cpp
     )
     etch_configure_orthodox_cpp(etch_studio)
     target_include_directories(etch_studio PRIVATE src tests "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
     target_link_libraries(etch_studio PRIVATE etch)
 
-    if (WIN32)
-        add_custom_command(TARGET etch_studio POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:etch_studio>>,copy_if_different,true>
-                    $<TARGET_RUNTIME_DLLS:etch_studio>
-                    $<$<BOOL:$<TARGET_RUNTIME_DLLS:etch_studio>>:$<TARGET_FILE_DIR:etch_studio>>
-            COMMAND_EXPAND_LISTS
-            COMMENT "Syncing runtime DLLs for etch_studio"
-        )
-    endif ()
 endif ()
 
 if (ETCH_BUILD_TESTS)
     enable_testing()
-    add_executable(etch_tests tests/etch_tests.cpp tests/etch_internal_checks.cpp)
+    etch_add_executable(etch_tests tests/etch_tests.cpp tests/etch_internal_checks.cpp)
     target_compile_definitions(etch_tests PRIVATE ETCH_TEST_TNUM_FONT="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tnum_digits.ttf")
     if (ETCH_COMPILE_SHADERS AND ETCH_DXC_EXE)
         etch_compile_hlsl_surface(TARGET etch_tests SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/shaders/etch_surface_demo.hlsl" NAME etch_surface_demo)
@@ -644,11 +633,6 @@ if (ETCH_BUILD_TESTS)
     )
     if (WIN32)
         target_link_libraries(etch_tests PRIVATE user32 ole32 oleaut32)
-        add_custom_command(TARGET etch_tests POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:etch_tests>>,copy_if_different,true>
-                    $<TARGET_RUNTIME_DLLS:etch_tests>
-                    $<$<BOOL:$<TARGET_RUNTIME_DLLS:etch_tests>>:$<TARGET_FILE_DIR:etch_tests>>
-            COMMAND_EXPAND_LISTS)
     endif ()
     foreach(suite media command_chords mobile_core mobile_interactions motion_layers_presence arena_and_elasticity unicode_bidi_grapheme layout_clay_flex_grid fenwick_virtual_list_1m widgets_and_dockspace text_buffer_and_code_editor a11y_semantic_tree property_invariants headless_gpu_invariants os_drag_source ime_clauses)
         add_test(NAME ${suite} COMMAND etch_tests --suite=${suite})
@@ -657,7 +641,7 @@ if (ETCH_BUILD_TESTS)
         set_property(TEST media APPEND PROPERTY ENVIRONMENT "ETCH_MEDIA_TEST_VIDEO=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/media-colors.mp4")
     endif()
 
-    add_executable(etch_c_abi_tests tests/etch_c_abi_tests.c)
+    etch_add_executable(etch_c_abi_tests tests/etch_c_abi_tests.c)
     set_source_files_properties(tests/etch_c_abi_tests.c PROPERTIES OBJECT_DEPENDS "${_etch_common_dependencies}")
     set_target_properties(etch_c_abi_tests PROPERTIES
         C_STANDARD 99
@@ -677,13 +661,21 @@ if (ETCH_BUILD_TESTS)
     )
     if (WIN32)
         target_link_libraries(etch_c_abi_tests PRIVATE user32 ole32 oleaut32)
-        add_custom_command(TARGET etch_c_abi_tests POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:etch_c_abi_tests>>,copy_if_different,true>
-                    $<TARGET_RUNTIME_DLLS:etch_c_abi_tests>
-                    $<$<BOOL:$<TARGET_RUNTIME_DLLS:etch_c_abi_tests>>:$<TARGET_FILE_DIR:etch_c_abi_tests>>
-            COMMAND_EXPAND_LISTS)
     endif ()
     add_test(NAME c99_abi_smoke COMMAND etch_c_abi_tests)
+
+    if (WIN32 AND MSVC)
+        etch_add_executable(etch_pso_tests tools/windows-sdl3/tests/pipeline_cache.c)
+        set_source_files_properties(tools/windows-sdl3/tests/pipeline_cache.c PROPERTIES
+            OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/windows-sdl3/etch_d3d12_cache.h")
+        target_compile_features(etch_pso_tests PRIVATE c_std_17)
+        target_compile_options(etch_pso_tests PRIVATE /W4 /WX /utf-8)
+        target_include_directories(etch_pso_tests PRIVATE tools/windows-sdl3)
+        target_link_libraries(etch_pso_tests PRIVATE SDL3::SDL3 bcrypt)
+        add_test(NAME d3d12_cache_contract COMMAND "${CMAKE_COMMAND}"
+            "-DPROGRAM=$<TARGET_FILE:etch_pso_tests>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tools/windows-sdl3/tests/run.cmake")
+    endif ()
 
     set_tests_properties(arena_and_elasticity unicode_bidi_grapheme layout_clay_flex_grid fenwick_virtual_list_1m
         PROPERTIES TIMEOUT 5)
@@ -722,18 +714,13 @@ if (ETCH_BUILD_TESTS)
 endif()
 
 if (ETCH_BUILD_BENCHMARKS)
-    add_executable(etch_bench
+    etch_add_executable(etch_bench
         benchmarks/etch_bench.cpp
     )
     etch_configure_orthodox_cpp(etch_bench)
     target_link_libraries(etch_bench PRIVATE etch)
     if (WIN32)
         target_link_libraries(etch_bench PRIVATE psapi)
-        add_custom_command(TARGET etch_bench POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:etch_bench>>,copy_if_different,true>
-                    $<TARGET_RUNTIME_DLLS:etch_bench>
-                    $<$<BOOL:$<TARGET_RUNTIME_DLLS:etch_bench>>:$<TARGET_FILE_DIR:etch_bench>>
-            COMMAND_EXPAND_LISTS VERBATIM)
     endif ()
 endif ()
 

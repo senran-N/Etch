@@ -168,6 +168,11 @@ bool verify_mobile_trim_and_slug_gpu() noexcept {
         ok &= pass;
     };
 
+    const auto device_only = [&]() {
+        return gpu_status(ctx) == GpuStatus::Ready && !ctx->prim_gpu_buf && !ctx->prim_transfer_buf &&
+               !ctx->prim_depth_gpu_buf && !ctx->atlas.gpu_tex && !ctx->surface_fallback_tex;
+    };
+    check(gpu_device(ctx) && device_only(), "device access skips frame allocations");
     constexpr FrameDesc frame = {.viewport_w = 192u, .viewport_h = 80u};
     const auto draw = [&]() {
         begin_frame(ctx, frame);
@@ -214,12 +219,17 @@ bool verify_mobile_trim_and_slug_gpu() noexcept {
         },
     };
     check(render_headless_pixels(ctx, read), "mixed glyph and path pixels");
-    check(ctx->prim_transfer_buf != nullptr, "render allocated an upload buffer");
+    check(ctx->prim_transfer_buf && ctx->prim_gpu_buf && ctx->atlas.gpu_tex, "draw allocated frame resources");
+    check(!ctx->surface_fallback_tex, "ordinary draws do not upload a shader surface fallback");
     process_event(ctx, low_memory);
     check(ctx->prim_transfer_buf == nullptr && ctx->prim_tbuf_cap == 0u, "trim releases idle upload buffer");
     draw();
     end_frame(ctx);
     check(render_headless_pixels(ctx, read), "render after trimming");
+    check(recreate_gpu_device(ctx) && device_only(), "reset releases frame resources");
+    draw();
+    end_frame(ctx);
+    check(render_headless_pixels(ctx, read), "render after device reset");
     destroy_context(ctx);
     return ok;
 }
@@ -1545,6 +1555,42 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
         if (!saw_zh_entry || !saw_ja_entry) {
             fail("shape_cache_missing_distinct_locale_entries");
         }
+
+#if defined(_WIN32)
+        // A Chinese title and caption may have the same primary-font miss.
+        // Honor the actual sibling face without changing subsequent body text.
+        if (!g_zh.empty()) {
+            const uint16_t body = g_zh.front().font_slot;
+            const auto* path = ctx->atlas.slots[body].font_file_path;
+            SDL_PathInfo info{};
+            if (SDL_strcasestr(path, "msyh.ttc") && SDL_GetPathInfo("C:/Windows/Fonts/msyhbd.ttc", &info)) {
+                const auto title = shape_utf8_run(ctx, kFontSemiBold, han_sample, sample_len);
+                if (title.empty() || title.front().font_slot == body ||
+                    !SDL_strcasestr(ctx->atlas.slots[title.front().font_slot].font_file_path, "msyhbd.ttc"))
+                    fail("weighted_han_fallback");
+                const auto normal = shape_utf8_run(ctx, kFontSans, han_sample, sample_len);
+                if (normal.empty() || normal.front().font_slot != body) fail("weighted_fallback_leaked_to_body");
+                if (!set_font_fallback(ctx, kFontSemiBold, body)) fail("prefer_body_for_title");
+                const auto preferred = shape_utf8_run(ctx, kFontSemiBold, han_sample, sample_len);
+                if (preferred.empty() || preferred.front().font_slot != body) fail("explicit_weight_precedence");
+                set_font_fallback(ctx, kFontSemiBold, kInvalidFont);
+                const uint16_t custom = load_font_file(ctx, "C:/Windows/Fonts/segoeuib.ttf");
+                if (custom != kInvalidFont && !title.empty() && title.front().font_slot != body) {
+                    const uint16_t companion = title.front().font_slot;
+                    const auto strong = shape_utf8_run(ctx, custom, han_sample, sample_len);
+                    if (strong.empty() || strong.front().font_slot != companion) fail("custom_weight_ignored");
+                    // Reusing a previously automatic slot must not leave a stale
+                    // companion link or permanently lose the matching weight.
+                    if (load_font_file(ctx, "C:/Windows/Fonts/arial.ttf", companion) != companion)
+                        fail("replace_weighted_slot");
+                    const auto fresh = shape_utf8_run(ctx, kFontBold, han_sample, sample_len);
+                    if (fresh.empty() || fresh.front().font_slot == companion ||
+                        !SDL_strcasestr(ctx->atlas.slots[fresh.front().font_slot].font_file_path, "msyhbd.ttc"))
+                        fail("stale_weighted_slot");
+                }
+            }
+        }
+#endif
 
         // Empty string reverts to OS locale.
         set_locale(ctx, {});

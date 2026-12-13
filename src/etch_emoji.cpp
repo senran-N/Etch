@@ -1115,6 +1115,8 @@ void release_platform_font_factory(FontAtlas* a) noexcept {
         ReleaseSRWLockExclusive(&g_dwrite_lock);
         factory->Release();
         a->dwrite_factory = nullptr;
+        if (a->dwrite_factory2) static_cast<IDWriteFactory2*>(a->dwrite_factory2)->Release();
+        a->dwrite_factory2 = nullptr;
     }
     if (a->dwrite_module) {
         FreeLibrary(static_cast<HMODULE>(a->dwrite_module));
@@ -1162,6 +1164,7 @@ IDWriteFactory* ensure_dwrite_factory(FontAtlas* a) noexcept {
     ReleaseSRWLockExclusive(&g_dwrite_lock);
     a->dwrite_module = mod;
     a->dwrite_factory = unk;
+    factory->QueryInterface(__uuidof(IDWriteFactory2), &a->dwrite_factory2);
     return factory;
 }
 
@@ -1170,9 +1173,12 @@ namespace {
 IDWriteFontFile* create_dwrite_font_file(IDWriteFactory* factory, const FontSlot* slot) noexcept {
     IDWriteFontFile* file = nullptr;
     if (slot->font_file_path[0] != '\0') {
-        wchar_t wpath[512] = {};
-        const int wlen = MultiByteToWideChar(CP_UTF8, 0, slot->font_file_path, -1, wpath, 512);
-        if (wlen > 0 && SUCCEEDED(factory->CreateFontFileReference(wpath, nullptr, &file)) && file) {
+        // DWrite can open mixed separators, but GetFontFromFontFace compares
+        // local reference keys against the collection's absolute Win32 paths.
+        wchar_t source[512], path[1024];
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, slot->font_file_path, -1, source, ETCH_COUNTOF(source));
+        const DWORD len = wlen > 0 ? GetFullPathNameW(source, ETCH_COUNTOF(path), path, nullptr) : 0;
+        if (len && len < ETCH_COUNTOF(path) && SUCCEEDED(factory->CreateFontFileReference(path, nullptr, &file)) && file) {
             return file;
         }
         file = nullptr;
@@ -1214,6 +1220,8 @@ IDWriteFontFile* create_dwrite_font_file(IDWriteFactory* factory, const FontSlot
     }
     return nullptr;
 }
+
+} // namespace
 
 IDWriteFontFace* ensure_dwrite_face(FontAtlas* a, FontSlot* slot) noexcept {
     if (slot->dwrite_face) return static_cast<IDWriteFontFace*>(slot->dwrite_face);
@@ -1298,6 +1306,8 @@ IDWriteFontFace* ensure_dwrite_face(FontAtlas* a, FontSlot* slot) noexcept {
     slot->dwrite_face = face;
     return face;
 }
+
+namespace {
 #elif defined(__APPLE__)
 } // namespace
 
@@ -1676,15 +1686,27 @@ const EmojiBitmapEntry* rasterize_hinted_glyph(Context* ctx, uint64_t key, uint3
 
     const FLOAT origin_x = static_cast<FLOAT>(phase2) * 0.25f;
     IDWriteGlyphRunAnalysis* analysis = nullptr;
-    const HRESULT hr = factory->CreateGlyphRunAnalysis(
-        &run, 1.0f, nullptr, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
-        DWRITE_MEASURING_MODE_NATURAL, origin_x, 0.0f, &analysis);
+    // The default atlas stores coverage, not LCD subpixels. Asking DirectWrite
+    // for ClearType and then averaging three already filtered samples spreads
+    // thin stems beyond their pixel. Factory2 can rasterize directly into R8.
+    const bool gray = a.subpixel_is_r8 && a.dwrite_factory2;
+    // At small ppem vertical grid fitting keeps horizontal strokes on one
+    // scanline. Larger type benefits from symmetric coverage on both axes.
+    const auto mode = gray && em_size <= kGridFitEmPx
+        ? DWRITE_RENDERING_MODE_NATURAL : DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC;
+    const auto texture = gray ? DWRITE_TEXTURE_ALIASED_1x1 : DWRITE_TEXTURE_CLEARTYPE_3x1;
+    const HRESULT hr = gray
+        ? static_cast<IDWriteFactory2*>(a.dwrite_factory2)->CreateGlyphRunAnalysis(
+            &run, nullptr, mode, DWRITE_MEASURING_MODE_NATURAL, DWRITE_GRID_FIT_MODE_ENABLED,
+            DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE, origin_x, 0.0f, &analysis)
+        : factory->CreateGlyphRunAnalysis(&run, 1.0f, nullptr, mode,
+            DWRITE_MEASURING_MODE_NATURAL, origin_x, 0.0f, &analysis);
     if (FAILED(hr) || !analysis) {
         return {};
     }
 
     RECT rc{};
-    const HRESULT bounds_hr = analysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &rc);
+    const HRESULT bounds_hr = analysis->GetAlphaTextureBounds(texture, &rc);
     if (FAILED(bounds_hr)) {
         analysis->Release();
         return {};
@@ -1703,17 +1725,17 @@ const EmojiBitmapEntry* rasterize_hinted_glyph(Context* ctx, uint64_t key, uint3
         return {};
     }
 
-    const size_t rgb_bytes = size_t(w) * size_t(h) * 3u;
+    const uint32_t pitch = gray ? w : w * 3u;
+    const uint32_t bytes = pitch * h;
     HintedScratchBuf scratch{};
-    uint8_t* rgb = hinted_scratch_alloc(ctx, &scratch, rgb_bytes);
-
+    uint8_t* coverage = hinted_scratch_alloc(ctx, &scratch, bytes);
     uint32_t tx = 0u, ty = 0u;
     uint16_t shelf_idx = UINT16_MAX;
-    if (rgb &&
-        SUCCEEDED(analysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &rc, rgb, static_cast<UINT32>(rgb_bytes))) &&
+    if (coverage && SUCCEEDED(analysis->CreateAlphaTexture(texture, &rc, coverage, bytes)) &&
         ensure_subpixel_atlas(ctx, w, h, &tx, &ty, &shelf_idx))
     {
-        blit_rgb_to_subpixel_atlas(a, rgb, w, h, static_cast<int>(w * 3u), tx, ty);
+        if (gray) blit_gray_to_subpixel_atlas(a, coverage, w, h, int(pitch), tx, ty);
+        else blit_rgb_to_subpixel_atlas(a, coverage, w, h, int(pitch), tx, ty);
         mark_hinted_tile_ready(a, &entry, tx, ty, w, h, static_cast<float>(rc.left), static_cast<float>(-rc.top), shelf_idx);
     }
     hinted_scratch_free(ctx, &scratch);

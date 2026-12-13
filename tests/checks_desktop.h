@@ -280,6 +280,29 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
         for (int f = 0; f < 5; ++f) step_tt(btn_mid);
         const Rect hov_tip_r = element_bounds(tt_box);
         check(hov_tip_r.w > 20.0f, __LINE__);
+        // A theme can choose an inverse tooltip surface. Check the submitted
+        // pixels, not just the presence of the accessibility node or its box.
+        const Theme saved = theme(test);
+        Theme inverse = Theme::light();
+        inverse.bg_tooltip = Color::black();
+        inverse.text_primary = Color::black();
+        set_theme(inverse, test);
+        step_tt(btn_mid);
+        const Rect inv_r = element_bounds(tt_box);
+        check(inv_r.w > 20.f && inv_r.h > 16.f && render_headless_pixels(test, {
+            .frame_width=600, .frame_height=400,
+            .x=uint32_t(inv_r.x + 5), .y=uint32_t(inv_r.y + 5),
+            .width=uint32_t(inv_r.w - 10), .height=uint32_t(inv_r.h - 10),
+            .receive=[](const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void*) noexcept {
+                uint32_t ink = 0, paper = 0;
+                for (uint32_t y = 0; y < h; ++y) for (uint32_t x = 0; x < w; ++x) {
+                    uint8_t v = rgba[y * pitch + x * 4];
+                    if (v > 140) ++ink;
+                    if (v < 40) ++paper;
+                }
+                return ink > 16 && paper > ink;
+            }}), __LINE__);
+        set_theme(saved, test);
         // Moving pointer across the 6px bridge corridor between trigger and tooltip MUST keep tooltip open (WCAG 1.4.13)!
         const Vec2 bridge_mid = {btn_r.x + btn_r.w * 0.5f, (btn_r.y + btn_r.h + hov_tip_r.y) * 0.5f};
         step_tt(bridge_mid);
@@ -1350,6 +1373,41 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
         }
     }
 
+    // Runtime checks on the actual paint stream, including the first pointer
+    // event after an idle wait, a rapid reversal, and settling back to sleep.
+    {
+        const uint32_t feedback_id = id("feedback_action");
+        const auto sample = [&](bool inside, bool down, float dt) {
+            begin_frame(test, {.viewport_w=320, .viewport_h=160, .dt_seconds=dt,
+                .pointer_pos=inside ? Vec2{20, 16} : Vec2{260, 90}, .pointer_down=down});
+            const auto before = interaction_feedback(feedback_id);
+            button({.id=feedback_id, .variant=ButtonVariant::Ghost, .width=Sizing::fixed(100)});
+            const auto after = interaction_feedback(feedback_id);
+            check(before.hover == after.hover && before.press == after.press, __LINE__);
+            end_frame(test);
+            for (const auto& p : frame_prims(test)) {
+                if ((p.style.x & 15u) == uint32_t(PrimKind::Rect) && p.bounds.z >= 99.f)
+                    return int(p.style.y >> 24);
+            }
+            return 0;
+        };
+        constexpr float dt = 1.f / 60.f;
+        check(sample(false, false, dt) == 0, __LINE__);
+        const int start = sample(true, false, .1f);
+        const int next = sample(true, false, dt);
+        for (int i = 0; i < 28; ++i) sample(true, false, dt);
+        const int over = sample(true, false, dt);
+        const int down = sample(true, true, dt);
+        const int release = sample(true, false, dt);
+        const int leave = sample(false, false, dt);
+        const int reverse = sample(true, false, dt);
+        if (!system_preferences(test).reduced_motion) {
+            check(start > 0 && start < next && next < over, __LINE__);
+            check(down > over && release >= over && leave > 0 && reverse > 0, __LINE__);
+        }
+        for (int i = 0; i < 32; ++i) sample(false, false, dt);
+        check(sample(false, false, dt) == 0 && frame_stats(test).active_animations == 0u, __LINE__);
+    }
     for(int i=0;i<80;++i) step();
     check(render_headless_png(test,800,800,"etch_desktop_check.png"),__LINE__);
     const auto stats=frame_stats(test);check(stats.draw_call_count>0 && stats.draw_call_count<=32 && stats.idle_sleeping,__LINE__);

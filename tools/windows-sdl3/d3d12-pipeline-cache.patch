@@ -1,0 +1,148 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2396,7 +2396,7 @@
+   set(HAVE_SDL_STORAGE 1)
+
+   # Libraries for Win32 native and MinGW
+-  sdl_link_dependency(base LIBS kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid advapi32 setupapi shell32)
++  sdl_link_dependency(base LIBS kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid advapi32 setupapi shell32 bcrypt)
+
+   set(SDL_TIME_WINDOWS 1)
+   sdl_glob_sources("${SDL3_SOURCE_DIR}/src/time/windows/*.c")
+--- a/src/gpu/d3d12/SDL_gpu_d3d12.c
++++ b/src/gpu/d3d12/SDL_gpu_d3d12.c
+@@ -27,6 +27,7 @@
+ #include "../../core/windows/SDL_windows.h"
+ #include "../../video/directx/SDL_d3d12.h"
+ #include "../SDL_sysgpu.h"
++#include "etch_d3d12_cache.h"
+
+ #ifdef __IDXGIInfoQueue_INTERFACE_DEFINED__
+ #define HAVE_IDXGIINFOQUEUE
+@@ -875,6 +876,7 @@
+
+ struct D3D12Renderer
+ {
++    EtchPsoCache psoCache;
+     // Reference to the parent device
+     SDL_GPUDevice *sdlGPUDevice;
+
+@@ -2476,7 +2478,8 @@
+ static D3D12GraphicsRootSignature *D3D12_INTERNAL_CreateGraphicsRootSignature(
+     D3D12Renderer *renderer,
+     D3D12Shader *vertexShader,
+-    D3D12Shader *fragmentShader)
++    D3D12Shader *fragmentShader,
++    ID3DBlob **signature)
+ {
+     // FIXME: I think the max can be smaller...
+     D3D12_ROOT_PARAMETER rootParameters[MAX_ROOT_SIGNATURE_PARAMETERS];
+@@ -2693,7 +2696,7 @@
+
+     // Serialize the root signature
+     ID3DBlob *serializedRootSignature;
+-    ID3DBlob *errorBlob;
++    ID3DBlob *errorBlob = NULL;
+     HRESULT res = renderer->pD3D12SerializeRootSignature(&rootSignatureDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serializedRootSignature, &errorBlob);
+
+     if (FAILED(res)) {
+@@ -2715,16 +2718,15 @@
+         ID3D10Blob_GetBufferSize(serializedRootSignature),
+         D3D_GUID(D3D_IID_ID3D12RootSignature),
+         (void **)&rootSignature);
+-
++    D3D_SAFE_RELEASE(errorBlob);
+     if (FAILED(res)) {
+-        if (errorBlob) {
+-            SET_ERROR("Failed to create RootSignature: %s", (const char *)ID3D10Blob_GetBufferPointer(errorBlob));
+-            ID3D10Blob_Release(errorBlob);
+-        }
++        ID3D10Blob_Release(serializedRootSignature);
++        D3D12_INTERNAL_SetError(renderer, "Failed to create RootSignature", res);
+         D3D12_INTERNAL_DestroyGraphicsRootSignature(d3d12GraphicsRootSignature);
+         return NULL;
+     }
+
++    *signature = serializedRootSignature;
+     d3d12GraphicsRootSignature->handle = rootSignature;
+     return d3d12GraphicsRootSignature;
+ }
+@@ -2923,7 +2925,7 @@
+     rootSignatureDesc.Flags = (D3D12_ROOT_SIGNATURE_FLAGS)0;
+
+     ID3DBlob *serializedRootSignature;
+-    ID3DBlob *errorBlob;
++    ID3DBlob *errorBlob = NULL;
+     HRESULT res = renderer->pD3D12SerializeRootSignature(
+         &rootSignatureDesc,
+         D3D_ROOT_SIGNATURE_VERSION_1,
+@@ -2948,12 +2950,10 @@
+         ID3D10Blob_GetBufferSize(serializedRootSignature),
+         D3D_GUID(D3D_IID_ID3D12RootSignature),
+         (void **)&rootSignature);
+-
++    D3D_SAFE_RELEASE(errorBlob);
++    ID3D10Blob_Release(serializedRootSignature);
+     if (FAILED(res)) {
+-        if (errorBlob) {
+-            SET_ERROR("Failed to create RootSignature: %s", (const char *)ID3D10Blob_GetBufferPointer(errorBlob));
+-            ID3D10Blob_Release(errorBlob);
+-        }
++        D3D12_INTERNAL_SetError(renderer, "Failed to create RootSignature", res);
+         D3D12_INTERNAL_DestroyComputeRootSignature(d3d12ComputeRootSignature);
+         return NULL;
+     }
+@@ -3088,6 +3088,7 @@
+
+     for (UINT i = 0; i < MAX_COLOR_TARGET_BINDINGS; i += 1) {
+         D3D12_RENDER_TARGET_BLEND_DESC rtBlendDesc;
++        SDL_zero(rtBlendDesc);
+         rtBlendDesc.BlendEnable = FALSE;
+         rtBlendDesc.LogicOpEnable = FALSE;
+         rtBlendDesc.SrcBlend = D3D12_BLEND_ONE;
+@@ -3265,17 +3266,9 @@
+         psoDesc.RTVFormats[i] = SDLToD3D12_TextureFormat[createinfo->target_info.color_target_descriptions[i].format];
+     }
+
+-    // Assuming some default values or further initialization
+-    psoDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+-    psoDesc.CachedPSO.CachedBlobSizeInBytes = 0;
+-    psoDesc.CachedPSO.pCachedBlob = NULL;
+-
+-    psoDesc.NodeMask = 0;
+-
++    ID3DBlob *signature;
+     D3D12GraphicsRootSignature *rootSignature = D3D12_INTERNAL_CreateGraphicsRootSignature(
+-        renderer,
+-        vertShader,
+-        fragShader);
++        renderer, vertShader, fragShader, &signature);
+
+     if (rootSignature == NULL) {
+         D3D12_INTERNAL_DestroyGraphicsPipeline(pipeline);
+@@ -3286,11 +3279,9 @@
+     psoDesc.pRootSignature = rootSignature->handle;
+     ID3D12PipelineState *pipelineState;
+
+-    HRESULT res = ID3D12Device_CreateGraphicsPipelineState(
+-        renderer->device,
+-        &psoDesc,
+-        D3D_GUID(D3D_IID_ID3D12PipelineState),
+-        (void **)&pipelineState);
++    HRESULT res = EtchPsoCreate(&renderer->psoCache, renderer->device, signature, &psoDesc,
++                                D3D_GUID(D3D_IID_ID3D12PipelineState), &pipelineState);
++    ID3D10Blob_Release(signature);
+     if (FAILED(res)) {
+         D3D12_INTERNAL_SetError(renderer, "Could not create graphics pipeline state", res);
+         D3D12_INTERNAL_DestroyGraphicsPipeline(pipeline);
+@@ -9422,6 +9413,10 @@
+         }
+     }
+
++    if (!debugMode) {
++        EtchPsoInit(&renderer->psoCache, renderer->device, &adapterDesc, umdVersion, props);
++    }
++
+     // Initialize the D3D12 debug info queue, if applicable
+     if (debugMode) {
+         D3D12_INTERNAL_TryInitializeD3D12DebugInfoQueue(renderer);

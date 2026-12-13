@@ -213,11 +213,12 @@ float4 ps_main(VSOut input) : SV_Target0
     float4 out_pm = float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (kind == ETCH_PRIM_BORDER_BEAM)
     {
-        float d        = etch_sd_rounded_box(p_rel, half_size, input.radii, (flags & ETCH_FLAG_ROUND_CAP) != 0u);
+        float4 edge;
+        float d = etch_rounded_edge(p_rel, half_size, input.radii, (flags & ETCH_FLAG_ROUND_CAP) != 0u, edge);
         float width    = input.uv_rect.z;
         float softness = max(input.grad_params.y, 0.5f);
-        float outer    = saturate(0.5f - d / softness);
-        float inner    = saturate(0.5f - (d + width) / softness);
+        float outer    = etch_pixel_coverage(d / softness, edge);
+        float inner    = etch_pixel_coverage((d + width) / softness, edge);
         float ring     = max(outer - inner, 0.0f);
         float turn     = (atan2(p_rel.y / half_size.y, p_rel.x / half_size.x) - input.uv_rect.x) / 6.283185307f;
         float tail     = frac(-turn);
@@ -230,7 +231,7 @@ float4 ps_main(VSOut input) : SV_Target0
                        + float4(input.color0.rgb, 1.0f) * (input.color0.a * beam * (ring + glow));
         if ((flags & 2u) != 0u)
         {
-            float rim = (saturate(0.5f - d) - saturate(0.5f - d - 1.0f)) * input.grad_params.x * saturate(-p_rel.y / half_size.y);
+            float rim = (etch_pixel_coverage(d, edge) - etch_pixel_coverage(d + 1.0f, edge)) * input.grad_params.x * saturate(-p_rel.y / half_size.y);
             out_pm = max(out_pm, float4(rim.xxx, rim));
         }
     }
@@ -256,8 +257,8 @@ float4 ps_main(VSOut input) : SV_Target0
             encoded.rgb = saturate(encoded.rgb + (ign - 0.5f) * input.grad_params.x);
             col = srgb_to_linear(encoded);
         }
-        float d = etch_sd_rounded_box(p_rel, half_size, input.radii, (flags & ETCH_FLAG_ROUND_CAP) != 0u);
-        out_pm = float4(col.rgb, 1.0f) * (col.a * saturate(0.5f - d));
+        float cov = etch_rounded_coverage(p_rel, half_size, input.radii, (flags & ETCH_FLAG_ROUND_CAP) != 0u);
+        out_pm = float4(col.rgb, 1.0f) * (col.a * cov);
     }
     else if (kind == ETCH_PRIM_CANVAS_GRID)
     {

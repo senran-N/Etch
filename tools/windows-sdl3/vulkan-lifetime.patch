@@ -1,0 +1,69 @@
+--- a/src/gpu/vulkan/SDL_gpu_vulkan.c
++++ b/src/gpu/vulkan/SDL_gpu_vulkan.c
+@@ -12635,16 +12635,12 @@
+     return 1;
+ }
+
+-static void VULKAN_INTERNAL_LoadEntryPoints(void)
++static bool VULKAN_INTERNAL_LoadEntryPoints(void)
+ {
+     // Required for MoltenVK support
+     SDL_setenv_unsafe("MVK_CONFIG_FULL_IMAGE_VIEW_SWIZZLE", "1", 1);
+
+-    // Load Vulkan entry points
+-    if (!SDL_Vulkan_LoadLibrary(NULL)) {
+-        SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Vulkan: SDL_Vulkan_LoadLibrary failed!");
+-        return;
+-    }
++    // PrepareDriver and CreateDevice already own the loader reference.
+
+ #ifdef HAVE_GCC_DIAGNOSTIC_PRAGMA
+ #pragma GCC diagnostic push
+@@ -12659,16 +12655,17 @@
+             SDL_LOG_CATEGORY_GPU,
+             "SDL_Vulkan_GetVkGetInstanceProcAddr(): %s",
+             SDL_GetError());
+-        return;
++        return false;
+     }
+
+ #define VULKAN_GLOBAL_FUNCTION(name)                                                                      \
+     name = (PFN_##name)vkGetInstanceProcAddr(VK_NULL_HANDLE, #name);                                      \
+     if (name == NULL) {                                                                                   \
+         SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "vkGetInstanceProcAddr(VK_NULL_HANDLE, \"" #name "\") failed"); \
+-        return;                                                                                           \
++        return false;                                                                                           \
+     }
+ #include "SDL_gpu_vulkan_vkfuncs.h"
++    return true;
+ }
+
+ static bool VULKAN_INTERNAL_PrepareVulkan(
+@@ -12676,7 +12673,9 @@
+     VulkanFeatures *features,
+     SDL_PropertiesID props)
+ {
+-    VULKAN_INTERNAL_LoadEntryPoints();
++    if (!VULKAN_INTERNAL_LoadEntryPoints()) {
++        return false;
++    }
+
+     SDL_zerop(features);
+
+@@ -12706,6 +12705,7 @@
+ #include "SDL_gpu_vulkan_vkfuncs.h"
+
+     if (!VULKAN_INTERNAL_DeterminePhysicalDevice(renderer, features)) {
++        renderer->vkDestroyInstance(renderer->instance, NULL);
+         SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "Vulkan: Failed to determine a suitable physical device");
+         return false;
+     }
+@@ -12887,6 +12887,8 @@
+
+     if (!VULKAN_INTERNAL_CreateLogicalDevice(renderer, &features)) {
+         SET_STRING_ERROR("Failed to create logical device!");
++        SDL_DestroyProperties(renderer->props);
++        renderer->vkDestroyInstance(renderer->instance, NULL);
+         SDL_free(renderer);
+         SDL_Vulkan_UnloadLibrary();
+         return NULL;

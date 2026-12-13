@@ -447,6 +447,8 @@ inline etch::BoxDesc to_cpp(const EtchBoxDesc& d) noexcept {
     out.grid_col_start = d.grid_col_start;
     out.grid_row_start = d.grid_row_start;
     out.grid_auto_dense = d.grid_auto_dense;
+    out.press_background = to_cpp(d.press_background);
+    out.press_border_color = to_cpp(d.press_border_color);
     return out;
 }
 
@@ -587,8 +589,8 @@ ETCH_API EtchAlphaMaskDesc etch_alpha_mask_desc_default(void) {
     return from_cpp(etch::AlphaMaskDesc{});
 }
 
-static EtchBoxDesc box_defaults(void) {
-    const etch::BoxDesc d{};
+// For fresh, self-contained shells only (no borrowed grid or gradient storage).
+static EtchBoxDesc box_from_defaults(const etch::BoxDesc& d) {
     return {static_cast<uint32_t>(sizeof(EtchBoxDesc)),
             d.id, static_cast<EtchAxis>(d.axis), from_cpp(d.width), from_cpp(d.height),
             from_cpp(d.padding), d.gap, static_cast<EtchAlignX>(d.align_x),
@@ -613,8 +615,11 @@ static EtchBoxDesc box_defaults(void) {
             static_cast<EtchPositionMode>(d.position_mode),
             EtchInsets{d.insets.left, d.insets.top, d.insets.right, d.insets.bottom, d.insets.mask},
             d.animate_children,
-            d.absolute_scrolls_with_parent, {}, d.grid_col_start, d.grid_row_start, d.grid_auto_dense};
+            d.absolute_scrolls_with_parent, {}, d.grid_col_start, d.grid_row_start, d.grid_auto_dense, {},
+            from_cpp(d.press_background), from_cpp(d.press_border_color)};
 }
+
+static EtchBoxDesc box_defaults(void) { return box_from_defaults({}); }
 
 // The original export returns into a caller-allocated buffer of the previous size.
 struct LegacyBoxDefaults {
@@ -632,11 +637,14 @@ extern "C" ETCH_API LegacyBoxDefaults etch_box_desc_default(void) {
     return legacy;
 }
 
-ETCH_API void etch_box_desc_init(EtchBoxDesc* out, uint32_t size) {
-    if (!out || size < sizeof(uint32_t)) return;
-    EtchBoxDesc d = box_defaults();
+static void init_box(EtchBoxDesc* out, uint32_t size, const etch::BoxDesc& shell) {
+    EtchBoxDesc d = box_from_defaults(shell);
     d.struct_size = size < sizeof(d) ? size : static_cast<uint32_t>(sizeof(d));
     std::memcpy(out, &d, d.struct_size);
+}
+
+ETCH_API void etch_box_desc_init(EtchBoxDesc* out, uint32_t size) {
+    if (out && size >= sizeof(uint32_t)) init_box(out, size, {});
 }
 
 ETCH_API EtchTextDesc etch_text_desc_default(void) {
@@ -1106,6 +1114,7 @@ ETCH_API EtchSystemTheme etch_system_theme(void) { return static_cast<EtchSystem
 ETCH_API bool etch_system_dark_mode(bool default_when_unknown) { return etch::system_dark_mode(default_when_unknown); }
 ETCH_API EtchTheme etch_theme_dark(void) { return from_cpp(etch::Theme::dark()); }
 ETCH_API EtchTheme etch_theme_light(void) { return from_cpp(etch::Theme::light()); }
+ETCH_API EtchColor etch_color_readable_on(EtchColor bg) { return from_cpp(etch::Color::readable_on(to_cpp(bg))); }
 ETCH_API EtchColor etch_color_oklch(float L, float C, float hue_deg, float alpha) { return from_cpp(etch::Color::oklch(L,C,hue_deg,alpha)); }
 ETCH_API EtchColor etch_color_lerp_oklab(EtchColor a, EtchColor b, float t) { return from_cpp(etch::Color::lerp_oklab(to_cpp(a),to_cpp(b),t)); }
 ETCH_API EtchTheme etch_theme_from_seed(EtchColor seed, bool dark_mode, float chroma_scale) { return from_cpp(etch::Theme::from_seed(to_cpp(seed),dark_mode,chroma_scale)); }
@@ -1114,6 +1123,27 @@ ETCH_API EtchTheme etch_theme_lerp_oklab(const EtchTheme* a, const EtchTheme* b,
     const etch::Theme tb = b ? to_cpp(*b) : etch::Theme::dark();
     return from_cpp(etch::Theme::lerp_oklab(ta, tb, t));
 }
+ETCH_API EtchTypeMetrics etch_type_metrics(EtchTypeRole role) {
+    const auto m = etch::type_metrics(static_cast<etch::TypeRole>(role));
+    return {m.size, m.line_height, m.face};
+}
+ETCH_API EtchToneColors etch_tone_colors(const EtchTheme* theme, EtchTone tone) {
+    const auto pair = etch::tone_colors(theme ? to_cpp(*theme) : etch::Theme::dark(), static_cast<etch::Tone>(tone));
+    return {from_cpp(pair.surface), from_cpp(pair.ink)};
+}
+ETCH_API EtchSurfaceStyle etch_surface_style(const EtchTheme* theme, EtchMaterial material) {
+    const auto s = etch::surface_style(theme ? to_cpp(*theme) : etch::Theme::dark(), static_cast<etch::Material>(material));
+    return {from_cpp(s.fill), from_cpp(s.border), s.radius, s.rim, static_cast<EtchElevation>(s.elevation)};
+}
+ETCH_API float etch_color_contrast(EtchColor fg, EtchColor bg) { return etch::Color::contrast(to_cpp(fg), to_cpp(bg)); }
+ETCH_API EtchMotionRecipe etch_motion_recipe(EtchMotionRole role) {
+    const auto m = etch::motion_recipe(static_cast<etch::MotionRole>(role));
+    return {from_cpp(m.spring), m.scale, m.offset_y};
+}
+ETCH_API float etch_reveal_progress(uint32_t slot_id, uint32_t revision, EtchMotionRole role) {
+    return etch::reveal_progress(slot_id, revision, static_cast<etch::MotionRole>(role));
+}
+
 ETCH_API EtchSpringSpec etch_spring_spec_snappy(void) { return from_cpp(etch::SpringSpec::snappy()); }
 ETCH_API EtchSpringSpec etch_spring_spec_fluid(void) { return from_cpp(etch::SpringSpec::fluid()); }
 ETCH_API EtchSpringSpec etch_spring_spec_bouncy(void) { return from_cpp(etch::SpringSpec::bouncy()); }
@@ -1169,6 +1199,9 @@ ETCH_API void etch_destroy_context(EtchContext* ctx) { etch::destroy_context(to_
 ETCH_API EtchContext* etch_current_context(void) { return from_ctx(etch::current_context()); }
 ETCH_API void etch_set_current_context(EtchContext* ctx) { etch::set_current_context(to_ctx(ctx)); }
 ETCH_API struct SDL_GPUDevice* etch_gpu_device(EtchContext* ctx) { return etch::gpu_device(to_ctx(ctx)); }
+ETCH_API bool etch_borrow_gpu_device(EtchContext* ctx, struct SDL_GPUDevice* device) {
+    return etch::borrow_gpu_device(to_ctx(ctx), device);
+}
 ETCH_API EtchGpuStatus etch_gpu_status(const EtchContext* ctx) {
     return static_cast<EtchGpuStatus>(etch::gpu_status(to_ctx(ctx)));
 }
@@ -2667,27 +2700,54 @@ ETCH_API void etch_code_editor_clear_overview_markers(uint32_t editor_id) {
  * Desktop Widgets
  * ============================================================================ */
 
-ETCH_API bool etch_button(const EtchButtonDesc* desc) {
-    if (!desc) return false;
-    return etch::button({desc->id, to_cpp(desc->label), desc->icon_id,
-                         static_cast<etch::ButtonVariant>(desc->variant), to_cpp(desc->width),
-                         to_cpp(desc->height), to_cpp(desc->padding), desc->font_size_px,
-                         desc->font_id, to_cpp(desc->radius), desc->disabled, to_cpp(desc->shortcut_hint), static_cast<etch::AlignX>(desc->align_x)});
+static etch::ButtonDesc button_to_cpp(const EtchButtonDesc& d) {
+    return {d.id, to_cpp(d.label), d.icon_id, static_cast<etch::ButtonVariant>(d.variant),
+            to_cpp(d.width), to_cpp(d.height), to_cpp(d.padding), d.font_size_px,
+            d.font_id, to_cpp(d.radius), d.disabled, to_cpp(d.shortcut_hint), static_cast<etch::AlignX>(d.align_x)};
 }
+
+ETCH_API EtchControlMetrics etch_control_metrics(EtchControlSize size, bool touch) {
+    const auto m = etch::control_metrics(static_cast<etch::ControlSize>(size), touch);
+    return {m.height, m.font, m.inset_x, m.inset_y, m.gap,
+            m.indicator, m.switch_width, m.switch_height, m.min_target};
+}
+
+ETCH_API EtchColor etch_button_base_init(EtchBoxDesc* out, uint32_t size, const EtchButtonDesc* desc, EtchColor background) {
+    if (!desc || !out || size < sizeof(uint32_t)) return {};
+    etch::BoxDesc box;
+    const auto ink = etch::button_base(button_to_cpp(*desc), box, to_cpp(background));
+    init_box(out, size, box);
+    return from_cpp(ink);
+}
+
+ETCH_API bool etch_button_behavior(uint32_t id, EtchStr label, bool disabled) {
+    return etch::button_behavior(id, to_cpp(label), disabled);
+}
+
+ETCH_API bool etch_button(const EtchButtonDesc* desc) {
+    return desc && etch::button(button_to_cpp(*desc));
+}
+
 ETCH_API bool etch_checkbox(const EtchCheckboxDesc* desc) {
+    return etch_checkbox_in_row(desc, {0, 0, etch::control_metrics().gap});
+}
+ETCH_API bool etch_checkbox_in_row(const EtchCheckboxDesc* desc, EtchControlRow row) {
     if (!desc) return false;
     return etch::checkbox({desc->id, to_cpp(desc->label), desc->checked, desc->indeterminate,
                            desc->disabled, desc->box_size_px, desc->font_size_px, desc->font_id,
-                           to_cpp(desc->accent)});
+                           to_cpp(desc->accent), {row.min_width, row.min_height, row.gap}});
 }
 ETCH_API bool etch_toggle_switch(const EtchToggleSwitchDesc* desc) {
+    return etch_toggle_switch_in_row(desc, {0, 0, etch::control_metrics().gap});
+}
+ETCH_API bool etch_toggle_switch_in_row(const EtchToggleSwitchDesc* desc, EtchControlRow row) {
     if (!desc) return false;
     return etch::toggle_switch({desc->id, to_cpp(desc->label), desc->value, desc->disabled,
                                 desc->track_width_px, desc->track_height_px, desc->font_size_px,
                                 desc->font_id, to_cpp(desc->on_color), to_cpp(desc->off_color),
                                 to_cpp(desc->thumb_color), to_cpp(desc->border_color),
                                 to_cpp(desc->track_radius), to_cpp(desc->thumb_radius),
-                                desc->thumb_padding_px, desc->border_width});
+                                desc->thumb_padding_px, desc->border_width, {row.min_width, row.min_height, row.gap}});
 }
 ETCH_API void etch_progress_bar(const EtchProgressBarDesc* desc) {
     if (!desc) return;
@@ -2792,6 +2852,13 @@ ETCH_API void etch_end_sub_menu(void) { etch::end_sub_menu(); }
  * Interaction, Input, OS Drops, Drag Payload, Springs & Containers
  * ============================================================================ */
 
+ETCH_API EtchInteractionFeedback etch_interaction_feedback(uint32_t element_id, EtchSpringSpec spec) {
+    const auto sample = etch::interaction_feedback(element_id, to_cpp(spec));
+    return {sample.hover, sample.press};
+}
+ETCH_API float etch_choice_progress(uint32_t element_id, bool selected) {
+    return etch::choice_progress(element_id, selected);
+}
 ETCH_API bool etch_hovered(uint32_t element_id) { return etch::hovered(element_id); }
 ETCH_API bool etch_pressed(uint32_t element_id) { return etch::pressed(element_id); }
 ETCH_API bool etch_clicked(uint32_t element_id) { return etch::clicked(element_id); }

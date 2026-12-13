@@ -13,6 +13,10 @@ inline bool verify() noexcept {
     using namespace etch;
     const auto red=Color::oklch(.62795536f,.25768331f,29.233885f);
     bool ok=red.r==255 && red.g<=1 && red.b<=1;
+    const auto wash = Color::rgba8(235, 240, 255, 24);
+    const auto into = Color::lerp_oklab({}, wash, .25f);
+    const auto out = Color::lerp_oklab(wash, {}, .75f);
+    ok &= into.pack_rgba8() == out.pack_rgba8() && into.a == 6 && into.r == wash.r && into.b == wash.b;
     const auto middle=Color::lerp_oklab(Color::black(),Color::white(),.5f);
     ok &= middle.r>=98 && middle.r<=100 && middle.r==middle.g && middle.g==middle.b;
     ok &= Color::oklch(NAN,0,0).a==0 && Color::oklch(.5f,INFINITY,0).a==0;
@@ -24,10 +28,18 @@ inline bool verify() noexcept {
         for(bool dark : {false,true}) {
             const Theme th=Theme::from_seed(seed,dark,2);
             ok &= contrast(th.text_primary,th.bg_canvas)>=4.5f && contrast(th.on_primary,th.accent_primary)>=4.5f;
+            for (auto tone : {Tone::Neutral, Tone::Accent, Tone::Success, Tone::Warning, Tone::Danger}) {
+                const auto pair = tone_colors(th, tone);
+                ok &= pair.surface.a == 255 && pair.ink.a == 255 && contrast(pair.ink, pair.surface) >= 4.5f;
+            }
             const EtchTheme ct=etch_theme_from_seed(etch_rgba8(seed.r,seed.g,seed.b,seed.a),dark,2);
             ok &= ct.accent.r==th.accent.r && ct.accent.g==th.accent.g && ct.accent.b==th.accent.b;
         }
     }
+    ok &= surface_style(Theme::high_contrast(), Material::Dialog).elevation == Elevation::None;
+    ok &= surface_style(Theme::light(), Material::Raised).elevation < surface_style(Theme::light(), Material::Floating).elevation;
+    ok &= Color::contrast(Color::rgba8(255,255,255,0), Color::black()) == 1.f;
+    ok &= std::fabs(Color::contrast(Color::white(),Color::black()) - 21.f) < .001f;
     ok &= Theme::dark().grid_major.a > Theme::dark().grid_minor.a;
     {
         const Theme seeded = Theme::from_seed(Color::rgb_hex(0x38BDF8), true, 1.0f);

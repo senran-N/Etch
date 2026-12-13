@@ -245,7 +245,10 @@ static bool verify_craft_upgrades() noexcept {
             begin_frame(ctx, {.viewport_w = 400, .viewport_h = 300, .dt_seconds = 1.0f / 60.0f,
                               .pointer_pos = pt, .pointer_down = down});
             begin_box({.axis = Axis::Col, .width = Sizing::fixed(300), .height = Sizing::fit(), .gap = 8});
+            const auto before = interaction_feedback(s_track);
             slider({.id = s_track, .label = str_lit("Gain"), .value = &v_track, .step = 0.05f, .style = SliderStyle::Track});
+            const auto after = interaction_feedback(s_track);
+            check(before.hover == after.hover && before.press == after.press, __LINE__);
             slider({.id = s_bar, .label = str_lit("Mix"), .value = &v_bar, .style = SliderStyle::CompactBar});
             slider({.id = s_minimal, .value = &v_min, .height_px = 20.0f, .style = SliderStyle::Track, .show_value = false});
             end_box();
@@ -295,6 +298,63 @@ static bool verify_craft_upgrades() noexcept {
             if (static_cast<PrimKind>(p.style.x & 15u) == PrimKind::Shadow) ++shadow_count;
         }
         check(shadow_count >= 3u, __LINE__);
+    }
+
+    // A touch target is larger than its paint. Its padding still activates the
+    // control, the disabled neighbor never does, and the visible mark stays small.
+    {
+        const auto m = control_metrics(ControlSize::Small, true);
+        const ControlRow row{m.min_target, m.height, m.gap};
+        const auto check_id = id("row_check"), switch_id = id("row_switch");
+        bool value = false, blocked = false;
+        const auto step = [&](Vec2 point, bool down) {
+            begin_frame(ctx, {.viewport_w=200, .viewport_h=80, .dt_seconds=1.f/60.f,
+                              .pointer_pos=point, .pointer_down=down});
+            begin_box({.gap=12.f});
+            checkbox({.id=check_id, .checked=&value, .box_size_px=m.indicator, .row=row});
+            toggle_switch({.id=switch_id, .value=&blocked, .disabled=true,
+                           .track_width_px=m.switch_width, .track_height_px=m.switch_height, .row=row});
+            end_box();
+            end_frame(ctx);
+        };
+        step({-1,-1}, false);
+        const Rect a = element_bounds(check_id), b = element_bounds(switch_id);
+        check(a.w >= 44 && b.w >= 44 && a.h == b.h && a.h == m.height, __LINE__);
+        bool centered = false;
+        for (const auto& p : frame_prims(ctx)) {
+            if (p.bounds.z == m.indicator && p.bounds.w == m.indicator &&
+                std::fabs(p.bounds.x + p.bounds.z * .5f - a.x - a.w * .5f) <= .5f &&
+                std::fabs(p.bounds.y + p.bounds.w * .5f - a.y - a.h * .5f) <= .5f) centered = true;
+        }
+        check(centered, __LINE__);
+        for (const auto r : {a, b}) {
+            step({r.x + 2.f, r.y + 2.f}, true);
+            step({r.x + 2.f, r.y + 2.f}, false);
+        }
+        check(value && !blocked, __LINE__);
+        for (unsigned i = 0; i < 36; ++i) step({-1,-1}, false);
+        check(frame_stats(ctx).active_animations == 0u, __LINE__);
+    }
+
+    // A custom radio or segment can sample several paint properties. A sleeping
+    // window must not skip the transition, and a remounted row must not replay it.
+    {
+        const auto sample = [&](bool visible, bool selected) {
+            begin_frame(ctx, {.viewport_w=120, .viewport_h=60, .dt_seconds=.4f});
+            float weight = 0.f;
+            if (visible) {
+                const auto key = id("segment_choice");
+                weight = choice_progress(key, selected);
+                check(weight == choice_progress(key, selected), __LINE__);
+            }
+            end_frame(ctx);
+            return weight;
+        };
+        check(sample(true, true) == 1.f, __LINE__);
+        const float halfway = sample(true, false);
+        check(halfway > 0.f && halfway < 1.f, __LINE__);
+        sample(false, false);
+        check(sample(true, false) == 0.f, __LINE__);
     }
 
     // 3c. combo_box + begin_popup flip_on_overflow & shadow

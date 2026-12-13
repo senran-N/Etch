@@ -88,6 +88,44 @@ const Theme& active_theme(const Context* ctx) noexcept {
     return (ctx->theme_depth > 0u) ? ctx->theme_stack[ctx->theme_depth - 1u] : ctx->base_theme;
 }
 
+SurfaceStyle surface_style(const Theme& t, Material material) noexcept {
+    const bool contrast = t.id == ThemeId::HighContrast;
+    const float rim = contrast ? 0.f : .07f * (1.f - t.bg_surface.r / 255.f);
+    const auto level = [contrast](Elevation e) { return contrast ? Elevation::None : e; };
+    switch (material) {
+        case Material::Inset:
+            return {t.bg_canvas, t.border_line, t.radius_control_px, 0, Elevation::None};
+        case Material::Raised:
+            return {t.bg_elevated, t.border_subtle, t.radius_panel_px, rim, level(Elevation::Sm)};
+        case Material::Floating:
+            return {t.bg_popup, t.border_control, t.radius_panel_px, rim, level(Elevation::Lg)};
+        case Material::Dialog:
+            return {t.bg_elevated, t.border_control, t.radius_panel_px + 2.f, rim, level(Elevation::Xl)};
+        default:
+            return {t.bg_surface, t.border_subtle, t.radius_panel_px, 0, Elevation::None};
+    }
+}
+
+// Ambient penumbra + contact shadow. The theme owns hue and strength. Geometry
+// stays stable during theme interpolation; there is no light/dark threshold.
+void elevation_layers(const Theme& theme, Elevation level, ShadowLayer (&layers)[2]) noexcept {
+    struct ShadowRecipe { float y, blur, spread, strength; };
+    static constexpr ShadowRecipe levels[][2] = {
+        {{ 2,  6, -1, .45f}, {1, 2,  0, .55f}},
+        {{ 6, 16, -3, .68f}, {1, 3,  0, .61f}},
+        {{12, 28, -5, .88f}, {2, 5, -1, .68f}},
+        {{20, 48, -8, 1.1f}, {3, 7, -1, .76f}}
+    };
+    if (level == Elevation::None || level > Elevation::Xl || theme.id == ThemeId::HighContrast) return;
+    const auto& recipe = levels[static_cast<unsigned>(level) - 1u];
+    for (unsigned i = 0; i < 2; ++i) {
+        auto tint = theme.shadow;
+        const auto& r = recipe[i];
+        tint.a = uint8_t(std::fmin(255.f, std::round(tint.a * r.strength)));
+        layers[i] = {{0, r.y}, r.blur, r.spread, tint, false};
+    }
+}
+
 Theme Theme::light() noexcept {
     return Theme{
         .id = ThemeId::Light,
@@ -120,12 +158,12 @@ Theme Theme::light() noexcept {
         .focus_ring = Color::rgb_hex(0x3B6AE8),
         .danger = Color::rgb_hex(0xC93732),
         .warning = Color::rgb_hex(0xB87314),
-        .border_subtle = Color::rgba8(20, 20, 22, 20),
-        .border_line = Color::rgba8(20, 20, 22, 16),
-        .border_input = Color::rgba8(20, 20, 22, 28),
+        .border_subtle = Color::rgba8(20, 20, 22, 37),
+        .border_line = Color::rgba8(20, 20, 22, 31),
+        .border_input = Color::rgba8(20, 20, 22, 72),
         .border_node = Color::rgba8(20, 20, 22, 28),
-        .border_control = Color::rgba8(20, 20, 22, 24),
-        .border_tooltip = Color::rgba8(20, 20, 22, 34),
+        .border_control = Color::rgba8(20, 20, 22, 55),
+        .border_tooltip = Color::rgba8(20, 20, 22, 65),
         .selection = Color::rgba8(46, 92, 224, 52),
         .selection_hover = Color::rgba8(46, 92, 224, 18),
         .zebra_row = Color::rgba8(20, 20, 22, 6),

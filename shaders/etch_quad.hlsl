@@ -297,11 +297,12 @@ float4 ps_main(VSOut input) : SV_Target0
         }
         else
         {
-            float d = etch_sd_rounded_box(p_local, half_size, input.radii, continuous);
+            float4 shadow_edge;
+            float d = etch_rounded_edge(p_local, half_size, input.radii, continuous, shadow_edge);
             float outer_cov;
             if (sharp)
             {
-                outer_cov = saturate(0.5f - d);
+                outer_cov = etch_pixel_coverage(d, shadow_edge);
             }
             else
             {
@@ -315,8 +316,7 @@ float4 ps_main(VSOut input) : SV_Target0
             float shadow_cov = outer_cov;
             if (box_half.x > 0.0f && box_half.y > 0.0f)
             {
-                float d_box   = etch_sd_rounded_box(p_local + input.grad_params.xy, box_half, box_rad, continuous);
-                float box_cov = saturate(0.5f - d_box);
+                float box_cov = etch_rounded_coverage(p_local + input.grad_params.xy, box_half, box_rad, continuous);
                 shadow_cov = sharp ? max(outer_cov - box_cov, 0.0f) : (outer_cov * (1.0f - box_cov));
             }
             out_pm = float4(input.color0.rgb, 1.0f) * (input.color0.a * shadow_cov);
@@ -324,13 +324,14 @@ float4 ps_main(VSOut input) : SV_Target0
     }
     else
     {
-        float d = etch_sd_rounded_box(p_local, half_size, input.radii, (flags & ETCH_FLAG_ROUND_CAP) != 0u);
+        float4 edge;
+        float d = etch_rounded_edge(p_local, half_size, input.radii, (flags & ETCH_FLAG_ROUND_CAP) != 0u, edge);
         float4 fill_col = gradient_color(input, (p_local + half_size) / size);
         float border_w  = input.grad_params.z;
         float softness  = input.grad_params.w;
         float inv_aa    = 1.0f / max(softness, 0.5f);
-        float outer_cov = saturate(0.5f - d * inv_aa);
-        float inner_cov = (border_w > 0.0f) ? saturate(0.5f - (d + border_w) * inv_aa) : outer_cov;
+        float outer_cov = etch_pixel_coverage(d * inv_aa, edge);
+        float inner_cov = (border_w > 0.0f) ? etch_pixel_coverage((d + border_w) * inv_aa, edge) : outer_cov;
         float border_t  = max(outer_cov - inner_cov, 0.0f);
         // Exact disjoint-area Porter-Duff over(border, fill): translucent borders blend over fill, opaque borders have zero outer halo.
         float4 b_pm = float4(input.border_color.rgb, 1.0f) * (input.border_color.a * border_t);

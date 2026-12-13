@@ -427,61 +427,6 @@ SDL_GPUGraphicsPipeline* get_batch_pipeline(
     }
 }
 
-bool ensure_white_fallback_tex(Context* ctx) noexcept {
-    if (ctx->surface_fallback_tex) return true;
-    const SDL_GPUTextureCreateInfo tinfo = {
-        .type = SDL_GPU_TEXTURETYPE_2D,
-        .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-        .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
-        .width = 1u, .height = 1u,
-        .layer_count_or_depth = 1u, .num_levels = 1u,
-        .sample_count = SDL_GPU_SAMPLECOUNT_1, .props = 0u,
-    };
-    SDL_GPUTexture* tex = SDL_CreateGPUTexture(ctx->device, &tinfo);
-    if (!tex) return false;
-    const SDL_GPUTransferBufferCreateInfo tbinfo = {
-        .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-        .size = 16u,
-        .props = 0u,
-    };
-    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(ctx->device, &tbinfo);
-    if (!tb) { SDL_ReleaseGPUTexture(ctx->device, tex); return false; }
-    void* mapped = SDL_MapGPUTransferBuffer(ctx->device, tb, false);
-    if (!mapped) {
-        SDL_ReleaseGPUTransferBuffer(ctx->device, tb);
-        SDL_ReleaseGPUTexture(ctx->device, tex);
-        return false;
-    }
-    static constexpr uint8_t kWhite[4] = {255u, 255u, 255u, 255u};
-    std::memcpy(mapped, kWhite, 4u);
-    SDL_UnmapGPUTransferBuffer(ctx->device, tb);
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(ctx->device);
-    if (!cmd) {
-        SDL_ReleaseGPUTransferBuffer(ctx->device, tb);
-        SDL_ReleaseGPUTexture(ctx->device, tex);
-        return false;
-    }
-    SDL_GPUCopyPass* cp = SDL_BeginGPUCopyPass(cmd);
-    if (!cp) {
-        SDL_CancelGPUCommandBuffer(cmd);
-        SDL_ReleaseGPUTransferBuffer(ctx->device, tb);
-        SDL_ReleaseGPUTexture(ctx->device, tex);
-        return false;
-    }
-    const SDL_GPUTextureTransferInfo src = { .transfer_buffer = tb, .offset = 0u, .pixels_per_row = 1u, .rows_per_layer = 1u };
-    const SDL_GPUTextureRegion dst = { .texture = tex, .mip_level = 0u, .layer = 0u, .x = 0u, .y = 0u, .z = 0u, .w = 1u, .h = 1u, .d = 1u };
-    SDL_UploadToGPUTexture(cp, &src, &dst, false);
-    SDL_EndGPUCopyPass(cp);
-    const bool ok = SDL_SubmitGPUCommandBuffer(cmd);
-    SDL_ReleaseGPUTransferBuffer(ctx->device, tb);
-    if (!ok) {
-        SDL_ReleaseGPUTexture(ctx->device, tex);
-        return false;
-    }
-    ctx->surface_fallback_tex = tex;
-    return true;
-}
-
 void release_depth_target(SDL_GPUDevice* device, WindowUiState& ui) noexcept {
     if (ui.depth_tex) {
         SDL_ReleaseGPUTexture(device, ui.depth_tex);
@@ -851,7 +796,6 @@ void emit_gpu_batches(
     const float inv_w = 1.0f / static_cast<float>(target_w);
     const float inv_h = 1.0f / static_cast<float>(target_h);
     SDL_GPUTexture* sentinel = blur_tex_sentinel();
-    SDL_GPUTexture* white_tex = ctx->surface_fallback_tex ? ctx->surface_fallback_tex : ctx->atlas.gpu_tex;
     const uintptr_t filter_base = reinterpret_cast<uintptr_t>(filter_tex_sentinel(0u, 0u));
     const uintptr_t filter_end = filter_base + kMaxFilterSlices * kMaxFilterLevels;
 
@@ -916,7 +860,8 @@ void emit_gpu_batches(
             bound_frag_layout = need_frag_layout;
         }
 
-        SDL_GPUTexture* mask_tex = batch.mask_tex ? resolve_tex(batch.mask_tex) : white_tex;
+        // Unmasked draws need a valid binding but never sample it.
+        SDL_GPUTexture* mask_tex = resolve_tex(batch.mask_tex);
         if (kind == GpuPipelineKind::GrayscaleText || kind == GpuPipelineKind::SubpixelText) {
             if (bound_sampler_mode != 2u || bound_mask_tex != mask_tex) {
                 const SDL_GPUTextureSamplerBinding sbs[2] = {
@@ -1133,13 +1078,13 @@ GpuPipelineKind classify_prim_pipeline(const Prim& p, bool is_punch, uint8_t ble
 
 namespace {
 
-void configure_window_swapchain(Context* ctx, SDL_Window* window) noexcept {
+void configure_window_swapchain(Context* ctx, SDL_Window* window, bool secondary) noexcept {
     const SDL_GPUSwapchainComposition composition =
         SDL_WindowSupportsGPUSwapchainComposition(ctx->device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR)
             ? SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR
             : SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
     SDL_GPUPresentMode mode = SDL_GPU_PRESENTMODE_VSYNC;
-    if (!is_mobile_platform() && window != ctx->window && ctx->claimed_window_count > 1u) {
+    if (secondary) {
         if (SDL_WindowSupportsGPUPresentMode(ctx->device, window, SDL_GPU_PRESENTMODE_MAILBOX)) {
             mode = SDL_GPU_PRESENTMODE_MAILBOX;
         } else if (SDL_WindowSupportsGPUPresentMode(ctx->device, window, SDL_GPU_PRESENTMODE_IMMEDIATE)) {
@@ -1147,6 +1092,25 @@ void configure_window_swapchain(Context* ctx, SDL_Window* window) noexcept {
         }
     }
     SDL_SetGPUSwapchainParameters(ctx->device, window, composition, mode);
+}
+
+bool claim_gpu_window(Context* ctx, SDL_Window* window) noexcept {
+    const bool secondary = !is_mobile_platform() && ctx->window && window != ctx->window;
+#if defined(_WIN32)
+    // Only the pinned SDK consumes this preference. Keep it local to this claim,
+    // including on failure, so a later SDL user gets the normal window defaults.
+    constexpr const char* preference = "Etch.gpu.linearPresentMode";
+    const SDL_PropertiesID props = SDL_GetWindowProperties(window);
+    SDL_SetNumberProperty(props, preference, secondary ? SDL_GPU_PRESENTMODE_MAILBOX : SDL_GPU_PRESENTMODE_VSYNC);
+    const bool claimed = SDL_ClaimWindowForGPUDevice(ctx->device, window);
+    SDL_ClearProperty(props, preference);
+    if (!claimed) return false;
+#else
+    if (!SDL_ClaimWindowForGPUDevice(ctx->device, window)) return false;
+#endif
+    // Repeated claims and stock SDL may still have a different configuration.
+    configure_window_swapchain(ctx, window, secondary);
+    return true;
 }
 
 } // namespace
@@ -1229,9 +1193,8 @@ bool claim_window_swapchain(Context* ctx, SDL_Window* win) noexcept {
     }
     if (ClaimedWindowSlot* slot = find_claimed_slot(ctx, win)) {
         if (slot->swapchain_claimed) return true;
-        if (!SDL_ClaimWindowForGPUDevice(ctx->device, win)) return false;
+        if (!claim_gpu_window(ctx, win)) return false;
         slot->swapchain_claimed = true;
-        configure_window_swapchain(ctx, win);
         sync_window_metrics_from_os(&slot->ui, win);
         return true;
     }
@@ -1262,7 +1225,7 @@ bool claim_window_swapchain(Context* ctx, SDL_Window* win) noexcept {
         std::free(allocated);
         return false;
     }
-    if (!SDL_ClaimWindowForGPUDevice(ctx->device, win)) {
+    if (!claim_gpu_window(ctx, win)) {
         layout_engine_destroy(ui.layout); ui.layout = nullptr;
         ui.cached_hitbox_ranges.destroy();
         ui.hitboxes.destroy(); ui.pointer_over_ids.destroy(); subtree_cache_destroy_all(ui.subtree_cache);
@@ -1275,7 +1238,6 @@ bool claim_window_swapchain(Context* ctx, SDL_Window* win) noexcept {
     if (!ctx->window) ctx->window = win;
 
     slot.swapchain_claimed = true;
-    configure_window_swapchain(ctx, win);
 #if defined(__ANDROID__)
     mobile_android_attach_window(ctx, win);
 #elif defined(__APPLE__) && TARGET_OS_IPHONE
@@ -1321,7 +1283,6 @@ bool record_frame_commands(
         if (!flush_texture_uploads(ctx)) return false;
         if (had_tex_upload) trace_add_upload_us(t_up);
     }
-    if (!ensure_white_fallback_tex(ctx)) return false;
     if (!record_shader_surfaces(ctx, cmd)) return false;
     clear_color = resolve_theme_color(clear_color, active_theme(ctx).bg_canvas);
     if (ctx->prim_count > 0u && (ctx->gpu_batch_count == 0u || (ctx->gpu_use_early_z && !ctx->supports_d32_depth))) {
@@ -1427,14 +1388,10 @@ bool record_frame_commands(
         &ctx->dyn_slug_band_gpu_cap, &ctx->dyn_slug_band_tbuf, &ctx->dyn_slug_band_tbuf_cap,
         &dyn_bands_uploaded)) return false;
     const uint32_t total_prims = ctx->prim_count + ctx->filter_prim_count;
-    if (total_prims > ctx->prim_gpu_cap || total_prims > ctx->prim_tbuf_cap) {
-        if (!ensure_prim_buffers(ctx, total_prims)) return false;
-    }
-    const uint32_t needed_depths = ctx->prim_count > 0u ? ctx->prim_count : 1u;
-    if (!ctx->prim_depth_gpu_buf || needed_depths > ctx->prim_depth_gpu_cap ||
-        (use_seg0_depth && (!ctx->prim_depth_transfer_buf || needed_depths > ctx->prim_depth_tbuf_cap)))
-    {
-        if (!ensure_prim_depth_buffers(ctx, needed_depths, use_seg0_depth)) return false;
+    if (total_prims > 0u) {
+        // Pipelines bind both storage slots, but only early-Z draws index the depth stream.
+        if (!ensure_prim_buffers(ctx, total_prims) ||
+            !ensure_prim_depth_buffers(ctx, use_seg0_depth ? ctx->prim_count : 1u, use_seg0_depth)) return false;
     }
     auto& atlas = ctx->atlas;
     if (!atlas.gpu_tex || atlas.gpu_w != atlas.width || atlas.gpu_h != atlas.height) {
@@ -1813,11 +1770,16 @@ bool record_frame_commands(
             group_end[gi] = split_cursor;
         }
 
-        SDL_GPUGraphicsPipeline* filter_kawase_pipe = get_or_create_pso(
-            ctx, GpuShaderKind::Kawase, GpuBlendMode::Opaque, DepthMode::None, kFilterTexFormat);
-        if (!filter_kawase_pipe) {
-            cleanup_filter_split();
-            return false;
+        SDL_GPUGraphicsPipeline* filter_kawase_pipe = nullptr;
+        for (uint32_t levels : slice_max_level) {
+            if (!levels) continue;
+            filter_kawase_pipe = get_or_create_pso(
+                ctx, GpuShaderKind::Kawase, GpuBlendMode::Opaque, DepthMode::None, kFilterTexFormat);
+            if (!filter_kawase_pipe) {
+                cleanup_filter_split();
+                return false;
+            }
+            break;
         }
         for (uint32_t bi = 0u; bi < split_cursor; ++bi) {
             const DrawBatch& b = split_batches[bi];
@@ -1835,15 +1797,6 @@ bool record_frame_commands(
             }
             FilterSliceTargets& st = ctx->active_ui->filter_slices[s];
             const Rect sb = slice_bounds[s];
-            const int sx0 = static_cast<int>(std::floor(clamp_range(sb.x, 0.0f, float(target_w))));
-            const int sy0 = static_cast<int>(std::floor(clamp_range(sb.y, 0.0f, float(target_h))));
-            const int sx1 = static_cast<int>(std::ceil(clamp_range(sb.x + sb.w, 0.0f, float(target_w))));
-            const int sy1 = static_cast<int>(std::ceil(clamp_range(sb.y + sb.h, 0.0f, float(target_h))));
-            const SDL_Rect slice_scissor = {
-                sx0, sy0,
-                (sx1 > sx0) ? (sx1 - sx0) : 0,
-                (sy1 > sy0) ? (sy1 - sy0) : 0,
-            };
             SDL_GPUColorTargetInfo ct = {};
             ct.texture = st.levels[0];
             ct.clear_color = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1857,8 +1810,12 @@ bool record_frame_commands(
             for (uint32_t gi = 0u; gi < ctx->filter_group_count; ++gi) {
                 const FilterBlurGroup& fg = ctx->filter_groups[gi];
                 if (fg.slice != s) continue;
+                // Bounds are already rounded outwards and intersected with the viewport.
+                // A paint extending beyond its own cutout cannot touch a shared neighbour.
+                const auto r = fg.padded_bounds;
+                const SDL_Rect scissor = {int(r.x), int(r.y), int(r.w), int(r.h)};
                 emit_gpu_batches(ctx, cmd, fpass, kFilterTexFormat, target_w, target_h,
-                    split_batches, group_first[gi], group_end[gi], ctx->prim_count, false, &slice_scissor);
+                    split_batches, group_first[gi], group_end[gi], ctx->prim_count, false, &scissor);
             }
             SDL_EndGPURenderPass(fpass);
             ++ctx->trace_filter_passes;
@@ -2217,13 +2174,14 @@ void release_gpu_device_resources(Context* ctx, bool unclaim_windows = true) noe
         if (ctx->headless_dl_buf) SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->headless_dl_buf);
         if (ctx->async_readback_fence) SDL_ReleaseGPUFence(ctx->device, ctx->async_readback_fence);
         if (ctx->async_readback_buf) SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->async_readback_buf);
-        SDL_DestroyGPUDevice(ctx->device);
+        if (!ctx->borrowed_device) SDL_DestroyGPUDevice(ctx->device);
     } else {
         release_shader_surface_gpu_resources(ctx);
         release_pso_table(ctx);
     }
 
     ctx->device = nullptr;
+    ctx->borrowed_device = false;
     ctx->gpu_shader_fmt = SDL_GPU_SHADERFORMAT_INVALID;
     ctx->quad_vs_shader = ctx->quad_ps_shader = nullptr;
     ctx->subpixel_vs_shader = ctx->subpixel_ps_shader = nullptr;
@@ -2285,69 +2243,12 @@ void release_gpu_device_resources(Context* ctx, bool unclaim_windows = true) noe
 
 } // namespace
 
-bool ensure_gpu_device(Context* ctx) noexcept {
-    if (!ctx || ctx->gpu_init_failed) return false;
-    if (ctx->device) return true;
-
-    const char* driver = ctx->gpu_driver;
-    if (!driver[0]) driver = SDL_getenv("ETCH_GPU_DRIVER");
-    if (!driver || !driver[0]) driver = SDL_getenv("SDL_GPU_DRIVER");
-    if (driver && !driver[0]) driver = nullptr;
-
+static bool initialize_device_resources(Context* ctx) noexcept {
     const auto fail = [&]() noexcept -> bool {
         release_gpu_device_resources(ctx, false);
         ctx->gpu_init_failed = true;
         return false;
     };
-
-    // Request only shader formats embedded on this platform, preferring low-power iGPU unless opted out.
-#if defined(__EMSCRIPTEN__)
-    const SDL_GPUShaderFormat want_formats = SDL_GPU_SHADERFORMAT_WGSL;
-#elif defined(_WIN32)
-    const SDL_GPUShaderFormat want_formats = SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_SPIRV;
-#elif defined(__APPLE__)
-    const SDL_GPUShaderFormat want_formats = SDL_GPU_SHADERFORMAT_MSL;
-#else
-    const SDL_GPUShaderFormat want_formats = SDL_GPU_SHADERFORMAT_SPIRV;
-#endif
-    auto create_gpu_dev = [&]() noexcept -> SDL_GPUDevice* {
-        SDL_PropertiesID props = SDL_CreateProperties();
-        if (!props) {
-            return SDL_CreateGPUDevice(want_formats, ctx->enable_gpu_debug, driver);
-        }
-#if defined(__EMSCRIPTEN__)
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_WGSL_BOOLEAN, true);
-#elif defined(_WIN32)
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
-#elif defined(__APPLE__)
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
-#else
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
-#endif
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, ctx->enable_gpu_debug);
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_VERBOSE_BOOLEAN, false);
-        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN, !ctx->prefer_high_performance_gpu);
-        if (driver) {
-            SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, driver);
-        }
-        SDL_GPUDevice* dev = SDL_CreateGPUDeviceWithProperties(props);
-        SDL_DestroyProperties(props);
-        return dev;
-    };
-    ctx->device = create_gpu_dev();
-    if (!ctx->device && !SDL_WasInit(SDL_INIT_VIDEO)) {
-        if (SDL_InitSubSystem(SDL_INIT_VIDEO)) {
-            ctx->owns_video_init = true;
-            if (ctx->wake_event_type == 0 && (SDL_WasInit(SDL_INIT_EVENTS) || SDL_WasInit(SDL_INIT_VIDEO)))
-                ctx->wake_event_type = SDL_RegisterEvents(1);
-            ctx->device = create_gpu_dev();
-        }
-    }
-    if (!ctx->device) {
-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "SDL_CreateGPUDevice failed: %s", SDL_GetError());
-        return fail();
-    }
 
     const SDL_GPUShaderFormat supported = SDL_GetGPUShaderFormats(ctx->device);
     SDL_GPUShaderFormat chosen_fmt = SDL_GPU_SHADERFORMAT_INVALID;
@@ -2409,34 +2310,87 @@ bool ensure_gpu_device(Context* ctx) noexcept {
     if (!ctx->nearest_sampler) {
         return fail();
     }
-    const uint32_t init_prim_cap = ctx->max_prims < kMinPrimCap ? ctx->max_prims : kMinPrimCap;
-    if (!ensure_prim_buffers(ctx, init_prim_cap) || !ensure_prim_depth_buffers(ctx, 1u, false)) {
-        return fail();
-    }
-
-    const SDL_GPUTextureCreateInfo atlas_tex_info = {
-        .type = SDL_GPU_TEXTURETYPE_2D,
-        .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB,
-        .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
-        .width = ctx->atlas.width,
-        .height = ctx->atlas.height,
-        .layer_count_or_depth = 1u,
-        .num_levels = 1u,
-        .sample_count = SDL_GPU_SAMPLECOUNT_1,
-        .props = 0u,
-    };
-    ctx->atlas.gpu_tex = SDL_CreateGPUTexture(ctx->device, &atlas_tex_info);
-    ctx->atlas.gpu_w = ctx->atlas.width;
-    ctx->atlas.gpu_h = ctx->atlas.height;
-    ctx->atlas_tbuf_size = 0u;
-    if (!ctx->prim_gpu_buf || !ctx->prim_transfer_buf || !ctx->atlas.gpu_tex) {
-        return fail();
-    }
 
     if (ctx->gpu_device_generation == 0u) {
         ctx->gpu_device_generation = 1u;
     }
     return true;
+}
+
+bool borrow_gpu_device(Context* ctx, SDL_GPUDevice* device) noexcept {
+    if (!ctx || !device || !ctx->headless || ctx->in_frame || gpu_status(ctx) != GpuStatus::Uninitialized) {
+        return SDL_SetError("Borrowing requires an unused headless context and a live GPU device");
+    }
+    ctx->device = device;
+    ctx->borrowed_device = true;
+    return initialize_device_resources(ctx);
+}
+
+bool ensure_gpu_device(Context* ctx) noexcept {
+    if (!ctx || ctx->gpu_init_failed) return false;
+    if (ctx->device) return true;
+
+    const char* driver = ctx->gpu_driver;
+    if (!driver[0]) driver = SDL_getenv("ETCH_GPU_DRIVER");
+    if (!driver || !driver[0]) driver = SDL_getenv("SDL_GPU_DRIVER");
+    if (driver && !driver[0]) driver = nullptr;
+
+    // Request only shader formats embedded on this platform, preferring low-power iGPU unless opted out.
+#if defined(__EMSCRIPTEN__)
+    const SDL_GPUShaderFormat want_formats = SDL_GPU_SHADERFORMAT_WGSL;
+#elif defined(_WIN32)
+    const SDL_GPUShaderFormat want_formats = SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_SPIRV;
+#elif defined(__APPLE__)
+    const SDL_GPUShaderFormat want_formats = SDL_GPU_SHADERFORMAT_MSL;
+#else
+    const SDL_GPUShaderFormat want_formats = SDL_GPU_SHADERFORMAT_SPIRV;
+#endif
+    auto create_gpu_dev = [&]() noexcept -> SDL_GPUDevice* {
+        SDL_PropertiesID props = SDL_CreateProperties();
+        if (!props) {
+            return SDL_CreateGPUDevice(want_formats, ctx->enable_gpu_debug, driver);
+        }
+#if defined(__EMSCRIPTEN__)
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_WGSL_BOOLEAN, true);
+#elif defined(_WIN32)
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+        // The Windows SDK owns validation and persistence. Other SDL builds ignore this property.
+        const char* cache_root = SDL_GetHint("ETCH_D3D12_CACHE_DIR");
+        if (!cache_root) cache_root = SDL_getenv("LOCALAPPDATA");
+        if (cache_root && cache_root[0] && SDL_strcmp(cache_root, "0") != 0) {
+            SDL_SetStringProperty(props, "Etch.d3d12.cacheRoot", cache_root);
+        }
+#elif defined(__APPLE__)
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN, true);
+#else
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+#endif
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, ctx->enable_gpu_debug);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_VERBOSE_BOOLEAN, false);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN, !ctx->prefer_high_performance_gpu);
+        if (driver) {
+            SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, driver);
+        }
+        SDL_GPUDevice* dev = SDL_CreateGPUDeviceWithProperties(props);
+        SDL_DestroyProperties(props);
+        return dev;
+    };
+    ctx->device = create_gpu_dev();
+    if (!ctx->device && !SDL_WasInit(SDL_INIT_VIDEO)) {
+        if (SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+            ctx->owns_video_init = true;
+            if (ctx->wake_event_type == 0 && (SDL_WasInit(SDL_INIT_EVENTS) || SDL_WasInit(SDL_INIT_VIDEO)))
+                ctx->wake_event_type = SDL_RegisterEvents(1);
+            ctx->device = create_gpu_dev();
+        }
+    }
+    if (!ctx->device) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "SDL_CreateGPUDevice failed: %s", SDL_GetError());
+        ctx->gpu_init_failed = true;
+        return false;
+    }
+    return initialize_device_resources(ctx);
 }
 
 namespace {
@@ -3960,7 +3914,7 @@ void mark_gpu_device_lost(Context* ctx) noexcept {
 }
 
 bool recreate_gpu_device(Context* ctx, const char* driver) noexcept {
-    if (!ctx || ctx->in_frame) return false;
+    if (!ctx || ctx->in_frame || ctx->borrowed_device) return false;
     const size_t driver_len = driver ? std::strlen(driver) : 0u;
     if (driver && driver_len >= sizeof(ctx->gpu_driver)) return false;
 
@@ -3980,7 +3934,7 @@ bool recreate_gpu_device(Context* ctx, const char* driver) noexcept {
     for (uint32_t i = 0u; i < ctx->claimed_window_cap; ++i) {
         ClaimedWindowSlot* slot = ctx->claimed_windows[i];
         if (!slot || !slot->window) continue;
-        if (!SDL_ClaimWindowForGPUDevice(ctx->device, slot->window)) {
+        if (!claim_gpu_window(ctx, slot->window)) {
             for (uint32_t j = 0u; j < i; ++j) {
                 ClaimedWindowSlot* prev = ctx->claimed_windows[j];
                 if (prev && prev->swapchain_claimed) {
@@ -3993,23 +3947,12 @@ bool recreate_gpu_device(Context* ctx, const char* driver) noexcept {
             return false;
         }
         slot->swapchain_claimed = true;
-        configure_window_swapchain(ctx, slot->window);
         if (slot->ui.redraw_budget < 2u) {
             slot->ui.redraw_budget = 2u;
         }
     }
 
-    // Mark CPU-backed sprite/fallback & hinted/subpixel atlases and Slug glyph buffers dirty for re-upload.
-    ctx->atlas.dirty = true;
-    ctx->atlas.dirty_y0 = 0u;
-    ctx->atlas.dirty_y1 = ctx->atlas.height;
-    if (ctx->atlas.subpixel_pixels && ctx->atlas.subpixel_w > 0u && ctx->atlas.subpixel_h > 0u) {
-        ctx->atlas.subpixel_dirty = true;
-        ctx->atlas.subpixel_dirty_y0 = 0u;
-        ctx->atlas.subpixel_dirty_y1 = ctx->atlas.subpixel_h;
-    }
-    ctx->atlas.uploaded_slug_curves = 0u;
-    ctx->atlas.uploaded_slug_bands = 0u;
+    // Frame preparation reuploads the CPU-backed atlases when their GPU textures are absent.
     ++ctx->atlas.uv_epoch;
     ctx->gpu_batch_count = 0u;
     ctx->gpu_blur_split_count = 0u;
@@ -4687,11 +4630,7 @@ void release_window_impl(Context* ctx, SDL_Window* window, bool destroying) noex
         if (ctx->window == window) {
             ctx->window = fallback ? fallback->window : nullptr;
             if (ctx->window && ctx->device) {
-                const SDL_GPUSwapchainComposition comp =
-                    SDL_WindowSupportsGPUSwapchainComposition(ctx->device, ctx->window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR)
-                        ? SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR
-                        : SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
-                SDL_SetGPUSwapchainParameters(ctx->device, ctx->window, comp, SDL_GPU_PRESENTMODE_VSYNC);
+                configure_window_swapchain(ctx, ctx->window, false);
             }
         }
         if (was_active_ui || !saved) {

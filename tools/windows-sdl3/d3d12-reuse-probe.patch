@@ -105,7 +105,17 @@
  {
  #if defined(SDL_PLATFORM_XBOXONE) || defined(SDL_PLATFORM_XBOXSERIES)
      return true;
-@@ -8722,14 +8722,22 @@
+@@ -8653,7 +8653,8 @@
+         res = IDXGIFactory6_EnumAdapterByGpuPreference(
+             factory6,
+             0,
+-            DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
++            SDL_GetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN, false)
++                ? DXGI_GPU_PREFERENCE_MINIMUM_POWER : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+             D3D_GUID(D3D_IID_IDXGIAdapter1),
+             (void **)&adapter);
+         IDXGIFactory6_Release(factory6);
+@@ -8722,14 +8723,22 @@
              }
          }
 
@@ -131,7 +141,7 @@
 
      if (!supports_64UAVs && needs_64UAVs) {
          SDL_LogWarn(SDL_LOG_CATEGORY_GPU, "D3D12: Tier 2 Resource Binding is not supported");
-@@ -8999,7 +9007,44 @@
+@@ -8999,7 +9008,44 @@
  }
  #endif
 
@@ -177,7 +187,7 @@
  {
      SDL_GPUDevice *result;
      D3D12Renderer *renderer;
-@@ -9026,6 +9071,13 @@
+@@ -9026,6 +9072,13 @@
          SDL_PROP_GPU_DEVICE_CREATE_VERBOSE_BOOLEAN,
          true);
 
@@ -191,7 +201,7 @@
      renderer = (D3D12Renderer *)SDL_calloc(1, sizeof(D3D12Renderer));
 
      bool hasDxgiDebug = false;
-@@ -9149,6 +9201,17 @@
+@@ -9149,6 +9202,17 @@
          D3D12_INTERNAL_DestroyRenderer(renderer);
          CHECK_D3D12_ERROR_AND_RETURN("Could not get adapter description", NULL);
      }
@@ -209,7 +219,7 @@
      res = IDXGIAdapter1_CheckInterfaceSupport(renderer->adapter, D3D_GUID(D3D_IID_IDXGIDevice), &umdVersion);
      if (FAILED(res)) {
          D3D12_INTERNAL_DestroyRenderer(renderer);
-@@ -9229,6 +9292,11 @@
+@@ -9229,6 +9293,11 @@
      ID3D12DeviceFactory *factory = NULL;
 
      if (SDL_HasProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_PATH_STRING) && SDL_HasProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_VERSION_NUMBER)) {
@@ -221,7 +231,7 @@
          int d3d12SDKVersion = SDL_GetNumberProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_VERSION_NUMBER, 0);
          const char *d3d12SDKPath = SDL_GetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_AGILITY_SDK_PATH_STRING, ".\\D3D12\\");
          ID3D12SDKConfiguration *sdk_config = NULL;
-@@ -9334,11 +9402,18 @@
+@@ -9334,11 +9403,18 @@
              CHECK_D3D12_ERROR_AND_RETURN("Could not create D3D12Device", NULL);
          }
      } else {
@@ -245,7 +255,7 @@
 
          if (FAILED(res)) {
              D3D12_INTERNAL_DestroyRenderer(renderer);
-@@ -9668,6 +9743,36 @@
+@@ -9668,6 +9744,36 @@
      return result;
  }
 

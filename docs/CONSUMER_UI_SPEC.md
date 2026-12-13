@@ -141,10 +141,12 @@ Consumer UI hierarchy relies heavily on subtle 400 (`Regular`) vs 500 (`Medium`)
 ## 6. Consumer-Craft Theme & Surface Hierarchy (`src/etch_theme.cpp`)
 
 1. **Surface Luminance over Wireframe Borders**:
-   - Calibrate `Theme::dark()` and `Theme::light()` (`bg_chrome = 0xF1F1F4` in light mode) so elevated cards, sidebars, inputs, and subtle pills separate cleanly via perceptual luminance steps and ultra-subtle hairline borders (`border_line` alpha `14–16`, `border_subtle` alpha `18–20`, `border_control`/`border_input` alpha `22–28`) rather than high-contrast opaque outlines.
+   - Calibrate `Theme::dark()` and `Theme::light()` (`bg_chrome = 0xF1F1F4` in light mode) so elevated cards, sidebars, inputs, and subtle pills separate cleanly via perceptual luminance steps and ultra-subtle hairline borders calibrated against the composited surface, rather than high-contrast opaque outlines.
    - Calibrate default radii and corners for modern desktop ergonomics (`radius_control_px = 6.0f`, `radius_table_px = 8.0f`, `radius_panel_px = 10.0f`, `continuous_corners = true` on `button()` and `begin_modal()`).
+   - Use `control_metrics(size, touch)` to choose visual geometry and row targets independently. For a checkbox or switch, set `row = {m.min_target, m.height, m.gap}` with `box_size_px = m.indicator` or the two switch dimensions. C callers use `etch_checkbox_in_row` / `etch_toggle_switch_in_row`. The intrinsic entry points fit compact content.
+   - When drawing a custom radio or segment, sample `choice_progress(id, selected)` for binary state and `interaction_feedback(id)` for hover/press. Multiple reads in one frame share a sample. The first visible value is immediate; a hidden control does not animate stale state on return.
 2. **Ghost / Minimal Control Support**:
-   - `ButtonVariant::Ghost` / `Subtle` preserve transparent idle/disabled backgrounds; borderless `TextInputDesc` (`background.a == 0`, `border_width == 0`, `focus_border_width == 0`, `focus_glow_blur == 0`) emits zero background/shadow quads even when focused; `ModalDesc` with empty `title` enters headless mode (`padding = 0`, `gap = 0`, `clip_children = true`, no forced title bar) so `Inlay` can compose arbitrary custom chrome.
+   - `ButtonVariant::Ghost` preserves a transparent idle/disabled background unless the app supplies an enabled fill; borderless `TextInputDesc` (`background.a == 0`, `border_width == 0`, `focus_border_width == 0`, `focus_glow_blur == 0`) emits zero background/shadow quads even when focused; `ModalDesc` with empty `title` enters headless mode (`padding = 0`, `gap = 0`, `clip_children = true`, no forced title bar) so `Inlay` can compose arbitrary custom chrome.
 
 ---
 

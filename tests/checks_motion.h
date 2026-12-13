@@ -51,6 +51,48 @@ inline bool verify_motion_checks() noexcept {
     end_frame(c);
     ok &= frame_prims(c).size()==1 && (frame_prims(c)[0].style.y>>24)==255;
 
+    // The first screen is complete, idle time does not consume the entry,
+    // and quick revisions may not black out an already moving detail pane.
+    const auto reveal = [&](uint32_t key, float dt) {
+        begin_frame(c,{.viewport_w=320,.viewport_h=200,.dt_seconds=dt});
+        const float p = reveal_progress(id("detail"), key);
+        ok &= reveal_progress(id("detail"), key) == p;
+        end_frame(c);
+        return p;
+    };
+    ok &= reveal(1, .5f) == 1.f;
+    const float opening = reveal(2, .5f);
+    ok &= opening > 0.f && opening < .2f;
+    ok &= reveal(3, 1.f/60.f) > opening;
+    for (int f = 0; f < 55; ++f) reveal(3, 1.f/60.f);
+    ok &= reveal(3, 1.f/60.f) == 1.f && !needs_redraw(c);
+    begin_frame(c,{.viewport_w=320,.viewport_h=200,.dt_seconds=.5f});
+    const auto overlay = presence(id("idle_overlay"),true,motion_recipe(MotionRole::Overlay).spring);
+    ok &= overlay.opacity > 0.f && overlay.opacity < .25f;
+    end_frame(c);
+    ok &= reveal(4, 1.f/60.f) == 1.f;
+
+    // Content must be legible within 100 ms and finish fading on dismissal.
+    // Use elapsed time rather than a frame count on high-refresh displays.
+    for (int hz : {60, 120}) {
+        const uint32_t panel = id_index(id("overlay_cadence"), uint32_t(hz));
+        const auto spring = motion_recipe(MotionRole::Overlay).spring;
+        const int phase = hz / 4;
+        float previous = 0.f;
+        for (int i = 0; i < phase * 2; ++i) {
+            begin_frame(c, {.viewport_w=320, .viewport_h=200, .dt_seconds=1.f/float(hz)});
+            const bool opening_panel = i < phase;
+            const auto p = presence(panel, opening_panel, spring);
+            ok &= opening_panel ? p.opacity >= previous : p.opacity <= previous;
+            if (i == 0) ok &= p.opacity > 0.f && p.opacity < .25f;
+            if (i + 1 == hz / 10) ok &= p.opacity > .9f;
+            if (i + 1 == phase) ok &= p.opacity == 1.f;
+            if (i + 1 == phase * 2) ok &= !p.visible;
+            previous = p.opacity;
+            end_frame(c);
+        }
+    }
+
     // Pausing freezes spring position; slow motion advances less than real time.
     float paused=0;
     for(uint32_t f=0;f<3;++f) {

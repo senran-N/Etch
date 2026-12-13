@@ -335,13 +335,10 @@ float4 ps_main(VSOut input) : SV_Target0
         }
         if ((flags & ETCH_FLAG_STEM_DARKEN) != 0u)
         {
-            float darken_t  = saturate((28.0f - size.y) / 16.0f);
-            float lin_luma  = saturate(dot(glyph_col.rgb, float3(0.2126f, 0.7152f, 0.0722f)));
+            float strength = saturate((36.0f - size.y) / 15.0f);
+            float lin_luma = saturate(dot(glyph_col.rgb, float3(0.2126f, 0.7152f, 0.0722f)));
             float srgb_luma = pow(lin_luma, 1.0f / 2.2f);
-            float dark_boost = saturate(1.0f - 2.0f * srgb_luma) * 0.24f * darken_t;
-            float light_trim = saturate(2.0f * srgb_luma - 1.0f) * 0.14f * darken_t;
-            cov = lerp(cov, cov * (2.0f - cov), dark_boost);
-            cov = lerp(cov, cov * cov, light_trim);
+            cov = lerp(cov, etch_ink_coverage(cov, srgb_luma), strength);
         }
         out_pm = float4(glyph_col.rgb, 1.0f) * (glyph_col.a * cov);
     }
