@@ -307,11 +307,13 @@ static bool input_focus_ime_regression() noexcept {
         });
         if (out_res) *out_res = r;
         begin_box({.id = scroll_id, .axis = Axis::Col, .width = Sizing::fixed(200), .height = Sizing::fixed(100), .scroll_y = true});
+        begin_box({.axis = Axis::Col, .width = Sizing::fixed(180), .flex_shrink = 0});
         box({.id = header_id, .width = Sizing::fixed(180), .height = Sizing::fixed(40), .background = Color::white(),
              .margin = {.bottom = 10}, .position_mode = PositionMode::Sticky, .insets = {.mask = InsetFlag_Top}});
         box({.id = next_id, .width = Sizing::fixed(100), .height = Sizing::fixed(30), .focusable = true});
         box({.width = Sizing::fixed(180), .height = Sizing::fixed(240)});
         box({.id = far_id, .width = Sizing::fixed(100), .height = Sizing::fixed(30), .focusable = true});
+        end_box();
         end_box();
         box({.id = term_id, .width = Sizing::fixed(200), .height = Sizing::fixed(40), .focusable = true});
         end_frame(c);
