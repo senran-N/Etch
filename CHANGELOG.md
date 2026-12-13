@@ -11,6 +11,8 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+- In text inputs and code editors, Left and Right now collapse a selection within a mixed-direction line to the corresponding visual endpoint. This fixes reversed cursor placement in Hebrew or Arabic passages inside English text, and in numbers inside right-to-left text.
+
 ## [0.2.3] - 2026-12-13
 
 - Keep text outside bidirectional isolates in the paragraph’s reading order. Resolve mixed-direction brackets and neutral characters across embedding boundaries, including nested isolates. The C ABI remains at 1.

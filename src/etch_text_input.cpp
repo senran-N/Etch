@@ -2582,7 +2582,7 @@ bool undo_restore(
     return true;
 }
 
-static bool line_has_rtl_chars(const char* line, uint32_t line_len) noexcept {
+bool line_has_rtl_chars(const char* line, uint32_t line_len) noexcept {
     if (!line || line_len == 0u) return false;
     bool any_non_ascii = false;
     for (uint32_t i = 0u; i < line_len; ++i) {
@@ -3558,10 +3558,13 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     if (desc.multiline) line_bounds_at(buf, len, cursor, &ls, &le);
                     const uint32_t line_len = le - ls;
                     if (has_sel && !shift && !word_mod) {
-                        const bool brtl = (!desc.password) && line_is_base_rtl(buf + ls, line_len, ctx->effective_layout_direction);
-                        const uint32_t target_edge = (move_right != brtl) ? sel_max : sel_min;
-                        cursor = target_edge;
-                        anchor = target_edge;
+                        const Str line = { buf + ls, line_len };
+                        const bool reversed = !desc.password && bidi_selection_reversed(
+                            ctx->effective_layout_direction, line, ls, sel_min, sel_max, [&](uint32_t col) noexcept {
+                                return text_byte_to_visual(ctx, desc, line, col, active_wrap_w);
+                            });
+                        cursor = (move_right != reversed) ? sel_max : sel_min;
+                        anchor = cursor;
                     } else {
                         const uint32_t prev_cursor = cursor;
                         if (desc.password) {

@@ -3717,6 +3717,18 @@ void emit_text_input_command( Context* ctx, const TextInputExtra* ti, Rect bound
 WidgetState* find_topmost_user_element( Context* ctx, std::span<const uint32_t> over, uint32_t hovered_span_id) noexcept;
 bool is_single_nonbreak_utf8_codepoint(Str ins) noexcept;
 bool line_is_base_rtl(const char* line, uint32_t line_len, LayoutDirection fallback_dir = LayoutDirection::Ltr) noexcept;
+bool line_has_rtl_chars(const char* line, uint32_t line_len) noexcept;
+template <typename CaretAt>
+inline bool bidi_selection_reversed(LayoutDirection dir, Str line, uint32_t start, uint32_t lo, uint32_t hi, CaretAt&& caret_at) noexcept {
+    const uint32_t end = start + line.length;
+    if (lo >= start && hi <= end && (lo != start || hi != end)) {
+        if (dir != LayoutDirection::Rtl && !line_has_rtl_chars(line.chars, line.length)) return false;
+        const TextVisualPos first = caret_at(lo - start);
+        const TextVisualPos last = caret_at(hi - start);
+        if (first.line_idx == last.line_idx && first.x != last.x) return first.x > last.x;
+    }
+    return line_is_base_rtl(line.chars, line.length, dir);
+}
 BidiVisualStep bidi_visual_step_line( Context* ctx, const char* line, uint32_t line_len, uint32_t col_byte, bool move_right, bool word_mod) noexcept;
 struct TextInputMenuResult {
     uint32_t key = 0u;

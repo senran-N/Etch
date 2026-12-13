@@ -189,6 +189,11 @@ static bool unicode_suite() noexcept {
                    left.caret_rect.x < right.caret_rect.x, __LINE__);
         }
 
+        std::strcpy(buf, "\u05D0\u05D1 12345 \u05D2\u05D3"); ti_step();
+        set_text_selection(g_id, 6u, 9u);
+        const auto digits_left = ti_step(SDLK_LEFT);
+        ucheck(digits_left.cursor_byte == 6u && digits_left.selection_anchor_byte == 6u, __LINE__);
+
         // CJK punctuation stops Ctrl+Right word movement.
         std::strcpy(buf, "\xE4\xB8\xAD\xE6\x96\x87\xEF\xBC\x8C\xE6\xB5\x8B\xE8\xAF\x95"); // "中文，测试" (15B)
         set_text_selection(g_id, 0u, 0u); ti_step();
