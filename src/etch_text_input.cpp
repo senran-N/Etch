@@ -984,8 +984,10 @@ uint32_t hit_line_segment_x(
     while (pos < seg_len) {
         if (seg[pos] == '\t') {
             const float adv = static_cast<float>(tab_width) * primary_space_adv_em * base_px + letter_spacing;
-            if (local_x < pen_x + 0.5f * adv) {
-                return pos;
+            if (local_x < pen_x + adv) {
+                const bool after = local_x >= pen_x + 0.5f * adv;
+                if (affinity) *affinity = after ? CaretAffinity::Upstream : CaretAffinity::Downstream;
+                return after ? pos + 1u : pos;
             }
             pen_x += adv;
             last_run_rtl = false;
@@ -1061,7 +1063,8 @@ TextVisualPos text_byte_to_visual(
     Str text,
     uint32_t byte_pos,
     float wrap_w = 0.0f,
-    bool wrap_affinity = false) noexcept
+    bool wrap_affinity = false,
+    CaretAffinity affinity = CaretAffinity::Automatic) noexcept
 {
     const float base_px = (desc.font_size_px > 0.0f) ? desc.font_size_px : 14.0f;
     const float line_adv = text_input_line_advance_logical(ctx, desc);
@@ -1073,7 +1076,7 @@ TextVisualPos text_byte_to_visual(
     if (!desc.multiline) {
         measure_line_segment_x(
             ctx, desc.font_id, text.chars, text.length, clamped, 0u,
-            base_px, desc.letter_spacing, desc.password, false, &out.x, nullptr, nullptr);
+            base_px, desc.letter_spacing, desc.password, false, &out.x, nullptr, nullptr, 4u, affinity);
         return out;
     }
 
@@ -1088,7 +1091,7 @@ TextVisualPos text_byte_to_visual(
             if (clamped <= line_end) {
                 measure_line_segment_x(
                     ctx, desc.font_id, text.chars + line_start, line_len, clamped - line_start, 0u,
-                    base_px, desc.letter_spacing, desc.password, false, &out.x, nullptr, nullptr);
+                    base_px, desc.letter_spacing, desc.password, false, &out.x, nullptr, nullptr, 4u, affinity);
                 return out;
             }
             out.y += line_adv;
@@ -1104,7 +1107,7 @@ TextVisualPos text_byte_to_visual(
                             measure_line_segment_x(
                                 ctx, desc.font_id, text.chars + line_start + sub.start, sub.end - sub.start,
                                 (rel > sub.start) ? (rel - sub.start) : 0u, 0u,
-                                base_px, desc.letter_spacing, desc.password, false, &out.x, nullptr, nullptr);
+                                base_px, desc.letter_spacing, desc.password, false, &out.x, nullptr, nullptr, 4u, affinity);
                             found = true;
                             return false;
                         }
@@ -2629,84 +2632,75 @@ BidiVisualStep bidi_visual_step_line(
         ctx->frame_arena.rewind(mark);
         return logical_step(line_is_base_rtl(line, line_len, fallback_dir));
     };
-    uint32_t* stops = ctx->frame_arena.alloc_uninit<uint32_t>(line_len + 1u);
-    uint8_t* stop_level = ctx->frame_arena.alloc_uninit<uint8_t>(line_len + 1u);
-    uint8_t* word_classes = word_mod ? ctx->frame_arena.alloc_uninit<uint8_t>(line_len) : nullptr;
-    if (!stops || !stop_level || (word_mod && !word_classes)) return fallback();
-
-    constexpr uint8_t no_stop = UINT8_MAX;
-    std::fill_n(stop_level, line_len + 1u, no_stop);
-    for (uint32_t p = 0u; p < line_len; p = grapheme_end_from_start({line, line_len}, p)) {
-        stop_level[p] = 0u;
+    struct VisualGrapheme {
+        uint32_t first, end;
+        uint8_t level;
+    };
+    uint32_t* ends = ctx->frame_arena.alloc<uint32_t>(line_len);
+    if (!ends) return fallback();
+    uint32_t count = 0u;
+    for (uint32_t p = 0u; p < line_len; p = ends[p]) {
+        ends[p] = grapheme_end_from_start({line, line_len}, p);
+        ++count;
     }
-    stop_level[line_len] = 0u;
-
+    auto* graphemes = ctx->frame_arena.alloc_uninit<VisualGrapheme>(count);
+    if (!graphemes) return fallback();
+    uint32_t n = 0u;
     bool base_rtl = false;
-    uint32_t stop_n = 0u, class_n = 0u;
-    uint32_t hit_idx = UINT32_MAX;
-    for (uint32_t start = 0u;;) {
+    for (uint32_t start = 0u; start < line_len;) {
         uint32_t end = start;
         while (end < line_len && line[end] != '\t') ++end;
-        const size_t run_mark = ctx->frame_arena.mark();
-        BidiRun* runs = nullptr;
-        uint32_t nr = 0u;
-        uint8_t base = 0u;
-        if (start == end) {
-            stops[stop_n++] = start;
-        } else if (!bidi_resolve_visual_runs(ctx, line + start, end - start, &runs, &nr, &base)) {
-            return fallback();
-        }
-        if (start == 0u && end == line_len) base_rtl = (base & 1u) != 0u;
-        for (const BidiRun& r : std::span(runs, nr)) {
-            for (uint32_t edge : {start + r.first, start + r.end}) {
-                stop_level[edge] = std::max(stop_level[edge], r.level);
-            }
-        }
-        for (const BidiRun& r : std::span(runs, nr)) {
-            for (uint32_t i = 0u; i <= r.end - r.first; ++i) {
-                const uint32_t p = start + ((r.level & 1u) ? r.end - i : r.first + i);
-                if (stop_level[p] == no_stop) continue;
-                if (word_classes && p < start + r.end) word_classes[class_n++] = utf8_char_class(utf8_decode_at(line, line_len, p));
-                if (stop_level[p] > r.level) {
-                    if (p == col_byte && ((p == start + r.end && affinity == CaretAffinity::Upstream) ||
-                                          (p == start + r.first && affinity == CaretAffinity::Downstream))) {
-                        hit_idx = i == 0u && stop_n ? stop_n - 1u : stop_n;
-                    }
-                    continue;
+        if (end > start) {
+            const size_t run_mark = ctx->frame_arena.mark();
+            BidiRun* runs = nullptr;
+            uint32_t nr = 0u;
+            uint8_t base = 0u;
+            if (!bidi_resolve_visual_runs(ctx, line + start, end - start, &runs, &nr, &base)) return fallback();
+            if (start == 0u && end == line_len) base_rtl = (base & 1u) != 0u;
+            for (const BidiRun& run : std::span(runs, nr)) {
+                const uint32_t first = n;
+                for (uint32_t p = start + run.first; p < start + run.end; ++p) {
+                    if (ends[p]) graphemes[n++] = {p, ends[p], run.level};
                 }
-                if (stop_n && stops[stop_n - 1u] == p) continue;
-                stops[stop_n++] = p;
+                if (run.level & 1u) std::reverse(graphemes + first, graphemes + n);
             }
+            ctx->frame_arena.rewind(run_mark);
         }
-        ctx->frame_arena.rewind(run_mark);
-        if (end == line_len) break;
-        if (word_classes) word_classes[class_n++] = 0u;
+        if (end < line_len) graphemes[n++] = {end, end + 1u, 0u};
         start = end + 1u;
     }
 
-    uint32_t cur_idx = hit_idx;
-    if (cur_idx >= stop_n) {
-        uint32_t best_d = UINT32_MAX;
-        for (uint32_t i = 0u; i < stop_n; ++i) {
-            const uint32_t d = (stops[i] > col_byte) ? (stops[i] - col_byte) : (col_byte - stops[i]);
-            if (d < best_d) { best_d = d; cur_idx = i; }
-            if (!d) break;
-        }
+    const uint32_t col = utf8_grapheme_start_at(line, line_len, col_byte);
+    uint32_t edge = 0u;
+    uint8_t level = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const auto& g = graphemes[i];
+        if (col != g.first && col != g.end) continue;
+        const bool at_end = col == g.end;
+        const bool preferred = affinity == (at_end ? CaretAffinity::Upstream : CaretAffinity::Downstream);
+        if (!preferred && g.level < level) continue;
+        edge = i + (at_end != ((g.level & 1u) != 0u));
+        if (preferred) break;
+        level = g.level;
     }
-    uint32_t next = cur_idx;
+    BidiVisualStep result{col_byte, false, base_rtl, affinity};
     uint8_t word_class = 0u;
-    while (move_right ? next + 1u < stop_n : next > 0u) {
-        if (word_classes) {
-            const uint8_t cls = word_classes[move_right ? next : next - 1u];
+    while (move_right ? edge < n : edge > 0u) {
+        const auto& g = graphemes[move_right ? edge : edge - 1u];
+        if (word_mod) {
+            const uint8_t cls = utf8_char_class(utf8_decode_at(line, line_len, g.first));
             if (word_class && word_class != cls) break;
             word_class = cls;
         }
-        next = move_right ? next + 1u : next - 1u;
-        if (!word_classes) break;
+        const bool forward = move_right != ((g.level & 1u) != 0u);
+        result.col_byte = forward ? g.end : g.first;
+        result.affinity = forward ? CaretAffinity::Upstream : CaretAffinity::Downstream;
+        result.moved = true;
+        if (!word_mod) break;
+        edge = move_right ? edge + 1u : edge - 1u;
     }
-    const BidiVisualStep res = {stops[next], next != cur_idx, base_rtl};
     ctx->frame_arena.rewind(mark);
-    return res;
+    return result;
 }
 
 void set_text_selection(uint32_t element_id, uint32_t anchor_byte, uint32_t cursor_byte) noexcept {
@@ -3549,14 +3543,16 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     uint32_t ls = 0u, le = len;
                     if (desc.multiline) line_bounds_at(buf, len, cursor, &ls, &le);
                     const uint32_t line_len = le - ls;
+                    CaretAffinity next_affinity = CaretAffinity::Automatic;
                     if (has_sel && !shift && !word_mod) {
                         const Str line = { buf + ls, line_len };
-                        const bool reversed = !desc.password && bidi_selection_reversed(
-                            ctx->effective_layout_direction, line, ls, sel_min, sel_max, [&](uint32_t col) noexcept {
-                                return text_byte_to_visual(ctx, desc, line, col, active_wrap_w);
-                            });
-                        cursor = (move_right != reversed) ? sel_max : sel_min;
-                        anchor = cursor;
+                        const CaretPosition target = desc.password ? CaretPosition{move_right ? sel_max : sel_min}
+                            : collapse_visual_selection(ctx->effective_layout_direction, line, ls, sel_min, sel_max, move_right,
+                                [&](uint32_t col, CaretAffinity side) noexcept {
+                                    return text_byte_to_visual(ctx, desc, line, col, active_wrap_w, false, side);
+                                });
+                        cursor = anchor = target.byte;
+                        next_affinity = target.affinity;
                     } else {
                         const uint32_t prev_cursor = cursor;
                         if (desc.password) {
@@ -3566,6 +3562,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                         } else {
                             const BidiVisualStep st = bidi_visual_step_line(ctx, buf + ls, line_len, cursor - ls, move_right, word_mod,
                                 cold ? cold->edit_affinity : CaretAffinity::Automatic);
+                            next_affinity = st.affinity;
                             if (st.moved) {
                                 cursor = ls + st.col_byte;
                             } else if (desc.multiline) {
@@ -3590,7 +3587,8 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     if (cold) {
                         cold->edit_preferred_x = -1.0f;
                         cold->edit_wrap_affinity = false;
-                        cold->edit_affinity = CaretAffinity::Automatic;
+                        cold->edit_affinity = next_affinity;
+                        affinity_byte = cursor;
                     }
                     break;
                 }
@@ -3769,7 +3767,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         if (ws->accept_ghost_on_tab) track_widget_input_edges(*ctx->active_ui, *ws);
     }
     if (cold) {
-        if (cursor != affinity_byte || cursor != anchor) cold->edit_affinity = CaretAffinity::Automatic;
+        if (cursor != affinity_byte) cold->edit_affinity = CaretAffinity::Automatic;
         cold->edit_cursor = cursor;
         cold->edit_sel_anchor = anchor;
         if (active_wrap_w > 0.0f) {

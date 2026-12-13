@@ -9,6 +9,7 @@ namespace etch {
 struct EditorCursor {
     uint32_t byte = 0u;
     uint32_t anchor = 0u;
+    CaretAffinity affinity = CaretAffinity::Automatic;
 };
 struct TextBufferEdit {
     uint32_t start = 0, removed = 0, inserted = 0, blob = 0;
@@ -2907,12 +2908,12 @@ uint32_t editor_hit_ext(Context* ctx, const CodeEditorDesc& d, const EditorExtEn
         return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
     }, affinity);
 }
-float editor_x_extra_range(Context* ctx, const CodeEditorDesc& d, const CodeEditorExtra* e, uint32_t line_idx, Str sub_s, uint32_t range_start, uint32_t total_line_len, uint32_t col_in_sub, bool after_hint = true) noexcept {
-    if (!extra_has_inline_inlays(e, line_idx, total_line_len)) return editor_x(ctx, d, sub_s, col_in_sub);
+float editor_x_extra_range(Context* ctx, const CodeEditorDesc& d, const CodeEditorExtra* e, uint32_t line_idx, Str sub_s, uint32_t range_start, uint32_t total_line_len, uint32_t col_in_sub, bool after_hint = true, CaretAffinity affinity = CaretAffinity::Automatic) noexcept {
+    if (!extra_has_inline_inlays(e, line_idx, total_line_len)) return editor_x(ctx, d, sub_s, col_in_sub, affinity);
     const InlayHintRange r = extra_inlay_range(e, line_idx);
     return editor_x_segmented(ctx, d, sub_s, range_start, total_line_len, col_in_sub, after_hint, e->wrap_w, r.begin, r.end, [&](uint32_t hi) noexcept -> CodeInlayHint {
         return e->inlay_hints[hi];
-    });
+    }, affinity);
 }
 uint32_t ed_step_visible_line(const EditorExtEntry* ext, uint32_t cur_line, int32_t delta, uint32_t n_lines) noexcept {
     if (n_lines == 0u) return 0u;
@@ -3802,7 +3803,8 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         if (!ext || !ext->extra_cursor_count) return;
         auto* cursors = ext->extra_cursors;
         for (uint32_t i = 0u; i < ext->extra_cursor_count; ++i) {
-            cursors[i] = {tb_clamp(b, cursors[i].byte), tb_clamp(b, cursors[i].anchor)};
+            cursors[i].byte = tb_clamp(b, cursors[i].byte);
+            cursors[i].anchor = tb_clamp(b, cursors[i].anchor);
             editor_snap_caret(b, cursors[i].byte, cursors[i].anchor);
         }
         auto* end = cursors + ext->extra_cursor_count;
@@ -4214,7 +4216,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         }
     };
 
-    struct EdCursorRec { uint32_t byte, anchor; bool is_primary; };
+    struct EdCursorRec { uint32_t byte, anchor; bool is_primary; CaretAffinity affinity; };
     struct EdLineBlock { uint32_t first, end; };
 
     const auto merge_cursor_list = [&](EditorCursor* io_primary, EditorCursor* io_extras, uint32_t* io_extra_count, bool clamp_to_buf) noexcept {
@@ -4230,11 +4232,11 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         const uint32_t total_n = 1u + ex_n;
         auto* arr = arena.alloc_uninit<EdCursorRec>(total_n);
         if (!arr) { arena.rewind(mark); return; }
-        arr[0] = { io_primary->byte, io_primary->anchor, true };
+        arr[0] = { io_primary->byte, io_primary->anchor, true, io_primary->affinity };
         for (uint32_t ek = 0u; ek < ex_n; ++ek) {
             const uint32_t eb = clamp_to_buf ? tb_clamp(b, io_extras[ek].byte) : io_extras[ek].byte;
             const uint32_t ea = clamp_to_buf ? tb_clamp(b, io_extras[ek].anchor) : io_extras[ek].anchor;
-            arr[ek + 1u] = { eb, ea, false };
+            arr[ek + 1u] = { eb, ea, false, io_extras[ek].affinity };
         }
         std::sort(arr, arr + total_n, [](const EdCursorRec& lhs, const EdCursorRec& rhs) noexcept {
             const uint32_t llo = std::min(lhs.byte, lhs.anchor), lhi = std::max(lhs.byte, lhs.anchor);
@@ -4274,7 +4276,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
             if (arr[k].is_primary) {
                 *io_primary = { arr[k].byte, arr[k].anchor };
             } else {
-                io_extras[keep++] = { arr[k].byte, arr[k].anchor };
+                io_extras[keep++] = { arr[k].byte, arr[k].anchor, arr[k].affinity };
             }
         }
         *io_extra_count = keep;
@@ -4980,6 +4982,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
             const Str line = text_buffer_line(b, lc.line, &ctx->frame_arena);
             uint32_t next = c;
             bool next_aff = false;
+            CaretAffinity next_affinity = CaretAffinity::Automatic;
             bool moved = false;
             if (op.key == SDLK_LEFT || op.key == SDLK_RIGHT || op.key == SDLK_BACKSPACE || op.key == SDLK_DELETE) {
                 const bool is_edit_del = (op.key == SDLK_BACKSPACE || op.key == SDLK_DELETE);
@@ -5017,33 +5020,34 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                     continue;
                 }
                 const bool move_right = (op.key == SDLK_RIGHT);
-                const auto visual_step_cursor = [&](uint32_t cur_byte, uint32_t cur_lo, uint32_t cur_hi, const TextLineCol& clc, uint32_t lstart, Str lstr) noexcept -> uint32_t {
+                const auto visual_step_cursor = [&](uint32_t cur_byte, uint32_t cur_lo, uint32_t cur_hi,
+                    const TextLineCol& clc, uint32_t lstart, Str lstr, CaretAffinity affinity) noexcept -> CaretPosition {
                     if (cur_lo != cur_hi && !shift && !word) {
-                        const bool reversed = bidi_selection_reversed(
-                            ctx->effective_layout_direction, lstr, lstart, cur_lo, cur_hi, [&](uint32_t col) noexcept {
-                                return editor_byte_to_visual(ctx, d, ext, clc.line, lstr, col, wrap_w, false);
+                        return collapse_visual_selection(ctx->effective_layout_direction, lstr, lstart, cur_lo, cur_hi, move_right,
+                            [&](uint32_t col, CaretAffinity side) noexcept {
+                                return editor_byte_to_visual(ctx, d, ext, clc.line, lstr, col, wrap_w, false, side);
                             });
-                        return (move_right != reversed) ? cur_hi : cur_lo;
                     }
-                    const BidiVisualStep st = bidi_visual_step_line(ctx, lstr.chars, lstr.length, clc.col_byte, move_right, word,
-                        cur_byte == c ? cold->edit_affinity : CaretAffinity::Automatic);
-                    if (st.moved) return lstart + st.col_byte;
+                    const BidiVisualStep st = bidi_visual_step_line(ctx, lstr.chars, lstr.length, clc.col_byte, move_right, word, affinity);
+                    if (st.moved) return {lstart + st.col_byte, st.affinity};
                     const bool logical_forward = (move_right != st.base_rtl);
                     if (!logical_forward) {
                         if (word && clc.line > 0u) {
                             const Str previous = text_buffer_line(b, clc.line - 1u, &ctx->frame_arena);
-                            return tb_start(b, clc.line - 1u) + utf8_word_left(previous.chars, previous.length, previous.length);
+                            return {tb_start(b, clc.line - 1u) + utf8_word_left(previous.chars, previous.length, previous.length)};
                         }
-                        return lstart ? lstart - 1u : cur_byte;
+                        return lstart ? CaretPosition{lstart - 1u} : CaretPosition{cur_byte, affinity};
                     }
                     if (word && clc.line + 1u < tb_lines(b)) {
                         const Str following = text_buffer_line(b, clc.line + 1u, &ctx->frame_arena);
-                        return tb_start(b, clc.line + 1u) + utf8_word_right(following.chars, following.length, 0u);
+                        return {tb_start(b, clc.line + 1u) + utf8_word_right(following.chars, following.length, 0u)};
                     }
                     const uint32_t line_end = lstart + lstr.length;
-                    return line_end < tb_len(b) ? line_end + 1u : cur_byte;
+                    return line_end < tb_len(b) ? CaretPosition{line_end + 1u} : CaretPosition{cur_byte, affinity};
                 };
-                next = visual_step_cursor(c, lo, hi, lc, start, line);
+                const CaretPosition target = visual_step_cursor(c, lo, hi, lc, start, line, cold->edit_affinity);
+                next = target.byte;
+                next_affinity = target.affinity;
                 if (ext && ext->extra_cursor_count > 0u) {
                     for (uint32_t ek = 0u; ek < ext->extra_cursor_count; ++ek) {
                         const uint32_t ec = tb_clamp(b, ext->extra_cursors[ek].byte);
@@ -5053,9 +5057,11 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                         const TextLineCol elc = text_buffer_line_col(b, ec);
                         const uint32_t est = tb_start(b, elc.line);
                         const Str el = text_buffer_line(b, elc.line, &ctx->frame_arena);
-                        const uint32_t enext = visual_step_cursor(ec, elo, ehi, elc, est, el);
-                        ext->extra_cursors[ek].byte = enext;
-                        if (!shift) ext->extra_cursors[ek].anchor = enext;
+                        auto& extra = ext->extra_cursors[ek];
+                        const CaretPosition enext = visual_step_cursor(ec, elo, ehi, elc, est, el, extra.affinity);
+                        extra.byte = enext.byte;
+                        extra.affinity = enext.affinity;
+                        if (!shift) extra.anchor = enext.byte;
                     }
                 }
                 cold->edit_preferred_x = -1.0f;
@@ -5105,6 +5111,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                         for (uint32_t ek = 0u; ek < ext->extra_cursor_count; ++ek) {
                             const uint32_t ec = tb_clamp(b, ext->extra_cursors[ek].byte);
                             const uint32_t enext = compute_home_end(ec, false, nullptr);
+                            ext->extra_cursors[ek].affinity = CaretAffinity::Automatic;
                             ext->extra_cursors[ek].byte = enext;
                             if (!shift) ext->extra_cursors[ek].anchor = enext;
                         }
@@ -5236,6 +5243,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                             enext = tb_start(b, etarget) + editor_hit_ext(ctx, d, ext, etarget, text_buffer_line(b, etarget, &ctx->frame_arena), ex);
                         }
                         ctx->frame_arena.rewind(lmk);
+                        ext->extra_cursors[ek].affinity = CaretAffinity::Automatic;
                         ext->extra_cursors[ek].byte = enext;
                         if (!shift) ext->extra_cursors[ek].anchor = enext;
                     }
@@ -5368,8 +5376,8 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                 }
             }
             if (moved) {
-                cold->edit_affinity = CaretAffinity::Automatic;
-                c = next;
+                cold->edit_affinity = next_affinity;
+                affinity_byte = c = next;
                 if (!shift) a = c;
                 if (ext && ext->extra_cursor_count > 0u) merge_cursors();
                 cold->edit_wrap_affinity = (wrap_w > 0.0f) && next_aff;
@@ -5382,7 +5390,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     if (clamped_c != c) cold->edit_wrap_affinity = false;
     c = clamped_c;
     a = tb_clamp(b, a);
-    if (c != affinity_byte || c != a) cold->edit_affinity = CaretAffinity::Automatic;
+    if (c != affinity_byte) cold->edit_affinity = CaretAffinity::Automatic;
     cold->edit_cursor = c;
     cold->edit_sel_anchor = a;
     sanitize_extra_cursors();
@@ -6553,7 +6561,7 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
                 for (uint32_t ek = 0u; ek < e->extra_cursor_count; ++ek) {
                     const uint32_t ec = e->extra_cursors[ek].byte;
                     if (ec >= l.start && ec <= l.start + length) {
-                        const float ex = ox + editor_x_extra_range(ctx, d, e, l.index, l.text, 0u, length, ec - l.start, true) - e->scroll_x;
+                        const float ex = ox + editor_x_extra_range(ctx, d, e, l.index, l.text, 0u, length, ec - l.start, true, e->extra_cursors[ek].affinity) - e->scroll_x;
                         push_prim(ctx, Prim::make_rect({ ex * dpi, y * dpi, 1.5f * dpi, e->stride * dpi }, clip.rect, d.caret_color));
                     }
                 }
@@ -6802,11 +6810,11 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
                         float ex_local = 0.0f;
                         const WrappedSubline esub = locate_wrapped_offset(
                             ctx, d.font_id, draw_str.chars, draw_str.length, ec_spl, false,
-                            d.font_size_px, 0.0f, false, d.tab_width, e->wrap_w, &ex_local, line_wrap_insets);
+                            d.font_size_px, 0.0f, false, d.tab_width, e->wrap_w, &ex_local, line_wrap_insets, e->extra_cursors[ek].affinity);
                         if (wrap_inline_inlays) {
                             const Str esub_str = { draw_str.chars ? draw_str.chars + esub.start : "", esub.end - esub.start };
                             ex_local = editor_x_extra_range(ctx, d, e, l.index, esub_str, esub.start, length,
-                                ec_col >= esub.start ? (ec_col - esub.start) : 0u, true);
+                                ec_col >= esub.start ? (ec_col - esub.start) : 0u, true, e->extra_cursors[ek].affinity);
                         }
                         push_prim(ctx, Prim::make_rect(
                             { (ox + ex_local) * dpi, (y + float(esub.sub_idx) * e->stride) * dpi, 1.5f * dpi, e->stride * dpi },

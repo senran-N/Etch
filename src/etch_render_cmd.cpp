@@ -287,8 +287,15 @@ void measure_line_segment_x(
         if (seg[pos] == '\t') {
             const float adv = static_cast<float>(tab_width) * primary_space_adv_em * base_px + next_spacing();
             if (visit) visit(visit_data, pos, pos + 1u, total_w, adv, false);
-            if (pos < stop_a) xa = total_w + adv;
-            if (pos < stop_b) xb = total_w + adv;
+            const auto tab_stop = [&](uint32_t stop, float& x, uint8_t& rank) noexcept {
+                if (stop == pos && affinity == CaretAffinity::Downstream) x = total_w;
+                if (stop == pos + 1u) {
+                    x = total_w + adv;
+                    if (affinity == CaretAffinity::Upstream) rank = UINT8_MAX;
+                }
+            };
+            if (out_xa) tab_stop(stop_a, xa, level_a);
+            if (out_xb) tab_stop(stop_b, xb, level_b);
             total_w += adv;
             ++pos;
             continue;
