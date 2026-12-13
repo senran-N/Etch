@@ -200,6 +200,14 @@ static bool unicode_suite() noexcept {
         ucheck(digit_start.cursor_byte == 5u && digit_end.cursor_byte == 10u &&
                digit_end.selection_anchor_byte == 10u && digit_start.caret_rect.x < digit_end.caret_rect.x, __LINE__);
 
+        const Vec2 outside = {digit_start.caret_rect.x - 1.0f, digit_start.caret_rect.y + digit_start.caret_rect.h * 0.5f};
+        begin_frame(c, {.viewport_w = 400, .viewport_h = 200, .pointer_pos = outside, .pointer_down = true});
+        text_input({.id = g_id, .buffer = buf, .capacity = sizeof(buf), .width = Sizing::fixed(300)});
+        end_frame(c);
+        const auto clicked = ti_step();
+        ucheck(clicked.cursor_byte == 10u && clicked.caret_rect.x == digit_start.caret_rect.x &&
+               ti_step(SDLK_RIGHT).cursor_byte == 6u, __LINE__);
+
         // CJK punctuation stops Ctrl+Right word movement.
         std::strcpy(buf, "\xE4\xB8\xAD\xE6\x96\x87\xEF\xBC\x8C\xE6\xB5\x8B\xE8\xAF\x95"); // "中文，测试" (15B)
         set_text_selection(g_id, 0u, 0u); ti_step();
