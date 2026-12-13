@@ -2868,6 +2868,28 @@ float editor_x_ext(Context* ctx, const CodeEditorDesc& d, const EditorExtEntry* 
         return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
     });
 }
+TextVisualPos editor_byte_to_visual(Context* ctx, const CodeEditorDesc& d, const EditorExtEntry* ext,
+    uint32_t line_idx, Str line, uint32_t col, float wrap_w, bool affinity) noexcept
+{
+    if (wrap_w <= 0.0f) return { .x = editor_x_ext(ctx, d, ext, line_idx, line, col) };
+    const size_t mark = ctx->frame_arena.mark();
+    const auto insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, wrap_w, ext, line_idx, line);
+    float x = 0.0f;
+    const WrappedSubline sub = locate_wrapped_offset(
+        ctx, d.font_id, line.chars, line.length, col, affinity,
+        d.font_size_px, 0.0f, false, d.tab_width, wrap_w, &x, insets);
+    if (ed_has_inline_inlays(ext, line_idx, line.length)) {
+        const InlayHintRange r = ed_inlay_range(ext, line_idx);
+        const Str sub_s = { line.chars + sub.start, sub.end - sub.start };
+        x = editor_x_segmented(ctx, d, sub_s, sub.start, line.length, col - sub.start, true, wrap_w, r.begin, r.end,
+            [&](uint32_t hi) noexcept -> CodeInlayHint {
+                const auto& sh = ext->inlay_hints[hi];
+                return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
+            });
+    }
+    ctx->frame_arena.rewind(mark);
+    return { .x = x, .line_idx = sub.sub_idx };
+}
 uint32_t editor_hit_ext(Context* ctx, const CodeEditorDesc& d, const EditorExtEntry* ext, uint32_t line_idx, Str s, float x) noexcept {
     if (!ed_has_inline_inlays(ext, line_idx, s.length)) return editor_hit(ctx, d, s, x);
     const InlayHintRange r = ed_inlay_range(ext, line_idx);
@@ -4976,8 +4998,11 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                 const bool move_right = (op.key == SDLK_RIGHT);
                 const auto visual_step_cursor = [&](uint32_t cur_byte, uint32_t cur_lo, uint32_t cur_hi, const TextLineCol& clc, uint32_t lstart, Str lstr) noexcept -> uint32_t {
                     if (cur_lo != cur_hi && !shift && !word) {
-                        const bool brtl = line_is_base_rtl(lstr.chars, lstr.length, ctx->effective_layout_direction);
-                        return (move_right != brtl) ? cur_hi : cur_lo;
+                        const bool reversed = bidi_selection_reversed(
+                            ctx->effective_layout_direction, lstr, lstart, cur_lo, cur_hi, [&](uint32_t col) noexcept {
+                                return editor_byte_to_visual(ctx, d, ext, clc.line, lstr, col, wrap_w, false);
+                            });
+                        return (move_right != reversed) ? cur_hi : cur_lo;
                     }
                     const BidiVisualStep st = bidi_visual_step_line(ctx, lstr.chars, lstr.length, clc.col_byte, move_right, word);
                     if (st.moved) return lstart + st.col_byte;
@@ -5398,23 +5423,10 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                 preedit_row = caret_row;
                 preedit_delta_h = double(comp_active_h) - double(base_h);
             }
-            const auto cur_wrap_insets = (!composing)
-                ? ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, wrap_w, ext, lc.line, eval_str)
-                : std::span<const WrappedInlineInset>{};
-            const WrappedSubline csub = locate_wrapped_offset(
-                ctx, d.font_id, eval_str.chars, eval_str.length, eval_col, eval_aff,
-                d.font_size_px, 0.0f, false, d.tab_width, wrap_w, &active_caret_x, cur_wrap_insets);
-            if (!composing && ed_has_inline_inlays(ext, lc.line, eval_str.length)) {
-                const InlayHintRange r = ed_inlay_range(ext, lc.line);
-                const Str sub_s = { eval_str.chars ? eval_str.chars + csub.start : "", csub.end - csub.start };
-                active_caret_x = editor_x_segmented(ctx, d, sub_s, csub.start, eval_str.length,
-                    eval_col >= csub.start ? (eval_col - csub.start) : 0u, true, wrap_w, r.begin, r.end,
-                    [&](uint32_t hi) noexcept -> CodeInlayHint {
-                        const auto& sh = ext->inlay_hints[hi];
-                        return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
-                    });
-            }
-            active_caret_y += double(csub.sub_idx) * stride;
+            const TextVisualPos caret = editor_byte_to_visual(
+                ctx, d, composing ? nullptr : ext, lc.line, eval_str, eval_col, wrap_w, eval_aff);
+            active_caret_x = caret.x;
+            active_caret_y += double(caret.line_idx) * stride;
         } else {
             active_caret_x = composing
                 ? (editor_x_ext(ctx, d, ext, lc.line, cur_line_str, lc.col_byte, true) + editor_x(ctx, d, comp_str, ui.ime_comp_cursor_byte))
