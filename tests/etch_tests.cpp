@@ -209,6 +209,10 @@ static bool unicode_suite() noexcept {
         ucheck(clicked.cursor_byte == 10u && std::fabs(clicked.caret_rect.x - digit_start.caret_rect.x) < 0.5f &&
                inside.cursor_byte == 6u, __LINE__);
 
+        set_text_selection(g_id, 10u, 11u);
+        const auto space_end = ti_step(SDLK_RIGHT);
+        ucheck(space_end.cursor_byte == 10u && std::fabs(space_end.caret_rect.x - clicked.caret_rect.x) < 0.5f, __LINE__);
+
         // CJK punctuation stops Ctrl+Right word movement.
         std::strcpy(buf, "\xE4\xB8\xAD\xE6\x96\x87\xEF\xBC\x8C\xE6\xB5\x8B\xE8\xAF\x95"); // "中文，测试" (15B)
         set_text_selection(g_id, 0u, 0u); ti_step();
