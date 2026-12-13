@@ -290,12 +290,14 @@ static bool input_focus_ime_regression() noexcept {
     const uint32_t ti_id = id("input_ime_ti");
     const uint32_t next_id = id("input_ime_next");
     const uint32_t scroll_id = id("input_ime_scroll");
+    const uint32_t far_id = id("input_ime_far");
     const uint32_t term_id = id("input_ime_term");
     char buf[64] = "line1\nline2";
     bool suppress = true;
 
-    const auto step_ui = [&](uint32_t key = 0u, TextInputResult* out_res = nullptr, bool* saw_key = nullptr) noexcept {
-        begin_frame(c, {.viewport_w = 400, .viewport_h = 300, .key_pressed_code = key});
+    const auto step_ui = [&](uint32_t key = 0u, TextInputResult* out_res = nullptr,
+                             bool* saw_key = nullptr, uint16_t mods = 0u) noexcept {
+        begin_frame(c, {.viewport_w = 400, .viewport_h = 300, .key_mods = mods, .key_pressed_code = key});
         if (saw_key && key != 0u) *saw_key = key_pressed(key);
         const TextInputResult r = text_input({
             .id = ti_id, .buffer = buf, .capacity = sizeof(buf),
@@ -303,9 +305,10 @@ static bool input_focus_ime_regression() noexcept {
             .multiline = true, .suppress_popup_keys = suppress
         });
         if (out_res) *out_res = r;
+        begin_box({.id = scroll_id, .axis = Axis::Col, .width = Sizing::fixed(200), .height = Sizing::fixed(100), .scroll_y = true});
         box({.id = next_id, .width = Sizing::fixed(100), .height = Sizing::fixed(30), .focusable = true});
-        begin_box({.id = scroll_id, .width = Sizing::fixed(200), .height = Sizing::fixed(100), .scroll_y = true});
-        box({.width = Sizing::fixed(180), .height = Sizing::fixed(350)});
+        box({.width = Sizing::fixed(180), .height = Sizing::fixed(290)});
+        box({.id = far_id, .width = Sizing::fixed(100), .height = Sizing::fixed(30), .focusable = true});
         end_box();
         box({.id = term_id, .width = Sizing::fixed(200), .height = Sizing::fixed(40), .focusable = true});
         end_frame(c);
@@ -355,6 +358,11 @@ static bool input_focus_ime_regression() noexcept {
     step_ui();
     step_ui(SDLK_TAB);
     ok &= focused(next_id);
+    ElementGeometry geo = {};
+    step_ui(SDLK_TAB);
+    ok &= focused(far_id) && element_geometry(far_id, &geo) && geo.visible_bounds.h == 30.0f;
+    step_ui(SDLK_TAB, nullptr, nullptr, Mod_Shift);
+    ok &= focused(next_id) && element_geometry(next_id, &geo) && geo.visible_bounds.h == 30.0f;
 
     SDL_Event wheel = {};
     wheel.type = SDL_EVENT_MOUSE_WHEEL;
