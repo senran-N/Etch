@@ -2288,6 +2288,7 @@ HRESULT STDMETHODCALLTYPE uia_tr_select(ITextRangeProvider* This) noexcept {
         c->edit_cursor = b_end;
         c->edit_preferred_x = -1.0f;
         c->edit_wrap_affinity = false;
+        c->edit_affinity = CaretAffinity::Automatic;
         if (an->role == A11yRole::CodeEditor) {
             c->editor_reveal = true;
         } else {

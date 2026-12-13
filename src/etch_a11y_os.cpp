@@ -98,6 +98,7 @@ bool native_a11y_select(Context& ctx, SDL_Window* window, WindowUiState& ui, con
     text.edit->edit_cursor = c;
     text.edit->edit_preferred_x = -1.0f;
     text.edit->edit_wrap_affinity = false;
+    text.edit->edit_affinity = CaretAffinity::Automatic;
     if (node.role == A11yRole::CodeEditor) text.edit->editor_reveal = true;
     else text.edit->edit_reveal_caret = true;
     ui.redraw_budget = 2;

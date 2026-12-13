@@ -2520,6 +2520,7 @@ struct CodeEditorExtra {
     uint32_t count = 0u;
     uint32_t cursor = 0u, anchor = 0u, active_line = 0u;
     bool focused = false, wrap_affinity = false;
+    float caret_x = 0.0f;
     double scroll = 0.0, total_h = 0.0;
     float scroll_x = 0.0f, stride = 20.0f, gutter = 60.0f, wrap_w = 0.0f;
     Str composition = {};
@@ -2755,13 +2756,19 @@ uint64_t hash_ed_inlay_layout(const EditorExtEntry* ext) noexcept {
     }
     return h ? h : 1u;
 }
-float editor_x(Context* ctx, const CodeEditorDesc& d, Str s, uint32_t p) noexcept {
-    float x = 0.0f, unused = 0.0f, total = 0.0f;
-    measure_line_segment_x(ctx, d.font_id, s.chars ? s.chars : "", s.length, p, 0u, d.font_size_px, 0.0f, false, true, &x, &unused, &total, d.tab_width);
+float editor_x(Context* ctx, const CodeEditorDesc& d, Str s, uint32_t p, CaretAffinity affinity = CaretAffinity::Automatic) noexcept {
+    float x = 0.0f;
+    measure_line_segment_x(ctx, d.font_id, s.chars ? s.chars : "", s.length, p, 0u, d.font_size_px, 0.0f, false, true, &x, nullptr, nullptr, d.tab_width, affinity);
     return x;
 }
-uint32_t editor_hit(Context* ctx, const CodeEditorDesc& d, Str s, float x) noexcept {
-    return hit_line_segment_x(ctx, d.font_id, s.chars ? s.chars : "", s.length, d.font_size_px, 0.0f, false, d.tab_width, x, nullptr);
+float editor_chunk_width(Context* ctx, const CodeEditorDesc& d, Str chunk) noexcept {
+    float width = 0.0f;
+    measure_line_segment_x(ctx, d.font_id, chunk.chars, chunk.length, 0u, 0u,
+        d.font_size_px, 0.0f, false, true, nullptr, nullptr, &width, d.tab_width);
+    return width;
+}
+uint32_t editor_hit(Context* ctx, const CodeEditorDesc& d, Str s, float x, CaretAffinity* affinity) noexcept {
+    return hit_line_segment_x(ctx, d.font_id, s.chars ? s.chars : "", s.length, d.font_size_px, 0.0f, false, d.tab_width, x, nullptr, affinity);
 }
 template <typename HintGetter>
 float editor_x_segmented(
@@ -2775,11 +2782,12 @@ float editor_x_segmented(
     float wrap_w,
     uint32_t hint_begin,
     uint32_t hint_end,
-    HintGetter&& get_hint) noexcept
+    HintGetter&& get_hint,
+    CaretAffinity affinity = CaretAffinity::Automatic) noexcept
 {
     if (col_in_sub > sub_s.length) col_in_sub = sub_s.length;
     if (hint_begin >= hint_end || total_line_len == 0u) {
-        return editor_x(ctx, d, sub_s, col_in_sub);
+        return editor_x(ctx, d, sub_s, col_in_sub, affinity);
     }
     const uint32_t range_end = range_start + sub_s.length;
     const uint32_t target_abs = range_start + col_in_sub;
@@ -2794,19 +2802,19 @@ float editor_x_segmented(
         if (h.col_byte >= range_end) break;
         const uint32_t h_rel = utf8_grapheme_start_at(sub_s.chars, sub_s.length, h.col_byte - range_start);
         const uint32_t h_abs = range_start + h_rel;
-        if (h_abs > target_abs || (h_abs == target_abs && !after_hint_at_col)) break;
+        if (h_abs > target_abs || (h_abs == target_abs && !after_hint_at_col)) {
+            return pen_x + editor_x(ctx, d, {sub_s.chars + pos_sub, h_rel - pos_sub}, col_in_sub - pos_sub, affinity);
+        }
         if (h_rel > pos_sub) {
             const Str chunk = { sub_s.chars + pos_sub, h_rel - pos_sub };
-            pen_x += editor_x(ctx, d, chunk, chunk.length);
+            pen_x += editor_chunk_width(ctx, d, chunk);
             pos_sub = h_rel;
         }
         pen_x += budget.apply(sub_s, range_start, h_rel, measure_inlay_hint(ctx, d, h.text, h.background, h.border_color)).inline_advance;
     }
-    if (col_in_sub > pos_sub) {
-        const Str tail = { sub_s.chars + pos_sub, col_in_sub - pos_sub };
-        pen_x += editor_x(ctx, d, tail, tail.length);
-    }
-    return pen_x;
+    if (pos_sub == sub_s.length) return pen_x;
+    const Str tail = {sub_s.chars + pos_sub, sub_s.length - pos_sub};
+    return pen_x + editor_x(ctx, d, tail, col_in_sub - pos_sub, affinity);
 }
 template <typename HintGetter>
 uint32_t editor_hit_segmented(
@@ -2820,12 +2828,13 @@ uint32_t editor_hit_segmented(
     bool* out_past_end,
     uint32_t hint_begin,
     uint32_t hint_end,
-    HintGetter&& get_hint) noexcept
+    HintGetter&& get_hint,
+    CaretAffinity* affinity = nullptr) noexcept
 {
     if (out_past_end) *out_past_end = false;
     if (!sub_s.chars || sub_s.length == 0u) return 0u;
     if (hint_begin >= hint_end || total_line_len == 0u) {
-        return hit_line_segment_x(ctx, d.font_id, sub_s.chars, sub_s.length, d.font_size_px, 0.0f, false, d.tab_width, target_x, out_past_end);
+        return hit_line_segment_x(ctx, d.font_id, sub_s.chars, sub_s.length, d.font_size_px, 0.0f, false, d.tab_width, target_x, out_past_end, affinity);
     }
     const uint32_t range_end = range_start + sub_s.length;
     InlineInlayBudget budget = InlineInlayBudget::make(ctx, d.font_id, d.font_size_px, d.tab_width, wrap_w);
@@ -2840,9 +2849,9 @@ uint32_t editor_hit_segmented(
         const uint32_t h_rel = utf8_grapheme_start_at(sub_s.chars, sub_s.length, h.col_byte - range_start);
         if (h_rel > pos_sub) {
             const Str chunk = { sub_s.chars + pos_sub, h_rel - pos_sub };
-            const float cw = editor_x(ctx, d, chunk, chunk.length);
+            const float cw = editor_chunk_width(ctx, d, chunk);
             if (target_x <= pen_x + cw) {
-                return pos_sub + hit_line_segment_x(ctx, d.font_id, chunk.chars, chunk.length, d.font_size_px, 0.0f, false, d.tab_width, target_x - pen_x, nullptr);
+                return pos_sub + hit_line_segment_x(ctx, d.font_id, chunk.chars, chunk.length, d.font_size_px, 0.0f, false, d.tab_width, target_x - pen_x, nullptr, affinity);
             }
             pen_x += cw;
             pos_sub = h_rel;
@@ -2855,29 +2864,29 @@ uint32_t editor_hit_segmented(
     }
     if (pos_sub < sub_s.length) {
         const Str tail = { sub_s.chars + pos_sub, sub_s.length - pos_sub };
-        return pos_sub + hit_line_segment_x(ctx, d.font_id, tail.chars, tail.length, d.font_size_px, 0.0f, false, d.tab_width, target_x - pen_x, out_past_end);
+        return pos_sub + hit_line_segment_x(ctx, d.font_id, tail.chars, tail.length, d.font_size_px, 0.0f, false, d.tab_width, target_x - pen_x, out_past_end, affinity);
     }
     if (out_past_end) *out_past_end = (target_x >= pen_x);
     return sub_s.length;
 }
-float editor_x_ext(Context* ctx, const CodeEditorDesc& d, const EditorExtEntry* ext, uint32_t line_idx, Str s, uint32_t col, bool after_hint = true) noexcept {
-    if (!ed_has_inline_inlays(ext, line_idx, s.length)) return editor_x(ctx, d, s, col);
+float editor_x_ext(Context* ctx, const CodeEditorDesc& d, const EditorExtEntry* ext, uint32_t line_idx, Str s, uint32_t col, bool after_hint = true, CaretAffinity affinity = CaretAffinity::Automatic) noexcept {
+    if (!ed_has_inline_inlays(ext, line_idx, s.length)) return editor_x(ctx, d, s, col, affinity);
     const InlayHintRange r = ed_inlay_range(ext, line_idx);
     return editor_x_segmented(ctx, d, s, 0u, s.length, col, after_hint, 0.0f, r.begin, r.end, [&](uint32_t hi) noexcept -> CodeInlayHint {
         const auto& sh = ext->inlay_hints[hi];
         return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
-    });
+    }, affinity);
 }
 TextVisualPos editor_byte_to_visual(Context* ctx, const CodeEditorDesc& d, const EditorExtEntry* ext,
-    uint32_t line_idx, Str line, uint32_t col, float wrap_w, bool affinity) noexcept
+    uint32_t line_idx, Str line, uint32_t col, float wrap_w, bool wrap_affinity, CaretAffinity affinity = CaretAffinity::Automatic) noexcept
 {
-    if (wrap_w <= 0.0f) return { .x = editor_x_ext(ctx, d, ext, line_idx, line, col) };
+    if (wrap_w <= 0.0f) return { .x = editor_x_ext(ctx, d, ext, line_idx, line, col, true, affinity) };
     const size_t mark = ctx->frame_arena.mark();
     const auto insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, wrap_w, ext, line_idx, line);
     float x = 0.0f;
     const WrappedSubline sub = locate_wrapped_offset(
-        ctx, d.font_id, line.chars, line.length, col, affinity,
-        d.font_size_px, 0.0f, false, d.tab_width, wrap_w, &x, insets);
+        ctx, d.font_id, line.chars, line.length, col, wrap_affinity,
+        d.font_size_px, 0.0f, false, d.tab_width, wrap_w, &x, insets, affinity);
     if (ed_has_inline_inlays(ext, line_idx, line.length)) {
         const InlayHintRange r = ed_inlay_range(ext, line_idx);
         const Str sub_s = { line.chars + sub.start, sub.end - sub.start };
@@ -2885,18 +2894,18 @@ TextVisualPos editor_byte_to_visual(Context* ctx, const CodeEditorDesc& d, const
             [&](uint32_t hi) noexcept -> CodeInlayHint {
                 const auto& sh = ext->inlay_hints[hi];
                 return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
-            });
+            }, affinity);
     }
     ctx->frame_arena.rewind(mark);
     return { .x = x, .line_idx = sub.sub_idx };
 }
-uint32_t editor_hit_ext(Context* ctx, const CodeEditorDesc& d, const EditorExtEntry* ext, uint32_t line_idx, Str s, float x) noexcept {
-    if (!ed_has_inline_inlays(ext, line_idx, s.length)) return editor_hit(ctx, d, s, x);
+uint32_t editor_hit_ext(Context* ctx, const CodeEditorDesc& d, const EditorExtEntry* ext, uint32_t line_idx, Str s, float x, CaretAffinity* affinity = nullptr) noexcept {
+    if (!ed_has_inline_inlays(ext, line_idx, s.length)) return editor_hit(ctx, d, s, x, affinity);
     const InlayHintRange r = ed_inlay_range(ext, line_idx);
     return editor_hit_segmented(ctx, d, s, 0u, s.length, x, 0.0f, nullptr, r.begin, r.end, [&](uint32_t hi) noexcept -> CodeInlayHint {
         const auto& sh = ext->inlay_hints[hi];
         return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
-    });
+    }, affinity);
 }
 float editor_x_extra_range(Context* ctx, const CodeEditorDesc& d, const CodeEditorExtra* e, uint32_t line_idx, Str sub_s, uint32_t range_start, uint32_t total_line_len, uint32_t col_in_sub, bool after_hint = true) noexcept {
     if (!extra_has_inline_inlays(e, line_idx, total_line_len)) return editor_x(ctx, d, sub_s, col_in_sub);
@@ -2986,9 +2995,10 @@ uint32_t editor_wrapped_hit(
     uint32_t target_sub,
     float local_x,
     float wrap_w,
-    bool* out_affinity) noexcept
+    bool* out_wrap_affinity,
+    CaretAffinity* affinity = nullptr) noexcept
 {
-    if (out_affinity) *out_affinity = false;
+    if (out_wrap_affinity) *out_wrap_affinity = false;
     if (!s.chars || s.length == 0u) return 0u;
     const size_t hit_mark = ctx->frame_arena.mark();
     const auto insets = ed_wrap_insets(ctx, d.font_id, d.font_size_px, d.tab_width, wrap_w, ext, line_idx, s);
@@ -3014,14 +3024,14 @@ uint32_t editor_wrapped_hit(
             [&](uint32_t hi) noexcept -> CodeInlayHint {
                 const auto& sh = ext->inlay_hints[hi];
                 return { sh.line_index, sh.col_byte, Str{ ext->inlay_text_blob + sh.text_off, sh.text_len }, sh.color, sh.background, sh.border_color, sh.radius_px };
-            });
+            }, affinity);
     } else {
         rel = hit_line_segment_x(
             ctx, d.font_id, sub_s.chars, sub_s.length,
-            d.font_size_px, 0.0f, false, d.tab_width, local_x, &past_end);
+            d.font_size_px, 0.0f, false, d.tab_width, local_x, &past_end, affinity);
     }
-    if (out_affinity) {
-        *out_affinity = (picked.start + rel == picked.end) && (picked.end < s.length) && past_end;
+    if (out_wrap_affinity) {
+        *out_wrap_affinity = (picked.start + rel == picked.end) && (picked.end < s.length) && past_end;
     }
     return picked.start + rel;
 }
@@ -3205,6 +3215,7 @@ void code_editor_set_cursor(uint32_t id, uint32_t a, uint32_t c, bool reveal) no
     cold->edit_sel_anchor = valid_backing ? tb_clamp(cold->edit_text_buffer, a) : a;
     if (valid_backing) editor_snap_caret(cold->edit_text_buffer, cold->edit_cursor, cold->edit_sel_anchor);
     cold->edit_wrap_affinity = false;
+    cold->edit_affinity = CaretAffinity::Automatic;
     cold->editor_reveal = reveal;
     cold->edit_preferred_x = -1.0f;
     request_redraw(ctx);
@@ -3769,7 +3780,10 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     uint32_t c = tb_clamp(b, cold->edit_cursor);
     uint32_t a = tb_clamp(b, cold->edit_sel_anchor);
     editor_snap_caret(b, c, a);
-    if (c != cold->edit_cursor) cold->edit_wrap_affinity = false;
+    if (c != cold->edit_cursor) {
+        cold->edit_wrap_affinity = false;
+        cold->edit_affinity = CaretAffinity::Automatic;
+    }
     const bool can_undo = !d.read_only && b->undo_cursor > 0u && b->undo_cursor <= b->undo_count;
     const bool can_redo = !d.read_only && b->undo_cursor < b->undo_count;
     const TextInputMenuResult menu = text_input_menu({.id=d.id,.read_only=d.read_only},tb_len(b),c!=a,can_undo,can_redo);
@@ -4034,6 +4048,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         }
         uint32_t hit = 0u;
         bool hit_aff = false;
+        CaretAffinity affinity = CaretAffinity::Automatic;
         const double y_doc = double(drag_py - origin_y) + cold->vscroll_pos_y;
         const uint32_t row = row_at_y(y_doc, pre_rows);
         const uint32_t line = ed_document_line(ext, row);
@@ -4042,9 +4057,9 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         if (vc) {
             const double line_top = text_top(row, line);
             const uint32_t sub_idx = static_cast<uint32_t>(clamp_double(std::floor((y_doc - line_top) / stride), 0.0, double(UINT32_MAX)));
-            hit = editor_wrapped_hit(ctx, d, ext, line, s, sub_idx, drag_px - origin_x, wrap_w, &hit_aff);
+            hit = editor_wrapped_hit(ctx, d, ext, line, s, sub_idx, drag_px - origin_x, wrap_w, &hit_aff, &affinity);
         } else {
-            hit = editor_hit_ext(ctx, d, ext, line, s, drag_px - origin_x + cold->edit_scroll_x);
+            hit = editor_hit_ext(ctx, d, ext, line, s, drag_px - origin_x + cold->edit_scroll_x, &affinity);
         }
         if (ws->pressed_this_frame && (ui.frame_key_mods & (Mod_Alt | Mod_Shift)) == (Mod_Alt | Mod_Shift) &&
             (ui.frame_key_mods & (Mod_Ctrl | Mod_Super)) == 0u) {
@@ -4119,6 +4134,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                 a = c;
             }
             cold->edit_wrap_affinity = (wrap_w > 0.0f) && hit_aff;
+            cold->edit_affinity = affinity;
         }
         cold->edit_preferred_x = -1.0f;
         if (ws->pressed_this_frame && focus && ui.ime_owner == d.id && ui.ime_preedit.count > 0u) {
@@ -4126,6 +4142,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         }
     }
 
+    uint32_t affinity_byte = c;
     const bool built_in_language = d.language.chars && d.language.length > 0u &&
         (d.tokenizer == nullptr || d.tokenizer == tokenize_cpp_hlsl);
     const EditorLanguage lex_language = built_in_language ? editor_language(d.language) : EditorLanguage::Generic;
@@ -4487,6 +4504,10 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                             if (ins.chars[j] == '\r' && ins.chars[j + 1u] == '\n') --n;
                         }
                         replace(lo, hi, ins, lo + n, lo + n, lo == hi ? 1u : 0u);
+                        if (c > lo) {
+                            cold->edit_affinity = CaretAffinity::Upstream;
+                            affinity_byte = c;
+                        }
                     }
                 }
                 continue;
@@ -5004,7 +5025,8 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                             });
                         return (move_right != reversed) ? cur_hi : cur_lo;
                     }
-                    const BidiVisualStep st = bidi_visual_step_line(ctx, lstr.chars, lstr.length, clc.col_byte, move_right, word);
+                    const BidiVisualStep st = bidi_visual_step_line(ctx, lstr.chars, lstr.length, clc.col_byte, move_right, word,
+                        cur_byte == c ? cold->edit_affinity : CaretAffinity::Automatic);
                     if (st.moved) return lstart + st.col_byte;
                     const bool logical_forward = (move_right != st.base_rtl);
                     if (!logical_forward) {
@@ -5346,6 +5368,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                 }
             }
             if (moved) {
+                cold->edit_affinity = CaretAffinity::Automatic;
                 c = next;
                 if (!shift) a = c;
                 if (ext && ext->extra_cursor_count > 0u) merge_cursors();
@@ -5359,6 +5382,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     if (clamped_c != c) cold->edit_wrap_affinity = false;
     c = clamped_c;
     a = tb_clamp(b, a);
+    if (c != affinity_byte || c != a) cold->edit_affinity = CaretAffinity::Automatic;
     cold->edit_cursor = c;
     cold->edit_sel_anchor = a;
     sanitize_extra_cursors();
@@ -5425,13 +5449,14 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                 preedit_delta_h = double(comp_active_h) - double(base_h);
             }
             const TextVisualPos caret = editor_byte_to_visual(
-                ctx, d, composing ? nullptr : ext, lc.line, eval_str, eval_col, wrap_w, eval_aff);
+                ctx, d, composing ? nullptr : ext, lc.line, eval_str, eval_col, wrap_w, eval_aff,
+                composing ? CaretAffinity::Automatic : cold->edit_affinity);
             active_caret_x = caret.x;
             active_caret_y += double(caret.line_idx) * stride;
         } else {
             active_caret_x = composing
                 ? (editor_x_ext(ctx, d, ext, lc.line, cur_line_str, lc.col_byte, true) + editor_x(ctx, d, comp_str, ui.ime_comp_cursor_byte))
-                : editor_x_ext(ctx, d, ext, lc.line, cur_line_str, lc.col_byte, true);
+                : editor_x_ext(ctx, d, ext, lc.line, cur_line_str, lc.col_byte, true, cold->edit_affinity);
         }
         ctx->frame_arena.rewind(mk_cur);
     }
@@ -5871,6 +5896,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     e->anchor = a;
     e->active_line = lc.line;
     e->focused = focus;
+    e->caret_x = active_caret_x;
     e->wrap_affinity = (wrap_w > 0.0f) && cold->edit_wrap_affinity;
     e->scroll = cold->vscroll_pos_y;
     e->total_h = cold->vscroll_total_h;
@@ -6255,7 +6281,7 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
                         d.font_size_px, 0.0f, false, true, d.tab_width,
                         ox + seg_x, line_y * dpi, e->stride * dpi, scroll_x, dpi, clip.rect, sel_col, 0.0f, 0.0f);
                 }
-                seg_x += editor_x(ctx, d, { sub_s.chars + pos, h_rel - pos }, h_rel - pos);
+                seg_x += editor_chunk_width(ctx, d, { sub_s.chars + pos, h_rel - pos });
                 pos = h_rel;
             }
             seg_x += budget.apply(sub_s, range_start, h_rel, measure_inlay_hint(ctx, d, h.text, h.background, h.border_color)).inline_advance;
@@ -6493,7 +6519,7 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
             emit_eol_inlay_hints(l.index, length, eol_x, y);
             if (e->focused && l.index == e->active_line) {
                 const uint32_t col = e->cursor - l.start;
-                const float x = ox + editor_x_extra_range(ctx, d, e, l.index, l.text, 0u, length, col, true) - e->scroll_x;
+                const float x = ox + (preedit ? editor_x_extra_range(ctx, d, e, l.index, l.text, 0u, length, col, true) : e->caret_x) - e->scroll_x;
                 float caret_x = x;
                 const float ca = e->composition.length ? editor_x(ctx, d, e->composition, e->comp_cursor) : 0.0f;
                 if (e->composition.length) {
@@ -6571,16 +6597,10 @@ void emit_code_editor_command(Context* ctx, const CodeEditorExtra* e, Rect bb, c
                 const uint32_t col = e->cursor - l.start;
                 const uint32_t caretspl = (comp_len > 0u) ? (caret + e->comp_cursor) : col;
                 const bool caret_aff = (comp_len > 0u) ? false : e->wrap_affinity;
-                float caret_local_x = 0.0f;
                 csub = locate_wrapped_offset(
                     ctx, d.font_id, draw_str.chars, draw_str.length, caretspl, caret_aff,
-                    d.font_size_px, 0.0f, false, d.tab_width, e->wrap_w, &caret_local_x, line_wrap_insets);
-                if (wrap_inline_inlays) {
-                    const Str csub_str = { draw_str.chars ? draw_str.chars + csub.start : "", csub.end - csub.start };
-                    caret_local_x = editor_x_extra_range(ctx, d, e, l.index, csub_str, csub.start, length,
-                        col >= csub.start ? (col - csub.start) : 0u, true);
-                }
-                caret_x = ox + caret_local_x;
+                    d.font_size_px, 0.0f, false, d.tab_width, e->wrap_w, nullptr, line_wrap_insets);
+                caret_x = ox + e->caret_x;
                 caret_y = y + float(csub.sub_idx) * e->stride;
             }
 

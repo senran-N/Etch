@@ -180,6 +180,7 @@ void measure_line_segment_x(
     float* out_xb,
     float* out_total_w,
     uint32_t tab_width,
+    CaretAffinity affinity,
     LineClusterVisitor visit,
     void* visit_data) noexcept
 {
@@ -317,8 +318,12 @@ void measure_line_segment_x(
             const uint32_t abs_c0 = pos + c0;
             const uint32_t abs_c1 = pos + c1;
             const auto stop_x = [&](uint32_t stop, float& x, uint8_t& level) noexcept {
-                if (stop < abs_c0 || stop > abs_c1 || glyphs[gi].bidi_level < level) return;
-                level = glyphs[gi].bidi_level;
+                if (stop < abs_c0 || stop > abs_c1) return;
+                const bool preferred = (stop == abs_c1 && affinity == CaretAffinity::Upstream) ||
+                                       (stop == abs_c0 && affinity == CaretAffinity::Downstream);
+                const uint8_t rank = preferred ? UINT8_MAX : glyphs[gi].bidi_level;
+                if (rank < level) return;
+                level = rank;
                 const uint32_t count = count_utf8_cps(seg + abs_c0, abs_c1 - abs_c0);
                 const uint32_t before = count_utf8_cps(seg + abs_c0, stop - abs_c0);
                 const float fraction = count ? static_cast<float>(before) / static_cast<float>(count) : 0;
