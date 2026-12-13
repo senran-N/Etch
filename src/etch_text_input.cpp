@@ -2601,19 +2601,6 @@ static bool line_has_rtl_chars(const char* line, uint32_t line_len) noexcept {
     return false;
 }
 
-bool line_is_base_rtl(const char* line, uint32_t line_len, LayoutDirection fallback_dir) noexcept {
-    if (!line || line_len == 0u) return fallback_dir == LayoutDirection::Rtl;
-    const char* p = line;
-    const char* end = line + line_len;
-    while (p < end) {
-        const uint32_t cp = next_utf8_codepoint(p, end);
-        const uint8_t cls = bidi_class(cp);
-        if (cls == BiL) return false;
-        if (cls == BiR || cls == BiAL) return true;
-    }
-    return fallback_dir == LayoutDirection::Rtl;
-}
-
 BidiVisualStep bidi_visual_step_line(
     Context* ctx,
     const char* line,
@@ -3570,8 +3557,8 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     uint32_t ls = 0u, le = len;
                     if (desc.multiline) line_bounds_at(buf, len, cursor, &ls, &le);
                     const uint32_t line_len = le - ls;
-                    const bool brtl = (!desc.password) && line_is_base_rtl(buf + ls, line_len, ctx->effective_layout_direction);
                     if (has_sel && !shift && !word_mod) {
+                        const bool brtl = (!desc.password) && line_is_base_rtl(buf + ls, line_len, ctx->effective_layout_direction);
                         const uint32_t target_edge = (move_right != brtl) ? sel_max : sel_min;
                         cursor = target_edge;
                         anchor = target_edge;

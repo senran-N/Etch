@@ -22,6 +22,36 @@ struct BidiItem {
 static bool bidi_isolate(uint8_t c) noexcept {
     return c == BiLRI || c == BiRLI || c == BiFSI;
 }
+static bool bidi_strong(uint8_t c) noexcept {
+    return c == BiL || c == BiR || c == BiAL;
+}
+
+// P2/P3: only strong characters outside isolates determine paragraph direction.
+struct BidiParagraph {
+    uint32_t depth = 0;
+    uint8_t first_strong = BiON;
+
+    void consume(uint8_t c) noexcept {
+        if (bidi_isolate(c)) ++depth;
+        else if (c == BiPDI && depth) --depth;
+        else if (!depth && first_strong == BiON && bidi_strong(c)) first_strong = c;
+    }
+
+    bool rtl(LayoutDirection fallback) const noexcept {
+        return first_strong == BiON ? fallback == LayoutDirection::Rtl : first_strong != BiL;
+    }
+};
+
+bool line_is_base_rtl(const char* line, uint32_t line_len, LayoutDirection fallback_dir) noexcept {
+    if (!line || !line_len) return fallback_dir == LayoutDirection::Rtl;
+    BidiParagraph paragraph;
+    const char* end = line + line_len;
+    while (line < end && paragraph.first_strong == BiON) {
+        paragraph.consume(bidi_class(next_utf8_codepoint(line, end)));
+    }
+    return paragraph.rtl(fallback_dir);
+}
+
 static uint32_t bidi_bracket_key(uint32_t open) noexcept {
     // BD16 treats canonically equivalent angle brackets as the same pair.
     return open == 0x2329u ? 0x3008u : open;
@@ -256,24 +286,19 @@ bool bidi_resolve_visual_runs(
     auto* successor = ctx->frame_arena.alloc_uninit<uint32_t>(n);
     if (!sequence || !successor) return false;
 
-    // P2/P3 and X5c: a strong character belongs only to its innermost isolate.
-    uint8_t first_strong = BiON;
-    uint32_t isolates = 0;
+    BidiParagraph paragraph;
     for (uint32_t i = 0; i < n; ++i) {
         const uint8_t c = items[i].cls;
+        // X5c: an FSI takes its first strong character outside nested isolates.
         if (bidi_isolate(c)) {
-            sequence[isolates++].index = i;
-        } else if (c == BiPDI && isolates) {
-            --isolates;
-        } else if (c == BiL || c == BiR || c == BiAL) {
-            if (isolates) {
-                auto& opener = items[sequence[isolates - 1].index];
-                if (opener.cls == BiFSI) opener.cls = c == BiL ? BiLRI : BiRLI;
-            } else if (first_strong == BiON) first_strong = c;
+            sequence[paragraph.depth].index = i;
+        } else if (paragraph.depth && bidi_strong(c)) {
+            auto& opener = items[sequence[paragraph.depth - 1].index];
+            if (opener.cls == BiFSI) opener.cls = c == BiL ? BiLRI : BiRLI;
         }
+        paragraph.consume(c);
     }
-    const bool rtl = first_strong == BiON ? ctx->effective_layout_direction == LayoutDirection::Rtl : first_strong != BiL;
-    const uint8_t base = rtl ? 1u : 0u;
+    const uint8_t base = paragraph.rtl(ctx->effective_layout_direction) ? 1u : 0u;
 
     struct Embedding { uint8_t level, override_cls; uint32_t isolate; };
     constexpr uint32_t max_depth = 125; // UAX #9 X1
@@ -342,7 +367,7 @@ bool bidi_resolve_visual_runs(
             auto& c = at(i).cls;
             if (c == BiNSM) c = prev;
             if (c == BiEN && strong == BiAL) c = BiAN;
-            if (c == BiL || c == BiR || c == BiAL) strong = c;
+            if (bidi_strong(c)) strong = c;
             prev = c;
             if (c == BiAL) c = BiR;
         }
