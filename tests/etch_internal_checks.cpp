@@ -1672,6 +1672,12 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
         {
             fail("bidi_neutral_fallback_direction", g_rtl.empty() ? 999u : g_rtl[0].cluster);
         }
+
+        const char isolated[] = "\u2067\u05D0\u05D1\u2069 report";
+        const auto report = shape_utf8_run(ctx, kFontSans, isolated, sizeof(isolated) - 1u);
+        if (report.empty() || report.back().cluster < sizeof(isolated) - sizeof("report")) {
+            fail("bidi_leading_isolate_reordered_report", report.empty() ? 999u : report.back().cluster);
+        }
         reset_layout_direction(ctx);
         end_frame(ctx);
     }

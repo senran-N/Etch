@@ -13,8 +13,49 @@ uint8_t bidi_class(uint32_t cp) noexcept {
     while (lo < hi) { const uint32_t m = (lo + hi) / 2; if (cp > kBidiRanges[m].last) lo = m + 1; else hi = m; }
     return kBidiRanges[lo].cls;
 }
-struct BidiItem { uint32_t byte, cp; hb_script_t script; uint8_t cls, orig_cls, level; };
-struct BidiBracketPair { uint32_t open, close; };
+struct BidiItem {
+    uint32_t byte, cp;
+    hb_script_t script;
+    uint8_t cls, orig_cls, level;
+    bool resolved;
+};
+static bool bidi_isolate(uint8_t c) noexcept {
+    return c == BiLRI || c == BiRLI || c == BiFSI;
+}
+static bool bidi_strong(uint8_t c) noexcept {
+    return c == BiL || c == BiR || c == BiAL;
+}
+
+// P2/P3: only strong characters outside isolates determine paragraph direction.
+struct BidiParagraph {
+    uint32_t depth = 0;
+    uint8_t first_strong = BiON;
+
+    void consume(uint8_t c) noexcept {
+        if (bidi_isolate(c)) ++depth;
+        else if (c == BiPDI && depth) --depth;
+        else if (!depth && first_strong == BiON && bidi_strong(c)) first_strong = c;
+    }
+
+    bool rtl(LayoutDirection fallback) const noexcept {
+        return first_strong == BiON ? fallback == LayoutDirection::Rtl : first_strong != BiL;
+    }
+};
+
+bool line_is_base_rtl(const char* line, uint32_t line_len, LayoutDirection fallback_dir) noexcept {
+    if (!line || !line_len) return fallback_dir == LayoutDirection::Rtl;
+    BidiParagraph paragraph;
+    const char* end = line + line_len;
+    while (line < end && paragraph.first_strong == BiON) {
+        paragraph.consume(bidi_class(next_utf8_codepoint(line, end)));
+    }
+    return paragraph.rtl(fallback_dir);
+}
+
+static uint32_t bidi_bracket_key(uint32_t open) noexcept {
+    // BD16 treats canonically equivalent angle brackets as the same pair.
+    return open == 0x2329u ? 0x3008u : open;
+}
 const BidiBracket* bidi_bracket(uint32_t cp) noexcept {
     uint32_t lo = 0, hi = ETCH_COUNTOF(kBidiBrackets);
     while (lo < hi) { const uint32_t m = (lo + hi) / 2; if (kBidiBrackets[m].cp < cp) lo = m + 1; else hi = m; }
@@ -232,137 +273,189 @@ bool bidi_resolve_visual_runs(
     *out_base = 0u;
     if (!ctx || !utf8 || byte_len == 0u) return false;
     auto* items = ctx->frame_arena.alloc_uninit<BidiItem>(byte_len);
-    auto* runs = ctx->frame_arena.alloc_uninit<BidiRun>(byte_len);
-    if (!items || !runs) return false;
+    if (!items) return false;
     const char* p = utf8; uint32_t n = 0;
     while (p < utf8 + byte_len) {
         const uint32_t off = static_cast<uint32_t>(p - utf8), cp = next_utf8_codepoint(p, utf8 + byte_len);
         const uint8_t cls = bidi_class(cp);
-        items[n++] = {off, cp, hb_unicode_script(hb_unicode_funcs_get_default(), cp), cls, cls, 0};
+        items[n++] = {off, cp, hb_unicode_script(hb_unicode_funcs_get_default(), cp), cls, cls, 0, false};
     }
-    uint8_t base = (ctx->effective_layout_direction == LayoutDirection::Rtl) ? 1u : 0u;
+    const size_t mark = ctx->frame_arena.mark();
+    struct Position { uint32_t index, close; };
+    auto* sequence = ctx->frame_arena.alloc_uninit<Position>(n);
+    auto* successor = ctx->frame_arena.alloc_uninit<uint32_t>(n);
+    if (!sequence || !successor) return false;
+
+    BidiParagraph paragraph;
     for (uint32_t i = 0; i < n; ++i) {
-        if (items[i].cls == BiL) { base = 0u; break; }
-        if (items[i].cls == BiR || items[i].cls == BiAL) { base = 1u; break; }
+        const uint8_t c = items[i].cls;
+        // X5c: an FSI takes its first strong character outside nested isolates.
+        if (bidi_isolate(c)) {
+            sequence[paragraph.depth].index = i;
+        } else if (paragraph.depth && bidi_strong(c)) {
+            auto& opener = items[sequence[paragraph.depth - 1].index];
+            if (opener.cls == BiFSI) opener.cls = c == BiL ? BiLRI : BiRLI;
+        }
+        paragraph.consume(c);
     }
-    struct Embedding { uint8_t level, override_cls; bool isolate; };
-    Embedding stack[126] = {}; uint32_t depth = 1; stack[0] = {base, BiON, false};
+    const uint8_t base = paragraph.rtl(ctx->effective_layout_direction) ? 1u : 0u;
+
+    struct Embedding { uint8_t level, override_cls; uint32_t isolate; };
+    constexpr uint32_t max_depth = 125; // UAX #9 X1
+    Embedding stack[max_depth + 1];
+    stack[0] = {base, BiON, n};
+    uint32_t depth = 1, valid_isolates = 0, overflow_isolates = 0, overflow_embeddings = 0;
     for (uint32_t i = 0; i < n; ++i) {
-        auto& it = items[i]; const uint8_t c = it.cls; it.level = stack[depth - 1].level;
-        if (c == BiLRE || c == BiRLE || c == BiLRO || c == BiRLO || c == BiLRI || c == BiRLI || c == BiFSI) {
-            bool right = c == BiRLE || c == BiRLO || c == BiRLI;
-            if (c == BiFSI) {
-                for (uint32_t j = i + 1; j < n && items[j].cls != BiPDI; ++j) {
-                    if (items[j].cls == BiL) break;
-                    if (items[j].cls == BiR || items[j].cls == BiAL) { right = true; break; }
-                }
-            }
+        auto& it = items[i];
+        const uint8_t c = it.cls;
+        const auto& current = stack[depth - 1];
+        it.level = current.level;
+        successor[i] = i + 1;
+        const bool isolate = bidi_isolate(c);
+        if (isolate || c == BiLRE || c == BiRLE || c == BiLRO || c == BiRLO) {
+            const bool right = c == BiRLE || c == BiRLO || c == BiRLI;
             const uint8_t next = static_cast<uint8_t>(right ? ((it.level + 1u) | 1u) : ((it.level + 2u) & 254u));
-            if (next <= 125 && depth < 126) stack[depth++] = {next, static_cast<uint8_t>(c == BiLRO ? BiL : c == BiRLO ? BiR : BiON), c >= BiLRI};
+            it.cls = isolate ? current.override_cls : BiBN;
+            if (next <= max_depth && !overflow_isolates && !overflow_embeddings) {
+                stack[depth++] = {next, static_cast<uint8_t>(c == BiLRO ? BiL : c == BiRLO ? BiR : BiON), isolate ? i : n};
+                if (isolate) ++valid_isolates;
+            } else if (isolate) ++overflow_isolates;
+            else if (!overflow_isolates) ++overflow_embeddings;
+        } else if (c == BiPDF) {
+            if (!overflow_isolates) {
+                if (overflow_embeddings) --overflow_embeddings;
+                else if (depth > 1 && current.isolate == n) --depth;
+            }
             it.cls = BiBN;
-        } else if (c == BiPDF) { if (depth > 1 && !stack[depth - 1].isolate) --depth; it.cls = BiBN; }
-        else if (c == BiPDI) {
-            while (depth > 1 && !stack[depth - 1].isolate) --depth;
-            if (depth > 1) --depth;
-            it.level = stack[depth - 1].level; it.cls = BiBN;
-        } else if (stack[depth - 1].override_cls != BiON) it.cls = stack[depth - 1].override_cls;
+        } else if (c == BiPDI) {
+            if (overflow_isolates) --overflow_isolates;
+            else if (valid_isolates) {
+                overflow_embeddings = 0;
+                while (stack[depth - 1].isolate == n) --depth;
+                --depth;
+                successor[stack[depth].isolate] = i;
+                --valid_isolates;
+            }
+            it.level = stack[depth - 1].level;
+            it.cls = stack[depth - 1].override_cls;
+        } else if (c == BiB) it.level = base;
+        else if (c != BiBN && current.override_cls != BiON) it.cls = current.override_cls;
     }
-    // W1-W7, N0-N2 and I1-I2 within embedding level runs.
-    for (uint32_t start = 0; start < n;) {
-        uint32_t end = start + 1; while (end < n && items[end].level == items[start].level) ++end;
-        const uint8_t embedding = (items[start].level & 1u) ? BiR : BiL;
-        uint8_t prev = embedding, strong = embedding;
-        for (uint32_t i = start; i < end; ++i) {
-            auto& c = items[i].cls;
-            if (c == BiBN) continue;
+
+    // X9/X10: skip removed controls, join an isolate initiator to its PDI, and
+    // use the adjacent explicit levels for sos/eos before applying I1/I2.
+    uint8_t previous_level = base;
+    for (uint32_t first = 0; first < n; ++first) {
+        if (items[first].cls == BiBN) continue;
+        const uint8_t level = items[first].level;
+        const uint8_t sos = (std::max(level, previous_level) & 1u) ? BiR : BiL;
+        previous_level = level;
+        if (items[first].resolved) continue;
+        uint32_t end = 0, next = first;
+        do {
+            items[next].resolved = true;
+            sequence[end++] = {next, 0};
+            next = successor[next];
+            while (next < n && items[next].cls == BiBN) ++next;
+        } while (next < n && items[next].level == level);
+        const auto at = [items, sequence](uint32_t i) noexcept -> BidiItem& { return items[sequence[i].index]; };
+        const uint8_t after = next == n || bidi_isolate(at(end - 1).orig_cls) ? base : items[next].level;
+        const uint8_t eos = (std::max(level, after) & 1u) ? BiR : BiL;
+        const uint8_t embedding = (level & 1u) ? BiR : BiL;
+        uint8_t prev = sos, strong = sos;
+        for (uint32_t i = 0; i < end; ++i) {
+            auto& c = at(i).cls;
             if (c == BiNSM) c = prev;
             if (c == BiEN && strong == BiAL) c = BiAN;
-            if (c == BiL || c == BiR || c == BiAL) strong = c;
+            if (bidi_strong(c)) strong = c;
             prev = c;
             if (c == BiAL) c = BiR;
         }
-        for (uint32_t i = start + 1; i + 1 < end; ++i) {
-            auto& c = items[i].cls; const uint8_t a = items[i - 1].cls, b = items[i + 1].cls;
+        for (uint32_t i = 1; i + 1 < end; ++i) {
+            auto& c = at(i).cls; const uint8_t a = at(i - 1).cls, b = at(i + 1).cls;
             if (c == BiES && a == BiEN && b == BiEN) c = BiEN;
             if (c == BiCS && a == b && (a == BiEN || a == BiAN)) c = a;
         }
-        for (uint32_t i = start; i < end;) {
-            if (items[i].cls != BiET) { ++i; continue; }
-            uint32_t j = i + 1; while (j < end && items[j].cls == BiET) ++j;
-            if ((i > start && items[i - 1].cls == BiEN) || (j < end && items[j].cls == BiEN))
-                for (uint32_t k = i; k < j; ++k) items[k].cls = BiEN;
+        for (uint32_t i = 0; i < end;) {
+            if (at(i).cls != BiET) { ++i; continue; }
+            uint32_t j = i + 1; while (j < end && at(j).cls == BiET) ++j;
+            if ((i > 0 && at(i - 1).cls == BiEN) || (j < end && at(j).cls == BiEN))
+                for (uint32_t k = i; k < j; ++k) at(k).cls = BiEN;
             i = j;
         }
-        strong = embedding;
-        for (uint32_t i = start; i < end; ++i) {
-            auto& c = items[i].cls;
+        strong = sos;
+        for (uint32_t i = 0; i < end; ++i) {
+            auto& c = at(i).cls;
             if (c == BiES || c == BiET || c == BiCS) c = BiON;
             if (c == BiL || c == BiR) strong = c;
             else if (c == BiEN && strong == BiL) c = BiL;
         }
-        // N0 / BD16: collect bracket pairs and resolve in ascending order of opening bracket position.
-        uint32_t bracket_stack[63] = {}; uint32_t bracket_depth = 0;
-        BidiBracketPair pairs[64] = {}; uint32_t pair_count = 0;
-        for (uint32_t i = start; i < end; ++i) {
-            if (items[i].cls != BiON) continue;
-            const auto* bracket = bidi_bracket(items[i].cp);
+        // N0/BD16 limits only pending opens. Resolve pairs in order of opening position.
+        uint32_t bracket_stack[63], bracket_depth = 0, pair_end = 0;
+        for (uint32_t i = 0; i < end; ++i) {
+            if (at(i).cls != BiON) continue;
+            const auto* bracket = bidi_bracket(at(i).cp);
             if (!bracket) continue;
             if (bracket->open) {
-                if (bracket_depth == 63) break;
+                if (bracket_depth == ETCH_COUNTOF(bracket_stack)) { pair_end = 0; break; }
                 bracket_stack[bracket_depth++] = i;
                 continue;
             }
             uint32_t match = bracket_depth;
-            while (match && items[bracket_stack[match - 1]].cp != bracket->pair) --match;
+            const uint32_t key = bidi_bracket_key(bracket->pair);
+            while (match && bidi_bracket_key(at(bracket_stack[match - 1]).cp) != key) --match;
             if (!match) continue;
-            const uint32_t open = bracket_stack[match - 1]; bracket_depth = match - 1;
-            if (pair_count < 64u) pairs[pair_count++] = {open, i};
+            bracket_depth = match - 1;
+            sequence[bracket_stack[bracket_depth]].close = i;
+            pair_end = i;
         }
-        for (uint32_t a = 1u; a < pair_count; ++a) {
-            const BidiBracketPair key = pairs[a];
-            uint32_t b = a;
-            while (b > 0u && pairs[b - 1u].open > key.open) { pairs[b] = pairs[b - 1u]; --b; }
-            pairs[b] = key;
-        }
-        for (uint32_t pi = 0u; pi < pair_count; ++pi) {
-            const uint32_t open = pairs[pi].open, close = pairs[pi].close;
+        for (uint32_t open = 0; open < pair_end; ++open) {
+            const uint32_t close = sequence[open].close;
+            if (!close) continue;
             bool same = false, opposite = false;
             for (uint32_t k = open + 1; k < close; ++k) {
-                uint8_t c = items[k].cls; if (c == BiEN || c == BiAN) c = BiR;
+                uint8_t c = at(k).cls; if (c == BiEN || c == BiAN) c = BiR;
                 same |= c == embedding; opposite |= c == (embedding == BiL ? BiR : BiL);
             }
-            uint8_t resolved = embedding;
             if (!same && !opposite) continue;
+            uint8_t resolved = same ? embedding : sos;
             if (!same) {
-                for (uint32_t k = open; k > start;) {
-                    uint8_t c = items[--k].cls; if (c == BiEN || c == BiAN) c = BiR;
+                for (uint32_t k = open; k > 0;) {
+                    uint8_t c = at(--k).cls; if (c == BiEN || c == BiAN) c = BiR;
                     if (c == BiL || c == BiR) { resolved = c; break; }
                 }
             }
-            items[open].cls = resolved; items[close].cls = resolved;
-            for (uint32_t k = open + 1; k < end && items[k].orig_cls == BiNSM; ++k) items[k].cls = resolved;
-            for (uint32_t k = close + 1; k < end && items[k].orig_cls == BiNSM; ++k) items[k].cls = resolved;
+            at(open).cls = resolved; at(close).cls = resolved;
+            for (uint32_t k = open + 1; k < end && at(k).orig_cls == BiNSM; ++k) at(k).cls = resolved;
+            for (uint32_t k = close + 1; k < end && at(k).orig_cls == BiNSM; ++k) at(k).cls = resolved;
         }
-        for (uint32_t i = start; i < end;) {
-            if (items[i].cls == BiL || items[i].cls == BiR || items[i].cls == BiEN || items[i].cls == BiAN) { ++i; continue; }
+        for (uint32_t i = 0; i < end;) {
+            if (at(i).cls == BiL || at(i).cls == BiR || at(i).cls == BiEN || at(i).cls == BiAN) { ++i; continue; }
             uint32_t j = i + 1;
-            while (j < end && items[j].cls != BiL && items[j].cls != BiR && items[j].cls != BiEN && items[j].cls != BiAN) ++j;
-            uint8_t a = i > start ? items[i - 1].cls : embedding, b = j < end ? items[j].cls : embedding;
+            while (j < end && at(j).cls != BiL && at(j).cls != BiR && at(j).cls != BiEN && at(j).cls != BiAN) ++j;
+            uint8_t a = i > 0 ? at(i - 1).cls : sos, b = j < end ? at(j).cls : eos;
             if (a == BiEN || a == BiAN) a = BiR;
             if (b == BiEN || b == BiAN) b = BiR;
-            for (uint32_t k = i; k < j; ++k) items[k].cls = a == b ? a : embedding;
+            for (uint32_t k = i; k < j; ++k) at(k).cls = a == b ? a : embedding;
             i = j;
         }
-        for (uint32_t i = start; i < end; ++i) {
-            auto& it = items[i];
-            if (it.level & 1u) { if (it.cls == BiL || it.cls == BiEN || it.cls == BiAN) ++it.level; }
-            else { if (it.cls == BiR) ++it.level; else if (it.cls == BiEN || it.cls == BiAN) it.level += 2; }
+    }
+    ctx->frame_arena.rewind(mark);
+    for (uint32_t i = 0; i < n; ++i) {
+        auto& it = items[i];
+        if (it.cls == BiBN) {
+            // Keep X9 bytes in the shaping input without splitting a visual run.
+            it.level = i ? items[i - 1].level : base;
+        } else if (it.level & 1u) {
+            if (it.cls == BiL || it.cls == BiEN || it.cls == BiAN) ++it.level;
+        } else {
+            if (it.cls == BiR) ++it.level;
+            else if (it.cls == BiEN || it.cls == BiAN) it.level += 2;
         }
-        start = end;
     }
     // UAX#9 Rule L1: reset level of separators and preceding/trailing whitespace & formatting to paragraph base level.
     auto is_l1_resettable = [](uint8_t oc) noexcept -> bool {
-        return oc == BiWS || oc == BiFSI || oc == BiLRI || oc == BiRLI || oc == BiPDI ||
+        return oc == BiWS || bidi_isolate(oc) || oc == BiPDI ||
                oc == BiLRE || oc == BiRLE || oc == BiLRO || oc == BiRLO || oc == BiPDF || oc == BiBN;
     };
     for (uint32_t i = 0; i < n; ++i) {
@@ -395,6 +488,8 @@ bool bidi_resolve_visual_runs(
             }
         }
     }
+    auto* runs = ctx->frame_arena.alloc_uninit<BidiRun>(n);
+    if (!runs) return false;
     uint32_t nr = 0; uint8_t max_level = base;
     for (uint32_t i = 0; i < n; ++i) {
         auto& it = items[i];
