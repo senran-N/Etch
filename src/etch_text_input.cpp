@@ -2612,114 +2612,86 @@ BidiVisualStep bidi_visual_step_line(
     const LayoutDirection fallback_dir = ctx ? ctx->effective_layout_direction : LayoutDirection::Ltr;
     if (!line || line_len == 0u) return {0u, false, fallback_dir == LayoutDirection::Rtl};
     if (col_byte > line_len) col_byte = line_len;
-    if (fallback_dir != LayoutDirection::Rtl && !line_has_rtl_chars(line, line_len)) {
-        if (move_right) {
-            if (col_byte >= line_len) return {line_len, false, false};
-            return {word_mod ? utf8_word_right(line, line_len, col_byte) : utf8_next_grapheme(line, line_len, col_byte), true, false};
+    const auto logical_step = [&](bool rtl) noexcept -> BidiVisualStep {
+        if (move_right != rtl) {
+            if (col_byte >= line_len) return {line_len, false, rtl};
+            return {word_mod ? utf8_word_right(line, line_len, col_byte) : utf8_next_grapheme(line, line_len, col_byte), true, rtl};
         }
-        if (col_byte == 0u) return {0u, false, false};
-        return {word_mod ? utf8_word_left(line, line_len, col_byte) : utf8_prev_grapheme(line, line_len, col_byte), true, false};
-    }
+        if (col_byte == 0u) return {0u, false, rtl};
+        return {word_mod ? utf8_word_left(line, line_len, col_byte) : utf8_prev_grapheme(line, line_len, col_byte), true, rtl};
+    };
+    if (fallback_dir != LayoutDirection::Rtl && !line_has_rtl_chars(line, line_len)) return logical_step(false);
 
     const size_t mark = ctx->frame_arena.mark();
-    BidiRun* runs = nullptr;
-    uint32_t nr = 0u;
-    uint8_t base = 0u;
-    if (!bidi_resolve_visual_runs(ctx, line, line_len, &runs, &nr, &base) || nr == 0u) {
+    const auto fallback = [&]() noexcept {
         ctx->frame_arena.rewind(mark);
-        const bool brtl = line_is_base_rtl(line, line_len, fallback_dir);
-        const bool logical_forward = (move_right != brtl);
-        if (logical_forward) {
-            if (col_byte >= line_len) return {line_len, false, brtl};
-            return {word_mod ? utf8_word_right(line, line_len, col_byte) : utf8_next_grapheme(line, line_len, col_byte), true, brtl};
-        }
-        if (col_byte == 0u) return {0u, false, brtl};
-        return {word_mod ? utf8_word_left(line, line_len, col_byte) : utf8_prev_grapheme(line, line_len, col_byte), true, brtl};
-    }
-    const bool base_rtl = (base & 1u) != 0u;
+        return logical_step(line_is_base_rtl(line, line_len, fallback_dir));
+    };
+    uint32_t* stops = ctx->frame_arena.alloc_uninit<uint32_t>(line_len + 1u);
+    uint8_t* stop_level = ctx->frame_arena.alloc_uninit<uint8_t>(line_len + 1u);
+    uint8_t* word_classes = word_mod ? ctx->frame_arena.alloc_uninit<uint8_t>(line_len) : nullptr;
+    if (!stops || !stop_level || (word_mod && !word_classes)) return fallback();
 
-    if (word_mod) {
-        bool run_rtl = base_rtl;
-        for (uint32_t ri = 0u; ri < nr; ++ri) {
-            if (col_byte > runs[ri].first && col_byte < runs[ri].end) {
-                run_rtl = (runs[ri].level & 1u) != 0u;
-                break;
+    constexpr uint8_t no_stop = UINT8_MAX;
+    std::fill_n(stop_level, line_len + 1u, no_stop);
+    for (uint32_t p = 0u; p < line_len; p = grapheme_end_from_start({line, line_len}, p)) {
+        stop_level[p] = 0u;
+    }
+    stop_level[line_len] = 0u;
+
+    bool base_rtl = false;
+    uint32_t stop_n = 0u, class_n = 0u;
+    for (uint32_t start = 0u;;) {
+        uint32_t end = start;
+        while (end < line_len && line[end] != '\t') ++end;
+        const size_t run_mark = ctx->frame_arena.mark();
+        BidiRun* runs = nullptr;
+        uint32_t nr = 0u;
+        uint8_t base = 0u;
+        if (start == end) {
+            stops[stop_n++] = start;
+        } else if (!bidi_resolve_visual_runs(ctx, line + start, end - start, &runs, &nr, &base)) {
+            return fallback();
+        }
+        if (start == 0u && end == line_len) base_rtl = (base & 1u) != 0u;
+        for (const BidiRun& r : std::span(runs, nr)) {
+            for (uint32_t edge : {start + r.first, start + r.end}) {
+                stop_level[edge] = std::max(stop_level[edge], r.level);
             }
         }
-        ctx->frame_arena.rewind(mark);
-        const bool logical_forward = (move_right != run_rtl);
-        if (logical_forward) {
-            if (col_byte >= line_len) return {line_len, false, base_rtl};
-            return {utf8_word_right(line, line_len, col_byte), true, base_rtl};
+        for (const BidiRun& r : std::span(runs, nr)) {
+            for (uint32_t i = 0u; i <= r.end - r.first; ++i) {
+                const uint32_t p = start + ((r.level & 1u) ? r.end - i : r.first + i);
+                if (stop_level[p] == no_stop) continue;
+                if (word_classes && p < start + r.end) word_classes[class_n++] = utf8_char_class(utf8_decode_at(line, line_len, p));
+                if (stop_level[p] > r.level || (stop_n && stops[stop_n - 1u] == p)) continue;
+                stops[stop_n++] = p;
+            }
         }
-        if (col_byte == 0u) return {0u, false, base_rtl};
-        return {utf8_word_left(line, line_len, col_byte), true, base_rtl};
+        ctx->frame_arena.rewind(run_mark);
+        if (end == line_len) break;
+        if (word_classes) word_classes[class_n++] = 0u;
+        start = end + 1u;
     }
 
-    uint32_t* stops = ctx->frame_arena.alloc_uninit<uint32_t>(line_len + 2u);
-    uint32_t* run_g = ctx->frame_arena.alloc_uninit<uint32_t>(line_len + 2u);
-    const uint32_t seen_bytes = (line_len + 8u) / 8u;
-    uint8_t* seen = ctx->frame_arena.alloc<uint8_t>(seen_bytes);
-    if (!stops || !run_g || !seen) {
-        ctx->frame_arena.rewind(mark);
-        const bool logical_forward = (move_right != base_rtl);
-        if (logical_forward) {
-            if (col_byte >= line_len) return {line_len, false, base_rtl};
-            return {utf8_next_grapheme(line, line_len, col_byte), true, base_rtl};
-        }
-        if (col_byte == 0u) return {0u, false, base_rtl};
-        return {utf8_prev_grapheme(line, line_len, col_byte), true, base_rtl};
-    }
-
-    uint32_t stop_n = 0u;
-    const auto push_stop = [&](uint32_t b) noexcept {
-        if (b > line_len) return;
-        const uint8_t mask = static_cast<uint8_t>(1u << (b & 7u));
-        if ((seen[b >> 3] & mask) != 0u) return;
-        seen[b >> 3] |= mask;
-        stops[stop_n++] = b;
-    };
-
-    for (uint32_t ri = 0u; ri < nr; ++ri) {
-        const BidiRun& r = runs[ri];
-        uint32_t gn = 0u;
-        uint32_t p = r.first;
-        run_g[gn++] = p;
-        while (p < r.end) {
-            uint32_t np = p == r.first ? utf8_next_grapheme(line, line_len, p) : grapheme_end_from_start({line, line_len}, p);
-            if (np > r.end) np = r.end;
-            if (np <= p) break;
-            p = np;
-            run_g[gn++] = p;
-        }
-        if ((r.level & 1u) == 0u) {
-            for (uint32_t k = 0u; k < gn; ++k) push_stop(run_g[k]);
-        } else {
-            for (uint32_t k = gn; k > 0u; --k) push_stop(run_g[k - 1u]);
-        }
-    }
-
-    uint32_t cur_idx = UINT32_MAX;
+    uint32_t cur_idx = 0u, best_d = UINT32_MAX;
     for (uint32_t i = 0u; i < stop_n; ++i) {
-        if (stops[i] == col_byte) { cur_idx = i; break; }
+        const uint32_t d = (stops[i] > col_byte) ? (stops[i] - col_byte) : (col_byte - stops[i]);
+        if (d < best_d) { best_d = d; cur_idx = i; }
+        if (!d) break;
     }
-    if (cur_idx == UINT32_MAX && stop_n > 0u) {
-        uint32_t best_d = UINT32_MAX;
-        for (uint32_t i = 0u; i < stop_n; ++i) {
-            const uint32_t d = (stops[i] > col_byte) ? (stops[i] - col_byte) : (col_byte - stops[i]);
-            if (d < best_d) { best_d = d; cur_idx = i; }
+    uint32_t next = cur_idx;
+    uint8_t word_class = 0u;
+    while (move_right ? next + 1u < stop_n : next > 0u) {
+        if (word_classes) {
+            const uint8_t cls = word_classes[move_right ? next : next - 1u];
+            if (word_class && word_class != cls) break;
+            word_class = cls;
         }
+        next = move_right ? next + 1u : next - 1u;
+        if (!word_classes) break;
     }
-    BidiVisualStep res = {col_byte, false, base_rtl};
-    if (cur_idx != UINT32_MAX) {
-        if (move_right && cur_idx + 1u < stop_n) {
-            res.col_byte = stops[cur_idx + 1u];
-            res.moved = true;
-        } else if (!move_right && cur_idx > 0u) {
-            res.col_byte = stops[cur_idx - 1u];
-            res.moved = true;
-        }
-    }
+    const BidiVisualStep res = {stops[next], next != cur_idx, base_rtl};
     ctx->frame_arena.rewind(mark);
     return res;
 }

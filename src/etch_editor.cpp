@@ -5012,13 +5012,14 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                             const Str previous = text_buffer_line(b, clc.line - 1u, &ctx->frame_arena);
                             return tb_start(b, clc.line - 1u) + utf8_word_left(previous.chars, previous.length, previous.length);
                         }
-                        return cur_byte ? cur_byte - 1u : 0u;
+                        return lstart ? lstart - 1u : cur_byte;
                     }
                     if (word && clc.line + 1u < tb_lines(b)) {
                         const Str following = text_buffer_line(b, clc.line + 1u, &ctx->frame_arena);
                         return tb_start(b, clc.line + 1u) + utf8_word_right(following.chars, following.length, 0u);
                     }
-                    return cur_byte < tb_len(b) ? cur_byte + 1u : cur_byte;
+                    const uint32_t line_end = lstart + lstr.length;
+                    return line_end < tb_len(b) ? line_end + 1u : cur_byte;
                 };
                 next = visual_step_cursor(c, lo, hi, lc, start, line);
                 if (ext && ext->extra_cursor_count > 0u) {

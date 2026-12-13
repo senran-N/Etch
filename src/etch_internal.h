@@ -1198,7 +1198,7 @@ struct ShapedGlyph {
     uint32_t cluster = 0;
     uint16_t font_slot = 0;
     uint8_t is_rtl = 0;
-    uint8_t flags = 0;
+    uint8_t bidi_level = 0;
     uint32_t cluster_end = 0;
     float    x_advance_1px = 0.0f;
     float    x_offset_em = 0.0f;

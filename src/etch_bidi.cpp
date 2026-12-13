@@ -539,7 +539,8 @@ std::span<const ShapedGlyph> shape_utf8_run_uncached(Context* ctx, uint16_t font
     auto* out = ctx->frame_arena.alloc_uninit<ShapedGlyph>(count);
     if (!out) return {};
     uint32_t k = 0;
-    for (uint32_t i = 0; i < nr; ++i) for (const auto& g : spans[i]) {
+    for (uint32_t i = 0; i < nr; ++i) for (auto g : spans[i]) {
+        g.bidi_level = runs[i].level;
         out[k++] = g;
     }
     return {out, count};
