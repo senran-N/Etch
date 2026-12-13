@@ -4332,14 +4332,26 @@ bool render_headless_pixels(Context* ctx, const ReadPixelsDesc& desc) noexcept {
 
 bool render_headless_png(Context* ctx, uint32_t width, uint32_t height, const char* path, Color clear_color) noexcept {
     if (!path || !path[0]) return false;
-    return render_headless_pixels(ctx, {
+    struct PngFile { const char* path; bool saved; };
+    PngFile file{path, false};
+    const bool encoded = render_headless_pixels(ctx, {
         .frame_width = width, .frame_height = height, .clear_color = clear_color,
         .receive = [](const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void* data) {
-            return stbi_write_png(*static_cast<const char**>(data), static_cast<int>(w), static_cast<int>(h),
-                                  4, rgba, static_cast<int>(pitch)) != 0;
+            // stb passes the complete PNG in one callback after encoding succeeds.
+            const auto save = [](void* user, void* png, int size) noexcept {
+                auto& out = *static_cast<PngFile*>(user);
+                SDL_IOStream* stream = SDL_IOFromFile(out.path, "wb");
+                if (!stream) return;
+                const size_t bytes = static_cast<size_t>(size);
+                const size_t written = SDL_WriteIO(stream, png, bytes);
+                out.saved = SDL_CloseIO(stream) && written == bytes;
+            };
+            return stbi_write_png_to_func(save, data, static_cast<int>(w), static_cast<int>(h),
+                                          4, rgba, static_cast<int>(pitch)) != 0;
         },
-        .user_data = &path,
+        .user_data = &file,
     });
+    return encoded && file.saved;
 }
 
 bool begin_async_readback(Context* ctx, uint32_t width, uint32_t height, Color clear_color) noexcept {
