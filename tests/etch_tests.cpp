@@ -752,7 +752,7 @@ static bool stroke_icons_spans_regression() noexcept {
           corner_arc && wrapped_rich, __LINE__);
 
     {
-        const char* file = "etch-stroke-spans-pixels.png";
+        const char* file = "etch-stroke-spans-像素 🖌.png";
         const bool rendered = render_headless_png(ctx, 360, 230, file, Color::white());
         SDL_Surface* pixels = rendered ? SDL_LoadPNG(file) : nullptr;
         check(pixels && frame_stats(ctx).draw_call_count > 0u && frame_stats(ctx).draw_call_count <= 16u, __LINE__);
@@ -775,7 +775,7 @@ static bool stroke_icons_spans_regression() noexcept {
             check(pixel(6, 103, hover) && pixel(22, 174, green), __LINE__);
             SDL_DestroySurface(pixels);
         }
-        std::remove(file);
+        SDL_RemovePath(file);
     }
     clear_text_selection(rich_id);
     scene({29, 106});
