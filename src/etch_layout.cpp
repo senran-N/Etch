@@ -1147,6 +1147,44 @@ static bool update_touch_scroll(Context* ctx, bool pressed_now) noexcept {
     return suppress;
 }
 
+static Vec2 scroll_rect_into_view(WindowUiState& ui, uint32_t id, Rect view, Rect item,
+                                  float margin, bool tab_focus) noexcept {
+    const WidgetState* ws = state_map_find(&ui.states, id);
+    if (!ws || view.is_empty() || item.is_empty()) return {};
+
+    const auto delta = [=](float pos, float size, float origin, float extent) noexcept {
+        float leading = pos - (origin + margin);
+        float trailing = pos + size - (origin + extent - margin);
+        if (tab_focus && size > extent) std::swap(leading, trailing);
+        return leading < 0.0f ? leading : std::max(0.0f, trailing);
+    };
+    Vec2 move = {};
+    if (ws->scroll_max.x > 0.5f && (!tab_focus || ws->is_scroll_x)) move.x = delta(item.x, item.w, view.x, view.w);
+    if (ws->scroll_max.y > 0.5f && (!tab_focus || ws->is_scroll_y)) move.y = delta(item.y, item.h, view.y, view.h);
+    if (move.x == 0.0f && move.y == 0.0f) return {};
+
+    const Vec2 before = ws->scroll_pos;
+    set_scroll_offset(id, before + move);
+    return scroll_offset(id) - before;
+}
+
+static void reveal_tab_focus(WindowUiState& ui, uint32_t id) noexcept {
+    const LayoutNode* node = layout_engine_find_completed_node(ui.layout, id);
+    if (!node) return;
+    Rect target = node->bounds;
+    while (!node->is_floating && node->parent_idx != kLayoutInvalidNode && !target.is_empty()) {
+        const LayoutNode& parent = ui.layout->nodes.data[node->parent_idx];
+        if ((parent.scroll_x || parent.scroll_y) &&
+            (!node->is_absolute || layout_cold(ui.layout, *node)->absolute_scrolls_with_parent)) {
+            const Vec2 moved = scroll_rect_into_view(ui, parent.id, parent.bounds, target, 0.0f, true);
+            target.x -= moved.x;
+            target.y -= moved.y;
+        }
+        if (parent.clip_x || parent.clip_y) target = rect_intersect(target, parent.bounds);
+        node = &parent;
+    }
+}
+
 static void avoid_soft_keyboard(Context* ctx, float logical_height) noexcept {
     WindowUiState& ui = *ctx->active_ui;
     if (ui.touch_scroll_active || ui.prev_ime_focused_id == 0u || ui.prev_ime_focused_id != ui.focus_id ||
@@ -1355,6 +1393,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         const uint32_t next_focus = ctx->active_ui->prev_focus_order[next_idx];
         if (next_focus != ctx->active_ui->focus_id) {
             clear_ime_composition(ctx);
+            reveal_tab_focus(input_ui, next_focus);
         }
         ctx->active_ui->focus_id = next_focus;
         ctx->active_ui->pending_tab_delta = 0;
@@ -4080,45 +4119,8 @@ void scroll_into_view(uint32_t scroll_container_id, uint32_t item_id, float marg
     if (!ctx || scroll_container_id == 0u || item_id == 0u || !std::isfinite(margin_px)) {
         return;
     }
-    const float m = (margin_px > 0.0f) ? margin_px : 0.0f;
-    const Rect cr = element_bounds(scroll_container_id);
-    const Rect ir = element_bounds(item_id);
-    if (cr.w <= 0.0f || cr.h <= 0.0f || ir.w <= 0.0f || ir.h <= 0.0f) {
-        return;
-    }
-    const WidgetState* ws = state_map_find(&ctx->active_ui->states, scroll_container_id);
-    if (!ws) {
-        return;
-    }
-    Vec2 next = ws->scroll_pos;
-    bool moved = false;
-    if (ws->scroll_max.y > 0.5f) {
-        const float top_lim = cr.y + m;
-        const float bot_lim = cr.y + cr.h - m;
-        if (ir.y < top_lim) {
-            next.y -= (top_lim - ir.y);
-            moved = true;
-        } else if (ir.y + ir.h > bot_lim) {
-            next.y += (ir.y + ir.h) - bot_lim;
-            moved = true;
-        }
-        next.y = clamp_range(next.y, 0.0f, ws->scroll_max.y);
-    }
-    if (ws->scroll_max.x > 0.5f) {
-        const float left_lim = cr.x + m;
-        const float right_lim = cr.x + cr.w - m;
-        if (ir.x < left_lim) {
-            next.x -= (left_lim - ir.x);
-            moved = true;
-        } else if (ir.x + ir.w > right_lim) {
-            next.x += (ir.x + ir.w) - right_lim;
-            moved = true;
-        }
-        next.x = clamp_range(next.x, 0.0f, ws->scroll_max.x);
-    }
-    if (moved) {
-        set_scroll_offset(scroll_container_id, next, true);
-    }
+    scroll_rect_into_view(*ctx->active_ui, scroll_container_id, element_bounds(scroll_container_id),
+                          element_bounds(item_id), std::max(0.0f, margin_px), false);
 }
 
 bool scroll_stuck_to_bottom(uint32_t element_id) noexcept {
