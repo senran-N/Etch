@@ -179,6 +179,16 @@ static bool unicode_suite() noexcept {
         ucheck(ti_step(SDLK_LEFT).cursor_byte == 1u, __LINE__);
         ucheck(ti_step(SDLK_LEFT).cursor_byte == 0u, __LINE__);
 
+        for (const char* text : {"\u2067\u05D0\u05D1\u2069 report", "\u2066ab\u2069 \u05E9\u05DC\u05D5\u05DD"}) {
+            std::strcpy(buf, text);
+            ti_step(SDLK_A, Mod_Primary);
+            const auto left = ti_step(SDLK_LEFT);
+            ti_step(SDLK_A, Mod_Primary);
+            const auto right = ti_step(SDLK_RIGHT);
+            ucheck(left.cursor_byte == left.selection_anchor_byte && right.cursor_byte == right.selection_anchor_byte &&
+                   left.caret_rect.x < right.caret_rect.x, __LINE__);
+        }
+
         // CJK punctuation stops Ctrl+Right word movement.
         std::strcpy(buf, "\xE4\xB8\xAD\xE6\x96\x87\xEF\xBC\x8C\xE6\xB5\x8B\xE8\xAF\x95"); // "中文，测试" (15B)
         set_text_selection(g_id, 0u, 0u); ti_step();
