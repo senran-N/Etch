@@ -680,6 +680,17 @@ static bool test_containers_and_canvas(EtchContext* ctx) {
             etch_end_tree_node();
         }
 
+        tnd.id = etch_id("c_tree_locked");
+        tnd.default_open = true;
+        const EtchTreeNodeResult locked = etch_begin_tree_node_ex(&tnd, true);
+        if (!locked.open || locked.clicked || locked.toggled) {
+            if (locked.open) etch_end_tree_node();
+            etch_end_box();
+            etch_end_frame(ctx);
+            return false;
+        }
+        etch_end_tree_node();
+
         const uint32_t dock_id = etch_id("c_dock");
         if (!etch_dock_space_initialized(dock_id)) {
             const uint32_t root_leaf = etch_dock_reset_root(dock_id);

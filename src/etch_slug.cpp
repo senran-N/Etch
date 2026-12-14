@@ -1725,17 +1725,12 @@ SlugGlyphEntry slug_get_glyph(FontAtlas* atlas, uint16_t slot_idx, uint32_t glyp
             if (y < min_y) min_y = y;
             if (y > max_y) max_y = y;
         };
+        // Quadratic Bezier curves stay inside the convex hull of their control points.
+        // Skip hb_font_get_glyph_extents so COLR fonts do not trigger HarfBuzz's full COLR table sanitization.
         for (uint32_t i = 0u; i < raw_count; ++i) {
             accum_pt(raw[i].p1x, raw[i].p1y);
             accum_pt(raw[i].p2x, raw[i].p2y);
             accum_pt(raw[i].p3x, raw[i].p3y);
-        }
-        if (slot.hb_font) {
-            hb_glyph_extents_t ext = {};
-            if (hb_font_get_glyph_extents(slot.hb_font, glyph_id, &ext) && ext.width > 0 && ext.height < 0) {
-                accum_pt(static_cast<float>(ext.x_bearing), static_cast<float>(ext.y_bearing));
-                accum_pt(static_cast<float>(ext.x_bearing + ext.width), static_cast<float>(ext.y_bearing + ext.height));
-            }
         }
     }
 

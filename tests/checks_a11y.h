@@ -126,7 +126,7 @@ static bool verify_a11y_checks(etch::Context* restore) noexcept {
     float value=5;bool checked=false,modal=false;int hits=0,index=0;TextBuffer document={};check(init_text_buffer(&document,str_lit("first\nsecond")),__LINE__);char input[32]="initial",input2[32]="second",password[32]="a\xE4\xB8\xAD";
     const Str items[]={str_lit("one"),str_lit("two")};
     const TableColumnDesc tbl_cols[]={{.title=str_lit("Key"),.width=100},{.title=str_lit("Val"),.width=100}};
-    bool changed=false;
+    bool changed=false, tree_disabled=false;
     const auto step=[&]() noexcept {
         begin_frame(ctx,{.viewport_w=640,.viewport_h=480});
         check(!frame_a11y_nodes(ctx).empty() || hits==0,__LINE__);
@@ -150,7 +150,7 @@ static bool verify_a11y_checks(etch::Context* restore) noexcept {
         }
         end_table();
         if(begin_collapsible({.id=id("a11y_collapse"),.title=str_lit("section"),.default_open=false}).visible)end_collapsible();
-        if(begin_tree_node({.id=id("a11y_tree"),.label=str_lit("branch")}).open)end_tree_node();
+        if(begin_tree_node({.id=id("a11y_tree"),.label=str_lit("branch"),.disabled=tree_disabled}).open)end_tree_node();
         combo_box({.id=cid,.selected_index=&index,.items=items});
         char val[]="stack value";set_a11y_override({.element_id=sid,.value_text={val,11},.has_value_text=true});std::memset(val,'x',11);
         if(begin_modal({.id=mid,.open=&modal,.title=str_lit("dialog")}))end_modal();
@@ -182,6 +182,13 @@ static bool verify_a11y_checks(etch::Context* restore) noexcept {
     check(perform_a11y_action(id("a11y_check"),A11yAction::Press,0,{},ctx),__LINE__);step();check(checked,__LINE__);
     check(perform_a11y_action(id("a11y_tree"),A11yAction::Expand,0,{},ctx),__LINE__);step();check(is_tree_open(id("a11y_tree")),__LINE__);
     check(perform_a11y_action(id("a11y_tree"),A11yAction::Press,0,{},ctx),__LINE__);step();check(!is_tree_open(id("a11y_tree")),__LINE__);
+    // A request accepted by the previous snapshot must not expand a row locked before dispatch.
+    check(perform_a11y_action(id("a11y_tree"),A11yAction::Expand,0,{},ctx),__LINE__);
+    tree_disabled=true;step();
+    const auto* locked_tree=find_a11y_node(id("a11y_tree"),ctx);
+    check(locked_tree && (locked_tree->state_flags & A11yState_Disabled) && !locked_tree->actions_mask,__LINE__);
+    check(!is_tree_open(id("a11y_tree")) && !perform_a11y_action(id("a11y_tree"),A11yAction::Press,0,{},ctx),__LINE__);
+    tree_disabled=false;step();check(!is_tree_open(id("a11y_tree")),__LINE__);
     check(perform_a11y_action(id("a11y_collapse"),A11yAction::Expand,0,{},ctx),__LINE__);step();check(is_collapsible_open(id("a11y_collapse")),__LINE__);
     check(perform_a11y_action(id("a11y_editor"),A11yAction::SetValue,0,str_lit("new document"),ctx),__LINE__);step();check(text_buffer_byte_length(&document)==12,__LINE__);
     check(perform_a11y_action(tid,A11yAction::Focus,0,{},ctx),__LINE__);step();check(focused(tid),__LINE__);

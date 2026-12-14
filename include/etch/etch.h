@@ -2724,7 +2724,7 @@ struct TreeNodeDesc {
     Color hover_bg = Color::theme_auto();
     float row_height_px = 26.0f; float font_size_px = 13.0f; float indent_px = 16.0f;
     uint16_t font_id = kFontSans; bool default_open = false; bool selected = false;
-    bool leaf = false; bool show_indent_guide = true;
+    bool leaf = false; bool show_indent_guide = true; bool disabled = false;
 };
 struct TreeNodeResult {
     bool open = false; bool clicked = false; bool double_clicked = false;

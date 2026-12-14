@@ -3571,6 +3571,8 @@ ETCH_API bool etch_table_set_column_order(uint32_t table_id, const uint32_t* ord
 ETCH_API uint32_t etch_table_get_column_order(uint32_t table_id, uint32_t* out_order, uint32_t cap);
 
 ETCH_API EtchTreeNodeResult etch_begin_tree_node(const EtchTreeNodeDesc* desc);
+/* A disabled row keeps its open state but accepts neither input nor accessibility actions. */
+ETCH_API EtchTreeNodeResult etch_begin_tree_node_ex(const EtchTreeNodeDesc* desc, bool disabled);
 ETCH_API void etch_end_tree_node(void);
 ETCH_API bool etch_is_tree_open(uint32_t node_id);
 ETCH_API void etch_set_tree_open(uint32_t node_id, bool open);
