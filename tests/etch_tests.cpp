@@ -672,10 +672,55 @@ static bool list_append_regression() noexcept {
 
     destroy_context(c);set_current_context(nullptr);return ok;
 }
+static bool list_padded_jump_regression(Context* ctx) noexcept {
+    const VirtualItemHeightFn measures[] = {
+        nullptr, [](uint32_t row, void*) noexcept { return row % 2u ? 24.0f : 36.0f; },
+    };
+    bool ok = true;
+    for (const auto measure : measures) {
+        const VirtualListDesc desc = {
+            .id = id(measure ? "padded_variable" : "padded_fixed"), .item_count = 1000000u,
+            .item_height_px = 28, .row_gap_px = 4, .overscan_rows = 0,
+            .width = Sizing::fixed(380), .height = Sizing::fixed(224),
+            .padding = {.top = 40, .bottom = 16}, .measure_height_fn = measure,
+        };
+        const auto height = [&](uint32_t row) noexcept { return measure ? measure(row, nullptr) : desc.item_height_px; };
+        const auto jump = [&](uint32_t target, AlignY align, float expected_y) noexcept {
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 260});
+            virtual_list_scroll_to_row(desc.id, target, desc.item_height_px, align);
+            const auto slice = begin_virtual_list(desc);
+            for (uint32_t row = slice.first_index; row < slice.end_index; ++row)
+                box({.id = id_index(desc.id, row), .width = Sizing::grow(), .height = Sizing::fixed(height(row))});
+            end_virtual_list();
+            end_frame(ctx);
+            const Rect item = element_bounds(id_index(desc.id, target));
+            const float y = item.y - element_bounds(desc.id).y;
+            ok &= slice.first_index <= target && target < slice.end_index &&
+                  item.h == height(target) && std::fabs(y - expected_y) < 0.01f;
+            return slice;
+        };
+        constexpr uint32_t target = 987648u; // First row of a distant, unmeasured chunk.
+        const auto bottom = jump(target, AlignY::Bottom, 208 - height(target));
+        ok &= bottom.end_index > target + 1u; // The next row starts at 212, inside the clip.
+        jump(target, AlignY::Center, 124 - height(target) * 0.5f);
+        jump(target, AlignY::Top, 40);
+        virtual_list_scroll_to_row(desc.id, target, desc.item_height_px, AlignY::Bottom);
+        ok &= virtual_list_scroll_offset(desc.id) == bottom.scroll_y;
+        ok &= jump(0, AlignY::Bottom, 40).scroll_y == 0.0;
+        const uint32_t last = desc.item_count - 1u;
+        ok &= jump(last, AlignY::Top, 208 - height(last)).at_bottom;
+    }
+    return ok;
+}
+
 static bool list_suite() noexcept {
     Context* c=create_context({.headless=true});if(!c)return false;VirtualListSlice slice={};
     for(uint32_t i=0;i<3;++i){begin_frame(c,{.viewport_w=400,.viewport_h=200});slice=begin_virtual_list({.id=id("million"),.item_count=1000000,.item_height_px=20,.height=Sizing::fixed(200),.variable_height=true});end_virtual_list();end_frame(c);if(i==0)virtual_list_scroll_to_row(id("million"),999900,20,AlignY::Top);}
-    const bool ok=slice.first_index>999880 && slice.end_index-slice.first_index<20 && frame_stats(c).arena_used_bytes<1024*1024;destroy_context(c);set_current_context(nullptr);return ok && table_viewport_regression() && list_append_regression() && list_jump_before_declaration_regression();
+    const bool ok = slice.first_index > 999880 && slice.end_index - slice.first_index < 20 &&
+                    frame_stats(c).arena_used_bytes < 1024 * 1024 && list_padded_jump_regression(c);
+    destroy_context(c);
+    set_current_context(nullptr);
+    return ok && table_viewport_regression() && list_append_regression() && list_jump_before_declaration_regression();
 }
 static bool source_ok(const unsigned char* p,size_t size,const char* entry) noexcept {
     if(size<2 || p[size-1]!=0 || std::strlen(reinterpret_cast<const char*>(p))!=size-1)return false;
