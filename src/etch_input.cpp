@@ -1639,7 +1639,7 @@ bool should_close_popover(uint32_t popover_id, uint32_t trigger_id) noexcept {
     }
     if (ui.left_pressed_this_frame && ui.blocked_press_focus && ui.modal_count) {
         auto& scope = ui.modal_scopes[ui.modal_count - 1];
-        if (scope.id == popover_id || scope.container == popover_id) scope.dismiss_focus = ui.blocked_press_focus;
+        if (scope.id == popover_id || scope.container == popover_id) scope.pending_dismiss_focus = ui.blocked_press_focus;
     }
     return true;
 }

@@ -1989,7 +1989,7 @@ struct ModalFocusScope {
     uint32_t restore = 0;
     uint32_t seen = 0;
     uint32_t container = 0;
-    uint32_t dismiss_focus = 0;
+    uint32_t pending_dismiss_focus = 0;
 };
 
 inline constexpr uint32_t kVarListChunkSize = 256u;

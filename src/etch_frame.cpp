@@ -1839,9 +1839,9 @@ void end_frame(Context* ctx_arg) noexcept {
     };
     while (active_ui.modal_count) {
         auto& scope = active_ui.modal_scopes[active_ui.modal_count - 1];
-        const auto* target = live_focus(scope.dismiss_focus);
+        const auto* target = scope.pending_dismiss_focus ? live_focus(scope.pending_dismiss_focus) : nullptr;
         if (scope.seen == active_ui.frame_index) {
-            if (!target) scope.dismiss_focus = 0;
+            if (scope.pending_dismiss_focus && !target) scope.pending_dismiss_focus = 0;
             break;
         }
         --active_ui.modal_count;
@@ -2538,8 +2538,7 @@ void begin_focus_scope(uint32_t scope_id, bool trap_tab) noexcept {
         const auto* container = layout_engine_open_node(ui.layout);
         scope.container = container ? container->id : 0;
         scope.seen = ui.frame_index;
-        // A close queried after building the scope is applied on the next frame only.
-        scope.dismiss_focus = 0;
+        scope.pending_dismiss_focus = 0;
         ui.modal_scope = ui.modal_scopes[ui.modal_count - 1].id;
         ui.pending_tab_delta = 0;
     }
