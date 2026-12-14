@@ -3274,12 +3274,15 @@ ETCH_API uint32_t etch_table_get_column_order(uint32_t table_id, uint32_t* out_o
 }
 
 ETCH_API EtchTreeNodeResult etch_begin_tree_node(const EtchTreeNodeDesc* desc) {
+    return etch_begin_tree_node_ex(desc, false);
+}
+ETCH_API EtchTreeNodeResult etch_begin_tree_node_ex(const EtchTreeNodeDesc* desc, bool disabled) {
     if (!desc) return {};
     const etch::TreeNodeResult r = etch::begin_tree_node({
         desc->id, to_cpp(desc->label), desc->icon_id, to_cpp(desc->icon_color), to_cpp(desc->text_color),
         to_cpp(desc->selected_bg), to_cpp(desc->selected_accent), to_cpp(desc->hover_bg),
         desc->row_height_px, desc->font_size_px, desc->indent_px, desc->font_id,
-        desc->default_open, desc->selected, desc->leaf, desc->show_indent_guide});
+        desc->default_open, desc->selected, desc->leaf, desc->show_indent_guide, disabled});
     return {r.open, r.clicked, r.double_clicked, r.toggled, r.hovered};
 }
 ETCH_API void etch_end_tree_node(void) { etch::end_tree_node(); }

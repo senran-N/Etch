@@ -3682,8 +3682,9 @@ TreeNodeResult begin_tree_node(const TreeNodeDesc& d_in) noexcept {
     Context* ctx = current_context(); if (!ctx || !ctx->in_frame || !d_in.id || ctx->active_ui->tree_depth >= kMaxTreeDepth) return {};
     const Theme& thm = active_theme(ctx);
     TreeNodeDesc d = d_in;
-    d.icon_color = resolve_theme_color(d.icon_color, thm.accent);
-    d.text_color = resolve_theme_color(d.text_color, thm.text_secondary);
+    if (d.disabled && focused(d.id)) request_focus(0);
+    d.icon_color = d.disabled ? thm.text_disabled : resolve_theme_color(d.icon_color, thm.accent);
+    d.text_color = d.disabled ? thm.text_disabled : resolve_theme_color(d.text_color, thm.text_secondary);
     d.selected_bg = resolve_theme_color(d.selected_bg, thm.surface_selected);
     d.selected_accent = resolve_theme_color(d.selected_accent, thm.accent);
     d.hover_bg = resolve_theme_color(d.hover_bg, thm.surface_active);
@@ -3691,16 +3692,17 @@ TreeNodeResult begin_tree_node(const TreeNodeDesc& d_in) noexcept {
     auto* ws = state_map_get_or_insert(*ctx->active_ui, d.id);
     if (!ws->tree_initialized) { ws->tree_initialized = true; ws->tree_open = d.default_open; }
     PendingA11yAction tree_act = {};
-    const bool got_act = a11y_take_any(d.id, d.leaf ? 2u : 50u, &tree_act);
+    const bool got_act = a11y_take_any(d.id, d.leaf ? 2u : 50u, &tree_act) && !d.disabled;
     const bool semantic_press = got_act && tree_act.action == A11yAction::Press;
-    TreeNodeResult r = { .clicked = semantic_press || ws->clicked_this_frame, .double_clicked = double_clicked(d.id), .hovered = hovered(d.id) };
+    TreeNodeResult r = { .clicked = semantic_press || (!d.disabled && ws->clicked_this_frame),
+                         .double_clicked = !d.disabled && double_clicked(d.id), .hovered = !d.disabled && hovered(d.id) };
     bool open = ws->tree_open;
     if (got_act && !d.leaf) {
         const bool next = (tree_act.action == A11yAction::Press) ? !open : (tree_act.action == A11yAction::Expand);
         if (next != open) { open = next; r.toggled = true; }
     }
     const bool rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
-    if (!d.leaf) {
+    if (!d.leaf && !d.disabled) {
         if (clicked(chev) || r.double_clicked) { open = !open; r.toggled = true; }
         if (focused(d.id)) {
             const uint32_t expand_key = rtl ? SDLK_LEFT : SDLK_RIGHT;
@@ -3714,8 +3716,10 @@ TreeNodeResult begin_tree_node(const TreeNodeDesc& d_in) noexcept {
     const Padding row_pad = rtl ? Padding{0.0f, indent, 0.0f, 0.0f} : Padding{indent, 0.0f, 0.0f, 0.0f};
     begin_box({ .id = d.id, .width = Sizing::grow(), .height = Sizing::fixed(d.row_height_px),
         .padding = row_pad, .gap = 4,
-        .align_y = AlignY::Center, .background = d.selected ? d.selected_bg : (r.hovered ? d.hover_bg : Color{}), .focusable = true });
-    a11y_semantic(d.id,A11yRole::TreeItem,d.label,(!d.leaf && open?A11yState_Expanded:0u)|(d.selected?A11yState_Selected:0u),d.leaf?3u:51u);
+        .align_y = AlignY::Center, .background = d.selected ? d.selected_bg : (r.hovered ? d.hover_bg : Color{}), .focusable = !d.disabled });
+    const uint32_t state = (!d.leaf && open ? A11yState_Expanded : 0u) | (d.selected ? A11yState_Selected : 0u) |
+                           (d.disabled ? A11yState_Disabled : 0u);
+    a11y_semantic(d.id, A11yRole::TreeItem, d.label, state, d.disabled ? 0u : (d.leaf ? 3u : 51u));
     if (d.selected) {
         if (rtl) {
             struct Accent { float h; Color color; };
