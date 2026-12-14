@@ -616,9 +616,11 @@ void apply_vlist_scroll_to_row(
             : (static_cast<double>(ctx->active_ui->viewport_h) / static_cast<double>(ctx->active_ui->dpi_scale)));
     const double pad_top = static_cast<double>(vc->vlist_pad_top);
     const double pad_v = pad_top + static_cast<double>(vc->vlist_pad_bottom);
-    const double inner_h = (view_h > pad_v) ? (view_h - pad_v) : 0.0;
+    const bool fits_padded = view_h > pad_v;
+    const double inner_h = fits_padded ? (view_h - pad_v) : view_h;
     const auto compute_target = [&]() noexcept -> double {
         double y = cache ? vlist_row_top(cache, row_index) : static_cast<double>(row_index) * stride;
+        if (!fits_padded) y += pad_top;
         if (align == AlignY::Center) {
             y -= 0.5 * (inner_h - static_cast<double>(item_h));
         } else if (align == AlignY::Bottom) {
@@ -627,21 +629,18 @@ void apply_vlist_scroll_to_row(
         return y;
     };
     double target_y = compute_target();
-    if (cache && (cache->measure_fn || cache->c_measure_fn) && target_chunk > 64u && align != AlignY::Top) {
-        for (int pass = 0; pass < 2; ++pass) {
-            const double vis_top = (target_y > pad_top) ? (target_y - pad_top) : 0.0;
-            const uint32_t first_chunk = vlist_find_first_at_y(cache, vis_top) / kVarListChunkSize;
-            const uint32_t min_chunk = target_chunk - 64u;
-            const uint32_t start_chunk = (first_chunk > min_chunk) ? first_chunk : min_chunk;
-            bool materialized = false;
-            for (uint32_t ch = start_chunk; ch <= target_chunk; ++ch) {
-                if (!cache->chunks[ch]) {
-                    vlist_ensure_chunk(cache, ch);
-                    materialized = true;
-                }
+    if (cache && (cache->measure_fn || cache->c_measure_fn) && target_chunk > 64u &&
+        (align != AlignY::Top || pad_top > 0.0 || !fits_padded)) {
+        const uint32_t min_chunk = target_chunk - 64u;
+        double vis_top = (target_y > pad_top) ? (target_y - pad_top) : 0.0;
+        uint32_t ch = target_chunk;
+        while (ch > min_chunk && fenwick_prefix(cache, ch) > vis_top) {
+            --ch;
+            if (!cache->chunks[ch]) {
+                vlist_ensure_chunk(cache, ch);
+                target_y = compute_target();
+                vis_top = (target_y > pad_top) ? (target_y - pad_top) : 0.0;
             }
-            target_y = compute_target();
-            if (!materialized) break;
         }
     }
     if (cache) {

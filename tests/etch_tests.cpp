@@ -710,6 +710,70 @@ static bool list_padded_jump_regression(Context* ctx) noexcept {
         const uint32_t last = desc.item_count - 1u;
         ok &= jump(last, AlignY::Top, 208 - height(last)).at_bottom;
     }
+    // 1. Fresh padded variable list jumping AlignY::Top FIRST onto a distant unmeasured chunk boundary.
+    {
+        const auto measure = [](uint32_t row, void*) noexcept { return row % 2u ? 24.0f : 36.0f; };
+        const VirtualListDesc desc = {
+            .id = id("padded_top_first"), .item_count = 1000000u,
+            .item_height_px = 28, .row_gap_px = 4, .overscan_rows = 0,
+            .width = Sizing::fixed(380), .height = Sizing::fixed(224),
+            .padding = {.top = 40, .bottom = 16}, .measure_height_fn = measure,
+        };
+        constexpr uint32_t target = 987648u;
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 260});
+        virtual_list_scroll_to_row(desc.id, target, desc.item_height_px, AlignY::Top);
+        const auto slice = begin_virtual_list(desc);
+        for (uint32_t row = slice.first_index; row < slice.end_index; ++row)
+            box({.id = id_index(desc.id, row), .width = Sizing::grow(), .height = Sizing::fixed(measure(row, nullptr))});
+        end_virtual_list();
+        end_frame(ctx);
+        const Rect item = element_bounds(id_index(desc.id, target));
+        const float y = item.y - element_bounds(desc.id).y;
+        ok &= slice.first_index <= target && target < slice.end_index && std::fabs(y - 40.0f) < 0.01f;
+    }
+    // 2. Shrinking chunks (actual 1px << estimated 100px) spanning >1 preceding chunk on Bottom jump.
+    {
+        const auto measure = [](uint32_t, void*) noexcept { return 1.0f; };
+        const VirtualListDesc desc = {
+            .id = id("padded_shrinking"), .item_count = 1000000u,
+            .item_height_px = 100, .row_gap_px = 0, .overscan_rows = 0,
+            .width = Sizing::fixed(380), .height = Sizing::fixed(320),
+            .padding = {.top = 12, .bottom = 8}, .measure_height_fn = measure,
+        };
+        constexpr uint32_t target = 987648u;
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 360});
+        virtual_list_scroll_to_row(desc.id, target, desc.item_height_px, AlignY::Bottom);
+        const auto slice = begin_virtual_list(desc);
+        for (uint32_t row = slice.first_index; row < slice.end_index; ++row)
+            box({.id = id_index(desc.id, row), .width = Sizing::grow(), .height = Sizing::fixed(1.0f)});
+        end_virtual_list();
+        end_frame(ctx);
+        const Rect item = element_bounds(id_index(desc.id, target));
+        const float y = item.y - element_bounds(desc.id).y;
+        ok &= slice.first_index <= target && target < slice.end_index && std::fabs(y - 311.0f) < 0.01f;
+    }
+    // 3. Oversized vertical padding (>= viewport height) falls back to outer viewport alignment.
+    for (int mode = 0; mode < 2; ++mode) {
+        const VirtualListDesc desc = {
+            .id = id(mode == 0 ? "giant_pad_bot" : "giant_pad_top"), .item_count = 200u,
+            .item_height_px = 28, .row_gap_px = 0, .overscan_rows = 0,
+            .width = Sizing::fixed(380), .height = Sizing::fixed(200),
+            .padding = mode == 0 ? Padding{.bottom = 250} : Padding{.top = 250},
+        };
+        constexpr uint32_t target = 50u;
+        const AlignY align = mode == 0 ? AlignY::Bottom : AlignY::Top;
+        const float expected_y = mode == 0 ? 172.0f : 0.0f;
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 260});
+        virtual_list_scroll_to_row(desc.id, target, desc.item_height_px, align);
+        const auto slice = begin_virtual_list(desc);
+        for (uint32_t row = slice.first_index; row < slice.end_index; ++row)
+            box({.id = id_index(desc.id, row), .width = Sizing::grow(), .height = Sizing::fixed(28.0f)});
+        end_virtual_list();
+        end_frame(ctx);
+        const Rect item = element_bounds(id_index(desc.id, target));
+        const float y = item.y - element_bounds(desc.id).y;
+        ok &= slice.first_index <= target && target < slice.end_index && std::fabs(y - expected_y) < 0.01f;
+    }
     return ok;
 }
 
