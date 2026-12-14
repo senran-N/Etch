@@ -240,7 +240,7 @@ static bool verify_craft_upgrades() noexcept {
         const uint32_t s_track = id("u_slider_track");
         const uint32_t s_bar = id("u_slider_bar");
         const uint32_t s_minimal = id("u_slider_min");
-        float v_track = 0.25f, v_bar = 0.5f, v_min = 0.5f;
+        float v_track = 0.25f, v_bar = 0.5f, v_min = 12.5f;
         const auto step_sliders = [&](Vec2 pt = {-1, -1}, bool down = false) noexcept {
             begin_frame(ctx, {.viewport_w = 400, .viewport_h = 300, .dt_seconds = 1.0f / 60.0f,
                               .pointer_pos = pt, .pointer_down = down});
@@ -250,9 +250,11 @@ static bool verify_craft_upgrades() noexcept {
             const auto after = interaction_feedback(s_track);
             check(before.hover == after.hover && before.press == after.press, __LINE__);
             slider({.id = s_bar, .label = str_lit("Mix"), .value = &v_bar, .style = SliderStyle::CompactBar});
-            slider({.id = s_minimal, .value = &v_min, .height_px = 20.0f, .style = SliderStyle::Track, .show_value = false});
+            const bool changed = slider({.id = s_minimal, .value = &v_min, .max_value = 100, .step = 1,
+                                         .width = Sizing::fixed(212), .height_px = 20, .thumb_size_px = 14, .show_value = false});
             end_box();
             end_frame(ctx);
+            return changed;
         };
         step_sliders();
         step_sliders();
@@ -274,6 +276,19 @@ static bool verify_craft_upgrades() noexcept {
         step_sliders({rb.x + rb.w * 0.2f, rb.y + rb.h * 0.5f}, true);
         step_sliders({rb.x + rb.w * 0.2f, rb.y + rb.h * 0.5f}, false);
         check(std::fabs(v_bar - 0.2f) < 0.02f, __LINE__);
+        // The 14px thumb travels from x=7 to x=205. Grab 5px right of center, between steps.
+        const float y = rm.y + rm.h * 0.5f;
+        const Vec2 grab = {rm.x + 36.75f, y};
+        check(!step_sliders(grab, true) && v_min == 12.5f, __LINE__);
+        check(!step_sliders(grab, true) && v_min == 12.5f, __LINE__);
+        check(step_sliders({rm.x + 61.5f, y}, true) && v_min == 25, __LINE__);
+        check(step_sliders({rm.x + 210, y}, true) && v_min == 100, __LINE__);
+        check(step_sliders({rm.x + 12, y}, true) && v_min == 0, __LINE__);
+        check(!step_sliders({rm.x + 12, y}, false) && v_min == 0, __LINE__);
+        check(!step_sliders({rm.x + 7, y}, true) && v_min == 0, __LINE__);
+        check(!step_sliders({rm.x + 7, y}, false) && v_min == 0, __LINE__);
+        check(step_sliders({rm.x + 155.5f, y}, true) && v_min == 75, __LINE__);
+        check(!step_sliders({rm.x + 155.5f, y}, false) && v_min == 75, __LINE__);
         for (int i = 0; i < 60; ++i) step_sliders();
         check(frame_stats(ctx).idle_sleeping, __LINE__);
     }
