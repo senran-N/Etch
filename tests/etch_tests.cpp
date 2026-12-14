@@ -401,6 +401,48 @@ static bool input_focus_ime_regression() noexcept {
     ok &= std::fabs(cr.x - 12.0f) < 1e-4f && std::fabs(cr.y - 24.0f) < 1e-4f && cr.h == 16.0f;
     end_frame(c);
 
+    const uint32_t popover = id("input_popover");
+    for (bool dismiss_after_scope : {false, true}) {
+        bool open = true;
+        char notes[16] = "tail";
+        const auto frame = [&](Vec2 point = {-1, -1}, bool down = false) noexcept {
+            begin_frame(c, {.viewport_w = 400, .viewport_h = 300, .pointer_pos = point, .pointer_down = down});
+            begin_box({.axis = Axis::Col, .width = Sizing::fixed(300)});
+            button({.id = term_id, .label = str_lit("Choose")});
+            text_input({.id = ti_id, .buffer = notes, .capacity = sizeof(notes)});
+            if (open && !dismiss_after_scope && should_close_popover(popover, term_id)) {
+                open = false;
+                request_focus(term_id);
+            }
+            if (open) {
+                begin_box({.id = popover, .background = Color::white()});
+                begin_focus_scope(id("input_popover_scope"));
+                button({.id = next_id, .label = str_lit("Option")});
+                end_focus_scope();
+                end_box();
+                if (dismiss_after_scope && should_close_popover(popover, term_id)) open = false;
+            }
+            end_box();
+            end_frame(c);
+        };
+        request_focus(term_id);
+        frame();
+        frame();
+        ok &= focused(next_id);
+        const Rect input = element_bounds(ti_id);
+        const Vec2 start = {input.x + 2, input.y + input.h * 0.5f};
+        frame(start, true);
+        if (dismiss_after_scope) ok &= focused(next_id);
+        frame(start);
+        inject_text_input("X");
+        frame();
+        if (open || !focused(ti_id) || std::strcmp(notes, "Xtail") != 0) {
+            std::fprintf(stderr, "Popover dismissal %s scope: open=%d trigger=%d input=%d notes='%s'\n",
+                         dismiss_after_scope ? "after" : "before", open, focused(term_id), focused(ti_id), notes);
+            ok = false;
+        }
+    }
+
     destroy_context(c);
     set_current_context(nullptr);
     return ok;
