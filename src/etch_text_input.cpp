@@ -3223,9 +3223,9 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
     if (!desc.disabled && ws && cold && ws->last_box_logical.w > 0.0f && desc.id != 0u) {
         const TextInnerGeom prev_geom = compute_text_inner_geom(ctx, ws->last_box_logical, desc);
         const float ptr_wrap_w = (active_wrap_w > 0.0f) ? active_wrap_w : text_input_wrap_width(desc, prev_geom);
-        const float local_x = ctx->active_ui->pointer_pos.x - prev_geom.origin_x +
-            ((ptr_wrap_w > 0.0f) ? 0.0f : cold->edit_scroll_x);
-        const float local_y = ui.pointer_pos.y - prev_geom.origin_y + cold->edit_scroll_y + cold->scroll_overscroll.y;
+        const Vec2 point = ws->pressed_this_frame ? ui.left_press_pos : ui.pointer_pos;
+        const float local_x = point.x - prev_geom.origin_x + ((ptr_wrap_w > 0.0f) ? 0.0f : cold->edit_scroll_x);
+        const float local_y = point.y - prev_geom.origin_y + cold->edit_scroll_y + cold->scroll_overscroll.y;
         const Str cur_text = { buf ? buf : "", len };
 
         const uint32_t anchor_handle = id_index(desc.id, kTouchEditOverlayTag);

@@ -1624,29 +1624,22 @@ bool should_close_popover(uint32_t popover_id, uint32_t trigger_id) noexcept {
     if (!ctx->active_ui->left_pressed_this_frame && !ctx->active_ui->right_pressed_this_frame) {
         return false;
     }
+    auto& ui = *ctx->active_ui;
+    const Vec2 point = ui.left_pressed_this_frame ? ui.left_press_pos : ui.pointer_pos;
+    const bool moved = point.x != ui.pointer_pos.x || point.y != ui.pointer_pos.y;
     const auto is_over_elem = [&](uint32_t id, const WidgetState* ws) noexcept -> bool {
-        if (id == 0u) {
-            return false;
-        }
-        if (pointer_over_id(ctx->active_ui, id)) {
+        if (moved ? hitbox_point_reaches_id(ui.hitboxes.data, ui.hitboxes.count, id, point) : pointer_over_id(&ui, id)) {
             return true;
         }
-        if (ws && (ws->last_seen_frame + 1u >= ctx->active_ui->frame_index) &&
-            ws->last_box_logical.w > 0.0f && ws->last_box_logical.h > 0.0f &&
-            ws->last_box_logical.contains(ctx->active_ui->pointer_pos))
-        {
-            return true;
-        }
-        return false;
+        return ws && ws->last_seen_frame + 1u >= ui.frame_index &&
+            ws->last_box_logical.w > 0.0f && ws->last_box_logical.h > 0.0f && ws->last_box_logical.contains(point);
     };
-    if (is_over_elem(popover_id, pop_ws)) {
+    if (is_over_elem(popover_id, pop_ws) || (trigger_id && is_over_elem(trigger_id, state_map_find(&ui.states, trigger_id)))) {
         return false;
     }
-    if (trigger_id != 0u) {
-        const WidgetState* trig_ws = state_map_find(&ctx->active_ui->states, trigger_id);
-        if (is_over_elem(trigger_id, trig_ws)) {
-            return false;
-        }
+    if (ui.left_pressed_this_frame && ui.blocked_press_focus && ui.modal_count) {
+        auto& scope = ui.modal_scopes[ui.modal_count - 1];
+        if (scope.id == popover_id || scope.container == popover_id) scope.dismiss_focus = ui.blocked_press_focus;
     }
     return true;
 }

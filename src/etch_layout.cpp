@@ -1693,6 +1693,11 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->frame_scroll_delta = scroll;
     ctx->active_ui->event_scroll_delta = {};
 
+    input_ui.blocked_press_focus = 0;
+    if (input_ui.modal_count && (pressed_this_frame || had_left_press || right_pressed_this_frame || middle_pressed_this_frame ||
+                                 input_ui.frame_back_pressed || key_pressed(SDLK_ESCAPE))) {
+        input_ui.modal_scopes[input_ui.modal_count - 1].dismiss_focus = 0;
+    }
     clear_widget_input_edges(input_ui);
     if (update_touch_scroll(ctx, pressed_this_frame)) pressed_this_frame = false;
     if (input_ui.event_pointer_down && input_ui.pointer_state.kind == PointerKind::Touch &&
@@ -1962,6 +1967,8 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
                 ctx->active_ui->active_id = top_hit;
                 if (accept_focus) {
                     ctx->active_ui->focus_id = top_focus;
+                } else {
+                    input_ui.blocked_press_focus = top_focus;
                 }
             }
         }

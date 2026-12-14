@@ -1833,12 +1833,26 @@ void end_frame(Context* ctx_arg) noexcept {
         }
     }
 
-    while (ctx->active_ui->modal_count && ctx->active_ui->modal_scopes[ctx->active_ui->modal_count - 1].seen != ctx->active_ui->frame_index) {
-        const uint32_t restore = ctx->active_ui->modal_scopes[--ctx->active_ui->modal_count].restore;
-        const WidgetState* prior = state_map_find(&ctx->active_ui->states, restore);
-        ctx->active_ui->focus_id = prior && prior->is_focusable && prior->last_seen_frame == ctx->active_ui->frame_index ? prior->key : 0;
-        ctx->active_ui->modal_scope = ctx->active_ui->modal_count ? ctx->active_ui->modal_scopes[ctx->active_ui->modal_count - 1].id : 0;
-        ctx->active_ui->modal_needs_focus = false;
+    const auto live_focus = [&](uint32_t id) noexcept {
+        const auto* ws = state_map_find(&active_ui.states, id);
+        return ws && ws->is_focusable && ws->last_seen_frame == active_ui.frame_index ? ws : nullptr;
+    };
+    while (active_ui.modal_count) {
+        auto& scope = active_ui.modal_scopes[active_ui.modal_count - 1];
+        const auto* target = live_focus(scope.dismiss_focus);
+        if (scope.seen == active_ui.frame_index) {
+            if (!target) scope.dismiss_focus = 0;
+            break;
+        }
+        --active_ui.modal_count;
+        active_ui.modal_scope = active_ui.modal_count ? active_ui.modal_scopes[active_ui.modal_count - 1].id : 0;
+        active_ui.modal_needs_focus = false;
+        if (target && scope.seen + 1u == active_ui.frame_index &&
+            (!active_ui.modal_scope || target->focus_scope == active_ui.modal_scope)) {
+            request_focus(target->key);
+        } else {
+            active_ui.focus_id = live_focus(scope.restore) ? scope.restore : 0;
+        }
     }
     if (ctx->active_ui->drag_edit_id != 0u && ctx->active_ui->drag_edit_seen_frame != ctx->active_ui->frame_index) {
         ctx->active_ui->drag_edit_id = 0u;
@@ -2520,7 +2534,12 @@ void begin_focus_scope(uint32_t scope_id, bool trap_tab) noexcept {
             ui.focus_id = 0;
             ui.modal_needs_focus = true;
         }
-        ui.modal_scopes[index].seen = ui.frame_index;
+        auto& scope = ui.modal_scopes[index];
+        const auto* container = layout_engine_open_node(ui.layout);
+        scope.container = container ? container->id : 0;
+        scope.seen = ui.frame_index;
+        // A close queried after building the scope is applied on the next frame only.
+        scope.dismiss_focus = 0;
         ui.modal_scope = ui.modal_scopes[ui.modal_count - 1].id;
         ui.pending_tab_delta = 0;
     }
