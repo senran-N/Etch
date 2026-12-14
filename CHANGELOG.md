@@ -11,6 +11,9 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+- Keep padded `VirtualList` targets fully visible when `virtual_list_scroll_to_row` aligns to `Top`, `Center`, or `Bottom`, and include all rows intersecting the outer clip even with zero overscan.
+- Add `TreeNodeDesc::disabled` and `etch_begin_tree_node_ex` so disabled tree rows clear focus, ignore pointer/keyboard/accessibility activation, and report `A11yState_Disabled`.
+- Avoid redundant `hb_font_get_glyph_extents` queries during Slug glyph outline extraction, eliminating HarfBuzz's cold COLR table sanitization stall on first emoji render.
 - Keep track sliders at their current value when you press the thumb, and preserve the grab position as you drag it to either end.
 - Keep focus on the field clicked to dismiss a popover, so typing works immediately without a second click.
 - Keep the focused control in view when Tab or Shift+Tab moves through a scrollable form, including nested scroll areas.
