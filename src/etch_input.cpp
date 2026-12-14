@@ -679,6 +679,8 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                     pointer_vel_reset(&ui, pos, time, true);
                     ui.event_pointer_down = true;
                     ui.event_left_pressed_edge = true;
+                    ui.event_left_press_pos = pos;
+                    ui.has_event_left_press_pos = true;
                     ui.clear_touch_pointer_next_frame = false;
                     ui.touch_scroll_start_pos = ui.touch_scroll_last_pos = pos;
                     ui.touch_press_motion = {};
