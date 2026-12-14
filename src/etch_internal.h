@@ -2154,6 +2154,7 @@ struct WindowUiState {
     PendingA11yAction* frame_a11y_actions = nullptr; uint32_t frame_a11y_action_count = 0;
 
     uint32_t scrub_id = 0; float scrub_value = 0;
+    float slider_grab_offset_px = 0;
     uint32_t drag_edit_id = 0; uint32_t drag_edit_seen_frame = 0;
     char drag_edit_buf[64] = {}; uint32_t drag_edit_len = 0;
     uint32_t drag_edit_pending_id = 0;

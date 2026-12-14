@@ -125,9 +125,12 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
     const auto feedback = track_opts && !disabled ? interaction_feedback(id) : InteractionFeedback{};
     const float hover_scale = 1.f + .12f * feedback.hover;
     if (!disabled) {
-        const bool begin_scrub = ui.left_pressed_this_frame || ui.scrub_id != id;
-        if (active(id) && begin_scrub) { ui.scrub_id = id; ui.scrub_value = *value; }
         if (active(id) && (ui.prev_pointer_down || ui.left_pressed_this_frame)) {
+            const bool begin_scrub = ui.left_pressed_this_frame || ui.scrub_id != id;
+            if (begin_scrub) {
+                ui.scrub_id = id;
+                if (!is_slider) ui.scrub_value = *value;
+            }
             if (track_opts) {
                 const Rect r = element_bounds(id);
                 const auto rail = slider_rail(r.w, thumb_sz, rtl);
@@ -137,12 +140,11 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
                     const float center = rail.start + fraction * rail.travel;
                     const float offset = ui.left_press_origin.x - r.x - center;
                     const bool grabbed = std::fabs(offset) <= thumb_sz * hover_scale * .5f;
-                    // Keep the grab offset in pixels. A stationary thumb must not re-snap the caller's value.
-                    ui.scrub_value = grabbed ? offset : 0.f;
+                    ui.slider_grab_offset_px = grabbed ? offset : 0.f;
                     seek = !grabbed || pointer_pos().x != ui.left_press_origin.x;
                 }
                 if (seek && rail.travel != 0.f) {
-                    const float x = pointer_pos().x - r.x - ui.scrub_value;
+                    const float x = pointer_pos().x - r.x - ui.slider_grab_offset_px;
                     const float t = clamp_range((x - rail.start) / rail.travel, 0.f, 1.f);
                     *value = desktop_snap(lo + (hi - lo) * t, lo, hi, step);
                 }
