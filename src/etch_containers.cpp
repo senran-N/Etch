@@ -593,12 +593,14 @@ void apply_vlist_scroll_to_row(
     if (cache && row_index >= cache->item_count) {
         row_index = cache->item_count - 1u;
     }
+    const uint32_t target_chunk = row_index / kVarListChunkSize;
     if (cache && (cache->measure_fn || cache->c_measure_fn)) {
-        const uint32_t target_chunk = row_index / kVarListChunkSize;
         if (target_chunk <= 64u) {
             for (uint32_t ch = 0u; ch <= target_chunk; ++ch) {
                 vlist_ensure_chunk(cache, ch);
             }
+        } else {
+            vlist_ensure_chunk(cache, target_chunk);
         }
     }
     const float item_h = cache
@@ -612,15 +614,39 @@ void apply_vlist_scroll_to_row(
         : ((ws->viewport_dim.y > 1.0f)
             ? static_cast<double>(ws->viewport_dim.y)
             : (static_cast<double>(ctx->active_ui->viewport_h) / static_cast<double>(ctx->active_ui->dpi_scale)));
-    double target_y = cache ? vlist_row_top(cache, row_index) : static_cast<double>(row_index) * stride;
+    const double pad_top = static_cast<double>(vc->vlist_pad_top);
+    const double pad_v = pad_top + static_cast<double>(vc->vlist_pad_bottom);
+    const double inner_h = (view_h > pad_v) ? (view_h - pad_v) : 0.0;
+    const auto compute_target = [&]() noexcept -> double {
+        double y = cache ? vlist_row_top(cache, row_index) : static_cast<double>(row_index) * stride;
+        if (align == AlignY::Center) {
+            y -= 0.5 * (inner_h - static_cast<double>(item_h));
+        } else if (align == AlignY::Bottom) {
+            y -= (inner_h - static_cast<double>(item_h));
+        }
+        return y;
+    };
+    double target_y = compute_target();
+    if (cache && (cache->measure_fn || cache->c_measure_fn) && target_chunk > 64u && align != AlignY::Top) {
+        for (int pass = 0; pass < 2; ++pass) {
+            const double vis_top = (target_y > pad_top) ? (target_y - pad_top) : 0.0;
+            const uint32_t first_chunk = vlist_find_first_at_y(cache, vis_top) / kVarListChunkSize;
+            const uint32_t min_chunk = target_chunk - 64u;
+            const uint32_t start_chunk = (first_chunk > min_chunk) ? first_chunk : min_chunk;
+            bool materialized = false;
+            for (uint32_t ch = start_chunk; ch <= target_chunk; ++ch) {
+                if (!cache->chunks[ch]) {
+                    vlist_ensure_chunk(cache, ch);
+                    materialized = true;
+                }
+            }
+            target_y = compute_target();
+            if (!materialized) break;
+        }
+    }
     if (cache) {
         vc->vscroll_total_h += cache->total_stride_sum - previous_total;
         vc->vscroll_max_y = (vc->vscroll_total_h > view_h) ? (vc->vscroll_total_h - view_h) : 0.0;
-    }
-    if (align == AlignY::Center) {
-        target_y -= 0.5 * (view_h - static_cast<double>(item_h));
-    } else if (align == AlignY::Bottom) {
-        target_y -= (view_h - static_cast<double>(item_h));
     }
     if (target_y < 0.0) {
         target_y = 0.0;
@@ -826,12 +852,17 @@ VirtualListSlice begin_virtual_list_with_c_measure(const VirtualListDesc& desc, 
     ws->is_virtual_list = true;
     vc->vlist_built_frame = ctx->active_ui->frame_index;
     ws->show_scrollbar = desc.show_scrollbar;
+    const float pad_top_f = (std::isfinite(desc.padding.top) && desc.padding.top > 0.0f) ? desc.padding.top : 0.0f;
+    const float pad_bottom_f = (std::isfinite(desc.padding.bottom) && desc.padding.bottom > 0.0f) ? desc.padding.bottom : 0.0f;
     vc->vlist_stride = static_cast<float>(stride);
+    vc->vlist_pad_top = pad_top_f;
+    vc->vlist_pad_bottom = pad_bottom_f;
     vc->owner_canvas_id = (ctx->active_ui->canvas_depth > 0u)
         ? ctx->active_ui->canvas_stack[ctx->active_ui->canvas_depth - 1u].id
         : 0u;
 
-    const double pad_v = static_cast<double>(desc.padding.top) + static_cast<double>(desc.padding.bottom);
+    const double pad_top = static_cast<double>(pad_top_f);
+    const double pad_v = pad_top + static_cast<double>(pad_bottom_f);
     const double items_h = cache ? cache->total_stride_sum - (desc.item_count ? gap_px : 0) : (desc.item_count > 0u)
         ? (static_cast<double>(desc.item_count) * static_cast<double>(item_h) +
            static_cast<double>(desc.item_count - 1u) * static_cast<double>(gap_px))
@@ -885,16 +916,14 @@ VirtualListSlice begin_virtual_list_with_c_measure(const VirtualListDesc& desc, 
     }
     ws->viewport_dim.y = static_cast<float>(view_h);
 
-    const double content_scroll_y = (vc->vscroll_pos_y > static_cast<double>(desc.padding.top))
-        ? (vc->vscroll_pos_y - static_cast<double>(desc.padding.top))
-        : 0.0;
-    const double inner_view_h = (view_h > pad_v) ? (view_h - pad_v) : view_h;
+    const double vis_top = (vc->vscroll_pos_y > pad_top) ? (vc->vscroll_pos_y - pad_top) : 0.0;
+    const double vis_bottom = vc->vscroll_pos_y - pad_top + view_h;
 
     uint32_t first_idx = 0u;
     uint32_t end_idx = 0u;
-    if (desc.item_count > 0u && stride > 0.0) {
-        const double raw_first = std::floor(content_scroll_y / stride);
-        const double raw_last = std::floor((content_scroll_y + inner_view_h) / stride) + 1.0;
+    if (desc.item_count > 0u && stride > 0.0 && vis_bottom > 0.0) {
+        const double raw_first = std::floor(vis_top / stride);
+        const double raw_last = std::ceil(vis_bottom / stride);
         const int64_t os = static_cast<int64_t>(desc.overscan_rows);
         int64_t fi = static_cast<int64_t>(raw_first) - os;
         int64_t ei = static_cast<int64_t>(raw_last) + os;
@@ -907,23 +936,25 @@ VirtualListSlice begin_virtual_list_with_c_measure(const VirtualListDesc& desc, 
 
     double first_row_top = static_cast<double>(first_idx) * stride;
     if (cache && desc.item_count) {
-        double adj_content_scroll_y = content_scroll_y;
+        double adj_vis_top = vis_top;
+        double adj_vis_bottom = vis_bottom;
         for (uint32_t pass = 0; pass < 2; ++pass) {
-            uint32_t anchor = vlist_find_first_at_y(cache, adj_content_scroll_y);
+            uint32_t anchor = vlist_find_first_at_y(cache, adj_vis_top);
             cache->last_anchor_row = anchor;
             const double anchor_top_before = vlist_current_row_top(cache, anchor);
             first_idx = anchor > desc.overscan_rows ? anchor - desc.overscan_rows : 0;
             for (uint32_t chunk = first_idx / 256; chunk <= anchor / 256; ++chunk)
                 vlist_ensure_chunk(cache, chunk);
-            const double shift = (adj_content_scroll_y > 0.0) ? (vlist_current_row_top(cache, anchor) - anchor_top_before) : 0.0;
+            const double shift = (adj_vis_top > 0.0) ? (vlist_current_row_top(cache, anchor) - anchor_top_before) : 0.0;
             if (shift != 0.0) {
-                adj_content_scroll_y = (adj_content_scroll_y + shift > 0.0) ? (adj_content_scroll_y + shift) : 0.0;
                 vc->vscroll_pos_y = (vc->vscroll_pos_y + shift > 0.0) ? (vc->vscroll_pos_y + shift) : 0.0;
+                adj_vis_top = (vc->vscroll_pos_y > pad_top) ? (vc->vscroll_pos_y - pad_top) : 0.0;
+                adj_vis_bottom = vc->vscroll_pos_y - pad_top + view_h;
             }
             first_row_top = vlist_row_top(cache, first_idx);
             double y = first_row_top;
             end_idx = first_idx;
-            while (end_idx < desc.item_count && y < adj_content_scroll_y + inner_view_h) {
+            while (end_idx < desc.item_count && y < adj_vis_bottom) {
                 y += double(vlist_height(cache, end_idx)) + gap_px;
                 ++end_idx;
             }
@@ -940,8 +971,9 @@ VirtualListSlice begin_virtual_list_with_c_measure(const VirtualListDesc& desc, 
             }
             // Shrinking or growing estimates near the bottom can shift the visible slice.
             if (vc->vscroll_pos_y == before_clamp ||
-                (!(desc.stick_to_bottom && vc->vlist_stuck_bottom) && vc->vscroll_pos_y - desc.padding.top >= first_row_top)) break;
-            adj_content_scroll_y = vc->vscroll_pos_y > desc.padding.top ? vc->vscroll_pos_y - desc.padding.top : 0.0;
+                (!(desc.stick_to_bottom && vc->vlist_stuck_bottom) && vc->vscroll_pos_y - pad_top >= first_row_top)) break;
+            adj_vis_top = vc->vscroll_pos_y > pad_top ? vc->vscroll_pos_y - pad_top : 0.0;
+            adj_vis_bottom = vc->vscroll_pos_y - pad_top + view_h;
         }
         auto* rec = ctx->frame_arena.alloc<ActiveVarListRecord>();
         if (rec) { *rec = {desc.id,first_idx,end_idx,ctx->active_ui->active_vlists}; ctx->active_ui->active_vlists = rec; ++ctx->active_ui->active_vlist_count; }

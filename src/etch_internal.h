@@ -1059,6 +1059,8 @@ struct WidgetCold {
     uint32_t vlist_pending_scroll_row = 0;
     float    vlist_pending_scroll_item_h = 0.0f;
     float    vlist_stride = 28.0f;
+    float    vlist_pad_top = 0.0f;
+    float    vlist_pad_bottom = 0.0f;
     float    vscrollbar_right_edge_x = 0.0f;
     float    vscrollbar_left_edge_x = 0.0f;
     bool     has_vscrollbar_left_edge = false;
