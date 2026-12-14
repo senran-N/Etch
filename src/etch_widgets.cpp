@@ -52,6 +52,12 @@ struct SliderTrackOpts {
     float thumb_size_px = 14.0f;
     bool show_value = true;
 };
+struct SliderRail { float start, travel; };
+SliderRail slider_rail(float width, float thumb, bool rtl) noexcept {
+    const float half = thumb * .5f;
+    const float travel = std::fmax(0.f, width - thumb);
+    return rtl ? SliderRail{width - half, -travel} : SliderRail{half, travel};
+}
 bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, float step, float speed,
     const char* format, Sizing width, float height, bool disabled, bool is_slider, Color bg, Color fill, Color fg,
     const SliderTrackOpts* track_opts = nullptr) noexcept {
@@ -114,10 +120,33 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
     }
     Context* ctx = current_context();
     const bool rtl = (ctx && ctx->effective_layout_direction == LayoutDirection::Rtl);
+    const float thumb_sz = track_opts && std::isfinite(track_opts->thumb_size_px) && track_opts->thumb_size_px > 0.f
+        ? track_opts->thumb_size_px : 14.f;
+    const auto feedback = track_opts && !disabled ? interaction_feedback(id) : InteractionFeedback{};
+    const float hover_scale = 1.f + .12f * feedback.hover;
     if (!disabled) {
-        if ((active(id) && ui.left_pressed_this_frame) || (active(id) && ui.scrub_id != id)) {ui.scrub_id=id;ui.scrub_value=*value;}
+        const bool begin_scrub = ui.left_pressed_this_frame || ui.scrub_id != id;
+        if (active(id) && begin_scrub) { ui.scrub_id = id; ui.scrub_value = *value; }
         if (active(id) && (ui.prev_pointer_down || ui.left_pressed_this_frame)) {
-            if (is_slider) {
+            if (track_opts) {
+                const Rect r = element_bounds(id);
+                const auto rail = slider_rail(r.w, thumb_sz, rtl);
+                bool seek = pointer_delta().x != 0.f;
+                if (begin_scrub) {
+                    const float fraction = clamp_range((*value - lo) / (hi - lo), 0.f, 1.f);
+                    const float center = rail.start + fraction * rail.travel;
+                    const float offset = ui.left_press_origin.x - r.x - center;
+                    const bool grabbed = std::fabs(offset) <= thumb_sz * hover_scale * .5f;
+                    // Keep the grab offset in pixels. A stationary thumb must not re-snap the caller's value.
+                    ui.scrub_value = grabbed ? offset : 0.f;
+                    seek = !grabbed || pointer_pos().x != ui.left_press_origin.x;
+                }
+                if (seek && rail.travel != 0.f) {
+                    const float x = pointer_pos().x - r.x - ui.scrub_value;
+                    const float t = clamp_range((x - rail.start) / rail.travel, 0.f, 1.f);
+                    *value = desktop_snap(lo + (hi - lo) * t, lo, hi, step);
+                }
+            } else if (is_slider) {
                 const Rect r = element_bounds(id);
                 if (r.w > 0) {
                     const float norm = clamp_range((pointer_pos().x - r.x) / r.w, 0.0f, 1.0f);
@@ -148,7 +177,6 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
 
     if (is_slider && track_opts) {
         const float track_h = (std::isfinite(track_opts->track_height_px) && track_opts->track_height_px > 0.0f) ? track_opts->track_height_px : 4.0f;
-        const float thumb_sz = (std::isfinite(track_opts->thumb_size_px) && track_opts->thumb_size_px > 0.0f) ? track_opts->thumb_size_px : 14.0f;
         const Color track_col = resolve_theme_color(track_opts->track_color, thm.surface_control);
         const Color thumb_base = resolve_theme_color(track_opts->thumb_color, Color::white());
         const Color thumb_col = disabled ? Color::lerp_oklab(thumb_base, thm.surface_disabled, 0.4f) : thumb_base;
@@ -159,8 +187,7 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
         const bool prs = !disabled && (pressed(id) || active(id));
         if (hov || prs) set_cursor(Cursor::Hand);
 
-        const auto feedback = disabled ? InteractionFeedback{} : interaction_feedback(id);
-        const float thumb_scale = 1.f + .12f * feedback.hover - .16f * feedback.press;
+        const float thumb_scale = hover_scale - .16f * feedback.press;
         const float track_area_h = std::fmax(thumb_sz + 6.0f, 18.0f);
         const float total_h = has_header ? std::fmax(height, track_area_h + 16.0f) : std::fmax(height, track_area_h);
 
@@ -212,11 +239,8 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
                 if (tr.w <= 0.0f || tr.h <= 0.0f) return;
                 const float cy = tr.h * 0.5f;
                 const float eff_thumb = p.thumb_sz * p.thumb_scale;
-                const float half_base = p.thumb_sz * 0.5f;
-                const float travel = std::fmax(0.0f, tr.w - p.thumb_sz);
-                const float cx = p.rtl
-                    ? (tr.w - half_base - p.fraction * travel)
-                    : (half_base + p.fraction * travel);
+                const auto rail = slider_rail(tr.w, p.thumb_sz, p.rtl);
+                const float cx = rail.start + p.fraction * rail.travel;
                 const Corners tr_rad = Corners::all(p.track_h * 0.5f);
                 draw_rect({.rect={0.0f, cy - p.track_h * 0.5f, tr.w, p.track_h}, .fill=p.track_col, .radius=tr_rad});
                 if (p.rtl) {
