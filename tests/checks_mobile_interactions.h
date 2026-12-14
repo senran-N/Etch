@@ -306,6 +306,27 @@ inline bool verify_mobile_interactions() noexcept {
     check(scroll_overscroll(multiline).y < 0.0f, "a multiline input rubber-bands its text");
     touch(SDL_EVENT_FINGER_CANCELED, 1, 30, 55);
     multiline_frame();
+
+    // A 14px thumb on a 254px track travels 240px. The first 5px must count in either frame order.
+    for (bool batched : {false, true}) {
+        float value = 50;
+        const auto slider_frame = [&] {
+            begin();
+            const bool changed = slider({.id = 0x9189u, .value = &value, .max_value = 100, .step = 1,
+                .width = Sizing::fixed(254), .height_px = 40, .thumb_size_px = 14, .show_value = false});
+            end_frame(ctx);
+            return changed;
+        };
+        slider_frame();
+        touch(SDL_EVENT_FINGER_DOWN, 1, 127, 20);
+        if (!batched) check(!slider_frame() && value == 50, "touching the thumb keeps its value");
+        touch(SDL_EVENT_FINGER_MOTION, 1, 132, 20);
+        check(slider_frame() && value == 52, "slider counts motion since finger down");
+        touch(SDL_EVENT_FINGER_MOTION, 1, 139, 20);
+        check(slider_frame() && value == 55, "slider keeps the original grab point");
+        touch(SDL_EVENT_FINGER_UP, 1, 139, 20);
+        check(!slider_frame() && value == 55, "finger release keeps the dragged value");
+    }
     destroy_context(ctx);
     return ok;
 }
