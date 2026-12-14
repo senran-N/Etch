@@ -1984,7 +1984,13 @@ struct TableStackEntry {
     Color row_bg = {};
     bool row_open = false; bool cell_open = false;
 };
-struct ModalFocusScope { uint32_t id = 0; uint32_t restore = 0; uint32_t seen = 0; };
+struct ModalFocusScope {
+    uint32_t id = 0;
+    uint32_t restore = 0;
+    uint32_t seen = 0;
+    uint32_t container = 0;
+    uint32_t pending_dismiss_focus = 0;
+};
 
 inline constexpr uint32_t kVarListChunkSize = 256u;
 struct VarVirtualListCache {
@@ -2218,6 +2224,7 @@ struct WindowUiState {
     uint32_t focus_restore_stack[16] = {};
     uint32_t focus_restore_depth = 0;
     uint32_t modal_scope = 0;
+    uint32_t blocked_press_focus = 0;
     bool modal_needs_focus = false;
     bool os_dragging = false;
     bool has_os_drop_pos = false;

@@ -11,6 +11,7 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+- Keep focus on the field clicked to dismiss a popover, so typing works immediately without a second click.
 - Keep the focused control in view when Tab or Shift+Tab moves through a scrollable form, including nested scroll areas.
 - Save headless PNG screenshots at the requested UTF-8 path on Windows. Non-ASCII filenames could previously be garbled, and existing directories with non-ASCII names could fail to open.
 - Keep the caret on the clicked side of a writing-direction boundary. Arrow keys now move through embedded words and numbers without jumping backward or collapsing both ends of the selection to the same position.
