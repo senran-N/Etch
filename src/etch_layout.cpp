@@ -1531,6 +1531,12 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->popup_menu_items.clear();
     ctx->active_ui->prev_top_modal_id = ctx->active_ui->top_modal_id;
     ctx->active_ui->top_modal_id = 0u;
+    ctx->active_ui->prev_external_overlay_count = ctx->active_ui->external_overlay_count;
+    if (ctx->active_ui->external_overlay_count > 0u) {
+        std::memcpy(ctx->active_ui->prev_external_overlays, ctx->active_ui->external_overlays,
+                    size_t(ctx->active_ui->external_overlay_count) * sizeof(WindowUiState::ExternalOverlay));
+    }
+    ctx->active_ui->external_overlay_count = 0u;
     ctx->active_ui->id_stack_depth = 0u;
     ctx->active_ui->id_stack_overflow = 0u;
     ctx->active_ui->sheet_depth = 0u;
@@ -3114,6 +3120,9 @@ void text_spans(std::span<const TextSpan> spans, const RichTextDesc& desc) noexc
             if (WidgetState* ws = state_map_get_or_insert(*ctx->active_ui, sp.id)) {
                 ws->is_user_element = true;
                 ws->is_text_span = true;
+                ws->focus_scope = (ctx->active_ui->modal_scope && focus_scope_contains(*ctx->active_ui, ctx->active_ui->modal_scope))
+                    ? ctx->active_ui->modal_scope
+                    : ctx->active_ui->focus_scope;
             }
         }
 
@@ -3799,6 +3808,30 @@ bool screen_to_element_local(uint32_t element_id, Vec2 screen_pos, Vec2* out_loc
     return true;
 }
 
+bool find_span_hitbox_bounds(const WindowUiState& ui, uint32_t element_id, Rect* out_rect) noexcept {
+    if (!out_rect || element_id == 0u || ui.hitboxes.count == 0u) return false;
+    if ((ui.span_hitbox_bloom & (1ull << (hash_u32(element_id) & 63u))) == 0u) return false;
+    bool found = false;
+    float min_x = 0.0f, min_y = 0.0f, max_x = 0.0f, max_y = 0.0f;
+    for (uint32_t i = 0u; i < ui.hitboxes.count; ++i) {
+        const HitboxEntry& h = ui.hitboxes.data[i];
+        if (!h.is_text_span || h.id != element_id) continue;
+        const Rect& r = h.layout_rect;
+        if (!found) {
+            min_x = r.x; min_y = r.y; max_x = r.x + r.w; max_y = r.y + r.h;
+            found = true;
+        } else {
+            if (r.x < min_x) min_x = r.x;
+            if (r.y < min_y) min_y = r.y;
+            if (r.x + r.w > max_x) max_x = r.x + r.w;
+            if (r.y + r.h > max_y) max_y = r.y + r.h;
+        }
+    }
+    if (!found) return false;
+    *out_rect = Rect{ min_x, min_y, max_x - min_x, max_y - min_y };
+    return true;
+}
+
 Rect element_bounds(uint32_t element_id) noexcept {
     Context* ctx = current_context();
     if (!ctx || !ctx->active_ui->layout || element_id == 0u) {
@@ -3806,56 +3839,15 @@ Rect element_bounds(uint32_t element_id) noexcept {
     }
     if (const WidgetState* ws = state_map_find(&ctx->active_ui->states, element_id)) {
         if (ws->is_text_span) {
-            bool found = false;
-            float min_x = 0.0f;
-            float min_y = 0.0f;
-            float max_x = 0.0f;
-            float max_y = 0.0f;
-            for (uint32_t i = 0u; i < ctx->active_ui->hitboxes.count; ++i) {
-                const HitboxEntry& h = ctx->active_ui->hitboxes.data[i];
-                if (!h.is_text_span || h.id != element_id) {
-                    continue;
-                }
-                const Rect& r = h.layout_rect;
-                if (!found) {
-                    min_x = r.x;
-                    min_y = r.y;
-                    max_x = r.x + r.w;
-                    max_y = r.y + r.h;
-                    found = true;
-                } else {
-                    if (r.x < min_x) min_x = r.x;
-                    if (r.y < min_y) min_y = r.y;
-                    if (r.x + r.w > max_x) max_x = r.x + r.w;
-                    if (r.y + r.h > max_y) max_y = r.y + r.h;
-                }
-            }
-            return found ? Rect{ min_x, min_y, max_x - min_x, max_y - min_y } : Rect{};
+            Rect span_rect = {};
+            return find_span_hitbox_bounds(*ctx->active_ui, element_id, &span_rect) ? span_rect : Rect{};
         }
     }
     bool found = false;
     const Rect b = layout_engine_bounds(ctx->active_ui->layout, element_id, &found);
     if (found) return b;
-    if (ctx->active_ui->has_lazy_selectable &&
-        (ctx->active_ui->span_hitbox_bloom & (1ull << (hash_u32(element_id) & 63u))) != 0u)
-    {
-        float min_x = 0.0f, min_y = 0.0f, max_x = 0.0f, max_y = 0.0f;
-        for (uint32_t i = 0u; i < ctx->active_ui->hitboxes.count; ++i) {
-            const HitboxEntry& h = ctx->active_ui->hitboxes.data[i];
-            if (!h.is_text_span || h.id != element_id) continue;
-            const Rect& r = h.layout_rect;
-            if (!found) {
-                min_x = r.x; min_y = r.y; max_x = r.x + r.w; max_y = r.y + r.h;
-                found = true;
-            } else {
-                if (r.x < min_x) min_x = r.x;
-                if (r.y < min_y) min_y = r.y;
-                if (r.x + r.w > max_x) max_x = r.x + r.w;
-                if (r.y + r.h > max_y) max_y = r.y + r.h;
-            }
-        }
-        return found ? Rect{ min_x, min_y, max_x - min_x, max_y - min_y } : Rect{};
-    }
+    Rect span_rect = {};
+    if (find_span_hitbox_bounds(*ctx->active_ui, element_id, &span_rect)) return span_rect;
     return {};
 }
 

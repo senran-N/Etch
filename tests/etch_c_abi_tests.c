@@ -2557,6 +2557,11 @@ int main(void) {
         const EtchFuzzyMatchResult fmr = etch_fuzzy_match(ETCH_STR_LIT("op"), ETCH_STR_LIT("open_panel"), fpos, 4u);
         uint32_t fpos_wb[4] = {0};
         const EtchFuzzyMatchResult fmr_wb = etch_fuzzy_match(ETCH_STR_LIT("os"), ETCH_STR_LIT("open_settings"), fpos_wb, 4u);
+        uint32_t fpos_cl[1] = {0};
+        const EtchFuzzyMatchResult fmr_cl = etch_fuzzy_match(ETCH_STR_LIT("abc"), ETCH_STR_LIT("a1b2c3"), fpos_cl, 1u);
+        const EtchFuzzyMatchResult fmr_cjk = etch_fuzzy_match(ETCH_STR_LIT("\xE5\x8C\x97"), ETCH_STR_LIT("\xE5\xA4\xA7\xE5\x8C\x85\xE4\xB8\x97"), NULL, 0u);
+        etch_register_overlay(etch_id("c_r3_ov"), 240, true);
+        if (!(fmr_cl.matched && fmr_cl.match_count == 1u && !fmr_cjk.matched)) ok_ade_c99 = false;
 
         const uint32_t dkid = etch_id("c_ade_dock");
         const uint32_t dl = etch_dock_reset_root(dkid);

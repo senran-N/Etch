@@ -1619,8 +1619,18 @@ bool should_close_popover(uint32_t popover_id, uint32_t trigger_id) noexcept {
     if (!seen_prev_frame) {
         return false;
     }
+    auto drop_overlay = [&]() noexcept {
+        auto& u = *ctx->active_ui;
+        for (uint32_t i = 0u; i < u.external_overlay_count; ++i) {
+            if (u.external_overlays[i].id == popover_id) {
+                u.external_overlays[i] = u.external_overlays[--u.external_overlay_count];
+                break;
+            }
+        }
+    };
     if (consume_back_button(ctx) ||
         (!ctx->active_ui->frame_escape_consumed_by_ime && consume_key_pressed(SDLK_ESCAPE, false))) {
+        drop_overlay();
         return true;
     }
     if (!ctx->active_ui->left_pressed_this_frame && !ctx->active_ui->right_pressed_this_frame) {
@@ -1643,6 +1653,7 @@ bool should_close_popover(uint32_t popover_id, uint32_t trigger_id) noexcept {
         auto& scope = ui.modal_scopes[ui.modal_count - 1];
         if (scope.id == popover_id || scope.container == popover_id) scope.pending_dismiss_focus = ui.blocked_press_focus;
     }
+    drop_overlay();
     return true;
 }
 

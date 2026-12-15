@@ -294,6 +294,9 @@ bool replay_cached_hitboxes(Context* ctx, const SubtreeCacheEntry& entry,
                     ctx->frame_arena.rewind(mark);
                     return false;
                 }
+                if (h.is_text_span && h.id != 0u) {
+                    ui.span_hitbox_bloom |= (1ull << (hash_u32(h.id) & 63u));
+                }
                 parent = h.paint_order;
                 const uint32_t next = indices[head];
                 indices[head] = parent;
@@ -814,7 +817,14 @@ void end_frame(Context* ctx_arg) noexcept {
                         } else {
                             bool found = false;
                             const Rect bb = layout_engine_bounds(le, b->elem_id, &found);
-                            if (found) rec.node.bounds = bb;
+                            if (found) {
+                                rec.node.bounds = bb;
+                            } else {
+                                Rect sb = {};
+                                if (find_span_hitbox_bounds(*ctx->active_ui, rec.node.id, &sb)) {
+                                    rec.node.bounds = sb;
+                                }
+                            }
                         }
                         rec.parent_rel = (b->parent && b->parent->index >= a_start && b->parent->index < a_end)
                             ? (b->parent->index - a_start)
@@ -948,7 +958,9 @@ void end_frame(Context* ctx_arg) noexcept {
                         h.z_index = cmd->z_index;
                         h.clip_radius = std::fabs(cur_clip.radius) / dpi;
                     }
-                    ctx->active_ui->hitboxes.push(h);
+                    if (ctx->active_ui->hitboxes.push(h) && h.is_text_span && h.id != 0u) {
+                        ctx->active_ui->span_hitbox_bloom |= (1ull << (hash_u32(h.id) & 63u));
+                    }
                 }
                 meta->a11y_delta = {dx_logical, dy_logical};
                 ++ctx->active_ui->cached_subtree_hits;

@@ -98,7 +98,13 @@ Rect a11y_live_bounds(WindowUiState& ui, const A11yBuild& build) noexcept {
         bool found = false;
         const Rect box = layout_engine_bounds(ui.layout, build.elem_id, &found);
         if (found) return box;
-        if (const auto* ws = state_map_find(&ui.states, build.node.id)) return ws->last_box_logical;
+        if (const auto* ws = state_map_find(&ui.states, build.node.id)) {
+            if (!ws->is_text_span && (ws->last_box_logical.w > 0.0f || ws->last_box_logical.h > 0.0f)) {
+                return ws->last_box_logical;
+            }
+        }
+        Rect span_rect = {};
+        if (find_span_hitbox_bounds(ui, build.node.id, &span_rect)) return span_rect;
     }
     return build.node.bounds;
 }

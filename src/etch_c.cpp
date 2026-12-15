@@ -2799,6 +2799,7 @@ ETCH_API bool etch_begin_modal(const EtchModalDesc* desc) {
                               desc->z_index});
 }
 ETCH_API void etch_end_modal(void) { etch::end_modal(); }
+ETCH_API void etch_register_overlay(uint32_t element_id, int16_t z_index, bool blocks_escape) { etch::register_overlay(element_id, z_index, blocks_escape); }
 ETCH_API bool etch_combo_box(const EtchComboBoxDesc* desc) {
     if (!desc) return false;
     return etch::combo_box({desc->id, to_cpp(desc->label), desc->selected_index,

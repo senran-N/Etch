@@ -1374,7 +1374,88 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
             const FuzzyMatchResult fm_weak = fuzzy_match(str_lit("gws"), str_lit("agxwxsz"), nullptr, 0u);
             const FuzzyMatchResult fm_miss = fuzzy_match(str_lit("xyz"), str_lit("git_worktree_sync"), nullptr, 0u);
             check(fm_good.matched && fm_good.match_count == 3u && fpos[0] == 0u && fpos[1] == 4u && fpos[2] == 13u &&
-                  fm_weak.matched && fm_good.score > fm_weak.score && !fm_miss.matched, __LINE__);
+                  fm_weak.matched && fm_weak.match_count == 0u && fm_good.score > fm_weak.score && !fm_miss.matched, __LINE__);
+
+            // R3-02: UTF-8 codepoint fuzzy_match prevents CJK cross-char byte collisions and clamps match_count.
+            {
+                uint32_t cpos[8] = {99u, 99u, 99u, 99u, 99u, 99u, 99u, 99u};
+                const FuzzyMatchResult fm_cjk_false = fuzzy_match(
+                    str_lit("\xE5\x8C\x97"),
+                    str_lit("\xE5\xA4\xA7\xE5\x8C\x85\xE4\xB8\x97"),
+                    cpos, 8u);
+                check(!fm_cjk_false.matched && fm_cjk_false.match_count == 0u, __LINE__);
+                const FuzzyMatchResult fm_cjk_hit = fuzzy_match(
+                    str_lit("\xE5\x8C\x97\xE7\x81\xAF"),
+                    str_lit("\xE5\x8C\x97\xE5\x8E\x85\xE5\x90\x8A\xE7\x81\xAF\xE9\x97\xAA\xE7\x83\x81"),
+                    cpos, 8u);
+                check(fm_cjk_hit.matched && fm_cjk_hit.match_count == 2u && cpos[0] == 0u && cpos[1] == 9u, __LINE__);
+                uint32_t small_pos[2] = {77u, 77u};
+                const FuzzyMatchResult fm_clamped = fuzzy_match(str_lit("abc"), str_lit("a1b2c3"), small_pos, 2u);
+                check(fm_clamped.matched && fm_clamped.match_count == 2u && small_pos[0] == 0u && small_pos[1] == 2u, __LINE__);
+            }
+
+            // R3-06: text_input capacity truncation preserves whole UAX #29 grapheme clusters,
+            // and password inputs ignore Ctrl+X instead of silently clearing text.
+            {
+                auto send_txt = [&](const char* s) {
+                    SDL_Event ev{};
+                    ev.type = SDL_EVENT_TEXT_INPUT;
+                    ev.text.text = s;
+                    process_event(test, ev);
+                };
+                char ebuf[10] = "a";
+                const uint32_t eid_em = id("r3_cap_emoji");
+                begin_frame(test, {.viewport_w = 400, .viewport_h = 200});
+                request_focus(eid_em);
+                text_input({.id = eid_em, .buffer = ebuf, .capacity = sizeof(ebuf), .width = Sizing::fixed(200)});
+                end_frame(test);
+                send_txt("\xF0\x9F\x91\xA9\xF0\x9F\x8F\xBD\xE2\x80\x8D\xF0\x9F\x94\xAC");
+                begin_frame(test, {.viewport_w = 400, .viewport_h = 200});
+                const TextInputResult er = text_input({.id = eid_em, .buffer = ebuf, .capacity = sizeof(ebuf), .width = Sizing::fixed(200)});
+                end_frame(test);
+                check(er.byte_length == 1u && std::strcmp(ebuf, "a") == 0, __LINE__);
+                // Partial ASCII prefix + CRLF/control filtering before an overflowing grapheme cluster keeps the valid prefix.
+                char pfx[10] = "a";
+                const uint32_t eid_pfx = id("r3_cap_pfx");
+                begin_frame(test, {.viewport_w = 400, .viewport_h = 200});
+                request_focus(eid_pfx);
+                text_input({.id = eid_pfx, .buffer = pfx, .capacity = sizeof(pfx), .width = Sizing::fixed(200)});
+                end_frame(test);
+                send_txt("bc\r\x01\xF0\x9F\x91\xA9\xF0\x9F\x8F\xBD\xE2\x80\x8D\xF0\x9F\x94\xAC");
+                begin_frame(test, {.viewport_w = 400, .viewport_h = 200});
+                const TextInputResult pfxr = text_input({.id = eid_pfx, .buffer = pfx, .capacity = sizeof(pfx), .width = Sizing::fixed(200)});
+                end_frame(test);
+                check(pfxr.byte_length == 3u && std::strcmp(pfx, "abc") == 0, __LINE__);
+
+                char fbuf[7] = "a";
+                const uint32_t eid_fl = id("r3_cap_flag");
+                begin_frame(test, {.viewport_w = 400, .viewport_h = 200});
+                request_focus(eid_fl);
+                text_input({.id = eid_fl, .buffer = fbuf, .capacity = sizeof(fbuf), .width = Sizing::fixed(200)});
+                end_frame(test);
+                send_txt("\xF0\x9F\x87\xA8\xF0\x9F\x87\xB3");
+                begin_frame(test, {.viewport_w = 400, .viewport_h = 200});
+                const TextInputResult fr = text_input({.id = eid_fl, .buffer = fbuf, .capacity = sizeof(fbuf), .width = Sizing::fixed(200)});
+                end_frame(test);
+                check(fr.byte_length == 1u && std::strcmp(fbuf, "a") == 0, __LINE__);
+
+                char pbuf[32] = "secret123";
+                const uint32_t eid_pw = id("r3_pwd_cut");
+                begin_frame(test, {.viewport_w = 400, .viewport_h = 200});
+                request_focus(eid_pw);
+                text_input({.id = eid_pw, .buffer = pbuf, .capacity = sizeof(pbuf), .width = Sizing::fixed(200), .password = true});
+                end_frame(test);
+                FrameDesc kf{};
+                kf.viewport_w = 400; kf.viewport_h = 200; kf.key_pressed_code = SDLK_A; kf.key_mods = Mod_Ctrl;
+                begin_frame(test, kf);
+                text_input({.id = eid_pw, .buffer = pbuf, .capacity = sizeof(pbuf), .width = Sizing::fixed(200), .password = true});
+                end_frame(test);
+                kf.key_pressed_code = SDLK_X;
+                begin_frame(test, kf);
+                const TextInputResult pr = text_input({.id = eid_pw, .buffer = pbuf, .capacity = sizeof(pbuf), .width = Sizing::fixed(200), .password = true});
+                end_frame(test);
+                check(pr.byte_length == 9u && std::strcmp(pbuf, "secret123") == 0, __LINE__);
+            }
 
             // 5. DockPane pinned / dirty / badge / focused_leaf
             const uint32_t dk = id("e18_dock");
