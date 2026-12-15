@@ -11,6 +11,10 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-15
+
+Patch release (`ETCH_ABI_VERSION = 1`).
+
 - Add `etch_register_overlay` / `etch::register_overlay` so custom floating overlays participate in modal/sheet Escape and backdrop arbitration, and automatically lift `begin_popup` z-index above enclosing modals.
 - Decode full UTF-8 codepoints in `etch_fuzzy_match` / `etch::fuzzy_match` so multi-byte queries never false-match across byte boundaries, and clamp `match_count` to the actual positions written into `out_positions`.
 - Truncate `etch_text_input` insertions at full UAX #29 grapheme cluster boundaries when approaching buffer capacity, and ignore `Ctrl+X` in password fields to match the disabled Cut context-menu item.
