@@ -11,6 +11,10 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-15
+
+Patch release (`ETCH_ABI_VERSION = 1`).
+
 - Keep padded `VirtualList` targets fully visible when `virtual_list_scroll_to_row` aligns to `Top`, `Center`, or `Bottom`, and include all rows intersecting the outer clip even with zero overscan.
 - Add `TreeNodeDesc::disabled` and `etch_begin_tree_node_ex` so disabled tree rows clear focus, ignore pointer/keyboard/accessibility activation, and report `A11yState_Disabled`.
 - Avoid redundant `hb_font_get_glyph_extents` queries during Slug glyph outline extraction, eliminating HarfBuzz's cold COLR table sanitization stall on first emoji render.
