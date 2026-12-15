@@ -674,7 +674,10 @@ bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Ancho
         .anchor_element = attached ? attach_elem_anchor : Anchor::TopLeft,
         .anchor_parent = attached ? attach_parent_anchor : Anchor::TopLeft,
         .floating_offset = attached ? attach_offset : pop->anchor,
-        .z_index = d.z_index,
+        .z_index = (ui.modal_depth > 0u && d.z_index <= ui.modal_z_stack[ui.modal_depth - 1u])
+            ? static_cast<int16_t>((int32_t(ui.modal_z_stack[ui.modal_depth - 1u]) + 20) > 32700
+                ? 32700 : (int32_t(ui.modal_z_stack[ui.modal_depth - 1u]) + 20))
+            : d.z_index,
         .backdrop_blur = b_blur, .clamp_to_viewport = true, .top_rim_alpha = 0.08f,
         .flip_on_overflow = d.flip_on_overflow,
         .elevation = use_elev ? Elevation::Lg : Elevation::None,
@@ -1192,22 +1195,58 @@ void set_tooltip(uint32_t target, const TooltipDesc& d) noexcept {
     end_box();
 }
 void set_tooltip(uint32_t target, Str text_value) noexcept {set_tooltip(target,TooltipDesc{.text=text_value});}
+void register_overlay(uint32_t element_id, int16_t z_index, bool blocks_escape) noexcept {
+    Context* ctx = current_context();
+    if (!ctx || !ctx->in_frame || !ctx->active_ui || element_id == 0u) return;
+    auto& ui = *ctx->active_ui;
+    for (uint32_t i = 0u; i < ui.external_overlay_count; ++i) {
+        if (ui.external_overlays[i].id == element_id) {
+            if (z_index > ui.external_overlays[i].z_index) ui.external_overlays[i].z_index = z_index;
+            ui.external_overlays[i].blocks_escape = ui.external_overlays[i].blocks_escape || blocks_escape;
+            return;
+        }
+    }
+    if (ui.external_overlay_count < 16u) {
+        ui.external_overlays[ui.external_overlay_count++] = {element_id, z_index, blocks_escape};
+    } else if (blocks_escape) {
+        // Never allow non-blocking notices (e.g. Toasts) to evict Escape-blocking overlays.
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            if (!ui.external_overlays[i].blocks_escape) {
+                ui.external_overlays[i] = {element_id, z_index, blocks_escape};
+                return;
+            }
+        }
+    }
+}
 bool begin_modal(const ModalDesc& d) noexcept {
     if(!desktop_frame(d.id) || !d.open || !*d.open || !std::isfinite(d.width_px) || d.width_px<=0 || current_context()->active_ui->modal_depth >= 32u) return false;
     const Theme& thm = active_theme(current_context());
     auto& ui=*current_context()->active_ui;const uint32_t backdrop=id_index(d.id,0x2306);
+    const int32_t raw_z = int32_t(d.z_index) + int32_t(ui.modal_depth * 4u);
+    const int16_t z = static_cast<int16_t>(raw_z > 32700 ? 32700 : (raw_z < -32700 ? -32700 : raw_z));
+    const Vec2 press_pt = ui.left_pressed_this_frame ? ui.left_press_pos : pointer_pos();
     bool over_popup = false;
-    for (uint32_t i=0;i<ui.popup_count;++i) over_popup |= element_bounds(ui.popups[i].id).contains(pointer_pos());
+    bool has_blocking_overlay = (ui.popup_count > 0u);
+    for (uint32_t i=0;i<ui.popup_count;++i) over_popup |= element_bounds(ui.popups[i].id).contains(press_pt);
+    for (uint32_t i=0;i<ui.prev_external_overlay_count;++i) {
+        const auto& ov = ui.prev_external_overlays[i];
+        if (ov.z_index >= z) {
+            if (ov.blocks_escape) has_blocking_overlay = true;
+            if (element_bounds(ov.id).contains(press_pt)) over_popup = true;
+        }
+    }
     const bool is_top = (ui.prev_top_modal_id == 0u || ui.prev_top_modal_id == d.id);
-    const bool esc_dismiss = is_top && ui.popup_count==0 && d.dismiss_on_escape && (consume_back_button() || (!ui.frame_escape_consumed_by_ime && consume_key_pressed(SDLK_ESCAPE)));
-    const bool backdrop_dismiss = is_top && !over_popup && d.dismiss_on_backdrop && ui.left_pressed_this_frame && element_bounds(backdrop).contains(pointer_pos()) && !element_bounds(d.id).contains(pointer_pos());
+    const bool esc_dismiss = is_top && !has_blocking_overlay && d.dismiss_on_escape && (consume_back_button() || (!ui.frame_escape_consumed_by_ime && consume_key_pressed(SDLK_ESCAPE)));
+    const bool backdrop_hit = (ui.hitboxes.count > 0u)
+        ? hitbox_point_reaches_id(ui.hitboxes.data, ui.hitboxes.count, backdrop, press_pt)
+        : element_bounds(backdrop).contains(press_pt);
+    const bool backdrop_dismiss = is_top && !over_popup && !has_blocking_overlay && d.dismiss_on_backdrop && ui.left_pressed_this_frame && backdrop_hit && !element_bounds(d.id).contains(press_pt);
     if(esc_dismiss || backdrop_dismiss) {
         if(backdrop_dismiss) ui.left_pressed_this_frame=false;
         *d.open=false;request_redraw(current_context());return false;
     }
     if(a11y_take(d.id,A11yAction::Dismiss)){*d.open=false;return false;}
     ui.top_modal_id=d.id;
-    const int16_t z = static_cast<int16_t>(d.z_index + static_cast<int16_t>(ui.modal_depth * 4u));
     const float dpi = ui.dpi_scale > 0.0f ? ui.dpi_scale : 1.0f;
     begin_box({.id=backdrop,.width=Sizing::fixed(float(ui.viewport_w)/dpi),.height=Sizing::fixed(float(ui.viewport_h)/dpi),.background=resolve_theme_color(d.backdrop_color,thm.backdrop),.attach_to=AttachTo::Root,.anchor_parent=Anchor::TopLeft,.z_index=z});
     begin_focus_scope(d.id,true);
@@ -1216,10 +1255,11 @@ bool begin_modal(const ModalDesc& d) noexcept {
         .padding=headless ? Padding::all(0.0f) : Padding::all(18.0f),.gap=headless ? 0.0f : 12.0f,
         .background=resolve_theme_color(d.background,thm.bg_popup),.border_color=resolve_theme_color(d.border_color,thm.border_control),.border_width=1,
         .radius=resolve_theme_corners(d.radius,Corners::all(thm.radius_panel_px)),.clip_children=headless,
-        .attach_to=AttachTo::Parent,.anchor_element=Anchor::Center,.anchor_parent=Anchor::Center,.z_index=static_cast<int16_t>(z+1),.clamp_to_viewport=true,
+        .attach_to=AttachTo::Parent,.anchor_element=Anchor::Center,.anchor_parent=Anchor::Center,.z_index=static_cast<int16_t>(int32_t(z) < 32766 ? int32_t(z) + 1 : 32766),.clamp_to_viewport=true,
         .continuous_corners=true,.top_rim_alpha=0.08f,.elevation=Elevation::Xl});
     a11y_semantic(d.id,A11yRole::Dialog,d.title,A11yState_Modal,64u);
     if (!headless) desktop_label(d.title,16,kFontSemiBold);
+    ui.modal_z_stack[ui.modal_depth] = z;
     ++ui.modal_depth;return true;
 }
 void end_modal() noexcept {if(current_context() && current_context()->in_frame && current_context()->active_ui->modal_depth > 0u) {

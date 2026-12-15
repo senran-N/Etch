@@ -2529,6 +2529,7 @@ void set_tooltip(uint32_t target_id, const TooltipDesc& desc) noexcept;
 void set_tooltip(uint32_t target_id, Str text) noexcept;
 bool begin_modal(const ModalDesc& desc) noexcept;
 void end_modal() noexcept;
+void register_overlay(uint32_t element_id, int16_t z_index, bool blocks_escape = true) noexcept;
 bool combo_box(const ComboBoxDesc& desc) noexcept;
 void open_popup(uint32_t popup_id, Vec2 anchor_pos = {NAN,NAN}) noexcept;
 void close_popup(uint32_t popup_id = 0) noexcept;

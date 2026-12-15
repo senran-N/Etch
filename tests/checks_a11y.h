@@ -678,5 +678,91 @@ static bool verify_a11y_checks(etch::Context* restore) noexcept {
         check(retry_hits == 2u + accepted_extra, __LINE__);
     }
 
+    // R3-08: a11y nodes emitted for rich text spans resolve their screen bounds from span hitboxes.
+    {
+        const uint32_t sp_id = id("r3_inline_link_span");
+        const TextSpan spans[2] = {
+            {.text = str_lit("See "), .color = Color::rgb_hex(0x111111)},
+            {.text = str_lit("OpenDocs"), .color = Color::rgb_hex(0x2563EB), .underline = true, .id = sp_id},
+        };
+        RichTextDesc rtd{};
+        rtd.id = id("r3_inline_para");
+        rtd.font_size_px = 14.0f;
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 160});
+        begin_box({.width = Sizing::fixed(360), .height = Sizing::fixed(100), .padding = Padding::all(12)});
+        text_spans(spans, rtd);
+        emit_a11y_node(sp_id, A11yRole::Link, str_lit("OpenDocs"), str_lit("https://example.com"),
+                       A11yState_None, a11y_action_bit(A11yAction::Press), 0.0f, {});
+        end_box();
+        end_frame(ctx);
+        const A11yNode* lnk = find_a11y_node(sp_id, ctx);
+        check(lnk && lnk->role == A11yRole::Link && lnk->bounds.w > 20.0f && lnk->bounds.h > 10.0f && lnk->bounds.x > 0.0f, __LINE__);
+        // Verify cached_subtree hit frame preserves span_hitbox_bloom, element_bounds, and cached a11y bounds!
+        const uint32_t sub_id = id("r3_cached_span_sub");
+        const uint32_t csp_id = id("r3_cached_link_span");
+        const TextSpan cspans[2] = {
+            {.text = str_lit("Go "), .color = Color::rgb_hex(0x111111)},
+            {.text = str_lit("CachedLink"), .color = Color::rgb_hex(0x2563EB), .underline = true, .id = csp_id},
+        };
+        auto draw_cached = [&]() {
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 160});
+            begin_box({.width = Sizing::fixed(360), .height = Sizing::fixed(100), .padding = Padding::all(12)});
+            if (begin_cached_subtree(sub_id, 0xCAFEBABE1234ull)) {
+                RichTextDesc crtd{}; crtd.id = id("r3_cached_para"); crtd.font_size_px = 14.0f;
+                text_spans(cspans, crtd);
+                emit_a11y_node(csp_id, A11yRole::Link, str_lit("CachedLink"), str_lit("https://example.com/c"),
+                               A11yState_None, a11y_action_bit(A11yAction::Press), 0.0f, {});
+                end_cached_subtree();
+            }
+            end_box();
+            end_frame(ctx);
+        };
+        draw_cached(); // capture frame
+        draw_cached(); // cached hit frame
+        const Rect cb = element_bounds(csp_id);
+        const A11yNode* clnk = find_a11y_node(csp_id, ctx);
+        check(cb.w > 20.0f && cb.h > 10.0f && clnk && clnk->bounds.w > 20.0f && clnk->bounds.h > 10.0f, __LINE__);
+    }
+
+    // R3-01: register_overlay prevents begin_modal from stealing Escape when an inner overlay is open.
+    {
+        bool modal_open = true;
+        bool pop_open = true;
+        const uint32_t ov_mid = id("r3_modal_ov");
+        const uint32_t ov_pid = id("r3_inner_ov");
+        auto draw_ov = [&]() {
+            if (begin_modal({.id = ov_mid, .open = &modal_open, .title = str_lit("M"), .width_px = 300})) {
+                if (pop_open && consume_key_pressed(SDLK_ESCAPE, false)) pop_open = false;
+                if (pop_open) {
+                    register_overlay(ov_pid, 240, true);
+                    begin_box({.id = ov_pid, .width = Sizing::fixed(160), .height = Sizing::fixed(120),
+                               .attach_to = AttachTo::Root, .z_index = 240});
+                    end_box();
+                }
+                end_modal();
+            }
+        };
+        begin_frame(ctx, {.viewport_w = 480, .viewport_h = 320});
+        draw_ov();
+        end_frame(ctx);
+        begin_frame(ctx, {.viewport_w = 480, .viewport_h = 320, .key_pressed_code = SDLK_ESCAPE});
+        draw_ov();
+        end_frame(ctx);
+        check(modal_open && !pop_open, __LINE__);
+        begin_frame(ctx, {.viewport_w = 480, .viewport_h = 320, .key_pressed_code = SDLK_ESCAPE});
+        draw_ov();
+        end_frame(ctx);
+        check(!modal_open, __LINE__);
+        // Verify int16_t z_index saturation at extreme z=32760 never wraps negative.
+        bool hi_open = true;
+        const uint32_t hi_mid = id("r3_hi_z_modal");
+        begin_frame(ctx, {.viewport_w = 480, .viewport_h = 320});
+        if (begin_modal({.id = hi_mid, .open = &hi_open, .title = str_lit("HiZ"), .width_px = 260, .z_index = 32760})) {
+            end_modal();
+        }
+        end_frame(ctx);
+        check(hi_open && element_bounds(hi_mid).w > 100.0f, __LINE__);
+    }
+
     free_text_buffer(&document);destroy_context(ctx);set_current_context(restore);return ok;
 }

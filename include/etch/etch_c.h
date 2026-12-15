@@ -3260,6 +3260,7 @@ ETCH_API void etch_set_tooltip(uint32_t target_id, const EtchTooltipDesc* desc);
 ETCH_API void etch_set_tooltip_text(uint32_t target_id, EtchStr text);
 ETCH_API bool etch_begin_modal(const EtchModalDesc* desc);
 ETCH_API void etch_end_modal(void);
+ETCH_API void etch_register_overlay(uint32_t element_id, int16_t z_index, bool blocks_escape);
 ETCH_API bool etch_combo_box(const EtchComboBoxDesc* desc);
 ETCH_API void etch_open_popup(uint32_t popup_id, EtchVec2 anchor_pos);
 ETCH_API void etch_close_popup(uint32_t popup_id);

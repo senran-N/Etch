@@ -852,10 +852,17 @@ bool begin_sheet(const SheetDesc& d) noexcept {
     }
     if(d.snap_index) c->sheet_snap=*d.snap_index<d.snap_count ? *d.snap_index : d.snap_count-1;
     if(c->sheet_snap>=d.snap_count) c->sheet_snap=d.snap_count-1;
-    if(open_val && d.dismiss_on_escape && ui.popup_count==0u && ui.modal_count==0u && !ui.frame_escape_consumed_by_ime && consume_key_pressed(SDLK_ESCAPE,false)) {
+    bool has_blocking_overlay = (ui.popup_count > 0u);
+    for (uint32_t i = 0u; i < ui.prev_external_overlay_count; ++i) {
+        if (ui.prev_external_overlays[i].blocks_escape && ui.prev_external_overlays[i].z_index >= d.z_index) {
+            has_blocking_overlay = true;
+            break;
+        }
+    }
+    if(open_val && d.dismiss_on_escape && !has_blocking_overlay && ui.modal_count==0u && !ui.frame_escape_consumed_by_ime && consume_key_pressed(SDLK_ESCAPE,false)) {
         *d.open=false;open_val=false;request_redraw(ctx);
     }
-    if(open_val && d.dismiss_on_backdrop && clicked(scrim_id)) {
+    if(open_val && d.dismiss_on_backdrop && !has_blocking_overlay && clicked(scrim_id)) {
         *d.open=false;open_val=false;request_redraw(ctx);
     }
     const float pointer=d.edge==SheetEdge::Bottom ? ui.pointer_pos.y : ui.pointer_pos.x;

@@ -478,68 +478,126 @@ FuzzyMatchResult fuzzy_match(Str pattern, Str candidate, uint32_t* out_positions
     if (pattern.length == 0u) return {true, 0, 0u};
     if (!pattern.chars || !candidate.chars || candidate.length < pattern.length) return {};
 
-    const auto fold = [](char ch) noexcept -> unsigned char {
-        return (ch >= 'A' && ch <= 'Z') ? static_cast<unsigned char>(ch + ('a' - 'A')) : static_cast<unsigned char>(ch);
+    // Decode one UTF-8 scalar value; invalid bytes advance by 1 byte with a distinct sentinel range
+    // so arbitrary byte sequences never loop forever or false-match valid multi-byte characters.
+    const auto decode_utf8 = [](const char* s, uint32_t len, uint32_t pos, uint32_t* out_next) noexcept -> uint32_t {
+        const uint8_t b0 = static_cast<uint8_t>(s[pos]);
+        if (b0 < 0x80u) {
+            *out_next = pos + 1u;
+            return b0;
+        }
+        if ((b0 & 0xE0u) == 0xC0u && pos + 1u < len) {
+            const uint8_t b1 = static_cast<uint8_t>(s[pos + 1u]);
+            if ((b1 & 0xC0u) == 0x80u) {
+                const uint32_t cp = (uint32_t(b0 & 0x1Fu) << 6) | uint32_t(b1 & 0x3Fu);
+                if (cp >= 0x80u) { *out_next = pos + 2u; return cp; }
+            }
+        } else if ((b0 & 0xF0u) == 0xE0u && pos + 2u < len) {
+            const uint8_t b1 = static_cast<uint8_t>(s[pos + 1u]);
+            const uint8_t b2 = static_cast<uint8_t>(s[pos + 2u]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                const uint32_t cp = (uint32_t(b0 & 0x0Fu) << 12) | (uint32_t(b1 & 0x3Fu) << 6) | uint32_t(b2 & 0x3Fu);
+                if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) { *out_next = pos + 3u; return cp; }
+            }
+        } else if ((b0 & 0xF8u) == 0xF0u && pos + 3u < len) {
+            const uint8_t b1 = static_cast<uint8_t>(s[pos + 1u]);
+            const uint8_t b2 = static_cast<uint8_t>(s[pos + 2u]);
+            const uint8_t b3 = static_cast<uint8_t>(s[pos + 3u]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+                const uint32_t cp = (uint32_t(b0 & 0x07u) << 18) | (uint32_t(b1 & 0x3Fu) << 12) |
+                                    (uint32_t(b2 & 0x3Fu) << 6) | uint32_t(b3 & 0x3Fu);
+                if (cp >= 0x10000u && cp <= 0x10FFFFu) { *out_next = pos + 4u; return cp; }
+            }
+        }
+        *out_next = pos + 1u;
+        return 0x110000u | uint32_t(b0);
     };
-    const auto is_sep = [](char ch) noexcept -> bool {
-        return ch == '/' || ch == '\\' || ch == '_' || ch == '-' || ch == '.' || ch == ' ' || ch == ':';
+    const auto fold = [](uint32_t cp) noexcept -> uint32_t {
+        return (cp >= 'A' && cp <= 'Z') ? (cp + ('a' - 'A')) : cp;
     };
-    const auto is_upper = [](char ch) noexcept -> bool { return ch >= 'A' && ch <= 'Z'; };
-    const auto is_lower = [](char ch) noexcept -> bool { return ch >= 'a' && ch <= 'z'; };
+    const auto is_sep = [](uint32_t cp) noexcept -> bool {
+        return cp == '/' || cp == '\\' || cp == '_' || cp == '-' || cp == '.' || cp == ' ' || cp == ':';
+    };
+    const auto is_upper = [](uint32_t cp) noexcept -> bool { return cp >= 'A' && cp <= 'Z'; };
+    const auto is_lower = [](uint32_t cp) noexcept -> bool { return cp >= 'a' && cp <= 'z'; };
 
-    // Fast greedy pass with word-boundary lookahead so camelCase/path initials beat mid-word hits.
+    // Fast greedy UTF-8 codepoint pass with word-boundary lookahead so camelCase/path initials beat mid-word hits.
     uint32_t pi = 0u;
     uint32_t ci = 0u;
+    uint32_t ci_cp_idx = 0u;
+    uint32_t prev_cp_before_ci = 0u;
     int32_t score = 0;
-    uint32_t matched = 0u;
-    uint32_t prev_match = UINT32_MAX;
+    uint32_t written = 0u;
+    uint32_t prev_match_end = UINT32_MAX;
+    uint32_t prev_match_cp = UINT32_MAX;
     uint32_t consecutive = 0u;
 
     while (pi < pattern.length && ci < candidate.length) {
-        const unsigned char pc = fold(pattern.chars[pi]);
-        uint32_t chosen = UINT32_MAX;
+        uint32_t pnext = pi;
+        const uint32_t pcp = decode_utf8(pattern.chars, pattern.length, pi, &pnext);
+        const uint32_t pfold = fold(pcp);
+        const uint32_t rem_pat_bytes = pattern.length - pi;
+
+        uint32_t chosen_byte = UINT32_MAX;
+        uint32_t chosen_next = UINT32_MAX;
+        uint32_t chosen_cp_idx = 0u;
+        uint32_t chosen_cp_val = 0u;
         int32_t chosen_bonus = -10000;
 
-        for (uint32_t scan = ci; scan < candidate.length; ++scan) {
-            if (fold(candidate.chars[scan]) != pc) continue;
-            // Verify the remaining pattern still fits after `scan`.
-            if (candidate.length - scan < pattern.length - pi) break;
-            int32_t b = 0;
-            const bool is_consec = (prev_match != UINT32_MAX && scan == prev_match + 1u);
-            const bool at_start = (scan == 0u);
-            const bool after_sep = (scan > 0u && is_sep(candidate.chars[scan - 1u]));
-            const bool camel = (scan > 0u && is_upper(candidate.chars[scan]) && is_lower(candidate.chars[scan - 1u]));
-            if (at_start) b += 24;
-            if (after_sep) b += 20;
-            if (camel) b += 18;
-            if (is_consec) b += 16 + static_cast<int32_t>(consecutive < 8u ? consecutive * 3u : 24u);
-            if (candidate.chars[scan] == pattern.chars[pi]) b += 2;
-            const uint32_t gap = (prev_match == UINT32_MAX) ? scan : (scan - prev_match - 1u);
-            b -= static_cast<int32_t>(gap < 32u ? gap : 32u);
-            if (chosen == UINT32_MAX || b > chosen_bonus) {
-                chosen = scan;
-                chosen_bonus = b;
-                // Stop scanning early once we hit an optimal consecutive or boundary match.
-                if (is_consec || at_start || after_sep || camel) break;
+        uint32_t scan = ci;
+        uint32_t scan_cp_idx = ci_cp_idx;
+        uint32_t prev_cp = prev_cp_before_ci;
+        while (scan < candidate.length) {
+            // Remaining UTF-8 bytes of any matching codepoint sequence are always >= rem_pat_bytes
+            // because ASCII case folding preserves 1-byte length and non-ASCII matches identically.
+            if (candidate.length - scan < rem_pat_bytes) break;
+            uint32_t snext = scan;
+            const uint32_t ccp = decode_utf8(candidate.chars, candidate.length, scan, &snext);
+            if (fold(ccp) == pfold) {
+                int32_t b = 0;
+                const bool is_consec = (prev_match_end != UINT32_MAX && scan == prev_match_end);
+                const bool at_start = (scan == 0u);
+                const bool after_sep = (scan > 0u && is_sep(prev_cp));
+                const bool camel = (scan > 0u && is_upper(ccp) && is_lower(prev_cp));
+                if (at_start) b += 24;
+                if (after_sep) b += 20;
+                if (camel) b += 18;
+                if (is_consec) b += 16 + static_cast<int32_t>(consecutive < 8u ? consecutive * 3u : 24u);
+                if (ccp == pcp) b += 2;
+                const uint32_t gap = (prev_match_cp == UINT32_MAX) ? scan_cp_idx : (scan_cp_idx - prev_match_cp - 1u);
+                b -= static_cast<int32_t>(gap < 32u ? gap : 32u);
+                if (chosen_byte == UINT32_MAX || b > chosen_bonus) {
+                    chosen_byte = scan;
+                    chosen_next = snext;
+                    chosen_cp_idx = scan_cp_idx;
+                    chosen_cp_val = ccp;
+                    chosen_bonus = b;
+                    if (is_consec || at_start || after_sep || camel) break;
+                }
             }
+            prev_cp = ccp;
+            scan = snext;
+            ++scan_cp_idx;
         }
-        if (chosen == UINT32_MAX) return {};
-        if (prev_match != UINT32_MAX && chosen == prev_match + 1u) ++consecutive;
+        if (chosen_byte == UINT32_MAX) return {};
+        if (prev_match_end != UINT32_MAX && chosen_byte == prev_match_end) ++consecutive;
         else consecutive = 0u;
         score += 10 + chosen_bonus;
-        if (out_positions && matched < max_positions) {
-            out_positions[matched] = chosen;
+        if (out_positions && written < max_positions) {
+            out_positions[written++] = chosen_byte;
         }
-        ++matched;
-        prev_match = chosen;
-        ci = chosen + 1u;
-        ++pi;
+        prev_match_end = chosen_next;
+        prev_match_cp = chosen_cp_idx;
+        prev_cp_before_ci = chosen_cp_val;
+        ci = chosen_next;
+        ci_cp_idx = chosen_cp_idx + 1u;
+        pi = pnext;
     }
     if (pi < pattern.length) return {};
     // Slightly prefer tighter candidates.
     const uint32_t excess = candidate.length - pattern.length;
     score -= static_cast<int32_t>(excess < 64u ? excess : 64u);
-    return {true, score, matched};
+    return {true, score, written};
 }
 
 } // namespace etch

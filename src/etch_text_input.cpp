@@ -379,26 +379,36 @@ uint32_t insert_utf8_filtered(
         return pos;
     }
 
-    // Pass 1: count filtered bytes respecting UTF-8 codepoint boundaries within avail.
-    const char* p = ins.chars;
-    const char* end = ins.chars + ins.length;
+    // Pass 1: count filtered bytes respecting full UAX #29 grapheme cluster boundaries within avail.
     uint32_t write_bytes = 0u;
-    while (p < end) {
-        const char* cp_start = p;
-        const uint32_t cp = next_utf8_codepoint(p, end);
-        if (cp == '\r' || cp == 0x7Fu) {
-            continue;
+    uint32_t src_limit = 0u;
+    uint32_t g_pos = 0u;
+    while (g_pos < ins.length) {
+        uint32_t g_end = utf8_next_grapheme(ins.chars, ins.length, g_pos);
+        if (g_end <= g_pos) g_end = g_pos + 1u;
+        if (g_end > ins.length) g_end = ins.length;
+        const char* gp = ins.chars + g_pos;
+        const char* gend = ins.chars + g_end;
+        uint32_t cluster_bytes = 0u;
+        while (gp < gend) {
+            const char* cp_start = gp;
+            const uint32_t cp = next_utf8_codepoint(gp, gend);
+            if (cp == '\r' || cp == 0x7Fu) {
+                continue;
+            }
+            if (cp < 0x20u && cp != '\n' && cp != '\t') {
+                continue;
+            }
+            cluster_bytes += (!multiline && (cp == '\n' || cp == '\t'))
+                ? 1u
+                : static_cast<uint32_t>(gp - cp_start);
         }
-        if (cp < 0x20u && cp != '\n' && cp != '\t') {
-            continue;
-        }
-        const uint32_t seq_bytes = (!multiline && (cp == '\n' || cp == '\t'))
-            ? 1u
-            : static_cast<uint32_t>(p - cp_start);
-        if (write_bytes + seq_bytes > avail) {
+        if (write_bytes + cluster_bytes > avail) {
             break;
         }
-        write_bytes += seq_bytes;
+        write_bytes += cluster_bytes;
+        src_limit = g_end;
+        g_pos = g_end;
     }
     if (write_bytes == 0u) {
         return pos;
@@ -410,7 +420,8 @@ uint32_t insert_utf8_filtered(
     }
 
     // Pass 2: materialize filtered bytes directly into target slice.
-    p = ins.chars;
+    const char* p = ins.chars;
+    const char* end = ins.chars + src_limit;
     uint32_t dst_off = 0u;
     while (p < end && dst_off < write_bytes) {
         const char* cp_start = p;
@@ -3485,8 +3496,9 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     continue;
                 }
                 if (op.key == SDLK_C || op.key == SDLK_X) {
-                    bool clip_ok = desc.password;
-                    if (!desc.password && has_sel && buf) {
+                    if (desc.password) continue;
+                    bool clip_ok = false;
+                    if (has_sel && buf) {
                         const uint32_t s_len = sel_max - sel_min;
                         const Str slice = ctx->frame_arena.push_str(buf + sel_min, s_len);
                         const bool has_nul = slice.chars && slice.length > 0u && std::memchr(slice.chars, '\0', slice.length) != nullptr;
