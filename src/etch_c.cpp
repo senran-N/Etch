@@ -2924,6 +2924,7 @@ ETCH_API bool etch_begin_cached_subtree(uint32_t id, uint64_t content_hash) { re
 ETCH_API bool etch_begin_cached_layout(uint32_t id, uint64_t revision) { return etch::begin_cached_layout(id, revision); }
 ETCH_API void etch_end_cached_subtree(void) { etch::end_cached_subtree(); }
 ETCH_API void etch_invalidate_cached_subtree(uint32_t id, EtchContext* ctx) { etch::invalidate_cached_subtree(id, to_ctx(ctx)); }
+ETCH_API bool etch_overlay_accepts_keyboard(uint32_t element_id) { return etch::overlay_accepts_keyboard(element_id); }
 ETCH_API bool etch_should_close_popover(uint32_t popover_id, uint32_t trigger_id) { return etch::should_close_popover(popover_id, trigger_id); }
 
 ETCH_API EtchOsDragResult etch_start_os_drag_files(const char* const* paths, uint32_t count) {

@@ -14,7 +14,7 @@
 #ifndef ETCH_VERSION_MAJOR
 #define ETCH_VERSION_MAJOR 0
 #define ETCH_VERSION_MINOR 2
-#define ETCH_VERSION_PATCH 5
+#define ETCH_VERSION_PATCH 6
 #define ETCH_VERSION_STR_DETAIL(x) #x
 #define ETCH_VERSION_STR(x) ETCH_VERSION_STR_DETAIL(x)
 #define ETCH_VERSION_STRING ETCH_VERSION_STR(ETCH_VERSION_MAJOR) "." ETCH_VERSION_STR(ETCH_VERSION_MINOR) "." ETCH_VERSION_STR(ETCH_VERSION_PATCH)
@@ -3597,6 +3597,8 @@ bool right_clicked(uint32_t element_id) noexcept;
 bool right_clicked_anywhere() noexcept;
 bool double_clicked(uint32_t element_id) noexcept;
 bool dragging(uint32_t element_id, float threshold_px = 3.0f) noexcept;
+// Registered overlays share one keyboard owner: highest z, last registered on ties.
+bool overlay_accepts_keyboard(uint32_t id) noexcept;
 bool should_close_popover(uint32_t popover_id, uint32_t trigger_id = 0) noexcept;
 
 // Start from the current native window while the left pointer is held. The

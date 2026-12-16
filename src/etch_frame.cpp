@@ -709,6 +709,16 @@ void end_frame(Context* ctx_arg) noexcept {
                     entry->hitbox_ids.destroy();
                     entry->retain_layout = false;
                 }
+                // Capture declaration order, not paint order: text links may own many hitboxes.
+                auto& stops = entry->focus_ids;
+                const uint32_t stop_count = meta->focus_end - meta->focus_start;
+                if (!stops.reserve(stop_count, 4u)) {
+                    subtree_cache_evict(subtree_cache, *entry);
+                    break;
+                }
+                stops.count = stop_count;
+                if (stop_count) std::memcpy(stops.data, ctx->active_ui->focus_order + meta->focus_start,
+                                            size_t(stop_count) * sizeof(uint32_t));
                 auto& bounds = entry->layout_bounds;
                 bounds.clear();
                 const uint32_t bounds_count = meta->node_end - first_node;
@@ -2535,6 +2545,8 @@ void begin_focus_scope(uint32_t scope_id, bool trap_tab) noexcept {
     Context* ctx = current_context();
     if (!ctx || !ctx->in_frame || !scope_id || ctx->active_ui->focus_scope_depth == 32) return;
     WindowUiState& ui = *ctx->active_ui;
+    // Focus scopes have their own restore stack and must run on every frame.
+    if (ui.subtree_capture) ui.subtree_capture->tainted = true;
     ui.focus_scopes[ui.focus_scope_depth++] = ui.focus_scope;
     ui.focus_scope = scope_id;
     if (trap_tab) {

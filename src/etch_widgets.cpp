@@ -847,7 +847,9 @@ bool menu_item(const MenuItemDesc& d) noexcept {
     const Color base_bg = is_hl ? thm.surface_active : Color{};
     begin_box({.id=d.id,.width=Sizing::grow(),.height=Sizing::fixed(26),.padding=Padding::xy(8,0),.gap=8,.align_y=AlignY::Center,
         .background=desktop_bg(d.id,base_bg,d.disabled),.radius=Corners::all(thm.radius_small_px * 0.6f),.focusable=!d.disabled});
-    a11y_semantic(d.id,A11yRole::MenuItem,d.label,(d.disabled?A11yState_Disabled:0u)|(d.checked?A11yState_Checked:0u),3u);
+    a11y_semantic(d.id, A11yRole::MenuItem, d.label,
+                  (d.disabled ? A11yState_Disabled : 0u) | (d.checked ? A11yState_Checked : 0u),
+                  d.disabled ? 0u : a11y_action_bit(A11yAction::Focus) | a11y_action_bit(A11yAction::Press));
     if(d.checked) {
         begin_box({.width=Sizing::fixed(12),.height=Sizing::fixed(12)});
         draw_line({.from={1,6},.to={5,10},.color=thm.accent,.thickness=1.5f});
@@ -1199,24 +1201,23 @@ void register_overlay(uint32_t element_id, int16_t z_index, bool blocks_escape) 
     Context* ctx = current_context();
     if (!ctx || !ctx->in_frame || !ctx->active_ui || element_id == 0u) return;
     auto& ui = *ctx->active_ui;
-    for (uint32_t i = 0u; i < ui.external_overlay_count; ++i) {
-        if (ui.external_overlays[i].id == element_id) {
-            if (z_index > ui.external_overlays[i].z_index) ui.external_overlays[i].z_index = z_index;
-            ui.external_overlays[i].blocks_escape = ui.external_overlays[i].blocks_escape || blocks_escape;
-            return;
-        }
+    auto& overlays = ui.external_overlays;
+    for (uint32_t i = 0; i < overlays.count; ++i) {
+        auto& entry = overlays.data[i];
+        if (entry.id != element_id) continue;
+        entry.z_index = std::max(entry.z_index, z_index);
+        entry.blocks_escape |= blocks_escape;
+        return;
     }
-    if (ui.external_overlay_count < 16u) {
-        ui.external_overlays[ui.external_overlay_count++] = {element_id, z_index, blocks_escape};
-    } else if (blocks_escape) {
-        // Never allow non-blocking notices (e.g. Toasts) to evict Escape-blocking overlays.
-        for (uint32_t i = 0u; i < 16u; ++i) {
-            if (!ui.external_overlays[i].blocks_escape) {
-                ui.external_overlays[i] = {element_id, z_index, blocks_escape};
-                return;
-            }
-        }
+    if (overlays.push({element_id, z_index, blocks_escape}) || !blocks_escape) return;
+    // If growth fails, retain the highest blocking layer rather than dropping it.
+    uint32_t victim = 0;
+    for (uint32_t i = 0; i < overlays.count; ++i) {
+        if (!overlays.data[i].blocks_escape) { victim = i; break; }
+        if (overlays.data[i].z_index < overlays.data[victim].z_index) victim = i;
     }
+    if (overlays.count && (!overlays.data[victim].blocks_escape || overlays.data[victim].z_index <= z_index))
+        overlays.data[victim] = {element_id, z_index, true};
 }
 bool begin_modal(const ModalDesc& d) noexcept {
     if(!desktop_frame(d.id) || !d.open || !*d.open || !std::isfinite(d.width_px) || d.width_px<=0 || current_context()->active_ui->modal_depth >= 32u) return false;
@@ -1228,8 +1229,8 @@ bool begin_modal(const ModalDesc& d) noexcept {
     bool over_popup = false;
     bool has_blocking_overlay = (ui.popup_count > 0u);
     for (uint32_t i=0;i<ui.popup_count;++i) over_popup |= element_bounds(ui.popups[i].id).contains(press_pt);
-    for (uint32_t i=0;i<ui.prev_external_overlay_count;++i) {
-        const auto& ov = ui.prev_external_overlays[i];
+    for (uint32_t i=0;i<ui.prev_external_overlays.count;++i) {
+        const auto& ov = ui.prev_external_overlays.data[i];
         if (ov.z_index >= z) {
             if (ov.blocks_escape) has_blocking_overlay = true;
             if (element_bounds(ov.id).contains(press_pt)) over_popup = true;
@@ -1246,7 +1247,10 @@ bool begin_modal(const ModalDesc& d) noexcept {
         *d.open=false;request_redraw(current_context());return false;
     }
     if(a11y_take(d.id,A11yAction::Dismiss)){*d.open=false;return false;}
-    ui.top_modal_id=d.id;
+    if (!ui.top_modal_id || z >= ui.top_modal_z) {
+        ui.top_modal_id = d.id;
+        ui.top_modal_z = z;
+    }
     const float dpi = ui.dpi_scale > 0.0f ? ui.dpi_scale : 1.0f;
     begin_box({.id=backdrop,.width=Sizing::fixed(float(ui.viewport_w)/dpi),.height=Sizing::fixed(float(ui.viewport_h)/dpi),.background=resolve_theme_color(d.backdrop_color,thm.backdrop),.attach_to=AttachTo::Root,.anchor_parent=Anchor::TopLeft,.z_index=z});
     begin_focus_scope(d.id,true);

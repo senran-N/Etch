@@ -3754,6 +3754,7 @@ static void subtree_cache_entry_destroy(SubtreeCacheEntry* e) noexcept {
     e->paint_blocks.destroy();
     e->hitbox_blocks.destroy();
     e->hitbox_ids.destroy();
+    e->focus_ids.destroy();
     e->box_paint.destroy();
     e->text_paint.destroy();
     e->paint_text.destroy();
@@ -3798,7 +3799,7 @@ static size_t cached_layout_bytes(const SubtreeCacheEntry& e) noexcept {
            size_t(e.paint_blocks.cap) * sizeof(Rect) +
            size_t(e.box_paint.cap) * sizeof(CachedSubtreeBox) +
            size_t(e.text_paint.cap) * sizeof(CachedSubtreeText) + e.paint_text.cap +
-           size_t(e.hitbox_cap) * sizeof(HitboxEntry) +
+           size_t(e.focus_ids.cap) * sizeof(uint32_t) + size_t(e.hitbox_cap) * sizeof(HitboxEntry) +
            size_t(e.hitbox_blocks.cap) * sizeof(Rect) + size_t(e.hitbox_ids.cap) * sizeof(uint32_t) +
            size_t(e.a11y_cap) * sizeof(CachedA11yRecord) + e.a11y_str_cap;
 }

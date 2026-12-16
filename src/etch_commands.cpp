@@ -474,7 +474,8 @@ uint32_t pop_focus_restore_point(Context* ctx) noexcept {
     return saved;
 }
 
-FuzzyMatchResult fuzzy_match(Str pattern, Str candidate, uint32_t* out_positions, uint32_t max_positions) noexcept {
+static FuzzyMatchResult fuzzy_match_pass(Str pattern, Str candidate, uint32_t* out_positions,
+                                         uint32_t max_positions, bool* skipped_match) noexcept {
     if (pattern.length == 0u) return {true, 0, 0u};
     if (!pattern.chars || !candidate.chars || candidate.length < pattern.length) return {};
 
@@ -567,12 +568,13 @@ FuzzyMatchResult fuzzy_match(Str pattern, Str candidate, uint32_t* out_positions
                 const uint32_t gap = (prev_match_cp == UINT32_MAX) ? scan_cp_idx : (scan_cp_idx - prev_match_cp - 1u);
                 b -= static_cast<int32_t>(gap < 32u ? gap : 32u);
                 if (chosen_byte == UINT32_MAX || b > chosen_bonus) {
+                    if (skipped_match && chosen_byte != UINT32_MAX) *skipped_match = true;
                     chosen_byte = scan;
                     chosen_next = snext;
                     chosen_cp_idx = scan_cp_idx;
                     chosen_cp_val = ccp;
                     chosen_bonus = b;
-                    if (is_consec || at_start || after_sep || camel) break;
+                    if (!skipped_match || is_consec || at_start || after_sep || camel) break;
                 }
             }
             prev_cp = ccp;
@@ -598,6 +600,15 @@ FuzzyMatchResult fuzzy_match(Str pattern, Str candidate, uint32_t* out_positions
     const uint32_t excess = candidate.length - pattern.length;
     score -= static_cast<int32_t>(excess < 64u ? excess : 64u);
     return {true, score, written};
+}
+
+FuzzyMatchResult fuzzy_match(Str pattern, Str candidate, uint32_t* out_positions, uint32_t max_positions) noexcept {
+    bool skipped_match = false;
+    const auto ranked = fuzzy_match_pass(pattern, candidate, out_positions, max_positions, &skipped_match);
+    if (ranked.matched || !skipped_match) return ranked;
+    // A later word boundary can strand the suffix. Earliest matches preserve all
+    // feasible subsequences without allocating a backtracking table.
+    return fuzzy_match_pass(pattern, candidate, out_positions, max_positions, nullptr);
 }
 
 } // namespace etch

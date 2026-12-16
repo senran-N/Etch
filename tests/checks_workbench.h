@@ -190,6 +190,13 @@ inline bool verify_workbench_checks() noexcept {
     modal_frame(0,{220,270},true);check(modal_open && is_popup_open(id("modal.popup")),__LINE__);
     modal_frame();modal_frame(SDLK_ESCAPE);check(modal_open && !is_popup_open(id("modal.popup")),__LINE__);
     modal_frame(SDLK_ESCAPE);check(!modal_open,__LINE__);
+    // Only the last registration is above the dialog, even after buffer growth.
+    modal_open = true;
+    begin_frame(ctx,{.viewport_w=500,.viewport_h=300});
+    for (uint32_t i=1; i<=130; ++i) register_overlay(id_index(id("layer"), i), i==130 ? 300 : 100, true);
+    end_frame(ctx);
+    modal_frame(SDLK_ESCAPE);check(modal_open,__LINE__);
+    modal_frame(SDLK_ESCAPE);check(!modal_open,__LINE__);
     char source[5401];for(uint32_t i=0;i<600;++i)std::memcpy(source+i*9,"return 1;",9);source[5400]=0;
     SyntaxToken long_tokens[1200];
     const uint32_t token_count=tokenize_cpp_hlsl(0,{source,5400},long_tokens,1200,nullptr);

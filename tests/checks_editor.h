@@ -453,7 +453,7 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
     step(SDLK_PAGEUP);check(result.cursor_line==0,__LINE__);step(SDLK_PAGEDOWN);check(result.cursor_line==3,__LINE__);
     code_editor_set_cursor(eid,0,0);step();step(0,0,{110,18},true);step(0,0,{110,18},false);step(0,0,{110,18},true,2);check(has_text_selection(eid),__LINE__);step(0,0,{110,18},false);
     SDL_Event ev={};ev.type=SDL_EVENT_TEXT_EDITING;ev.edit.text="拼音";ev.edit.start=0;ev.edit.length=1;process_event(test,ev);step();check(result.composing && result.ime_cursor_rect.h>0,__LINE__);
-    ev={};ev.type=SDL_EVENT_KEY_DOWN;ev.key.key=SDLK_ESCAPE;process_event(test,ev);step();check(!result.composing && has_text_selection(eid),__LINE__);
+    ev={};ev.type=SDL_EVENT_KEY_DOWN;ev.key.key=SDLK_ESCAPE;process_event(test,ev);step();check(!result.composing && has_text_selection(eid) && !key_pressed(SDLK_ESCAPE),__LINE__);
     step(SDLK_ESCAPE);check(!has_text_selection(eid),__LINE__);
     // A text input's nonzero preedit cursor must not survive editor focus.
     const uint32_t input_id=id("v24_ime_input");char input_text[32]="input";
@@ -1375,6 +1375,14 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
             const FuzzyMatchResult fm_miss = fuzzy_match(str_lit("xyz"), str_lit("git_worktree_sync"), nullptr, 0u);
             check(fm_good.matched && fm_good.match_count == 3u && fpos[0] == 0u && fpos[1] == 4u && fpos[2] == 13u &&
                   fm_weak.matched && fm_weak.match_count == 0u && fm_good.score > fm_weak.score && !fm_miss.matched, __LINE__);
+
+            // A boundary bonus must not strand a valid earlier subsequence.
+            check(fuzzy_match(str_lit("ab"), str_lit("xab_ax"), fpos, 8u).matched &&
+                  fpos[0] == 1 && fpos[1] == 2, __LINE__);
+            check(fuzzy_match(str_lit("北京"), str_lit("去北京_北方"), fpos, 8u).matched &&
+                  fpos[0] == 3 && fpos[1] == 6, __LINE__);
+            check(fuzzy_match(str_lit("ab"), str_lit("xab_ab"), fpos, 8u).matched &&
+                  fpos[0] == 4 && fpos[1] == 5, __LINE__);
 
             // R3-02: UTF-8 codepoint fuzzy_match prevents CJK cross-char byte collisions and clamps match_count.
             {

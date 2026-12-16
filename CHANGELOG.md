@@ -11,6 +11,15 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-16
+
+Patch release (`ETCH_ABI_VERSION = 1`).
+
+- Route Escape by overlay stacking order, including large stacks, and prevent sheets from blocking their own backdrop. Expose `etch_overlay_accepts_keyboard` / `etch::overlay_accepts_keyboard` to hosts.
+- Preserve Tab traversal through cached buttons and links. Restore focus order on replay and rebuild scopes that require live focus restoration.
+- Honor table keyboard opt-out, clear disabled header focus, and remove actions from disabled menu items.
+- Recover valid UTF-8 fuzzy subsequences when the preferred word boundary leads to a dead end.
+
 ## [0.2.5] - 2026-12-15
 
 Patch release (`ETCH_ABI_VERSION = 1`).

@@ -981,6 +981,21 @@ static void emit_custom_a11y_node(
     {
         return;
     }
+    // Rich spans have hitboxes but no focusable layout box. Only opt in when
+    // their logical link advertises Focus, once per link rather than per run.
+    if (role == A11yRole::Link && (actions_mask & a11y_action_bit(A11yAction::Focus)) &&
+        !(state_flags & A11yState_Disabled)) {
+        auto& ui = *ctx->active_ui;
+        auto* ws = state_map_find(&ui.states, element_id);
+        if (ws && ws->is_text_span && !ws->is_selectable_text && reserve_focus(&ui)) {
+            ws->is_focusable = true;
+            ui.focus_order[ui.focus_count++] = element_id;
+            if (ui.modal_needs_focus && focus_scope_contains(ui, ui.modal_scope)) {
+                request_focus(element_id);
+                ui.modal_needs_focus = false;
+            }
+        }
+    }
     if (ctx->a11y_defer_build) {
         auto* d = ctx->frame_arena.alloc_uninit<DeferredA11yEmit>();
         if (!d) return;

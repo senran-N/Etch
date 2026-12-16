@@ -798,6 +798,8 @@ struct SubtreeMeta {
     uint64_t content_hash = 0;
     uint32_t a11y_start = 0;
     uint32_t a11y_end = 0;
+    uint32_t focus_start = 0;
+    uint32_t focus_end = 0;
     uint32_t anim_count_start = 0;
     uint32_t node_end = 0;
     void* a11y_before = nullptr;
@@ -844,6 +846,7 @@ struct SubtreeCacheEntry {
     uint32_t hitbox_cap = 0;
     PodBuf<Rect> hitbox_blocks = {};
     PodBuf<uint32_t> hitbox_ids = {};
+    PodBuf<uint32_t> focus_ids = {};
     CachedA11yRecord* a11y_nodes = nullptr;
     uint32_t a11y_count = 0;
     uint32_t a11y_cap = 0;
@@ -2165,8 +2168,9 @@ struct WindowUiState {
     uint32_t modal_depth = 0;
     int16_t modal_z_stack[32] = {};
     uint32_t prev_top_modal_id = 0; uint32_t top_modal_id = 0;
-    ExternalOverlay external_overlays[16] = {}; uint32_t external_overlay_count = 0;
-    ExternalOverlay prev_external_overlays[16] = {}; uint32_t prev_external_overlay_count = 0;
+    int16_t prev_top_modal_z = 0; int16_t top_modal_z = 0;
+    PodBuf<ExternalOverlay> external_overlays = {};
+    PodBuf<ExternalOverlay> prev_external_overlays = {};
     uint32_t id_stack[32] = {}; uint32_t id_stack_depth = 0; uint32_t id_stack_overflow = 0;
     uint8_t sheet_depth = 0; bool sheet_focus_scoped[16] = {};
     DesktopPopup popups[16] = {}; uint32_t popup_count = 0; uint32_t popup_depth = 0; uint32_t popup_build_ids[16] = {};
