@@ -11,6 +11,11 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+- Replay keyboard traversal in cached subtrees, respect table keyboard opt-out, and route overlay dismissal by painted stacking order. Expose the keyboard owner check to hosts.
+
+- Keep external overlay registrations across large stacks and exclude a sheet's own registration from dismissal checks.
+- Include focusable inline link semantics in keyboard traversal and recover valid fuzzy subsequences after a word-boundary dead end.
+
 ## [0.2.5] - 2026-12-15
 
 Patch release (`ETCH_ABI_VERSION = 1`).

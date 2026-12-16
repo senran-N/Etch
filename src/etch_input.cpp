@@ -828,6 +828,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
                     .key = static_cast<uint32_t>(event.key.key),
                     .mods = ctx->active_ui->event_key_mods,
                     .repeat = event.key.repeat,
+                    .consumed = event.key.key == SDLK_ESCAPE && ctx->active_ui->ime_preedit.count != 0u,
                 };
             }
             ctx->active_ui->caret_blink_on = true;
@@ -1604,6 +1605,23 @@ bool dragging(uint32_t element_id, float threshold_px) noexcept {
     return ctx->active_ui->left_max_drag_dist_sq >= (th * th);
 }
 
+// Resolve keyboard ownership from the complete stack painted on the previous frame.
+// Unregistered callers (including native popups) retain their own scope policy.
+bool overlay_accepts_keyboard(uint32_t id) noexcept {
+    const Context* ctx = current_context();
+    if (!ctx || !ctx->in_frame || !id) return false;
+    const auto& ui = *ctx->active_ui;
+    const auto& layers = ui.prev_external_overlays;
+    const WindowUiState::ExternalOverlay* top = nullptr;
+    bool registered = false;
+    for (const auto& layer : std::span(layers.data, layers.count)) {
+        if (layer.id == id) registered = true;
+        if (layer.blocks_escape && (!top || layer.z_index >= top->z_index)) top = &layer;
+    }
+    return !registered || (!ui.popup_count && top && top->id == id &&
+                           (!ui.prev_top_modal_id || ui.prev_top_modal_z <= top->z_index));
+}
+
 bool should_close_popover(uint32_t popover_id, uint32_t trigger_id) noexcept {
     Context* ctx = current_context();
     if (!ctx || !ctx->active_ui->layout || popover_id == 0u || ctx->active_ui->frame_index <= 1u) {
@@ -1621,22 +1639,26 @@ bool should_close_popover(uint32_t popover_id, uint32_t trigger_id) noexcept {
     }
     auto drop_overlay = [&]() noexcept {
         auto& u = *ctx->active_ui;
-        for (uint32_t i = 0u; i < u.external_overlay_count; ++i) {
-            if (u.external_overlays[i].id == popover_id) {
-                u.external_overlays[i] = u.external_overlays[--u.external_overlay_count];
+        auto& overlays = u.external_overlays;
+        for (uint32_t i = 0u; i < overlays.count; ++i) {
+            if (overlays.data[i].id == popover_id) {
+                --overlays.count;
+                if (i < overlays.count) std::memmove(overlays.data + i, overlays.data + i + 1,
+                                                    (overlays.count - i) * sizeof(*overlays.data));
                 break;
             }
         }
     };
+    auto& ui = *ctx->active_ui;
+    if ((back_button_pressed(ctx) || key_pressed(SDLK_ESCAPE, false)) && !overlay_accepts_keyboard(popover_id)) return false;
     if (consume_back_button(ctx) ||
-        (!ctx->active_ui->frame_escape_consumed_by_ime && consume_key_pressed(SDLK_ESCAPE, false))) {
+        (!ui.frame_escape_consumed_by_ime && consume_key_pressed(SDLK_ESCAPE, false))) {
         drop_overlay();
         return true;
     }
     if (!ctx->active_ui->left_pressed_this_frame && !ctx->active_ui->right_pressed_this_frame) {
         return false;
     }
-    auto& ui = *ctx->active_ui;
     const Vec2 point = ui.left_pressed_this_frame ? ui.left_press_pos : ui.pointer_pos;
     const bool moved = point.x != ui.pointer_pos.x || point.y != ui.pointer_pos.y;
     const auto is_over_elem = [&](uint32_t id, const WidgetState* ws) noexcept -> bool {

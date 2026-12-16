@@ -853,8 +853,13 @@ bool begin_sheet(const SheetDesc& d) noexcept {
     if(d.snap_index) c->sheet_snap=*d.snap_index<d.snap_count ? *d.snap_index : d.snap_count-1;
     if(c->sheet_snap>=d.snap_count) c->sheet_snap=d.snap_count-1;
     bool has_blocking_overlay = (ui.popup_count > 0u);
-    for (uint32_t i = 0u; i < ui.prev_external_overlay_count; ++i) {
-        if (ui.prev_external_overlays[i].blocks_escape && ui.prev_external_overlays[i].z_index >= d.z_index) {
+    // Registrations follow paint order at equal z. A hosted sheet protects
+    // its parent, but neither itself nor an earlier peer can block its scrim.
+    bool found_self = false;
+    for (uint32_t i = ui.prev_external_overlays.count; i > 0u; --i) {
+        const auto& layer = ui.prev_external_overlays.data[i - 1u];
+        if (layer.id == d.id) { found_self = true; continue; }
+        if (layer.blocks_escape && (layer.z_index > d.z_index || (!found_self && layer.z_index == d.z_index))) {
             has_blocking_overlay = true;
             break;
         }

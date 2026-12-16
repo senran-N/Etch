@@ -1531,12 +1531,9 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->popup_menu_items.clear();
     ctx->active_ui->prev_top_modal_id = ctx->active_ui->top_modal_id;
     ctx->active_ui->top_modal_id = 0u;
-    ctx->active_ui->prev_external_overlay_count = ctx->active_ui->external_overlay_count;
-    if (ctx->active_ui->external_overlay_count > 0u) {
-        std::memcpy(ctx->active_ui->prev_external_overlays, ctx->active_ui->external_overlays,
-                    size_t(ctx->active_ui->external_overlay_count) * sizeof(WindowUiState::ExternalOverlay));
-    }
-    ctx->active_ui->external_overlay_count = 0u;
+    input_ui.prev_top_modal_z = input_ui.top_modal_z;
+    std::swap(input_ui.prev_external_overlays, input_ui.external_overlays);
+    input_ui.external_overlays.clear();
     ctx->active_ui->id_stack_depth = 0u;
     ctx->active_ui->id_stack_overflow = 0u;
     ctx->active_ui->sheet_depth = 0u;
@@ -3890,7 +3887,12 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
             entry->viewport_w == ui.viewport_w &&
             entry->viewport_h == ui.viewport_h)
         {
-            bool interactive_hot = false;
+            bool interactive_hot = entry->focus_ids.count && ui.modal_needs_focus;
+            if (ui.focus_id && entry->focus_ids.count) {
+                for (uint32_t stop : std::span(entry->focus_ids.data, entry->focus_ids.count)) {
+                    if (stop == ui.focus_id) { interactive_hot = true; break; }
+                }
+            }
             if (entry->has_interactive && !retain_layout) {
                 const Rect cur_bounds = entry->last_replayed_bounds;
                 const Rect expanded = {
@@ -3955,6 +3957,14 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
                         layout_configure_open(ui.layout, decl);
                         layout_close(ui.layout);
                         a11y_replay_cached_subtree(ctx, meta);
+                        for (uint32_t stop : std::span(entry->focus_ids.data, entry->focus_ids.count)) {
+                            if (reserve_focus(&ui)) ui.focus_order[ui.focus_count++] = stop;
+                            if (WidgetState* ws = state_map_get_or_insert(ui, stop)) {
+                                ws->is_focusable = true;
+                                ws->focus_scope = ui.modal_scope && focus_scope_contains(ui, ui.modal_scope)
+                                    ? ui.modal_scope : ui.focus_scope;
+                            }
+                        }
                         if (retain_layout) {
                             for (uint32_t i = 0u; i < entry->hitbox_count; ++i) {
                                 const uint32_t id = entry->hitboxes[i].id;
@@ -3980,6 +3990,7 @@ static bool begin_subtree_cache(uint32_t subtree_id, uint64_t content_hash, bool
         .content_hash = content_hash,
         .a11y_start = ctx->a11y_count,
         .a11y_end = ctx->a11y_count,
+        .focus_start = ui.focus_count,
         .anim_count_start = ui.active_anim_count,
         .a11y_before = ctx->a11y_last,
         .retain_layout = retain_layout,
@@ -4016,6 +4027,7 @@ void end_cached_subtree() noexcept {
     SubtreeMeta* meta = ui.subtree_capture;
     ui.subtree_capture = nullptr;
     meta->a11y_end = ctx->a11y_count;
+    meta->focus_end = ui.focus_count;
     meta->node_end = ui.layout->nodes.count;
     if (ui.active_anim_count > meta->anim_count_start) {
         meta->tainted = true;

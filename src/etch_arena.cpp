@@ -195,6 +195,8 @@ void free_window_ui_cold_arrays(WindowUiState* ui) noexcept {
     }
     std::free(ui->table_stack); ui->table_stack = nullptr; ui->table_depth = 0;
     std::free(ui->split_stack); ui->split_stack = nullptr; ui->split_depth = 0;
+    ui->external_overlays.destroy();
+    ui->prev_external_overlays.destroy();
     ui->chrome_drag_rects.destroy();
     ui->chrome_client_rects.destroy();
     ui->pending_chrome_drag_rects.destroy();

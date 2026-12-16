@@ -3342,6 +3342,7 @@ ETCH_API bool etch_begin_cached_subtree(uint32_t id, uint64_t content_hash);
 ETCH_API bool etch_begin_cached_layout(uint32_t id, uint64_t revision);
 ETCH_API void etch_end_cached_subtree(void);
 ETCH_API void etch_invalidate_cached_subtree(uint32_t id, EtchContext* ctx);
+ETCH_API bool etch_overlay_accepts_keyboard(uint32_t element_id);
 ETCH_API bool etch_should_close_popover(uint32_t popover_id, uint32_t trigger_id);
 
 /* File paths are absolute, NUL-terminated UTF-8. Windows returns the outcome

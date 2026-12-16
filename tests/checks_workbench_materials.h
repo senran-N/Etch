@@ -134,29 +134,29 @@ inline bool verify_snap_sheet() noexcept {
     {
         bool drawer_open = true;
         const uint32_t drawer_id = id("drawer_dismiss_test");
+        const SheetDesc drawer = {.id = drawer_id, .open = &drawer_open, .edge = SheetEdge::Right, .extent_px = 140,
+                                  .dismiss_on_backdrop = true, .dismiss_on_escape = true, .show_handle = false,
+                                  .backdrop_color = Color::rgba8(0, 0, 0, 120), .inset_px = 8.f};
+        const auto draw_drawer = [&]() {
+            if (begin_sheet(drawer)) { text(str_lit("Drawer")); end_sheet(); }
+            // A lower peer at equal z and the sheet's own record must not block dismissal.
+            register_overlay(id("earlier.drawer"), drawer.z_index, true);
+            if (drawer_open) register_overlay(drawer_id, drawer.z_index, true);
+            end_frame(c);
+        };
         for (int f = 0; f < 30; ++f) {
             begin_frame(c, {.viewport_w = 320, .viewport_h = 240, .dt_seconds = 1.f / 60});
-            if (begin_sheet({.id = drawer_id, .open = &drawer_open, .edge = SheetEdge::Right, .extent_px = 140,
-                             .dismiss_on_backdrop = true,
-                             .show_handle = false, .backdrop_color = Color::rgba8(0, 0, 0, 120),
-                             .inset_px = 8.f})) {
-                text(str_lit("Drawer"));
-                end_sheet();
-            }
-            end_frame(c);
+            draw_drawer();
         }
         const Rect dr = element_bounds(drawer_id);
         ok &= drawer_open && std::fabs(dr.x - (320.f - 148.f)) < 1.f;
         // Click outside on backdrop scrim (x = 20, y = 120)
         begin_frame(c, {.viewport_w = 320, .viewport_h = 240, .dt_seconds = 1.f / 60, .pointer_pos = {20.f, 120.f}, .pointer_down = true});
-        if (begin_sheet({.id = drawer_id, .open = &drawer_open, .edge = SheetEdge::Right, .extent_px = 140, .dismiss_on_backdrop = true, .show_handle = false, .backdrop_color = Color::rgba8(0, 0, 0, 120), .inset_px = 8.f})) end_sheet();
-        end_frame(c);
+        draw_drawer();
         begin_frame(c, {.viewport_w = 320, .viewport_h = 240, .dt_seconds = 1.f / 60, .pointer_pos = {20.f, 120.f}, .pointer_down = false});
-        if (begin_sheet({.id = drawer_id, .open = &drawer_open, .edge = SheetEdge::Right, .extent_px = 140, .dismiss_on_backdrop = true, .show_handle = false, .backdrop_color = Color::rgba8(0, 0, 0, 120), .inset_px = 8.f})) end_sheet();
-        end_frame(c);
+        draw_drawer();
         begin_frame(c, {.viewport_w = 320, .viewport_h = 240, .dt_seconds = 1.f / 60, .pointer_pos = {20.f, 120.f}, .pointer_down = false});
-        if (begin_sheet({.id = drawer_id, .open = &drawer_open, .edge = SheetEdge::Right, .extent_px = 140, .dismiss_on_backdrop = true, .show_handle = false, .backdrop_color = Color::rgba8(0, 0, 0, 120), .inset_px = 8.f})) end_sheet();
-        end_frame(c);
+        draw_drawer();
         ok &= !drawer_open;
 
         const Str injected[2] = {str_lit("D:/Myproject/OMP-E"), str_lit("D:/Myproject/Etch")};

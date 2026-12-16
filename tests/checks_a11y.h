@@ -697,6 +697,20 @@ static bool verify_a11y_checks(etch::Context* restore) noexcept {
         end_frame(ctx);
         const A11yNode* lnk = find_a11y_node(sp_id, ctx);
         check(lnk && lnk->role == A11yRole::Link && lnk->bounds.w > 20.0f && lnk->bounds.h > 10.0f && lnk->bounds.x > 0.0f, __LINE__);
+        // A link split across style runs contributes one Tab stop, not one per glyph run.
+        const TextSpan runs[] = {{.text = str_lit("Open"), .id = sp_id}, {.text = str_lit("Docs"), .id = sp_id}};
+        const uint32_t next_id = id("after.inline.link");
+        const auto link_frame = [&](uint32_t key) {
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 160, .key_pressed_code = key});
+            text_spans(runs, rtd);
+            emit_a11y_node(sp_id, A11yRole::Link, str_lit("OpenDocs"), {}, A11yState_None,
+                           a11y_action_bit(A11yAction::Press) | a11y_action_bit(A11yAction::Focus), 0, {});
+            button({.id = next_id, .label = str_lit("Next")});
+            end_frame(ctx);
+        };
+        request_focus(0);
+        link_frame(0); link_frame(SDLK_TAB); check(focused(sp_id), __LINE__);
+        link_frame(SDLK_TAB); check(focused(next_id), __LINE__);
         // Verify cached_subtree hit frame preserves span_hitbox_bloom, element_bounds, and cached a11y bounds!
         const uint32_t sub_id = id("r3_cached_span_sub");
         const uint32_t csp_id = id("r3_cached_link_span");
@@ -704,24 +718,43 @@ static bool verify_a11y_checks(etch::Context* restore) noexcept {
             {.text = str_lit("Go "), .color = Color::rgb_hex(0x111111)},
             {.text = str_lit("CachedLink"), .color = Color::rgb_hex(0x2563EB), .underline = true, .id = csp_id},
         };
-        auto draw_cached = [&]() {
-            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 160});
+        const auto cached_button = id("cached.after.link");
+        auto draw_cached = [&](uint32_t key = 0u) {
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 160, .pointer_pos = {-1, -1}, .key_pressed_code = key});
             begin_box({.width = Sizing::fixed(360), .height = Sizing::fixed(100), .padding = Padding::all(12)});
             if (begin_cached_subtree(sub_id, 0xCAFEBABE1234ull)) {
                 RichTextDesc crtd{}; crtd.id = id("r3_cached_para"); crtd.font_size_px = 14.0f;
                 text_spans(cspans, crtd);
                 emit_a11y_node(csp_id, A11yRole::Link, str_lit("CachedLink"), str_lit("https://example.com/c"),
-                               A11yState_None, a11y_action_bit(A11yAction::Press), 0.0f, {});
+                               A11yState_None, a11y_action_bit(A11yAction::Press) | a11y_action_bit(A11yAction::Focus), 0.0f, {});
+                button({.id = cached_button, .label = str_lit("Cached button")});
                 end_cached_subtree();
             }
             end_box();
             end_frame(ctx);
         };
+        request_focus(0u);
         draw_cached(); // capture frame
         draw_cached(); // cached hit frame
         const Rect cb = element_bounds(csp_id);
         const A11yNode* clnk = find_a11y_node(csp_id, ctx);
         check(cb.w > 20.0f && cb.h > 10.0f && clnk && clnk->bounds.w > 20.0f && clnk->bounds.h > 10.0f, __LINE__);
+        check(frame_stats(ctx).cached_subtree_hits == 1u, __LINE__);
+        draw_cached(SDLK_TAB); check(focused(csp_id), __LINE__);
+        draw_cached(SDLK_TAB); check(focused(cached_button), __LINE__);
+    }
+    for (const bool high_first : {false, true}) {
+        for (uint32_t frame = 0; frame < 3; ++frame) {
+            begin_frame(ctx, {.viewport_w = 400, .viewport_h = 160, .key_pressed_code = frame == 2 ? uint32_t(SDLK_ESCAPE) : 0u});
+            for (bool high : {high_first, !high_first}) {
+                const uint32_t layer_id = id(high ? "top.popover" : "low.popover");
+                const int16_t z = high ? 800 : 400;
+                box({.id = layer_id, .width = Sizing::fixed(90), .height = Sizing::fixed(60), .attach_to = AttachTo::Root, .z_index = z});
+                check(should_close_popover(layer_id) == (high && frame == 2), __LINE__);
+                if (frame < 2) register_overlay(layer_id, z);
+            }
+            end_frame(ctx);
+        }
     }
 
     // R3-01: register_overlay prevents begin_modal from stealing Escape when an inner overlay is open.

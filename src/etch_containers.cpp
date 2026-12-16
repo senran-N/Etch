@@ -3458,7 +3458,9 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
         const auto& col = t.columns[vis]; const uint32_t cid = table_col_id(desc_in, orig), hid = id_index(cid, 0x7601u), rid = id_index(cid, 0x7600u);
         auto* cw = state_map_find(&ctx->active_ui->states, cid);
         if (WidgetCold* cwc = ensure_widget_cold(cw)) cwc->column_width = t.col_widths[vis];
-        const bool header_kbd = focused(hid) && ctx->active_ui->ime_preedit.count == 0u &&
+        const bool focusable_header = desc.keyboard_navigation && col.sortable;
+        if (!focusable_header && focused(hid)) request_focus(0u);
+        const bool header_kbd = focusable_header && focused(hid) && ctx->active_ui->ime_preedit.count == 0u &&
             (consume_key_pressed(SDLK_RETURN) || consume_key_pressed(SDLK_KP_ENTER) || consume_key_pressed(SDLK_SPACE));
         if (col.sortable && (clicked(hid) || header_kbd) && !resizing) {
             result.sort_descending = result.sort_column == orig ? !result.sort_descending : true;
@@ -3479,7 +3481,7 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
             .padding = {desc.cell_padding_x, desc.cell_padding_x + (col.sortable && result.sort_column == orig ? 18.0f : 0.0f), 0, 0},
             .align_x = col.align_x, .align_y = AlignY::Center,
             .background = pin_frozen ? hdr_frozen_bg : Color{},
-            .clip_children = true, .focusable = true,
+            .clip_children = true, .focusable = focusable_header,
             .position_mode = pin_frozen ? PositionMode::Sticky : PositionMode::Flow });
         text(col.title, { .font_size_px = desc.header_font_size_px, .wrap = false, .ellipsis = true });
         auto* paint=ctx->frame_arena.alloc<TableHeaderPaint>();
