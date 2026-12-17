@@ -59,6 +59,73 @@ inline bool verify_closure_controls() noexcept {
     check(frame_stats(ctx).slug_glyph_count<300,__LINE__);
     combo_frame(SDLK_END);check(virtual_list_scroll_offset(list)>270000,__LINE__);
     combo_frame(SDLK_RETURN);check(selected==9999 && !is_popup_open(pop),__LINE__);
+    // The tab stop inside a virtual combo is the pending choice, including AT focus.
+    {
+        int index = 0;
+        bool locked = false, enabled = false;
+        const uint32_t field = id("choices"), green = id_index(id_index(field, 0x2304), 2);
+        const Str choices[] = {str_lit("Red"), str_lit("Green")};
+        const auto draw = [&](uint32_t key = 0) {
+            begin_frame(ctx, {.viewport_w=500, .viewport_h=340, .key_pressed_code=key});
+            combo_box({.id=field, .selected_index=&index, .items=choices, .disabled=locked});
+            checkbox({.id=id("toggle"), .checked=&enabled, .disabled=locked});
+            end_frame(ctx);
+        };
+        draw(); request_focus(field); draw(SDLK_RETURN); draw(); draw(SDLK_TAB); draw(SDLK_TAB);
+        check(focused(green), __LINE__);
+        draw(SDLK_RETURN); draw(); check(index == 1 && focused(field), __LINE__);
+        index = 0; draw(SDLK_RETURN); draw();
+        check(perform_a11y_action(green, A11yAction::Focus, 0, {}, ctx), __LINE__);
+        draw(); draw(SDLK_RETURN); check(index == 1 && focused(field), __LINE__);
+        locked = true; draw();
+        const auto* node = find_a11y_node(field, ctx);
+        check(node && !node->actions_mask && !focused(field), __LINE__);
+        request_focus(id("toggle")); draw(); check(!focused(id("toggle")), __LINE__);
+    }
+    // The upper dialog owns Tab, Enter and accessibility even when emitted first.
+    {
+        bool open[] = {true, true};
+        int hits[] = {0, 0};
+        const uint32_t controls[] = {id("low-action"), id("high-action")};
+        const auto draw = [&](uint32_t key = 0) {
+            begin_frame(ctx, {.viewport_w=500, .viewport_h=340, .key_pressed_code=key});
+            for (int i=1; i>=0; --i) {
+                if (begin_modal({.id=id_index(id("panel"), i), .open=&open[i], .z_index=int16_t(400 + i*200)})) {
+                    if (button({.id=controls[i], .label=str_lit("Apply")})) ++hits[i];
+                    end_modal();
+                }
+            }
+            end_frame(ctx);
+        };
+        draw(); draw(SDLK_TAB); draw(SDLK_RETURN);
+        check(hits[1] == 1 && !hits[0] && focused(controls[1]), __LINE__);
+        check(!perform_a11y_action(controls[0], A11yAction::Press, 0, {}, ctx), __LINE__);
+        draw(SDLK_ESCAPE); draw();
+        check(!open[1] && open[0] && !hits[0] && focused(controls[0]), __LINE__);
+        draw(SDLK_ESCAPE); draw();
+    }
+    {
+        const uint32_t upper = id("upper-popup"), lower = id("lower-popup");
+        int activated = 0;
+        bool equal_z = false;
+        const auto draw = [&](uint32_t key = 0) {
+            begin_frame(ctx, {.viewport_w=500, .viewport_h=340, .key_pressed_code=key});
+            for (int i=1; i<=2; ++i) {
+                if (begin_popup({.id=i == 1 ? lower : upper, .z_index=int16_t(equal_z ? 200 : i*200)})) {
+                    if (menu_item({.id=id_index(id("command"), i), .label=str_lit("Go")})) activated = i;
+                    end_popup();
+                }
+            }
+            end_frame(ctx);
+        };
+        open_popup(upper,{40,40}); open_popup(lower,{40,40}); draw(); draw(SDLK_DOWN); draw(SDLK_RETURN);
+        check(activated == 2 && !is_popup_open(upper) && is_popup_open(lower), __LINE__);
+        close_popup(); request_focus(0);
+        equal_z = true;
+        open_popup(upper,{40,40}); open_popup(lower,{40,40}); draw(); draw(SDLK_DOWN); draw(SDLK_RETURN);
+        check(activated == 1 && is_popup_open(upper) && !is_popup_open(lower), __LINE__);
+        close_popup(); request_focus(0);
+    }
     const TableColumnDesc cols[]={{.title=str_lit("A"),.width=220},{.title=str_lit("B"),.width=220}};
     uint32_t focus=UINT32_MAX,anchor=UINT32_MAX;uint64_t bits[2]={};
     const TableSelection selection={&focus,&anchor,bits,2};

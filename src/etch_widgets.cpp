@@ -19,6 +19,7 @@ bool consume_menu_enter() noexcept {
 }
 bool desktop_activate(uint32_t id, bool disabled, bool consume_enter = false) noexcept {
     auto& ui = *current_context()->active_ui;
+    if (disabled && focused(id)) request_focus(0);
     if (!disabled && hovered(id)) set_cursor(Cursor::Hand);
     return !disabled && (clicked(id) || (focused(id) && ui.ime_preedit.count == 0u && !ui.frame_escape_consumed_by_ime &&
         ((consume_enter ? consume_menu_enter() : (key_pressed(SDLK_RETURN) || key_pressed(SDLK_KP_ENTER))) ||
@@ -62,6 +63,7 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
     const char* format, Sizing width, float height, bool disabled, bool is_slider, Color bg, Color fill, Color fg,
     const SliderTrackOpts* track_opts = nullptr) noexcept {
     auto& ui = *current_context()->active_ui;
+    if (disabled && focused(id)) request_focus(0);
     const float before = *value;
     PendingA11yAction command={};
     if(!disabled) {
@@ -327,7 +329,6 @@ Color button_base(const ButtonDesc& d, BoxDesc& box, Color background) noexcept 
 
 bool button_behavior(uint32_t id, Str label, bool disabled) noexcept {
     if (!desktop_frame(id)) return false;
-    if (disabled && focused(id)) request_focus(0);
     a11y_semantic(id, A11yRole::Button, label, disabled ? A11yState_Disabled : 0u, disabled ? 0u : 3u);
     return desktop_activate(id, disabled);
 }
@@ -489,7 +490,7 @@ TabItemResult tab_item(const TabItemDesc& d) noexcept {
         tab_bg=Color::lerp_oklab({},bar.hover_bg,ws ? ws->hover_t : 0.f);
     }
     begin_box({.id=d.id,.height=Sizing::grow(),.padding=Padding::xy(12,0),.gap=8,.align_y=AlignY::Center,.background=tab_bg,.focusable=!d.disabled});
-    a11y_semantic(d.id,A11yRole::Tab,d.label,(d.disabled?A11yState_Disabled:0u)|(r.selected?A11yState_Selected:0u),3u);
+    a11y_semantic(d.id,A11yRole::Tab,d.label,(d.disabled?A11yState_Disabled:0u)|(r.selected?A11yState_Selected:0u),d.disabled?0u:3u);
     if(d.icon_id!=kInvalidIcon) icon({.icon_id=d.icon_id,.size_px=14,.color=r.selected ? bar.active_text_color : bar.text_color});
     desktop_label(d.label,bar.font_size_px,kFontSans,r.selected ? bar.active_text_color : bar.text_color);
     if(d.closable) {
@@ -575,6 +576,13 @@ DesktopPopup* find_popup(WindowUiState& ui, uint32_t id) noexcept {
     }
     return nullptr;
 }
+const DesktopPopup* top_popup(const WindowUiState& ui) noexcept {
+    const DesktopPopup* top = nullptr;
+    for (uint32_t i = 0; i < ui.popup_count; ++i) {
+        if (!top || ui.popups[i].z_index >= top->z_index) top = &ui.popups[i];
+    }
+    return top;
+}
 void close_child_popups(WindowUiState& ui, uint32_t parent_id, uint32_t keep_id) noexcept {
     for (uint32_t i = 0u; i < ui.popup_count; ) {
         if (ui.popups[i].parent_id == parent_id && ui.popups[i].id != keep_id) {
@@ -601,7 +609,13 @@ bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Ancho
     auto& ui = *ctx->active_ui;
     DesktopPopup* pop = find_popup(ui, d.id);
     if (!pop) return false;
-    const bool is_top_popup = (ui.popup_count > 0u && ui.popups[ui.popup_count - 1u].id == d.id);
+    const auto layer = ui.modal_depth ? int32_t(ui.modal_z_stack[ui.modal_depth - 1]) : -32768;
+    int32_t z = ui.modal_depth && d.z_index <= layer ? layer + 20 : d.z_index;
+    if (const auto* parent = find_popup(ui, pop->parent_id)) {
+        if (z <= parent->z_index) z = int32_t(parent->z_index) + 1;
+    }
+    pop->z_index = static_cast<int16_t>(z > 32767 ? 32767 : z);
+    const bool is_top_popup = top_popup(ui) == pop;
     if (is_top_popup && consume_back_button()) { close_popup(d.id); return false; }
     const bool ime_active = ui.ime_preedit.count != 0u || ui.frame_escape_consumed_by_ime;
     if (is_top_popup && pop->opened_frame != ui.frame_index && !ime_active && consume_key_pressed(SDLK_ESCAPE)) {
@@ -634,10 +648,10 @@ bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Ancho
         return false;
     }
     bool over_child = false;
-    bool descendant = false;
     for (uint32_t i = 0u; i < ui.popup_count; ++i) {
-        if (descendant && element_bounds(ui.popups[i].id).contains(pointer_pos())) over_child = true;
-        if (ui.popups[i].id == d.id) descendant = true;
+        const auto& other = ui.popups[i];
+        if ((other.z_index > pop->z_index || (other.z_index == pop->z_index && &other > pop)) &&
+            element_bounds(other.id).contains(pointer_pos())) over_child = true;
     }
     const bool defer_esc_to_child = (!is_top_popup && !ime_active && key_pressed(SDLK_ESCAPE));
     if (pop->opened_frame != ui.frame_index && !over_child && !back_button_pressed() && !defer_esc_to_child &&
@@ -674,10 +688,7 @@ bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Ancho
         .anchor_element = attached ? attach_elem_anchor : Anchor::TopLeft,
         .anchor_parent = attached ? attach_parent_anchor : Anchor::TopLeft,
         .floating_offset = attached ? attach_offset : pop->anchor,
-        .z_index = (ui.modal_depth > 0u && d.z_index <= ui.modal_z_stack[ui.modal_depth - 1u])
-            ? static_cast<int16_t>((int32_t(ui.modal_z_stack[ui.modal_depth - 1u]) + 20) > 32700
-                ? 32700 : (int32_t(ui.modal_z_stack[ui.modal_depth - 1u]) + 20))
-            : d.z_index,
+        .z_index = pop->z_index,
         .backdrop_blur = b_blur, .clamp_to_viewport = true, .top_rim_alpha = 0.08f,
         .flip_on_overflow = d.flip_on_overflow,
         .elevation = use_elev ? Elevation::Lg : Elevation::None,
@@ -686,7 +697,10 @@ bool begin_popup_internal(const PopupDesc& d, Anchor attach_parent_anchor, Ancho
         pop_box.shadows[0] = {.offset = {0.0f, 6.0f}, .blur_px = sh_blur, .color = sh_col};
         pop_box.shadow_count = 1u;
     }
+    const auto root = ui.layout->roots.count;
     begin_box(pop_box);
+    if (root < ui.layout->roots.count)
+        ui.layout->roots.data[root].popup_rank = static_cast<uint16_t>(pop - ui.popups + 1);
     a11y_semantic(d.id, A11yRole::Menu, {}, 0, 64u);
     ui.popup_menu_item_starts[ui.popup_depth] = ui.popup_menu_items.count;
     ui.popup_build_ids[ui.popup_depth++] = d.id;
@@ -744,8 +758,8 @@ void end_popup() noexcept {
     const uint32_t count = ui.popup_menu_items.count - start;
     DesktopPopup* pop = find_popup(ui, pop_id);
     if (pop && !pop->is_combo && count > 0u) {
-        const bool is_top = (ui.popup_count > 0u && ui.popups[ui.popup_count - 1u].id == pop_id);
-        if (pop->kbd_active && pop->highlighted_id == 0u) {
+        const bool is_top = top_popup(ui) == pop;
+        if (is_top && pop->kbd_active && pop->highlighted_id == 0u) {
             const uint32_t first_id = ui.popup_menu_items.data[start];
             pop->highlighted_id = first_id;
             pop->selection = 0;
@@ -840,7 +854,8 @@ bool menu_item(const MenuItemDesc& d) noexcept {
         }
     }
     const bool kbd_hit = track_menu && cur_pop->activate_highlighted && cur_pop->highlighted_id == d.id;
-    const bool hit = kbd_hit || desktop_activate(d.id, d.disabled, track_menu);
+    const bool background = cur_pop && top_popup(ui) != cur_pop;
+    const bool hit = kbd_hit || (background ? !d.disabled && clicked(d.id) : desktop_activate(d.id, d.disabled, track_menu));
     const bool is_hl = track_menu && cur_pop->highlighted_id == d.id;
     const Theme& thm = active_theme(ctx);
     const Color fg = d.disabled ? thm.text_disabled : thm.text_primary;
@@ -875,6 +890,7 @@ bool begin_sub_menu(const SubMenuDesc& d) noexcept {
     const uint32_t item_id = id_index(d.id, 0x230Bu);
     const bool rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
     const uint32_t open_sub_key = rtl ? SDLK_LEFT : SDLK_RIGHT;
+    if (d.disabled && focused(item_id)) request_focus(0);
     if (d.disabled && is_popup_open(d.id)) {
         close_popup(d.id);
     }
@@ -921,7 +937,7 @@ bool begin_sub_menu(const SubMenuDesc& d) noexcept {
         .radius = Corners::all(thm.radius_small_px * 0.6f), .focusable = !d.disabled,
     });
     a11y_semantic(item_id, A11yRole::MenuItem, d.label,
-        (d.disabled ? A11yState_Disabled : 0u) | (sub_open ? A11yState_Expanded : 0u), 51u);
+        (d.disabled ? A11yState_Disabled : 0u) | (sub_open ? A11yState_Expanded : 0u), d.disabled ? 0u : 51u);
     if (d.icon_id != kInvalidIcon) icon({.icon_id = d.icon_id, .size_px = 14, .color = fg});
     desktop_label(d.label, 13, kFontSans, fg);
     begin_box({.width = Sizing::grow()}); end_box();
@@ -957,6 +973,10 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
     const float bw = (std::isfinite(d.border_width) && d.border_width >= 0.0f) ? d.border_width : 1.0f;
     const uint32_t pop=id_index(d.id,0x2304);bool changed=false;
     const bool pop_open_now = !d.disabled && is_popup_open(pop);
+    auto& ui = *ctx->active_ui;
+    const auto* focus = state_map_find(&ui.states, ui.focus_id);
+    const bool item_focused = focus && focus->popup_owner == pop;
+    if (d.disabled && (focused(d.id) || item_focused)) request_focus(0);
     const float chev_t = clamp_range(spring(id_index(d.id, 0x230Au), pop_open_now ? 1.0f : 0.0f, SpringSpec::snappy()), 0.0f, 1.0f);
     Color trigger_bg = desktop_bg(d.id, bg, d.disabled);
     if (!d.disabled && !d.hover_bg.is_theme_auto()) {
@@ -977,7 +997,7 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
     begin_box({.id=d.id,.width=d.width,.height=Sizing::fixed(d.height_px),.padding=Padding::xy(10,0),.gap=8,.align_y=AlignY::Center,
         .background=trigger_bg,.border_color=active_border ? focus_border_c : border_c,.border_width=bw,
         .radius=Corners::all(thm.radius_control_px),.focusable=!d.disabled});
-    a11y_semantic(d.id,A11yRole::ComboBox,d.label,d.disabled?A11yState_Disabled:0u,51u,0.0f,0.0f,0.0f,selected_text);
+    a11y_semantic(d.id,A11yRole::ComboBox,d.label,d.disabled?A11yState_Disabled:0u,d.disabled?0u:51u,0.0f,0.0f,0.0f,selected_text);
     begin_box({.width=Sizing::grow(),.height=Sizing::fit(),.clip_children=true,.shrink_width=true});
     text(label,{.color=d.disabled ? thm.text_disabled : fg,.font_size_px=13,.font_id=kFontSans,.wrap=false,.ellipsis=true});
     end_box();
@@ -1003,9 +1023,8 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
         request_focus(d.id);
     }
     if(!expanded && is_popup_open(pop))close_popup(pop);
-    auto& ui=*current_context()->active_ui;int index=*d.selected_index;
-    const WidgetState* focus=state_map_find(&current_context()->active_ui->states,ui.focus_id);
-    const bool combo_owns_focus=focused(d.id) || (focus && focus->popup_owner==pop);
+    int index = *d.selected_index;
+    const bool combo_owns_focus = focused(d.id) || item_focused;
     bool reveal=false;
     const bool ime_active=ui.ime_preedit.count != 0u || ui.frame_escape_consumed_by_ime;
     if(is_popup_open(pop)) {
@@ -1014,7 +1033,14 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
             const bool just_opened=p.opened_frame==ui.frame_index;
             if(!just_opened && ui.focus_id != 0u && !combo_owns_focus) {close_popup(pop);break;}
             int& sel=p.selection;
-            if(combo_owns_focus && !ime_active) {
+            if (combo_owns_focus && !ime_active && top_popup(ui) == &p) {
+                // Tab and accessibility Focus target an actual row, not the trigger.
+                // Resolve it only within the previously materialized virtual window.
+                if (item_focused) {
+                    for (uint32_t row = p.first_option; row < p.end_option && row < d.items.size(); ++row) {
+                        if (focused(id_index(pop, row + 1))) { sel = int(row); break; }
+                    }
+                }
                 const int previous=sel;
                 if(key_pressed(SDLK_DOWN,true) && sel<int(d.items.size())-1) ++sel;
                 if(key_pressed(SDLK_UP,true) && sel>0) --sel;
@@ -1024,9 +1050,10 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
                 if(key_pressed(SDLK_HOME)) sel=0;
                 if(key_pressed(SDLK_END)) sel=int(d.items.size())-1;
                 reveal=sel!=previous;
+                if (reveal && item_focused) request_focus(d.id);
             }
             sel=sel<0 ? 0 : sel>=int(d.items.size()) ? int(d.items.size())-1 : sel;index=sel;
-            if(!just_opened && combo_owns_focus && !ime_active && (consume_key_pressed(SDLK_RETURN) || consume_key_pressed(SDLK_KP_ENTER))) {
+            if(!just_opened && combo_owns_focus && !ime_active && top_popup(ui) == &p && (consume_key_pressed(SDLK_RETURN) || consume_key_pressed(SDLK_KP_ENTER))) {
                 *d.selected_index=sel;changed=true;close_popup(pop);
             }
             break;
@@ -1059,10 +1086,18 @@ bool combo_box(const ComboBoxDesc& d) noexcept {
             }
             const VirtualListSlice slice=begin_virtual_list({.id=list,.item_count=uint32_t(d.items.size()),.item_height_px=26,.row_gap_px=2,
                 .width=Sizing::grow(),.height=Sizing::fixed(height-12),.background=Color::transparent()});
+            if (auto* cp = find_popup(ui, pop)) {
+                cp->first_option = slice.first_index;
+                cp->end_option = slice.end_index;
+            }
             for(uint32_t i=slice.first_index;i<slice.end_index;++i)
                 if(menu_item({.id=id_index(pop,i+1),.label=d.items[i],.checked=int(i)==index})) {*d.selected_index=int(i);changed=true;}
             end_virtual_list();end_popup();
         }
+    }
+    if (!is_popup_open(pop)) {
+        const auto* current = state_map_find(&ui.states, ui.focus_id);
+        if (current && current->popup_owner == pop) request_focus(d.id);
     }
     const Str final_selected_text = (*d.selected_index >= 0 && size_t(*d.selected_index) < d.items.size())
         ? d.items[size_t(*d.selected_index)] : Str{};

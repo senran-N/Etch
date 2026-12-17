@@ -1859,21 +1859,56 @@ void end_frame(Context* ctx_arg) noexcept {
         const auto* ws = state_map_find(&active_ui.states, id);
         return ws && ws->is_focusable && ws->last_seen_frame == active_ui.frame_index ? ws : nullptr;
     };
-    while (active_ui.modal_count) {
-        auto& scope = active_ui.modal_scopes[active_ui.modal_count - 1];
-        const auto* target = scope.pending_dismiss_focus ? live_focus(scope.pending_dismiss_focus) : nullptr;
-        if (scope.seen == active_ui.frame_index) {
-            if (scope.pending_dismiss_focus && !target) scope.pending_dismiss_focus = 0;
-            break;
+    // Reconcile live siblings after layout, including changes in z or declaration order.
+    // A dismissed intermediate layer must not remain in the restore chain.
+    if (active_ui.modal_count) {
+        auto* scopes = active_ui.modal_scopes;
+        const auto last = scopes[active_ui.modal_count - 1];
+        const uint32_t outside = scopes[0].restore;
+        uint32_t count = 0;
+        uint32_t restore = last.restore;
+        for (uint32_t i = active_ui.modal_count; i-- > 0;) {
+            if (scopes[i].seen == active_ui.frame_index) break;
+            restore = scopes[i].restore;
         }
-        --active_ui.modal_count;
-        active_ui.modal_scope = active_ui.modal_count ? active_ui.modal_scopes[active_ui.modal_count - 1].id : 0;
-        active_ui.modal_needs_focus = false;
-        if (target && scope.seen + 1u == active_ui.frame_index &&
-            (!active_ui.modal_scope || target->focus_scope == active_ui.modal_scope)) {
-            request_focus(target->key);
-        } else {
-            active_ui.focus_id = live_focus(scope.restore) ? scope.restore : 0;
+        for (uint32_t i = 0; i < active_ui.modal_count; ++i) {
+            auto entry = scopes[i];
+            if (entry.seen != active_ui.frame_index) {
+                if (i + 1 < active_ui.modal_count) scopes[i + 1].restore = entry.restore;
+                continue;
+            }
+            uint32_t at = count++;
+            while (at && (scopes[at-1].z_index > entry.z_index ||
+                   (scopes[at-1].z_index == entry.z_index && scopes[at-1].order > entry.order))) {
+                scopes[at] = scopes[at-1];
+                --at;
+            }
+            scopes[at] = entry;
+        }
+        if (count) scopes[0].restore = outside;
+        active_ui.modal_count = count;
+        active_ui.scope_order = 0;
+        active_ui.modal_scope = count ? scopes[count-1].id : 0;
+        const auto eligible = [&](uint32_t id) noexcept {
+            const auto* ws = live_focus(id);
+            return ws && (!active_ui.modal_scope || ws->focus_scope == active_ui.modal_scope);
+        };
+        if (last.id != active_ui.modal_scope) {
+            active_ui.modal_needs_focus = false;
+            const uint32_t target = last.pending_dismiss_focus;
+            request_focus(target && eligible(target) ? target : eligible(restore) ? restore : 0u);
+        }
+        // Roving-focus widgets may focus a grid cell before it becomes next
+        // frame's Tab stop. Only a change of owner needs a focusable fallback.
+        const auto* current = state_map_find(&active_ui.states, active_ui.focus_id);
+        const bool in_scope = current && current->last_seen_frame == active_ui.frame_index &&
+                              current->focus_scope == active_ui.modal_scope;
+        if (count && !in_scope && (last.id != active_ui.modal_scope || active_ui.focus_id)) {
+            uint32_t next = 0;
+            for (uint32_t i = 0; i < active_ui.focus_count && !next; ++i) {
+                if (eligible(active_ui.focus_order[i])) next = active_ui.focus_order[i];
+            }
+            if (next != active_ui.focus_id) request_focus(next);
         }
     }
     if (ctx->active_ui->drag_edit_id != 0u && ctx->active_ui->drag_edit_seen_frame != ctx->active_ui->frame_index) {
@@ -2550,16 +2585,34 @@ void begin_focus_scope(uint32_t scope_id, bool trap_tab) noexcept {
     ui.focus_scopes[ui.focus_scope_depth++] = ui.focus_scope;
     ui.focus_scope = scope_id;
     if (trap_tab) {
+        const auto* container = layout_engine_open_node(ui.layout);
+        // Wrappers inside a floating card inherit the layer that actually paints it.
+        int16_t z = 0;
+        for (uint32_t i = ui.layout->open_stack.count; i; --i) {
+            const auto& node = ui.layout->nodes.data[ui.layout->open_stack.data[i - 1]];
+            if (node.is_floating) { z = layout_z_index(ui.layout, node); break; }
+        }
         uint32_t index = 0;
         while (index < ui.modal_count && ui.modal_scopes[index].id != scope_id) ++index;
         if (index == ui.modal_count) {
-            if (ui.modal_count == 32) return;
-            ui.modal_scopes[ui.modal_count++] = ModalFocusScope{scope_id, ui.focus_id, ui.frame_index};
-            ui.focus_id = 0;
-            ui.modal_needs_focus = true;
+            if (index == ETCH_COUNTOF(ui.modal_scopes)) return;
+            // A lower sibling declared later must not steal focus or its restore target.
+            while (index && ui.modal_scopes[index - 1].z_index > z) {
+                ui.modal_scopes[index] = ui.modal_scopes[index - 1];
+                --index;
+            }
+            const bool top = index == ui.modal_count;
+            ++ui.modal_count;
+            const uint32_t restore = top ? ui.focus_id : ui.modal_scopes[index + 1].restore;
+            ui.modal_scopes[index] = ModalFocusScope{scope_id, restore, ui.frame_index};
+            if (top) {
+                ui.focus_id = 0;
+                ui.modal_needs_focus = true;
+            }
         }
         auto& scope = ui.modal_scopes[index];
-        const auto* container = layout_engine_open_node(ui.layout);
+        scope.z_index = z;
+        scope.order = ++ui.scope_order;
         scope.container = container ? container->id : 0;
         scope.seen = ui.frame_index;
         scope.pending_dismiss_focus = 0;

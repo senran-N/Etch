@@ -2969,6 +2969,19 @@ inline void layout_sort_roots(LayoutEngine* le) noexcept {
     if (swapped) {
         std::memcpy(le->roots.data, le->root_scratch.data, size_t(n) * sizeof(LayoutRoot));
     }
+    // The keyboard follows opening order for equal-z desktop popups. Keep the
+    // same order for paint and hit testing without disturbing other root slots.
+    auto* roots = le->roots.data;
+    for (uint32_t i = 1; i < n; ++i) {
+        if (!roots[i].popup_rank) continue;
+        uint32_t at = i;
+        for (uint32_t j = i; j-- && roots[j].z_index == roots[i].z_index;) {
+            if (!roots[j].popup_rank) continue;
+            if (roots[j].popup_rank <= roots[at].popup_rank) break;
+            std::swap(roots[j], roots[at]);
+            at = j;
+        }
+    }
 }
 
 // ============================================================================

@@ -579,6 +579,7 @@ void a11y_begin(Context* ctx) noexcept {
     ui.a11y_action_count=0;
     for(uint32_t i=0;i<ui.frame_a11y_action_count;++i) {
         auto& act=ui.frame_a11y_actions[i];if(act.consumed || !act.id)continue;
+        if (act.scope != ui.modal_scope) { act.consumed = true; continue; }
         if(act.action==A11yAction::Focus) {
             const auto* ws=state_map_find(&ui.states,act.id);
             const uint32_t target=(ws && ws->collapsible_initialized)?id_index(act.id,0xC011u):act.id;
@@ -628,7 +629,7 @@ void a11y_finish_actions(Context* ctx,bool snapshot_updated) noexcept {
     for(uint32_t i=0;i<ui.frame_a11y_action_count;++i) {
         auto act=ui.frame_a11y_actions[i];
         bool keep=false;
-        if(!act.consumed && act.id) {
+        if(!act.consumed && act.id && act.scope == ui.modal_scope) {
             bool progress=false;
             for(uint32_t j=0;j<ui.frame_a11y_action_count;++j)
                 if(ui.frame_a11y_actions[j].consumed && ui.frame_a11y_actions[j].id==act.id){progress=true;break;}
@@ -838,18 +839,21 @@ bool a11y_commit_snapshot(Context* ctx) noexcept {
     return true;
 }
 
+static bool action_in_scope(WindowUiState& ui, uint32_t id) noexcept {
+    if (!ui.modal_scope || ui.modal_scope == id) return true;
+    const auto* ws = state_map_find(&ui.states, id);
+    if (ws && ws->collapsible_initialized) ws = state_map_find(&ui.states, id_index(id, 0xC011u));
+    return ws && ws->focus_scope == ui.modal_scope;
+}
+
 static PendingA11yAction* consume_frame_action(uint32_t id, uint32_t mask) noexcept {
     if(!id || !mask)return nullptr;
     auto& ui=*current_context()->active_ui;
     if(ui.frame_a11y_action_count==0u || !ui.frame_a11y_actions)return nullptr;
-    if(ui.modal_scope && id!=ui.modal_scope) {
-        const auto* ws=state_map_find(&ui.states,id);
-        const auto* mws=(ws && ws->collapsible_initialized)?state_map_find(&ui.states,id_index(id,0xC011u)):ws;
-        if(!mws || mws->focus_scope!=ui.modal_scope)return nullptr;
-    }
+    if (!action_in_scope(ui, id)) return nullptr;
     for(uint32_t i=0;i<ui.frame_a11y_action_count;++i) {
         auto& act=ui.frame_a11y_actions[i];
-        if(!act.consumed && act.id==id && (a11y_action_bit(act.action)&mask)!=0u) {
+        if(!act.consumed && act.scope==ui.modal_scope && act.id==id && (a11y_action_bit(act.action)&mask)!=0u) {
             act.consumed = true;
             return &act;
         }
@@ -944,7 +948,7 @@ bool perform_a11y_action(uint32_t id,A11yAction action,float number,Str text,Con
             }
         }
     }
-    if(!ui || !n || (n->state_flags&A11yState_Disabled) || !(n->actions_mask&a11y_action_bit(action)) ||
+    if(!ui || !n || !action_in_scope(*ui, id) || (n->state_flags&A11yState_Disabled) || !(n->actions_mask&a11y_action_bit(action)) ||
        (ui->a11y_action_count + retry_bound) >= WindowUiState::kMaxPendingA11yActions ||
        !ensure_a11y_actions(ui) || !ensure_frame_a11y_actions(ui)) return false;
     char* heap_copy = nullptr;
@@ -954,7 +958,7 @@ bool perform_a11y_action(uint32_t id,A11yAction action,float number,Str text,Con
         std::memcpy(heap_copy, text.chars, text.length);
         heap_copy[text.length] = '\0';
     }
-    auto& c=ui->a11y_actions[ui->a11y_action_count++];c={};c.id=id;c.action=action;c.number=number;
+    auto& c=ui->a11y_actions[ui->a11y_action_count++];c={};c.scope=ui->modal_scope;c.id=id;c.action=action;c.number=number;
     c.length=text.length;
     if (heap_copy) {
         c.heap_text = heap_copy;

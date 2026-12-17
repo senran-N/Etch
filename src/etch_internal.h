@@ -512,6 +512,7 @@ struct LayoutRoot {
     uint32_t parent_idx = kLayoutInvalidNode;
     uint32_t order = 0;
     int16_t z_index = 0;
+    uint16_t popup_rank = 0;
 };
 
 enum class LayoutCmdKind : uint8_t {
@@ -1995,6 +1996,8 @@ struct ModalFocusScope {
     uint32_t seen = 0;
     uint32_t container = 0;
     uint32_t pending_dismiss_focus = 0;
+    uint32_t order = 0;
+    int16_t z_index = 0;
 };
 
 inline constexpr uint32_t kVarListChunkSize = 256u;
@@ -2023,6 +2026,8 @@ struct DesktopPopup {
     Vec2     anchor = {};
     uint32_t opened_frame = 0;
     int      selection = -1;
+    int16_t  z_index = 0;
+    uint32_t first_option = 0, end_option = 0;
     uint32_t parent_id = 0;
     uint32_t trigger_id = 0;
     uint32_t highlighted_id = 0;
@@ -2034,6 +2039,7 @@ struct DesktopPopup {
 };
 struct DropRecord { uint32_t offset, length; };
 struct PendingA11yAction {
+    uint32_t scope = 0;
     uint32_t id = 0;
     A11yAction action = {};
     bool consumed = false;
@@ -2190,6 +2196,7 @@ struct WindowUiState {
     uint32_t active_vlist_count = 0;
     ModalFocusScope modal_scopes[32] = {};
     uint32_t modal_count = 0;
+    uint32_t scope_order = 0;
     LayoutEngine* layout = nullptr;
     PodBuf<HitboxEntry> hitboxes = {};
     PodBuf<CachedHitboxRange> cached_hitbox_ranges = {};
