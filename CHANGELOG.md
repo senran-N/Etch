@@ -11,7 +11,10 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
-### Fixed
+## [0.2.7] - 2026-12-17
+
+Patch release (`ETCH_ABI_VERSION = 1`).
+
 - Match modal and popup keyboard ownership to visual stacking, prevent queued accessibility actions crossing modal boundaries, and restore focus on dismissal.
 - Synchronize ComboBox selection with keyboard and accessibility focus, and release focus and actions when desktop controls become disabled.
 
