@@ -3,7 +3,7 @@
 Read `CLAUDE.md` first. Every code change, review, or optimization in this repository MUST obey the invariants below. Concrete capacity numbers, cache sizes, and pixel thresholds belong in source constants (`src/etch_internal.h`) and regression suites (`tests/`), not hardcoded in prose where they rot.
 
 ## 1. Orthodox C++20 & GPU Architecture Invariants
-- **Allowed C++20 subset**: designated initializers, `std::span`, `constexpr`, basic operator overloads on `Vec2`/`Vec4`, and plain POD/aggregate structs.
+- **Core and hot-path C++20 subset**: designated initializers, `std::span`, `constexpr`, basic operator overloads on `Vec2`/`Vec4`, and plain POD/aggregate structs.
 - **Forbidden**: exceptions (`try`/`catch`/`throw`), RTTI (`dynamic_cast`/`typeid`), virtual widget inheritance trees, heavy template metaprogramming, and per-frame STL heap containers (`std::vector`, `std::string`, `std::function`, `std::shared_ptr`).
 - **GPU Struct Alignment**: Every GPU uniform/storage struct (`etch::Prim`, `GlobalsUniform`, auxiliary clip/gradient/style records) MUST carry `alignas(16)` and `static_assert(sizeof(T) % 16 == 0)`. Never use 12-byte `float3`/`Vec3`.
 - **Lean Multi-Pipeline GPU + Frame-Aux Buffers**:
@@ -21,14 +21,17 @@ Read `CLAUDE.md` first. Every code change, review, or optimization in this repos
   - Maintain immediate-mode ergonomics backed by `src/etch_layout_engine.cpp` (Flexbox with baseline alignment and proportional `flex_grow`, 2D Grid with explicit `col_start`/`row_start`, dense placement, and `z_index`-ordered overlapping cells, `Absolute` / `Fixed` / `Sticky` positioning, and floating anchors), scroll-isolated subtree caching, cross-block selection groups, BiDi visual caret movement, UTF-8 IME clauses/surrounding text, Unicode 17 GB9c grapheme boundaries, and a **single** 2×3 inverse-affine occlusion hitbox tree serving pointer hit-testing, OS drop targets, custom titlebar drag exclusion, `element_geometry()`, and `screen_to_element_local()`.
   - Keep animated GIF/WebP playback and `VideoSurface` / opt-in native decoders (`ETCH_ENABLE_NATIVE_VIDEO=ON`) + synchronized native PCM audio (`video_surface_audio` / `etch_video_surface_audio`, zero audio devices/streams when muted or idle) free of idle polling on hidden or reduced-motion surfaces; keep cross-platform accessibility bridges (Windows UIA, macOS NSAccessibility, Linux AT-SPI2, Android `AccessibilityNodeProvider`, iOS `UIAccessibility`, AccessKit C 0.24) backed by the O(1) snapshot node-ID index; keep outbound OS drags (`start_os_drag_*`) and `FileDialogInbox` channels strictly scoped to their owners.
 
+Standalone CLI, generator and packaging code may use scoped resources and standard containers outside the frame loop. Keep exceptions and RTTI off. Review cold-path size, startup cost and error cleanup separately. Resource budgets must reject oversized requests with actionable diagnostics or provide a complete fallback; never silently drop data.
+
 ## 2. Anti-Over-Defensive Programming Mandate
 1. **Validate untrusted caller inputs ONCE at public `etch::` / `etch_` API boundaries**.
 2. **Inside internal helpers (`src/etch_*.cpp`), trust established caller invariants** — do not litter hot paths with redundant null checks, `uint64_t` overflow ceremonies on GPU-bounded dimensions, RAII wrapper classes, `std::optional`/`std::variant`/`std::expected`, or defensive heap copies.
 3. **Focus strictly on real systems defects**: C++ UB, dangling pointers across `StateMap` rehashes or `Arena` rewinds, UTF-8 codepoint splits, SDL3/IME state desyncs, and `SDL_GPU` synchronization/lifetime bugs.
 
 ## 3. Verification Discipline (Functional + Memory + Visual Craft)
-- Compile cleanly under `/W4 /permissive- /GR- /EHs-c- /utf-8` (0 warnings) in both Unity (`-DETCH_UNITY_BUILD=ON`) and true Modular (`-DETCH_UNITY_BUILD=OFF`) modes.
-- Run `ctest --test-dir build --output-on-failure` and headless examples (`sandbox`, `etch_studio`, `etch_showcase`) on both `direct3d12` and `vulkan`.
+- During development run the affected checks first. Rebuild the affected targets; for interaction and rendering changes exercise both GPU backends and inspect the changed views. Keep the first failure and any repeat results separately.
+- Full CI and release gate: compile cleanly under `/W4 /permissive- /GR- /EHs-c- /utf-8` (0 warnings) in both Unity (`-DETCH_UNITY_BUILD=ON`) and true Modular (`-DETCH_UNITY_BUILD=OFF`) modes.
+- Before release, run `ctest --test-dir build --output-on-failure` and headless examples (`sandbox`, `etch_studio`, `etch_showcase`) on both `direct3d12` and `vulkan`.
 - Visually inspect rendered PNGs under ignored `.ci/` for typography contrast, alignment, shadows, vibrancy blur, and absence of clipping/aliasing defects, and verify draw-call/memory telemetry stays within test-enforced budgets.
 - Leave `git status --porcelain` completely empty after commits; keep transient renders and scratch caches strictly inside ignored `.ci/`.
 

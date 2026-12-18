@@ -31,6 +31,14 @@ Pass `--headless` to any example to render offscreen and verify invariants witho
 
 ---
 
+Set `TableColumnDesc::pin` to -1 on the left, 1 on the right or 0 for the scrolling body. Column definitions retain their source indices within each band. After `begin_table`, call `table_reveal_cell(row, source_column)` when the current cell changes. The C99 equivalents are `EtchTableColumnDesc.pin` and `etch_table_reveal_cell`. Recompile clients after updating the column and trace structures.
+
+Enable `set_trace_enabled(ctx,true)` to record per-frame reasons, focus transitions and state revision in `trace_export_json`. Call `trace_cause` while processing an application callback, state write or binding patch. The optional C++ `set_trace_cause_sink` observes ordered in-frame calls synchronously. Avoid reentry and detach the sink before freeing its user data. The frame sample summarizes counts and the most recent identifiers. Pending reasons outside the frame are aggregated as flags.
+
+For wide tables use `while (table_next_visible_column(&source))` inside each row to submit only visible body content, frozen cells and a small guard band. Index your data by the returned source column. Use this iterator consistently throughout a row; keep the header and all track definitions. Stretch tracks and RTL use full iteration. C99 exposes `etch_table_next_visible_column`. The existing full iterator is available for applications that need every offscreen cell.
+
+An interrupted `tween` returning to its previous target skips its entrance delay and shortens the duration to match remaining distance. Use a spring for continuous velocity. Pixel callbacks borrow mapped memory. Finish the callback before starting another capture, replacing the device or destroying the context.
+
 ## 2. Create a C++20 Desktop App
 
 Create a new folder with `CMakeLists.txt` and `main.cpp`:
@@ -44,7 +52,7 @@ project(hello_etch LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Either point to a sibling checkout via add_subdirectory, or use find_package(Etch 0.2 CONFIG REQUIRED)
+# Either point to a sibling checkout via add_subdirectory, or use find_package(Etch 0.3 CONFIG REQUIRED)
 add_subdirectory(../Etch etch_build)
 
 add_executable(hello_etch main.cpp)
@@ -224,6 +232,10 @@ their layout.
 Hover colors update during painting. Editable controls and effects inside
 a scope use ordinary layout. C99 callers can use `etch_begin_cached_layout`
 and `etch_end_cached_subtree`.
+
+### Editing numeric ranges
+
+Use `SliderDesc.vertical` for a bottom-to-top track. Page Up and Page Down move by roughly one tenth of the interval. Supply `upper_value` alongside `value` for a two-thumb track, with distinct `lower_label` and `upper_label`. The endpoints cannot cross. Provide a pointer to a bool in `change_ended` to observe a one-frame commit after release or focus loss. The C99 descriptor exposes the same fields. Rebuild native consumers when updating the descriptor layout.
 
 ## 5. Where to Go Next
 

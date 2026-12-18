@@ -13,6 +13,12 @@ inline bool verify() noexcept {
     using namespace etch;
     const auto red=Color::oklch(.62795536f,.25768331f,29.233885f);
     bool ok=red.r==255 && red.g<=1 && red.b<=1;
+    for (const Theme& th : {Theme::dark(), Theme::light()}) {
+        for (Color bg : {th.bg_canvas, th.bg_surface, th.bg_elevated, th.surface_selected, th.surface_hover})
+            ok &= contrast(th.text_muted, bg) >= 4.5f;
+        for (Color ink : {th.syntax_comment, th.syntax_keyword, th.syntax_number, th.syntax_string})
+            ok &= contrast(ink, th.bg_input) >= 4.5f && contrast(ink, th.bg_surface) >= 4.5f;
+    }
     const auto wash = Color::rgba8(235, 240, 255, 24);
     const auto into = Color::lerp_oklab({}, wash, .25f);
     const auto out = Color::lerp_oklab(wash, {}, .75f);

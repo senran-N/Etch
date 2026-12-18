@@ -187,6 +187,8 @@ public final class EtchBridge {
                 case 7: case 18: return "android.widget.Button";
                 case 12: return "android.widget.ListView";
                 case 14: case 36: return "android.widget.GridView";
+                case 38: return "android.widget.RadioButton";
+                case 39: return "android.widget.RadioGroup";
                 case 19: return "android.widget.CheckBox";
                 case 20: return "android.widget.Switch";
                 case 21: case 22: return "android.widget.SeekBar";
@@ -240,7 +242,12 @@ public final class EtchBridge {
                 if (node.isEnabled()) node.addAction(AccessibilityNodeInfo.ACTION_SET_SELECTION);
             }
             node.setSelected((state & (1 << 4)) != 0);
-            node.setCheckable(role == 19 || role == 20);
+            node.setCheckable(role == 19 || role == 20 || role == 38);
+            node.setContentInvalid((state & (1 << 14)) != 0);
+            if ((state & (1 << 15)) != 0) {
+                if (Build.VERSION.SDK_INT >= 30) node.setStateDescription("Mixed");
+                else node.setContentDescription(label == null || label.isEmpty() ? "Mixed" : label + ", Mixed");
+            }
             node.setChecked((state & (1 << 3)) != 0);
             node.setFocused((state & 1) != 0);
             node.setPassword((state & (1 << 10)) != 0);

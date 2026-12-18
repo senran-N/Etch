@@ -209,6 +209,27 @@ uint64_t trace_estimate_vram(const Context* ctx) noexcept {
     return total;
 }
 
+void set_trace_cause_sink(Context* ctx, TraceCauseSink sink, void* user) noexcept {
+    if (ctx) { ctx->trace_sink = sink; ctx->trace_sink_data = user; }
+}
+
+void trace_cause(Context* ctx, uint32_t reasons, uint32_t source, uint32_t handler) noexcept {
+    if (!ctx || !ctx->trace_enabled || !ctx->active_ui) return;
+    auto& ui = *ctx->active_ui;
+    if (!ctx->in_frame) { ui.trace_pending |= reasons; return; }
+    ui.trace_reasons |= reasons;
+    if (ctx->trace_sink) ctx->trace_sink(reasons,source,handler,ctx->trace_sink_data);
+    if (reasons & RedrawCallback) ++ui.trace_callbacks;
+    if (reasons & RedrawState) {
+        ++ui.trace_revision;
+        ++ui.trace_state_writes;
+        if (source && !(reasons & RedrawCallback)) ui.trace_state_slot = source;
+    }
+    if (reasons & RedrawSignal) ui.trace_binding = source;
+    if (source && ((reasons & RedrawCallback) || !(reasons & (RedrawState | RedrawSignal)))) ui.trace_source = source;
+    if (handler) ui.trace_handler = handler;
+}
+
 void trace_record_frame(Context* ctx) noexcept {
     if (!ctx) return;
     if (!ctx->trace_enabled) {
@@ -234,6 +255,22 @@ void trace_record_frame(Context* ctx) noexcept {
 
     FrameTraceSample sample = {};
     sample.frame_index = ui ? static_cast<uint64_t>(ui->frame_index) : 0u;
+    if (ui) {
+        sample.reasons = ui->trace_reasons;
+        sample.source = ui->trace_source;
+        sample.handler = ui->trace_handler;
+        sample.callbacks = ui->trace_callbacks;
+        sample.state_slot = ui->trace_state_slot;
+        sample.binding = ui->trace_binding;
+        sample.state_writes = ui->trace_state_writes;
+        sample.state_revision = ui->trace_revision;
+        sample.focus_before = ui->trace_old_focus;
+        sample.focus_after = ui->focus_id;
+        sample.pointer_target = ui->topmost_hovered_id;
+        if (ui->active_anim_count) sample.reasons |= RedrawMotion;
+        if (ui->focus_id != ui->trace_old_focus) sample.reasons |= RedrawFocus;
+    }
+    if (!sample.reasons) sample.reasons = RedrawHost;
     sample.layout_us = ctx->stats.layout_ms * 1000.0;
     sample.text_shape_us = ctx->trace_text_shape_us;
     sample.prim_build_us = ctx->trace_prim_build_us;
@@ -312,7 +349,7 @@ uint32_t trace_export_json(const Context* ctx, char* out_buf, uint32_t cap) noex
 
     append("[", 1u);
     const uint32_t n = trace_sample_count(ctx);
-    char entry[640];
+    char entry[1024];
     for (uint32_t i = 0u; i < n; ++i) {
         FrameTraceSample s = {};
         if (!trace_get_sample(ctx, i, &s)) continue;
@@ -320,10 +357,14 @@ uint32_t trace_export_json(const Context* ctx, char* out_buf, uint32_t cap) noex
         const int len = std::snprintf(
             entry,
             sizeof(entry),
-            "{\"frame\":%llu,\"layout_us\":%.2f,\"text_shape_us\":%.2f,\"gpu_upload_us\":%.2f,\"gpu_submit_us\":%.2f,"
+            "{\"reasons\":%u,\"source\":%u,\"handler\":%u,\"focus_before\":%u,\"focus_after\":%u,\"pointer_target\":%u,"
+            "\"state_slot\":%u,\"binding\":%u,\"callbacks\":%u,\"state_writes\":%u,\"state_revision\":%llu,"
+            "\"frame\":%llu,\"layout_us\":%.2f,\"text_shape_us\":%.2f,\"gpu_upload_us\":%.2f,\"gpu_submit_us\":%.2f,"
             "\"ui_dc\":%u,\"total_dc\":%u,\"blur_passes\":%u,\"filter_passes\":%u,"
             "\"prims\":%u,\"shape_cache_hits\":%u,\"shape_cache_misses\":%u,"
             "\"working_set\":%llu,\"private_commit\":%llu,\"est_vram\":%llu}",
+            s.reasons, s.source, s.handler, s.focus_before, s.focus_after, s.pointer_target,
+            s.state_slot, s.binding, s.callbacks, s.state_writes, static_cast<unsigned long long>(s.state_revision),
             static_cast<unsigned long long>(s.frame_index),
             finite(s.layout_us),
             finite(s.text_shape_us),

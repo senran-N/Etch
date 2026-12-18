@@ -511,11 +511,22 @@ float tween(uint32_t id, float target, float duration_sec, EasingSpec spec, floa
 
     const bool target_changed = std::fabs(target - c->tween_target) > 1e-5f;
     if (target_changed) {
+        // A reversal travels only the remaining distance. Retain the full span
+        // across repeated direction changes and don't reapply entrance delay.
+        const bool reverse = c->tween_duration > 0.f && target == c->tween_origin && c->tween_span > 0.f;
+        const float distance = std::fabs(target - c->tween_value);
+        if (!reverse) c->tween_span = distance;
+        c->tween_origin = c->tween_target;
         c->tween_start = c->tween_value;
         c->tween_target = target;
         c->tween_elapsed = 0.0f;
-        c->tween_duration = dur;
-        c->tween_delay = del;
+        c->tween_duration = reverse ? dur * std::fmin(1.f, distance / c->tween_span) : dur;
+        c->tween_delay = reverse ? 0.f : del;
+        if (c->tween_duration <= 1e-4f) {
+            c->tween_duration = 0.f;
+            c->tween_value = target;
+            return target;
+        }
         if (c->tween_frame == frame && ctx->time_scale > 0.0f) {
             ++ctx->active_ui->active_anim_count;
         }

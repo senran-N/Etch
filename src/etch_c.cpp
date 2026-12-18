@@ -91,6 +91,8 @@ ETCH_ASSERT_FIELD_COMPAT(EtchTextInputHighlight, etch::TextInputHighlight, backg
 ETCH_ASSERT_FIELD_COMPAT(EtchTextInputHighlight, etch::TextInputHighlight, border_color);
 ETCH_ASSERT_FIELD_COMPAT(EtchTextInputHighlight, etch::TextInputHighlight, radius_px);
 ETCH_ASSERT_FIELD_COMPAT(EtchTextInputHighlight, etch::TextInputHighlight, atomic);
+ETCH_ASSERT_FIELD_COMPAT(EtchTextInputHighlight, etch::TextInputHighlight, style);
+ETCH_ASSERT_FIELD_COMPAT(EtchTextInputHighlight, etch::TextInputHighlight, marker);
 
 ETCH_ASSERT_LAYOUT_COMPAT(EtchTextSpan, etch::TextSpan);
 ETCH_ASSERT_FIELD_COMPAT(EtchTextSpan, etch::TextSpan, text);
@@ -298,7 +300,7 @@ inline etch::PathCmd to_cpp(const EtchPathCmd& c) noexcept {
 inline etch::TableColumnDesc to_cpp(const EtchTableColumnDesc& c) noexcept {
     return {c.id, to_cpp(c.title), static_cast<etch::TableColumnSizing>(c.sizing),
             c.width, c.min_width, c.max_width, static_cast<etch::AlignX>(c.align_x),
-            c.resizable, c.sortable};
+            c.resizable, c.sortable, c.pin};
 }
 
 template <typename CppT, typename CT>
@@ -838,7 +840,7 @@ ETCH_API EtchCodeEditorDesc etch_code_editor_desc_default(void) {
 ETCH_API EtchTextInputHighlight etch_text_input_highlight_default(void) {
     const etch::TextInputHighlight h{};
     return {h.byte_offset, h.byte_length, from_cpp(h.text_color), from_cpp(h.background),
-            from_cpp(h.border_color), h.radius_px, h.atomic};
+            from_cpp(h.border_color), h.radius_px, h.atomic, h.style, h.marker};
 }
 
 ETCH_API EtchTextInputDesc etch_text_input_desc_default(void) {
@@ -856,7 +858,7 @@ ETCH_API EtchTextInputDesc etch_text_input_desc_default(void) {
             from_cpp(d.leading_icon_color), d.continuous_corners, d.disabled,
             d.auto_grow, d.min_height_px, d.max_height_px,
             static_cast<EtchTextInputKind>(d.input_kind), static_cast<EtchTextCapitalization>(d.capitalization),
-            d.disable_autocorrect, d.hide_touch_handles};
+            d.disable_autocorrect, d.hide_touch_handles, d.delegate_edits, d.can_undo, d.can_redo};
 }
 
 ETCH_API EtchButtonDesc etch_button_desc_default(void) {
@@ -905,7 +907,7 @@ ETCH_API EtchSliderDesc etch_slider_desc_default(void) {
             from_cpp(d.width), d.height_px, d.disabled, from_cpp(d.background),
             from_cpp(d.fill_color), from_cpp(d.text_color), static_cast<EtchSliderStyle>(d.style),
             from_cpp(d.track_color), from_cpp(d.thumb_color), d.track_height_px,
-            d.thumb_size_px, d.show_value};
+            d.thumb_size_px, d.show_value, d.vertical, d.change_ended, d.upper_value, from_cpp(d.lower_label), from_cpp(d.upper_label)};
 }
 
 ETCH_API EtchDragValueDesc etch_drag_value_desc_default(void) {
@@ -1002,7 +1004,7 @@ ETCH_API EtchTableColumnDesc etch_table_column_desc_default(void) {
     const etch::TableColumnDesc d{};
     return {d.id, from_cpp(d.title), static_cast<EtchTableColumnSizing>(d.sizing),
             d.width, d.min_width, d.max_width, static_cast<EtchAlignX>(d.align_x),
-            d.resizable, d.sortable};
+            d.resizable, d.sortable, d.pin};
 }
 
 ETCH_API EtchTableDesc etch_table_desc_default(void) {
@@ -1239,8 +1241,13 @@ ETCH_API bool etch_trace_get_sample(const EtchContext* ctx, uint32_t index, Etch
     *out_sample = {s.frame_index, s.layout_us, s.text_shape_us, s.prim_build_us, s.gpu_upload_us, s.gpu_submit_us,
                    s.ui_draw_calls, s.total_draw_calls, s.blur_passes, s.filter_passes, s.prim_count,
                    s.atlas_evictions, s.shape_cache_hits, s.shape_cache_misses,
-                   s.working_set_bytes, s.private_commit_bytes, s.estimated_vram_bytes};
+                   s.working_set_bytes, s.private_commit_bytes, s.estimated_vram_bytes,
+                   s.reasons, s.source, s.handler, s.focus_before, s.focus_after, s.pointer_target,
+                   s.state_slot, s.binding, s.callbacks, s.state_writes, s.state_revision};
     return true;
+}
+ETCH_API void etch_trace_cause(EtchContext* ctx, uint32_t reasons, uint32_t source, uint32_t handler) {
+    etch::trace_cause(to_ctx(ctx), reasons, source, handler);
 }
 ETCH_API void etch_trace_clear(EtchContext* ctx) { etch::trace_clear(to_ctx(ctx)); }
 ETCH_API uint32_t etch_trace_export_json(const EtchContext* ctx, char* out_buf, uint32_t cap) {
@@ -2131,11 +2138,12 @@ ETCH_API EtchTextInputResult etch_text_input(const EtchTextInputDesc* desc) {
             ? static_cast<etch::TextInputKind>(d->input_kind) : etch::TextInputKind::Text,
         d->capitalization >= ETCH_TEXT_CAPITALIZATION_NONE && d->capitalization <= ETCH_TEXT_CAPITALIZATION_LETTERS
             ? static_cast<etch::TextCapitalization>(d->capitalization) : etch::TextCapitalization::None,
-        d->disable_autocorrect, d->hide_touch_handles,
+        d->disable_autocorrect, d->hide_touch_handles, d->delegate_edits, d->can_undo, d->can_redo,
     });
     return {r.changed, r.submitted, r.focused, r.composing, r.byte_length,
             r.cursor_byte, r.selection_anchor_byte, from_cpp(r.ime_cursor_rect), r.ghost_accepted,
-            from_cpp(r.caret_rect), r.pasted_image};
+            from_cpp(r.caret_rect), r.pasted_image, static_cast<uint8_t>(r.command), r.input_rejected,
+            r.selection_changed,r.edit_start,r.edit_end,r.insert_end};
 }
 ETCH_API void etch_set_text_selection(uint32_t element_id, uint32_t anchor_byte, uint32_t cursor_byte) {
     etch::set_text_selection(element_id, anchor_byte, cursor_byte);
@@ -2776,7 +2784,7 @@ ETCH_API bool etch_slider(const EtchSliderDesc* desc) {
                          desc->disabled, to_cpp(desc->background), to_cpp(desc->fill_color),
                          to_cpp(desc->text_color), static_cast<etch::SliderStyle>(desc->style),
                          to_cpp(desc->track_color), to_cpp(desc->thumb_color), desc->track_height_px,
-                         desc->thumb_size_px, desc->show_value});
+                         desc->thumb_size_px, desc->show_value, desc->vertical, desc->change_ended, desc->upper_value, to_cpp(desc->lower_label), to_cpp(desc->upper_label)});
 }
 ETCH_API bool etch_drag_value(const EtchDragValueDesc* desc) {
     if (!desc) return false;
@@ -3254,6 +3262,8 @@ ETCH_API EtchTableRowResult etch_table_row_result(uint32_t table_id, uint32_t ro
     return {r.id,r.hovered,r.pressed,r.clicked,r.double_clicked,r.right_clicked};
 }
 ETCH_API bool etch_table_next_column(void) { return etch::table_next_column(); }
+ETCH_API void etch_table_reveal_cell(uint32_t row, uint32_t source_column) { etch::table_reveal_cell(row, source_column); }
+ETCH_API bool etch_table_next_visible_column(uint32_t* source_index) { return etch::table_next_visible_column(source_index); }
 ETCH_API void etch_end_table(void) { etch::end_table(); }
 ETCH_API float etch_table_column_width(uint32_t table_id, uint32_t col_index) { return etch::table_column_width(table_id, col_index); }
 ETCH_API void etch_set_table_column_width(uint32_t table_id, uint32_t col_index, float width_px) { etch::set_table_column_width(table_id, col_index, width_px); }

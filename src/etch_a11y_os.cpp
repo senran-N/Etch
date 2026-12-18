@@ -427,6 +427,8 @@ accesskit_role etch_to_accesskit_role(A11yRole role) noexcept {
         case A11yRole::TreeItem:    return ACCESSKIT_ROLE_TREE_ITEM;
         case A11yRole::StaticText:  return ACCESSKIT_ROLE_LABEL;
         case A11yRole::Button:      return ACCESSKIT_ROLE_BUTTON;
+        case A11yRole::Radio:       return ACCESSKIT_ROLE_RADIO_BUTTON;
+        case A11yRole::RadioGroup:  return ACCESSKIT_ROLE_RADIO_GROUP;
         case A11yRole::Checkbox:    return ACCESSKIT_ROLE_CHECK_BOX;
         case A11yRole::Switch:      return ACCESSKIT_ROLE_SWITCH;
         case A11yRole::Slider:      return ACCESSKIT_ROLE_SLIDER;
@@ -493,8 +495,9 @@ accesskit_tree_update* etch_accesskit_build_update(void* userdata) noexcept {
             accesskit_node_set_min_numeric_value(b, static_cast<double>(an.min_value));
             accesskit_node_set_max_numeric_value(b, static_cast<double>(an.max_value));
         }
-        if (an.role == A11yRole::Checkbox || an.role == A11yRole::Switch) {
-            const accesskit_toggled t = ((an.state_flags & A11yState_Checked) != 0u)
+        if (an.role == A11yRole::Checkbox || an.role == A11yRole::Switch || an.role == A11yRole::Radio) {
+            const accesskit_toggled t = (an.state_flags & A11yState_Mixed) ? ACCESSKIT_TOGGLED_MIXED
+                : ((an.state_flags & A11yState_Checked) != 0u)
                 ? ACCESSKIT_TOGGLED_TRUE : ACCESSKIT_TOGGLED_FALSE;
             accesskit_node_set_toggled(b, t);
         }

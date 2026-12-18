@@ -503,20 +503,70 @@ void cancel_ime_composition(Context* ctx) noexcept {
     }
 }
 
+// Isolate metrics from overlay-only highlights. The sorted index is shared by
+// wrapping, selection, hit testing, caret navigation and glyph emission.
+static void begin_input_typography(Context* ctx,const TextInputDesc& desc,Str text) noexcept {
+    auto& t=ctx->input_typography;
+    t={};
+    if (desc.password || desc.highlights.empty()) return;
+    t.text=text;
+    size_t count=0;
+    for (const auto& h:desc.highlights) {
+        t.gutter|=h.marker!=0;
+        if ((h.style & ~InputRemoteCaret) && h.byte_length && h.byte_offset<text.length) ++count;
+    }
+    if (!count) return;
+    auto* styles=ctx->frame_arena.alloc_uninit<TextInputHighlight>(count);
+    if (!styles) {t.failed=true;return;}
+    size_t n=0;
+    bool sorted=true;
+    for (auto h:desc.highlights) {
+        if (!(h.style & ~InputRemoteCaret) || !h.byte_length || h.byte_offset>=text.length) continue;
+        uint32_t end=h.byte_offset+std::min(h.byte_length,text.length-h.byte_offset);
+        h.byte_offset=utf8_grapheme_start_at(text.chars,text.length,h.byte_offset);
+        const uint32_t safe=utf8_grapheme_start_at(text.chars,text.length,end);
+        if (safe!=end) end=utf8_next_grapheme(text.chars,text.length,safe);
+        h.byte_length=end-h.byte_offset;
+        if (n && h.byte_offset<styles[n-1].byte_offset) sorted=false;
+        styles[n++]=h;
+        t.scale=std::fmax(t.scale,input_style_scale(h.style));
+    }
+    if (!sorted) std::sort(styles,styles+n,[](const auto& a,const auto& b){return a.byte_offset<b.byte_offset;});
+    size_t kept=0;
+    uint32_t covered=0;
+    for (size_t i=0;i<n;++i) {
+        auto h=styles[i];
+        const uint32_t end=h.byte_offset+h.byte_length;
+        if (end<=covered) continue;
+        h.byte_offset=std::max(h.byte_offset,covered);
+        h.byte_length=end-h.byte_offset;
+        styles[kept++]=h;
+        covered=end;
+    }
+    t.runs={styles,kept};
+}
+
+static void input_splice(Context* ctx,Str line,uint32_t start,uint32_t insertion,uint32_t preedit) noexcept {
+    auto& t=ctx->input_typography;
+    t.splice=line;
+    t.line=start;
+    t.insertion=insertion;
+    t.preedit=preedit;
+}
 float text_input_line_height_logical(Context* ctx, const TextInputDesc& desc) noexcept {
     const float font_px = (desc.font_size_px > 0.0f) ? desc.font_size_px : 13.0f;
-    return scaled_font_span_px(ctx, desc.font_id, font_px);
+    return scaled_font_span_px(ctx, desc.font_id, font_px) * (ctx ? ctx->input_typography.scale : 1.f);
 }
 
 float text_input_line_advance_logical(Context* ctx, const TextInputDesc& desc) noexcept {
     const float font_px = (desc.font_size_px > 0.0f) ? desc.font_size_px : 13.0f;
-    const float line_h = scaled_font_span_px(ctx, desc.font_id, font_px);
+    const float line_h = text_input_line_height_logical(ctx,desc);
     return desc.multiline ? std::floor(std::fmax(line_h * 1.15f, font_px * 1.35f) + 0.5f) : line_h;
 }
 
 TextInnerGeom compute_text_inner_geom(Context* ctx, Rect box_logical, const TextInputDesc& desc) noexcept {
     const float font_px = (desc.font_size_px > 0.0f) ? desc.font_size_px : 13.0f;
-    const float line_h = scaled_font_span_px(ctx, desc.font_id, font_px);
+    const float line_h = text_input_line_height_logical(ctx,desc);
     const float line_adv = desc.multiline ? std::floor(std::fmax(line_h * 1.15f, font_px * 1.35f) + 0.5f) : line_h;
     const float ix = box_logical.x + desc.padding.left;
     const float iy = box_logical.y + desc.padding.top;
@@ -585,6 +635,55 @@ inline float text_input_wrap_width(const TextInputDesc& desc, const TextInnerGeo
     return geom.clip_logical.w - 3.0f;
 }
 
+// Four-way LRU with a bounded working set. Allocation is deferred until the
+// frame after the first large input, and released after sustained inactivity.
+void InputLineCache::begin_frame() noexcept {
+    if (!requested) {
+        if (entries.count && ++idle>=120u) entries.destroy();
+        return;
+    }
+    idle=0;
+    const uint32_t want=std::min(requested,8192u);
+    requested=0;
+    if (want>entries.count && entries.reserve(want)) {
+        entries.count=entries.cap;
+        std::fill_n(entries.data,entries.count,InputLineEntry{});
+    }
+}
+
+// Match complete bytes and layout inputs, including the active face and style.
+// The sole pointer returned is a write candidate, consumed before the visitor.
+static InputLineEntry* input_line_lookup(Context* ctx,const char* s,uint32_t len,uint32_t offset,
+        uint16_t font,float size,float spacing,uint32_t tabs,float wrap,InputLineEntry& key,float& width) noexcept {
+    auto& entries=ctx->input_lines.entries;
+    if (!entries.count || len>InputLineEntry::max_bytes || !ctx->atlas.font_valid ||
+        ctx->active_ot_flags || ctx->active_ot_feature_count) return nullptr;
+    uint16_t style=0;
+    const auto* span=input_style_at_or_after(ctx->input_typography,offset);
+    if (span && span->byte_offset<offset+len) {
+        if (span->byte_offset>offset || span->byte_offset+span->byte_length<offset+len) return nullptr;
+        style=span->style;
+    }
+    const uint64_t hash=hash_u64(fnv1a_64(s,len) ^ (uint64_t(style)<<32) ^ font);
+    auto* group=entries.data+(uint32_t(hash)&(entries.count-4u));
+    auto* oldest=group;
+    const bool rtl=ctx->effective_layout_direction==LayoutDirection::Rtl;
+    for (uint32_t i=0;i<4;++i) {
+        auto& e=group[i];
+        if (e.hash==hash && e.length==len && e.revision==ctx->atlas.font_revision &&
+            e.locale==ctx->active_locale_hash && e.font==font && e.style==style && e.rtl==rtl &&
+            e.tabs==tabs && e.size==size && e.spacing==spacing && e.wrap==wrap && !std::memcmp(e.text,s,len)) {
+            e.epoch=ctx->arena_epoch;
+            width=e.width;
+            return nullptr;
+        }
+        if (e.epoch<oldest->epoch) oldest=&e;
+    }
+    key.epoch=ctx->arena_epoch;key.hash=hash;key.revision=ctx->atlas.font_revision;
+    key.locale=ctx->active_locale_hash;key.tabs=tabs;key.font=font;key.style=style;
+    key.size=size;key.spacing=spacing;key.wrap=wrap;key.length=uint8_t(len);key.rtl=rtl;
+    return oldest;
+}
 void for_each_wrapped_subline_cb(
     Context* ctx,
     uint16_t font_id,
@@ -602,6 +701,31 @@ void for_each_wrapped_subline_cb(
     if (!s || len == 0u) {
         (void)emit(user_data, WrappedSubline{ 0u, 0u, 0u, 0.0f });
         return;
+    }
+    // Measurement, selection and drawing visit the same committed lines in a
+    // frame. Reuse a single-row result only for the exact slice and width.
+    InputLineWidth* memo=nullptr;
+    InputLineEntry key{};
+    InputLineEntry* store=nullptr;
+    if (ctx && ctx->input_typography.widths && !password && insets.empty()) {
+        auto& t=ctx->input_typography;
+        const auto offset=uintptr_t(s)-uintptr_t(t.text.chars);
+        if (len<=t.text.length && offset<=t.text.length-len) {
+            memo=t.widths+((offset*2654435761u)%t.width_count);
+            if (memo->start==offset && memo->length==len && memo->wrap==wrap_w) {
+                (void)emit(user_data,WrappedSubline{0,len,0,memo->width});
+                return;
+            }
+            float cached=-1.f;
+            if (wrap_w>0.f && letter_spacing>=0.f) {
+                store=input_line_lookup(ctx,s,len,uint32_t(offset),font_id,font_size_px,letter_spacing,tab_width,wrap_w,key,cached);
+                if (cached>=0.f) {
+                    *memo={uint32_t(offset),len,wrap_w,cached};
+                    (void)emit(user_data,WrappedSubline{0,len,0,cached});
+                    return;
+                }
+            }
+        }
     }
     const uint32_t inset_count = static_cast<uint32_t>(insets.size());
     if (wrap_w <= 0.0f) {
@@ -741,6 +865,7 @@ void for_each_wrapped_subline_cb(
                 }
             }
             uint32_t chunk_end = pos;
+            if (memo && !pos && len<=kRunSoftLimit && !std::memchr(s,'\t',len)) chunk_end=len;
             uint32_t last_ws_end = 0u;
             while (chunk_end < run_limit && s[chunk_end] != '\t') {
                 const uint32_t g_next = grapheme_end_from_start({s, len}, chunk_end);
@@ -773,7 +898,25 @@ void for_each_wrapped_subline_cb(
             const size_t run_mark = ctx->frame_arena.mark();
             bool is_rtl = false;
             const std::span<const ShapedGlyph> glyphs = shape_utf8_run(ctx, slot_idx, s + pos, run_len, &is_rtl);
-
+            if (glyphs.empty()) store=nullptr;
+            // If all advances are nonnegative and the complete paragraph fits,
+            // no grapheme can overflow. Near a break use the exact cluster path
+            // so summation order cannot affect the wrap decision.
+            if (memo && !pos && chunk_end==len && !glyphs.empty() && len<=kRunSoftLimit) {
+                float width=0.f;
+                bool monotone=true;
+                for (const auto& glyph:glyphs) {
+                    const float step=glyph.x_advance_1px*base_px+letter_spacing;
+                    if (step<0.f) {monotone=false;break;}
+                    width+=step;
+                }
+                const float margin=std::fmax(.1f,width*float(len)*FLT_EPSILON*4.f);
+                if (monotone && width+margin<wrap_w) {
+                    pen_x=width;
+                    ctx->frame_arena.rewind(run_mark);
+                    break;
+                }
+            }
             uint32_t ng = 0u;
             for (uint32_t gp = 0u; gp < run_len; gp = grapheme_end_from_start({s + pos, run_len}, gp)) {
                 ++ng;
@@ -873,6 +1016,14 @@ void for_each_wrapped_subline_cb(
         }
 
         if (!broken) {
+            if (memo && !sub_start) {
+                *memo={uint32_t(s-ctx->input_typography.text.chars),len,wrap_w,pen_x};
+                if (store && ctx->atlas.font_revision==key.revision) {
+                    key.width=pen_x;
+                    std::memcpy(key.text,s,len);
+                    *store=key;
+                }
+            }
             (void)emit(user_data, WrappedSubline{ sub_start, len, sub_idx++, pen_x });
             break;
         }
@@ -1374,6 +1525,7 @@ void measure_text_content_and_ime(
                             std::memcpy(spliced + rel_c + comp_len, s + line_start + rel_c, line_len - rel_c);
                         }
                         const uint32_t spliced_len = line_len + comp_len;
+                        input_splice(ctx,{spliced,spliced_len},line_start,c_byte,comp_len);
                         bool first_sub = true;
                         bool found_caret = false;
                         for_each_wrapped_subline(ctx, desc.font_id, spliced, spliced_len, base_px, desc.letter_spacing, false, 4u, wrap_w,
@@ -1414,6 +1566,7 @@ void measure_text_content_and_ime(
                                 return true;
                             });
                     }
+                    ctx->input_typography.splice={};
                     ctx->frame_arena.rewind(sp_mark);
                 } else {
                     bool first_sub = true;
@@ -1683,6 +1836,11 @@ void emit_utf8_glyph_run(
     const float phys_px = base_px * dpi;
 
     const auto cluster_color = [&](uint32_t lo, uint32_t hi) noexcept {
+        const auto colors=ctx->input_typography.colors;
+        if (!highlights.empty() && !colors.empty()) {
+            const auto* h=input_run_at_or_after(colors,lo);
+            return h && hi>h->byte_offset?h->text_color:tint;
+        }
         Color color = tint;
         for (const TextInputHighlight& h : highlights)
             if (h.text_color.a && lo < h.byte_offset + h.byte_length && hi > h.byte_offset)
@@ -1736,19 +1894,43 @@ void emit_utf8_glyph_run(
         const std::span<const ShapedGlyph> glyphs = shape_utf8_run(ctx, primary_slot, s + pos, run_end - pos);
         for (const ShapedGlyph& g : glyphs) {
             const float pen_x_px = (origin_x + *io_pen_x - scroll_x) * dpi;
-            const float base_y_px = (origin_y + *io_pen_y - scroll_y) * dpi + ascender_px;
-            emit_slug_glyph_quad(
-                ctx,
-                g.font_slot,
-                g.glyph_id,
-                phys_px,
-                pen_x_px,
-                base_y_px,
-                g.x_offset_em,
-                g.y_offset_em,
-                clip_px,
-                cluster_color(byte_base + pos + g.cluster, byte_base + pos + g.cluster_end));
-            *io_pen_x += g.x_advance_1px * base_px + letter_spacing;
+            const uint32_t byte=byte_base+pos+g.cluster;
+            const auto* run=highlights.empty()?nullptr:input_style_at_or_after(ctx->input_typography,byte);
+            const uint16_t style=run && byte>=run->byte_offset ? run->style : 0;
+            const float size=phys_px*input_style_scale(style);
+            const float base_y_px=(origin_y+*io_pen_y-scroll_y)*dpi+ascender_px*ctx->input_typography.scale;
+            const Color ink=cluster_color(byte,byte_base+pos+g.cluster_end);
+            const float adv=g.x_advance_1px*base_px+letter_spacing;
+            if ((style & InputObject) && adv>0.f) {
+                // An object occupies one editable cluster. Use the same advance
+                // for its outline, pointer hits, wrapping and keyboard selection.
+                const float w=adv*dpi, pad=size*.24f;
+                const Rect box{pen_x_px+pad,base_y_px-size*.75f,w-2*pad,size*.72f};
+                push_prim(ctx,Prim::make_rect(box,clip_px.rect,{},Corners::all(2.f*dpi),ink,dpi));
+                const auto bar=[&](float x,float y,float width,float height) {
+                    push_prim(ctx,Prim::make_rect({box.x+x,box.y+y,width,height},clip_px.rect,ink));
+                };
+                bar(0,box.h*.34f,box.w,dpi);
+                bar(box.w*.4f,0,dpi,box.h);
+                *io_pen_x+=adv;
+                continue;
+            }
+            emit_slug_glyph_quad(ctx,g.font_slot,g.glyph_id,size,pen_x_px,base_y_px,
+                                 g.x_offset_em,g.y_offset_em,clip_px,ink);
+            if ((style & (InputBold|InputHeading|InputTitle)) && !ctx->atlas.slots[g.font_slot].strong &&
+                !ctx->atlas.slots[g.font_slot].has_color_emoji) {
+                emit_slug_glyph_quad(ctx,g.font_slot,g.glyph_id,size,pen_x_px+std::fmax(.5f,size*.036f),base_y_px,
+                                     g.x_offset_em,g.y_offset_em,clip_px,ink);
+            }
+            if ((style & (InputUnderline|InputStrike)) && adv>0.f) {
+                const auto rule=[&](float dy) {
+                    const Rect rect{pen_x_px,std::floor(base_y_px+dy),adv*dpi+.1f,std::fmax(1.f,size*.064f)};
+                    push_prim(ctx,Prim::make_rect(rect,clip_px.rect,ink));
+                };
+                if (style & InputUnderline) rule(size*.105f);
+                if (style & InputStrike) rule(-size*.31f);
+            }
+            *io_pen_x+=adv;
         }
         pos = run_end;
     }
@@ -1849,6 +2031,8 @@ void emit_text_input_command(
         return;
     }
     const TextInputDesc& desc = ti->desc;
+    const auto previous_typography=ctx->input_typography;
+    ctx->input_typography=ti->typography;
     WidgetState* ws = (desc.id != 0u) ? state_map_find(&ctx->active_ui->states, desc.id) : nullptr;
     const Rect box_logical = bounds_logical;
     if (ws) {
@@ -1956,9 +2140,61 @@ void emit_text_input_command(
     const uint32_t sel_max = (c_byte < a_byte) ? a_byte : c_byte;
 
     const auto highlights = desc.highlights;
+    // Editor runs are disjoint; preserve paint order for arbitrary overlays.
+    if (!desc.password && !highlights.empty()) {
+        uint32_t last=0;
+        bool sorted=true;
+        size_t count=0;
+        for (const auto& h:highlights) if (h.text_color.a && h.byte_length) {
+            if (last>h.byte_offset) {sorted=false;break;}
+            last=h.byte_offset+h.byte_length;
+            ++count;
+        }
+        if (sorted && count) {
+            auto* colors=ctx->frame_arena.alloc_uninit<TextInputHighlight>(count);
+            if (colors) {
+                size_t i=0;
+                for (const auto& h:highlights) if (h.text_color.a && h.byte_length) colors[i++]=h;
+                ctx->input_typography.colors={colors,count};
+            }
+        }
+    }
     const auto emit_highlights = [&](uint32_t start, uint32_t end, float x, float y) noexcept {
         if (y + geom.line_h < scroll_y || y > scroll_y + geom.clip_logical.h) return;
         for (const TextInputHighlight& h : highlights) {
+            if (h.marker && h.byte_offset==start && (start==0 || s[start-1]=='\n')) {
+                const float marker_y=(geom.origin_y+y-scroll_y)*dpi;
+                const float middle=marker_y+geom.line_h*dpi*.5f;
+                const float right=(geom.origin_x-7.f)*dpi;
+                const float size=std::fmax(3.f,phys_px*.3f);
+                const Color color=h.text_color.a?h.text_color:desc.text_color;
+                const Rect gutter=rect_intersect(outer_clip.rect,layer_rect(ctx,box_px));
+                if (h.marker==-1) {
+                    push_prim(ctx,Prim::make_rect({right-size,middle-size*.5f,size,size},gutter,color,Corners::all(size*.5f)));
+                } else if (h.marker==-2) {
+                    push_prim(ctx,Prim::make_rect({right-size,marker_y,2.5f*dpi,geom.line_h*dpi},gutter,color,Corners::all(dpi)));
+                } else {
+                    char num[24]{};
+                    const int n=h.marker>0?std::snprintf(num,sizeof(num),"%d.",h.marker):
+                        std::snprintf(num,sizeof(num),"%s",h.marker==-4?"\xe2\x98\x91":"\xe2\x98\x90");
+                    float mx=0.f,my=y,w=0.f;
+                    measure_line_segment_x(ctx,desc.font_id,num,uint32_t(n),0,0,base_px,0,false,false,nullptr,nullptr,&w);
+                    emit_utf8_glyph_run(ctx,desc.font_id,num,uint32_t(n),base_px,0,ascender_px,geom.line_adv,color,
+                        geom.origin_x-7.f-w,geom.origin_y,0,scroll_y,{.rect=gutter},dpi,false,false,&mx,&my);
+                }
+            }
+            if (h.style & InputRemoteCaret) {
+                const uint32_t at=h.byte_offset;
+                if (at>=start && (at<end || (at==end && (end==len || s[end]=='\n')))) {
+                    float cx=0;
+                    measure_line_segment_x(ctx,desc.font_id,s+start,end-start,at-start,0u,
+                        base_px,desc.letter_spacing,false,false,&cx,nullptr,nullptr);
+                    const Rect bar{(geom.origin_x+x+cx-scroll_x)*dpi,(geom.origin_y+y-scroll_y)*dpi,
+                                   std::fmax(1.5f,dpi*1.6f),geom.line_h*dpi};
+                    push_prim(ctx,Prim::make_rect(bar,inner_clip.rect,h.border_color.a?h.border_color:desc.caret_color));
+                }
+                continue;
+            }
             const uint32_t lo = std::max(start, h.byte_offset);
             const uint32_t hi = std::min(end, h.byte_offset + h.byte_length);
             if (lo >= hi || !(h.background.a || h.border_color.a)) continue;
@@ -1999,8 +2235,9 @@ void emit_text_input_command(
             pill(run.left, run.right);
         }
     };
+    if (len==0u && !highlights.empty()) emit_highlights(0,0,0,0);
     const bool draw_selection = !composing && sel_max > sel_min && desc.selection_color.a > 0u;
-    if (draw_selection || (!composing && !highlights.empty())) {
+    if (len && (draw_selection || (!composing && !highlights.empty()))) {
         const Color sel_col = is_focused
             ? desc.selection_color
             : Color::rgba8(desc.selection_color.r, desc.selection_color.g, desc.selection_color.b, static_cast<uint8_t>(desc.selection_color.a * 45u / 100u));
@@ -2021,7 +2258,7 @@ void emit_text_input_command(
                 const uint32_t he = (sel_max < le) ? sel_max : le;
                 const bool spans_nl = desc.multiline && sel_max > le && sel_min <= le;
                 if (!composing && !highlights.empty()) emit_highlights(ls, le, 0.0f, line_y);
-                if (draw_selection && (he > hs || spans_nl)) {
+                if (draw_selection && line_y+geom.line_h>=scroll_y && (he > hs || spans_nl)) {
                     emit_selection_bands(
                         ctx, desc.font_id, s + ls, line_len, hs - ls, (he > ls) ? (he - ls) : 0u,
                         base_px, desc.letter_spacing, desc.password, false, 4u,
@@ -2040,7 +2277,7 @@ void emit_text_input_command(
                         const bool is_last = (sub.end >= line_len);
                         const bool spans_nl = is_last && desc.multiline && sel_max > le && sel_min <= le;
                         if (!composing && !highlights.empty()) emit_highlights(sub_abs_s, sub_abs_e, 0.0f, line_y);
-                        if (draw_selection && (he > hs || spans_nl)) {
+                        if (draw_selection && line_y+geom.line_h>=scroll_y && (he > hs || spans_nl)) {
                             emit_selection_bands(
                                 ctx, desc.font_id, s + sub_abs_s, sub.end - sub.start,
                                 hs - sub_abs_s, (he > sub_abs_s) ? (he - sub_abs_s) : 0u,
@@ -2053,7 +2290,7 @@ void emit_text_input_command(
                         return true;
                     });
             }
-            if (!desc.multiline || le >= len) {
+            if (!desc.multiline || le >= len || line_y>scroll_y+geom.clip_logical.h) {
                 break;
             }
             pos = le + 1u;
@@ -2127,6 +2364,7 @@ void emit_text_input_command(
                         std::memcpy(spliced + rel_c + comp_len, s + ls + rel_c, line_len - rel_c);
                     }
                     const uint32_t spliced_len = line_len + comp_len;
+                    input_splice(ctx,{spliced,spliced_len},ls,c_byte,comp_len);
                     const uint32_t comp_end_off = rel_c + comp_len;
                     const uint32_t cl_a = rel_c + comp_cbyte;
                     const uint32_t cl_b = rel_c + cl_end;
@@ -2204,6 +2442,7 @@ void emit_text_input_command(
                             return true;
                         });
                 }
+                ctx->input_typography.splice={};
                 ctx->frame_arena.rewind(sp_mark);
             } else {
                 for_each_wrapped_subline(ctx, desc.font_id, s + ls, line_len, base_px, desc.letter_spacing, desc.password, 4u, wrap_w,
@@ -2313,6 +2552,7 @@ void emit_text_input_command(
             line_bounds_at(s, len, pos, &ls, &le);
             for_each_wrapped_subline(ctx, desc.font_id, s + ls, le - ls, base_px, desc.letter_spacing, desc.password, 4u, wrap_w,
                 [&](const WrappedSubline& sub) noexcept {
+                    if (py>scroll_y+geom.clip_logical.h || py+geom.line_h<scroll_y) {py+=geom.line_adv;return true;}
                     float px = 0.0f;
                     float sub_py = py;
                     emit_utf8_glyph_run(
@@ -2323,7 +2563,7 @@ void emit_text_input_command(
                     py += geom.line_adv;
                     return true;
                 });
-            if (le >= len) {
+            if (le >= len || py>scroll_y+geom.clip_logical.h) {
                 break;
             }
             pos = le + 1u;
@@ -2365,6 +2605,7 @@ void emit_text_input_command(
         };
         push_prim(ctx, Prim::make_rect(caret_px, inner_clip.rect, desc.caret_color, Corners::all(0.5f * cw_px)));
     }
+    ctx->input_typography=previous_typography;
 }
 
 WidgetState* find_topmost_user_element(
@@ -2744,6 +2985,12 @@ void set_text_selection(uint32_t element_id, uint32_t anchor_byte, uint32_t curs
             }
         }
     }
+    // Controlled inputs may be selected against the next committed value.
+    // Clamp those byte offsets when the input next supplies its buffer.
+    if (ws->is_text_input_writable) {
+        if (anchor_byte>c->sel_text_len || cursor_byte>c->sel_text_len) valid_backing=false;
+        c->edit_reveal_caret=true;
+    }
     c->edit_sel_anchor = valid_backing ? utf8_clamp_boundary(c->sel_text_ptr,c->sel_text_len,anchor_byte) : anchor_byte;
     c->edit_cursor = valid_backing ? utf8_clamp_boundary(c->sel_text_ptr,c->sel_text_len,cursor_byte) : cursor_byte;
     if (valid_backing && c->edit_cursor == c->edit_sel_anchor)
@@ -3122,7 +3369,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
     }
 
     TextUndoSlot* undo_slot = nullptr;
-    if (writable && desc.id != 0u) {
+    if (writable && desc.id != 0u && !desc.delegate_edits) {
         undo_slot = undo_acquire_slot(ctx, desc.id, ctx->active_ui->frame_index);
         if (undo_slot && len <= 262144u) {
             const uint32_t cur_hash = (len > 0u) ? fnv1a_32_step(2166136261u, buf, len) : 2166136261u;
@@ -3143,13 +3390,18 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
 
     const uint32_t clear_id=id_index(desc.id,0xED1701u);
     const bool show_clear=desc.clear_button && writable && len>0;
-    const bool can_undo = writable && !desc.password && undo_slot && undo_slot->count > 0u && undo_slot->cur > 0u;
-    const bool can_redo = writable && !desc.password && undo_slot && (undo_slot->cur + 1u) < undo_slot->count;
+    const bool can_undo = writable && !desc.password && (desc.delegate_edits ? desc.can_undo :
+        undo_slot && undo_slot->count > 0u && undo_slot->cur > 0u);
+    const bool can_redo = writable && !desc.password && (desc.delegate_edits ? desc.can_redo :
+        undo_slot && (undo_slot->cur + 1u) < undo_slot->count);
     const TextInputMenuResult menu = desc.disabled ? TextInputMenuResult{} : text_input_menu(desc,len,cursor!=anchor,can_undo,can_redo);
     uint32_t menu_key = menu.key;
     ws=desc.id ? state_map_find(&ctx->active_ui->states,desc.id) : nullptr;
     cold = ensure_widget_cold(ws);
     if (show_clear && (clicked(clear_id) || a11y_take(clear_id,A11yAction::Press))) { request_focus(desc.id);anchor=0;cursor=len;menu_key=SDLK_DELETE; }
+    const auto previous_typography=ctx->input_typography;
+    begin_input_typography(ctx,desc,{buf,len});
+    if (ctx->input_typography.gutter) desc.padding.left+=std::fmax(28.f,desc.font_size_px*2.2f);
     const float orig_pad_left = desc.padding.left;
     const bool has_leading_icon = (desc.leading_icon_id != kInvalidIcon && is_icon_loaded(ctx, desc.leading_icon_id));
     if (has_leading_icon) {
@@ -3221,6 +3473,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         return false;
     };
 
+    const uint32_t original_cursor=cursor, original_anchor=anchor;
     if (touch_edit && cursor != anchor) {
         const SDL_Keycode actions[] = {SDLK_X, SDLK_C, SDLK_V, SDLK_A};
         const bool available[] = {!desc.read_only && !desc.password, !desc.password, !desc.read_only, len > 0u};
@@ -3230,6 +3483,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         }
     }
 
+    InputCommand edit_command=InputCommand::None;
     // Pointer click / double-word / triple-line / drag selection
     if (!desc.disabled && ws && cold && ws->last_box_logical.w > 0.0f && desc.id != 0u) {
         const TextInnerGeom prev_geom = compute_text_inner_geom(ctx, ws->last_box_logical, desc);
@@ -3289,7 +3543,21 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                 hit_byte = ((hit_byte - as) <= (ae - hit_byte)) ? as : ae;
                 hit_aff = false;
             }
-            if (ctx->active_ui->last_mouse_clicks >= 3u) {
+            if (writable && desc.delegate_edits && !desc.password && local_x<=-3.f &&
+                local_x>=-std::fmax(28.f,desc.font_size_px*1.8f) && local_y>=0 &&
+                hit_byte<=len && (!hit_byte || buf[hit_byte-1]=='\n')) {
+                for (const auto& h:desc.highlights) {
+                    if ((h.marker==-3 || h.marker==-4) && h.byte_offset==hit_byte) {
+                        const auto at=text_byte_to_visual(ctx,desc,cur_text,hit_byte,ptr_wrap_w);
+                        if (local_y>=at.y && local_y<at.y+prev_geom.line_adv) edit_command=InputCommand::ToggleTask;
+                        break;
+                    }
+                }
+            }
+            if (edit_command==InputCommand::ToggleTask) {
+                anchor=cursor=hit_byte;
+                cold->edit_wrap_affinity=false;
+            } else if (ctx->active_ui->last_mouse_clicks >= 3u) {
                 if (desc.multiline) {
                     line_bounds_at(buf, len, hit_byte, &anchor, &cursor);
                 } else {
@@ -3375,6 +3643,15 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         }
     }
 
+    // The unchanged prefix/suffix identify the native replacement even when
+    // adjacent characters have equal text but different document identities.
+    const uint32_t original_length=len;
+    uint32_t untouched_left=len, untouched_right=len;
+    bool input_rejected=false;
+    const auto track_replacement=[&](uint32_t start,uint32_t end) noexcept {
+        untouched_left=std::min(untouched_left,start);
+        untouched_right=std::min(untouched_right,len-end);
+    };
     uint32_t affinity_byte = cursor;
     bool changed = false;
     const auto record_edit = [&](uint8_t op_group) noexcept {
@@ -3391,6 +3668,8 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
     bool replaced_by_a11y = false;
     PendingA11yAction command = {};
     while (writable && a11y_take(desc.id, A11yAction::SetValue, &command)) {
+        if (desc.delegate_edits && command.length>=cap) {input_rejected=true;continue;}
+        track_replacement(0,len);
         cursor = anchor = insert_utf8_filtered(buf, cap, &len, 0u, len, Str{command.text_ptr(), command.length}, desc.multiline);
         record_edit(0u);
         if (cold) {
@@ -3424,7 +3703,11 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
             if (op.kind == TextEditOpKind::InsertText) {
                 if (writable && op.text_len > 0u) {
                     const Str ins = { ctx->active_ui->frame_text_utf8 + op.text_offset, op.text_len };
+                    if (desc.delegate_edits && ins.length>cap-1u-(len-(sel_max-sel_min))) {
+                        input_rejected=true; continue;
+                    }
                     const uint32_t prev_len = len;
+                    track_replacement(sel_min,sel_max);
                     const uint32_t new_pos = insert_utf8_filtered(buf, cap, &len, anchor, cursor, ins, desc.multiline);
                     cursor = new_pos;
                     anchor = new_pos;
@@ -3452,6 +3735,21 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
             const bool word_mod = ((op.mod & SDL_KMOD_CTRL) != 0u) || ((op.mod & SDL_KMOD_ALT) != 0u);
 
             if (primary && !alt) {
+                if (desc.delegate_edits && !desc.password) {
+                    InputCommand action=InputCommand::None;
+                    if (op.key==SDLK_C) action=InputCommand::Copy;
+                    if (writable) {
+                        if (op.key==SDLK_X) action=InputCommand::Cut;
+                        if (op.key==SDLK_V) action=shift?InputCommand::PastePlain:InputCommand::Paste;
+                        if (op.key==SDLK_Z) action=shift?InputCommand::Redo:InputCommand::Undo;
+                        if (op.key==SDLK_Y) action=InputCommand::Redo;
+                    }
+                    if (action!=InputCommand::None) {
+                        if (edit_command!=InputCommand::None) input_rejected=true;
+                        else edit_command=action;
+                        continue;
+                    }
+                }
                 if (op.key == SDLK_A) {
                     anchor = 0u;
                     cursor = len;
@@ -3664,6 +3962,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                 case SDLK_BACKSPACE:
                     if (writable) {
                         if (has_sel) {
+                            track_replacement(sel_min,sel_max);
                             cursor = erase_text_range(buf, &len, anchor, cursor);
                             anchor = cursor;
                             record_edit(0u);
@@ -3680,6 +3979,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                                 del_from = as;
                             }
                             if (del_from < del_to) {
+                                track_replacement(del_from,del_to);
                                 cursor = erase_text_range(buf, &len, del_from, del_to);
                                 anchor = cursor;
                                 record_edit(word_mod ? 0u : 2u);
@@ -3694,6 +3994,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                 case SDLK_DELETE:
                     if (writable) {
                         if (has_sel) {
+                            track_replacement(sel_min,sel_max);
                             cursor = erase_text_range(buf, &len, anchor, cursor);
                             anchor = cursor;
                             record_edit(0u);
@@ -3710,6 +4011,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                                 del_to = ae;
                             }
                             if (del_to > del_from) {
+                                track_replacement(del_from,del_to);
                                 cursor = erase_text_range(buf, &len, del_from, del_to);
                                 anchor = cursor;
                                 record_edit(word_mod ? 0u : 3u);
@@ -3729,6 +4031,8 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     if (desc.multiline && (desc.submit_on_enter ? (shift || alt) : !primary)) {
                         if (writable) {
                             const uint32_t prev_len = len;
+                            if (desc.delegate_edits && !has_sel && len>=cap-1u) {input_rejected=true;break;}
+                            track_replacement(sel_min,sel_max);
                             const uint32_t new_pos = insert_utf8_filtered(
                                 buf, cap, &len, anchor, cursor, str_lit("\n"), true);
                             cursor = new_pos;
@@ -3795,6 +4099,16 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
             std::memcpy(out, buf + start, end - start);
     }
     const Str committed_slice = (buf && len > 0u) ? ctx->frame_arena.push_str(buf, len) : Str{};
+    if (len!=committed_slice.length) input_rejected=true;
+    if (changed) begin_input_typography(ctx,desc,committed_slice);
+    auto& typography=ctx->input_typography;
+    typography.text=committed_slice;
+    if (desc.delegate_edits && !desc.password && desc.multiline && desc.word_wrap && committed_slice.length>=2048u) {
+        auto& cache=ctx->input_lines;
+        cache.requested=std::max(cache.requested,1u+committed_slice.length/32u);
+        typography.width_count=1u+committed_slice.length/12u;
+        typography.widths=ctx->frame_arena.alloc<InputLineWidth>(typography.width_count);
+    }
     if (cold) {
         cold->sel_text_ptr = committed_slice.chars;
         cold->sel_text_len = committed_slice.length;
@@ -3807,9 +4121,12 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
     if (is_focused && ws && ws->last_box_logical.w > 0.0f) {
         const TextInnerGeom pre_geom = compute_text_inner_geom(ctx, ws->last_box_logical, desc);
         if (!desc.read_only) {
-            update_text_scroll_and_ime(
-                ctx, ws, desc, pre_geom, committed_slice, cursor, true, composing, nullptr, nullptr);
-            caret_rect = ctx->active_ui->ime_cursor_logical;
+            float sx=0.f,sy=0.f;
+            const auto caret=update_text_scroll_and_ime(
+                ctx, ws, desc, pre_geom, committed_slice, cursor, true, composing, &sx, &sy);
+            // A composing IME owns a clause rectangle. The insertion caret is
+            // at the selected offset inside that clause, not its leading edge.
+            caret_rect={pre_geom.origin_x+caret.x-sx,pre_geom.origin_y+caret.y-sy,2.f,pre_geom.line_h};
         } else {
             float cx = 0.0f, cy = 0.0f;
             const float wrap_w = text_input_wrap_width(desc, pre_geom);
@@ -3841,12 +4158,13 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
 
     TextInputExtra* ti_extra = ctx->frame_arena.alloc<TextInputExtra>();
     BoxExtra* extra = ctx->frame_arena.alloc<BoxExtra>();
+    if (!ti_extra || !extra) input_rejected=true;
     if (ti_extra && extra) {
         extra->layer = ctx->active_ui->current_layer;
         extra->kind = CustomCmdKind::TextInput;
         ti_extra->desc = desc;
         ti_extra->desc.highlights = {};
-        if (highlight_count && committed_slice.length > 0u &&
+        if (highlight_count &&
             highlight_count <= SIZE_MAX / sizeof(TextInputHighlight) &&
             reserve_arena_space(ctx->frame_arena, highlight_count * sizeof(TextInputHighlight))) {
             TextInputHighlight* copy = ctx->frame_arena.alloc_uninit<TextInputHighlight>(highlight_count);
@@ -3856,8 +4174,15 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                 const uint32_t bytes = committed_slice.length;
                 for (size_t i = 0; i < highlight_count; ++i) {
                     TextInputHighlight range = read_highlight(highlights, i);
-                    if (range.byte_offset >= bytes || range.byte_length == 0u ||
-                        !(range.background.a || range.border_color.a || range.text_color.a)) continue;
+                    if (range.byte_offset>bytes) continue;
+                    if (range.marker || (range.style & InputRemoteCaret)) {
+                        range.byte_offset=utf8_clamp_boundary(text,bytes,range.byte_offset);
+                        range.byte_length=0;
+                        copy[count++]=range;
+                        continue;
+                    }
+                    if (range.byte_offset==bytes || !range.byte_length ||
+                        !(range.style || range.background.a || range.border_color.a || range.text_color.a)) continue;
                     uint32_t end = range.byte_offset + std::min(range.byte_length, bytes - range.byte_offset);
                     const uint32_t begin = utf8_clamp_boundary(text, bytes, range.byte_offset);
                     const uint32_t end_boundary = utf8_clamp_boundary(text, bytes, end);
@@ -3868,8 +4193,8 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     copy[count++] = range;
                 }
                 ti_extra->desc.highlights = {copy, count};
-            }
-        }
+            } else input_rejected=true;
+        } else if (highlight_count) input_rejected=true;
         if (desc.placeholder.chars && desc.placeholder.length > 0u && !desc.placeholder.is_static) {
             ti_extra->desc.placeholder = ctx->frame_arena.push_str(desc.placeholder.chars, desc.placeholder.length);
         }
@@ -3878,6 +4203,8 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         } else if (desc.ghost_text.chars && desc.ghost_text.length > 0u && !desc.ghost_text.is_static) {
             ti_extra->desc.ghost_text = ctx->frame_arena.push_str(desc.ghost_text.chars, desc.ghost_text.length);
         }
+        ti_extra->typography=ctx->input_typography;
+        input_rejected|=ti_extra->typography.failed;
         ti_extra->committed_text = committed_slice;
         ti_extra->cursor_byte = cursor;
         ti_extra->sel_anchor_byte = anchor;
@@ -3953,7 +4280,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         const uint32_t offsets[] = {anchor, cursor};
         Vec2 ends[2];
         for (uint32_t slot = 0u; slot < ETCH_COUNTOF(offsets); ++slot) {
-            const TextVisualPos point = text_byte_to_visual(ctx, desc, {buf, len}, offsets[slot], wrap);
+            const TextVisualPos point = text_byte_to_visual(ctx, desc, committed_slice, offsets[slot], wrap);
             ends[slot] = {
                 clamp_range(geom.origin_x + point.x - cold->edit_scroll_x, geom.clip_logical.x, geom.clip_logical.x + geom.clip_logical.w),
                 clamp_range(geom.origin_y + point.y + geom.line_h - cold->edit_scroll_y - cold->scroll_overscroll.y,
@@ -4012,6 +4339,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         (desc.password ? A11yState_Password : 0u) | (desc.read_only ? A11yState_ReadOnly : 0u) | (desc.multiline ? A11yState_Multiline : 0u) | (desc.disabled ? A11yState_Disabled : 0u),
         desc.disabled ? 0u : (1u | (writable ? 128u : 0u)));
     if (ti_sem) ti_sem->layout_node_idx = ti_node_idx;
+    ctx->input_typography=previous_typography;
     return TextInputResult{
         .changed = changed,
         .submitted = submitted,
@@ -4024,6 +4352,11 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         .ghost_accepted = ghost_accepted,
         .caret_rect = caret_rect,
         .pasted_image = pasted_image,
+        .command = edit_command, .input_rejected = input_rejected,
+        .selection_changed = original_cursor!=cursor || original_anchor!=anchor,
+        .edit_start = changed && desc.delegate_edits ? untouched_left : 0u,
+        .edit_end = changed && desc.delegate_edits ? original_length-untouched_right : 0u,
+        .insert_end = changed && desc.delegate_edits ? len-untouched_right : 0u,
     };
 }
 

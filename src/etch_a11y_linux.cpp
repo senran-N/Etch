@@ -161,29 +161,31 @@ bool ensure_linux_dbus_api() noexcept {
 }
 
 uint32_t etch_to_atspi_role(A11yRole role) noexcept {
-    // Standard AT-SPI2 AtspiRole enum values.
+    // Wire values from atspi/atspi-constants.h (AT-SPI2 is dynamically loaded).
     switch (role) {
         case A11yRole::Window:      return 23u; // ATSPI_ROLE_FRAME
         case A11yRole::Group:       return 39u; // ATSPI_ROLE_PANEL
         case A11yRole::Region:      return 39u; // ATSPI_ROLE_PANEL
         case A11yRole::Toolbar:     return 63u; // ATSPI_ROLE_TOOL_BAR
-        case A11yRole::MenuBar:     return 33u; // ATSPI_ROLE_MENU_BAR
-        case A11yRole::Menu:        return 32u; // ATSPI_ROLE_MENU
-        case A11yRole::MenuItem:    return 34u; // ATSPI_ROLE_MENU_ITEM
-        case A11yRole::TabList:     return 37u; // ATSPI_ROLE_PAGE_TAB_LIST
-        case A11yRole::Tab:         return 36u; // ATSPI_ROLE_PAGE_TAB
+        case A11yRole::MenuBar:     return 34u; // ATSPI_ROLE_MENU_BAR
+        case A11yRole::Menu:        return 33u; // ATSPI_ROLE_MENU
+        case A11yRole::MenuItem:    return 35u; // ATSPI_ROLE_MENU_ITEM
+        case A11yRole::TabList:     return 38u; // ATSPI_ROLE_PAGE_TAB_LIST
+        case A11yRole::Tab:         return 37u; // ATSPI_ROLE_PAGE_TAB
         case A11yRole::Dialog:      return 16u; // ATSPI_ROLE_DIALOG
         case A11yRole::ScrollArea:  return 49u; // ATSPI_ROLE_SCROLL_PANE
-        case A11yRole::List:        return 30u; // ATSPI_ROLE_LIST
-        case A11yRole::ListItem:    return 31u; // ATSPI_ROLE_LIST_ITEM
+        case A11yRole::List:        return 31u; // ATSPI_ROLE_LIST
+        case A11yRole::ListItem:    return 32u; // ATSPI_ROLE_LIST_ITEM
         case A11yRole::Table:       return 55u; // ATSPI_ROLE_TABLE
         case A11yRole::Grid:        return 55u; // ATSPI_ROLE_TABLE
         case A11yRole::GridCell:    return 56u; // ATSPI_ROLE_TABLE_CELL
         case A11yRole::Tree:        return 65u; // ATSPI_ROLE_TREE
-        case A11yRole::TreeItem:    return 66u; // ATSPI_ROLE_TREE_ITEM
+        case A11yRole::TreeItem:    return 91u; // ATSPI_ROLE_TREE_ITEM
         case A11yRole::StaticText:  return 29u; // ATSPI_ROLE_LABEL
-        case A11yRole::Button:      return 43u; // ATSPI_ROLE_PUSH_BUTTON
-        case A11yRole::Checkbox:    return 7u;  // ATSPI_ROLE_CHECK_BOX
+        case A11yRole::Button:      return 43u; // ATSPI_ROLE_BUTTON
+        case A11yRole::Radio:       return 44u; // ATSPI_ROLE_RADIO_BUTTON
+        case A11yRole::RadioGroup:  return 99u; // ATSPI_ROLE_GROUPING
+        case A11yRole::Checkbox:    return 7u; // ATSPI_ROLE_CHECK_BOX
         case A11yRole::Switch:      return 62u; // ATSPI_ROLE_TOGGLE_BUTTON
         case A11yRole::Slider:      return 51u; // ATSPI_ROLE_SLIDER
         case A11yRole::SpinButton:  return 52u; // ATSPI_ROLE_SPIN_BUTTON
@@ -191,16 +193,16 @@ uint32_t etch_to_atspi_role(A11yRole role) noexcept {
         case A11yRole::ComboBox:    return 11u; // ATSPI_ROLE_COMBO_BOX
         case A11yRole::TextInput:   return 61u; // ATSPI_ROLE_TEXT
         case A11yRole::CodeEditor:  return 61u; // ATSPI_ROLE_TEXT
-        case A11yRole::Canvas:      return 6u;   // ATSPI_ROLE_CANVAS
-        case A11yRole::Tooltip:     return 64u;  // ATSPI_ROLE_TOOL_TIP
-        case A11yRole::Heading:     return 81u;  // ATSPI_ROLE_HEADING
-        case A11yRole::Link:        return 86u;  // ATSPI_ROLE_LINK
-        case A11yRole::Document:    return 80u;  // ATSPI_ROLE_DOCUMENT_FRAME
-        case A11yRole::Math:        return 115u; // ATSPI_ROLE_MATH
-        case A11yRole::Figure:      return 26u;  // ATSPI_ROLE_IMAGE
-        case A11yRole::Alert:       return 2u;   // ATSPI_ROLE_ALERT
-        case A11yRole::Status:      return 53u;  // ATSPI_ROLE_STATUS_BAR
-        default:                    return 0u;   // ATSPI_ROLE_INVALID
+        case A11yRole::Canvas:      return 6u; // ATSPI_ROLE_CANVAS
+        case A11yRole::Tooltip:     return 64u; // ATSPI_ROLE_TOOL_TIP
+        case A11yRole::Heading:     return 83u; // ATSPI_ROLE_HEADING
+        case A11yRole::Link:        return 88u; // ATSPI_ROLE_LINK
+        case A11yRole::Document:    return 82u; // ATSPI_ROLE_DOCUMENT_FRAME
+        case A11yRole::Math:        return 113u; // ATSPI_ROLE_MATH
+        case A11yRole::Figure:      return 27u; // ATSPI_ROLE_IMAGE
+        case A11yRole::Alert:       return 2u; // ATSPI_ROLE_ALERT
+        case A11yRole::Status:      return 54u; // ATSPI_ROLE_STATUS_BAR
+        default:                    return 0u; // ATSPI_ROLE_INVALID
     }
 }
 
@@ -300,6 +302,8 @@ const char* etch_to_atspi_role_name(A11yRole role) noexcept {
         case A11yRole::TreeItem:    return "tree item";
         case A11yRole::StaticText:  return "label";
         case A11yRole::Button:      return "push button";
+        case A11yRole::Radio:       return "radio button";
+        case A11yRole::RadioGroup:  return "grouping";
         case A11yRole::Checkbox:    return "check box";
         case A11yRole::Switch:      return "toggle button";
         case A11yRole::Slider:      return "slider";
@@ -664,29 +668,31 @@ DBusHandlerResult linux_atspi_filter(DBusConnection* conn, DBusMessage* msg, voi
         return DBUS_HANDLER_RESULT_HANDLED;
     }
     if (g_linux_dbus.msg_is_call(msg, "org.a11y.atspi.Accessible", "GetState")) {
-        // AT-SPI2 state bit indices: ENABLED=7, EXPANDED=9, FOCUSABLE=11, FOCUSED=12,
-        // PRESSED=19, SELECTED=22, SENSITIVE=23, SHOWING=24, VISIBLE=28, CHECKED=3 (word0), EDITABLE=6.
+        // The AT-SPI wire state set uses two 32-bit words, indexed by AtspiStateType.
         uint32_t words[2] = {0u, 0u};
         if (an) {
             auto set_bit = [&](uint32_t b) noexcept { words[b >> 5] |= (1u << (b & 31u)); };
-            set_bit(24u); // SHOWING
-            set_bit(28u); // VISIBLE
+            set_bit(25u); // SHOWING
+            set_bit(30u); // VISIBLE
             if ((an->state_flags & A11yState_Disabled) == 0u) {
-                set_bit(7u);  // ENABLED
-                set_bit(23u); // SENSITIVE
+                set_bit(8u); // ENABLED
+                set_bit(24u); // SENSITIVE
             }
             if ((an->actions_mask & a11y_action_bit(A11yAction::Focus)) != 0u) set_bit(11u); // FOCUSABLE
-            if ((an->state_flags & A11yState_Focused) != 0u) set_bit(12u);  // FOCUSED
-            if ((an->state_flags & A11yState_Checked) != 0u) set_bit(3u);   // CHECKED
-            if ((an->state_flags & A11yState_Expanded) != 0u) set_bit(9u);  // EXPANDED
-            if ((an->state_flags & A11yState_Pressed) != 0u) set_bit(19u);  // PRESSED
-            if ((an->state_flags & A11yState_Selected) != 0u) set_bit(22u); // SELECTED
-            if ((an->state_flags & A11yState_Busy) != 0u) set_bit(2u);      // BUSY
-            if ((an->state_flags & A11yState_Invalid) != 0u) set_bit(33u);  // INVALID_ENTRY
+            if ((an->state_flags & A11yState_Focused) != 0u) set_bit(12u); // FOCUSED
+            if (an->role == A11yRole::Checkbox || an->role == A11yRole::Switch || an->role == A11yRole::Radio)
+                set_bit(41u); // CHECKABLE
+            if (an->state_flags & A11yState_Mixed) set_bit(32u); // INDETERMINATE
+            if ((an->state_flags & A11yState_Checked) != 0u) set_bit(4u); // CHECKED
+            if ((an->state_flags & A11yState_Expanded) != 0u) set_bit(10u); // EXPANDED
+            if ((an->state_flags & A11yState_Pressed) != 0u) set_bit(20u); // PRESSED
+            if ((an->state_flags & A11yState_Selected) != 0u) set_bit(23u); // SELECTED
+            if ((an->state_flags & A11yState_Busy) != 0u) set_bit(3u); // BUSY
+            if ((an->state_flags & A11yState_Invalid) != 0u) set_bit(36u); // INVALID_ENTRY
             if ((an->role == A11yRole::TextInput || an->role == A11yRole::CodeEditor) &&
                 (an->state_flags & A11yState_ReadOnly) == 0u)
             {
-                set_bit(6u); // EDITABLE
+                set_bit(7u); // EDITABLE
             }
         }
         if (DBusMessage* rep = g_linux_dbus.msg_new_return(msg)) {

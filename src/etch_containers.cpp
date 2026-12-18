@@ -3275,11 +3275,8 @@ void table_close_cell(Context* ctx, TableStackEntry& t) noexcept {
     if (!t.cell_open) return;
     end_box();
     t.cell_open = false;
-    const uint32_t prev_vis = t.col_cursor - 1u;
-    const uint32_t frozen_count = table_effective_frozen(ctx, t);
-    if (prev_vis < frozen_count && table_hscroll_x(ctx, t.desc) > 0.0f) {
-        pop_layer();
-    }
+    (void)ctx;
+    if (t.cell_layer) { pop_layer(); t.cell_layer = false; }
 }
 void table_close_row(Context* ctx, TableStackEntry& t) noexcept {
     table_close_cell(ctx, t);
@@ -3373,6 +3370,22 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
         metadata->has_custom_order = false;
     }
     table_build_visual_order(metadata, t.count, t.vis_order);
+    t.pinned = table_effective_frozen(ctx, t);
+    if (desc.horizontal_scroll) {
+        uint32_t left = 0, right = 0;
+        for (const auto& col : desc_in.columns) { left += col.pin < 0; right += col.pin > 0; }
+        if (left || right) {
+            auto* grouped = ctx->frame_arena.alloc_uninit<uint32_t>(t.count);
+            if (!grouped) { --ctx->active_ui->table_depth; return {}; }
+            uint32_t l = 0, mid = left, r = t.count - right;
+            for (uint32_t i = 0; i < t.count; ++i) {
+                const uint32_t src = t.vis_order[i];
+                const auto pin = desc_in.columns[src].pin;
+                grouped[pin < 0 ? l++ : pin > 0 ? r++ : mid++] = src;
+            }
+            t.vis_order = grouped; t.pinned = left; t.trailing = right;
+        }
+    }
     const uint32_t* vis_order = t.vis_order;
     for (uint32_t vis = 0u; vis < t.count; ++vis) t.columns[vis] = desc_in.columns[vis_order[vis]];
     t.desc.columns = {t.columns, t.count};
@@ -3449,10 +3462,17 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
         .background = desc.background, .border_color = desc.border_color, .border_width = desc.border_width, .radius = desc.radius,
         .clip_children = true, .scroll_x=desc.horizontal_scroll,.show_scrollbar=desc.show_scrollbar, .shrink_height = true });
     const float hscroll_x = table_hscroll_x(ctx, desc);
-    const uint32_t frozen_count = table_effective_frozen(ctx, t);
+    const uint32_t frozen_count = t.pinned;
+    const auto* scroll = state_map_find(&ctx->active_ui->states, outer_id);
+    const float maximum = scroll && scroll->last_box_logical.w > 0.f ? scroll->scroll_max.x :
+        (desc.width.kind == SizingKind::Fixed ? std::fmax(0.f, content_min - desc.width.value) : 0.f);
+    t.pin_left = hscroll_x;
+    t.pin_right = std::fmin(0.f, hscroll_x - maximum);
+    const auto header_track = GridTrack::px(desc.header_height_px);
     begin_box({ .id = id_index(desc.id, kTableHeaderTag), .width = Sizing::grow(content_min), .height = Sizing::fixed(desc.header_height_px),
         .padding = {desc.padding.left + (table_rtl ? gutter : 0.0f), desc.padding.right + (table_rtl ? 0.0f : gutter), 0, 0},
-        .background = desc.header_background, .grid_tracks = {t.tracks,t.count}, .shrink_width = true });
+        .background = desc.header_background, .grid_tracks = {t.tracks,t.count}, .shrink_width = true,
+        .grid_row_tracks = {&header_track,1} });
     for (uint32_t vis = 0u; vis < t.count; ++vis) {
         const uint32_t orig = vis_order[vis];
         const auto& col = t.columns[vis]; const uint32_t cid = table_col_id(desc_in, orig), hid = id_index(cid, 0x7601u), rid = id_index(cid, 0x7600u);
@@ -3466,7 +3486,8 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
             result.sort_descending = result.sort_column == orig ? !result.sort_descending : true;
             result.sort_column = orig; result.sort_changed = true;
         }
-        const bool pin_frozen = (vis < frozen_count && hscroll_x > 0.0f);
+        const float shift = vis < frozen_count ? t.pin_left : vis >= t.count - t.trailing ? t.pin_right : 0.f;
+        const bool pin_frozen = shift != 0.f;
         Color hdr_frozen_bg = {};
         if (pin_frozen) {
             const Color base_bg = desc.background.a == 255u
@@ -3475,7 +3496,7 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
             hdr_frozen_bg = desc.header_background.a == 255u
                 ? desc.header_background
                 : Color::blend_over(base_bg, desc.header_background);
-            push_layer({ .translate = { hscroll_x, 0.0f } });
+            push_layer({ .translate = { shift, 0.0f } });
         }
         begin_box({ .id = hid, .width = Sizing::grow(), .height = Sizing::grow(),
             .padding = {desc.cell_padding_x, desc.cell_padding_x + (col.sortable && result.sort_column == orig ? 18.0f : 0.0f), 0, 0},
@@ -3537,6 +3558,27 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
         open_n->cfg.padding.left = 0.0f;
         open_n->cfg.padding.right = 0.0f;
     }
+    // Compute once per table, not once per row. Keep full grid tracks for the
+    // scroll extent and skip only body content. Fractional widths are resolved
+    // by layout later; use the complete row when positions are uncertain.
+    t.body_first = frozen_count;
+    t.body_end = t.count;
+    if (desc.horizontal_scroll && !table_rtl && t.count <= 32767u) {
+        const float view = desc.width.kind == SizingKind::Fixed ? desc.width.value : float(ctx->active_ui->viewport_w);
+        float x = desc.padding.left;
+        uint32_t first = t.count, end = t.count;
+        bool fixed = true;
+        for (uint32_t col = 0; col < t.count; ++col) {
+            if (t.tracks[col].kind != SizingKind::Fixed) { fixed = false; break; }
+            if (x > hscroll_x + view && end == t.count) end = col;
+            x += t.col_widths[col];
+            if (x >= hscroll_x && first == t.count) first = col;
+        }
+        if (fixed && view > 0.f) {
+            t.body_first = first > frozen_count ? first - 1u : frozen_count;
+            t.body_end = std::max(frozen_count, end < t.count ? end + 1u : end);
+        }
+    }
     t.cursor_row = result.slice.first_index; t.end_row = result.slice.end_index;
     return result;
 }
@@ -3559,10 +3601,12 @@ bool table_next_row(uint32_t* out, Color bg, Color border) noexcept {
     }
     const bool row_rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
     const float row_gutter = d.show_scrollbar ? (row_rtl ? (kSbHitWidth + kSbMargin) : 10.0f) : 0.0f;
+    const auto row_track = GridTrack::px(d.row_height_px);
     begin_box({ .id = rid, .width = Sizing::grow(), .height = Sizing::fixed(d.row_height_px),
         .padding = {d.padding.left + (row_rtl ? row_gutter : 0.0f), d.padding.right + (row_rtl ? 0.0f : row_gutter), 0, 0},
         .background = row_color,
-        .border_color = border, .border_width = border.a ? 1.0f : 0.0f, .grid_tracks = {t.tracks,t.count}, .shrink_width = true });
+        .border_color = border, .border_width = border.a ? 1.0f : 0.0f, .grid_tracks = {t.tracks,t.count}, .shrink_width = true,
+        .grid_row_tracks = {&row_track,1} });
     t.row_bg = bg;
     t.col_cursor = 0; t.row_open = true; return true;
 }
@@ -3571,18 +3615,20 @@ TableRowResult table_row_result(uint32_t table_id, uint32_t row_index) noexcept 
     const uint32_t rid = id_index(table_id, 0x100000u + row_index);
     return {rid, hovered(rid), pressed(rid), clicked(rid), double_clicked(rid), right_clicked(rid)};
 }
-bool table_next_column() noexcept {
+static bool table_advance_column(uint32_t* source) noexcept {
     Context* ctx = current_context(); if (!ctx || !ctx->in_frame || !ctx->active_ui->table_depth) return false;
     auto& t = ctx->active_ui->table_stack[ctx->active_ui->table_depth - 1]; if (!t.row_open) return false;
     table_close_cell(ctx, t);
-    if (t.col_cursor == t.count) return false;
+    if (source && t.col_cursor == t.pinned) t.col_cursor = std::min(t.body_first, t.count - t.trailing);
+    if (source && t.col_cursor >= t.body_end && t.col_cursor < t.count - t.trailing) t.col_cursor = t.count - t.trailing;
+    if (t.col_cursor >= t.count) return false;
     const uint32_t vis = t.col_cursor++;
     const uint32_t orig = t.vis_order[vis];
+    if (source) *source = orig;
     const uint32_t row = t.cursor_row - 1u;
     const uint32_t rid = id_index(t.desc.id, 0x100000u + row);
-    const uint32_t frozen_count = table_effective_frozen(ctx, t);
-    const float hscroll_x = table_hscroll_x(ctx, t.desc);
-    const bool pin_frozen = (vis < frozen_count && hscroll_x > 0.0f);
+    const float shift = vis < t.pinned ? t.pin_left : vis >= t.count - t.trailing ? t.pin_right : 0.f;
+    const bool pin_frozen = shift != 0.f;
     Color cell_bg = {};
     if (pin_frozen) {
         const auto& d = t.desc;
@@ -3597,13 +3643,48 @@ bool table_next_column() noexcept {
             ? d.background
             : Color::blend_over(active_theme(ctx).bg_canvas, d.background);
         cell_bg = row_color.a == 255u ? row_color : Color::blend_over(opaque_base, row_color);
-        push_layer({ .translate = { hscroll_x, 0.0f } });
+        push_layer({ .translate = { shift, 0.0f } });
+        t.cell_layer = true;
     }
     begin_box({ .id = id_index(rid, orig), .width = Sizing::grow(), .height = Sizing::grow(),
         .padding = Padding::xy(t.desc.cell_padding_x, 0), .align_x = t.columns[vis].align_x, .align_y = AlignY::Center,
         .background = cell_bg, .clip_children = true, .pointer_passthrough = true,
-        .position_mode = pin_frozen ? PositionMode::Sticky : PositionMode::Flow });
+        .position_mode = pin_frozen ? PositionMode::Sticky : PositionMode::Flow,
+        .grid_col_start = static_cast<int16_t>(source && (t.body_first > t.pinned || t.trailing) ? vis + 1u : 0u) });
     t.cell_open = true; return true;
+}
+bool table_next_column() noexcept { return table_advance_column(nullptr); }
+bool table_next_visible_column(uint32_t* source_index) noexcept {
+    return source_index && table_advance_column(source_index);
+}
+void table_reveal_cell(uint32_t row, uint32_t source_column) noexcept {
+    auto* ctx = current_context();
+    if (!ctx || !ctx->in_frame || !ctx->active_ui->table_depth) return;
+    auto& t = ctx->active_ui->table_stack[ctx->active_ui->table_depth - 1u];
+    if (row >= t.desc.item_count || source_column >= t.count) return;
+    const float stride = t.desc.row_height_px + t.desc.row_gap_px;
+    if (const auto* body = state_map_find(&ctx->active_ui->states, t.desc.id)) {
+        if (const auto* cold = body->cold) {
+            const double y = double(row) * stride;
+            if (y < cold->vscroll_pos_y || y + stride > cold->vscroll_pos_y + body->viewport_dim.y)
+                table_scroll_to_row(t.desc.id, row, stride, AlignY::Center);
+        }
+    }
+    const auto outer = id_index(t.desc.id, kTableOuterTag);
+    const auto* scroll = state_map_find(&ctx->active_ui->states, outer);
+    if (!scroll || !t.desc.horizontal_scroll) return;
+    float x = 0.f, left = 0.f, right = 0.f, start = 0.f, width = 0.f;
+    for (uint32_t vis = 0; vis < t.count; ++vis) {
+        if (vis < t.pinned) left += t.col_widths[vis];
+        else if (vis >= t.count - t.trailing) right += t.col_widths[vis];
+        else if (t.vis_order[vis] == source_column) { start = x; width = t.col_widths[vis]; }
+        x += t.col_widths[vis];
+    }
+    if (width <= 0.f) return;
+    const float pos = scroll->scroll_pos.x;
+    const float edge = scroll->viewport_dim.x - right - t.desc.padding.right - (t.desc.show_scrollbar ? 10.f : 0.f);
+    const float dest = start < pos + left ? start - left : start + width > pos + edge ? start + width - edge : pos;
+    if (dest != pos) set_scroll_offset(outer, {dest, 0.f});
 }
 void end_table() noexcept {
     Context* ctx = current_context(); if (!ctx || !ctx->in_frame || !ctx->active_ui->table_depth) return;

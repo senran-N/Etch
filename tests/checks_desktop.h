@@ -14,7 +14,8 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
     char external_text[64]={};
     float dv2=5;
     char modal_text[64]={}; TextInputResult modal_input={};
-    float sv=.25f,dv=2; uint32_t tab=id_index(id("desktop_test"),102); bool closed=false; bool menu_hit=false;
+    bool ended=false,vertical=false;
+    float sv=.25f,dv=2,slider_min=0,slider_max=1,slider_step=.1f; uint32_t tab=id_index(id("desktop_test"),102); bool closed=false; bool menu_hit=false;
     const Str items[]={str_lit("First"),str_lit("Second"),str_lit("Third")};
     const uint32_t dock=id_index(id("desktop_test"),200),p1=id_index(id("desktop_test"),201),p2=id_index(id("desktop_test"),202),p3=id_index(id("desktop_test"),203);
     uint32_t root=dock_reset_root(dock);
@@ -39,7 +40,7 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
         if(begin_tab_bar({.id=id_index(id("desktop_test"),106),.active_tab=&tab})) {
             tab_item({.id=id_index(id("desktop_test"),102),.label=str_lit("One")});closed|=tab_item({.id=id_index(id("desktop_test"),103),.label=str_lit("Two"),.closable=true}).closed;end_tab_bar();
         }
-        slider({.id=id_index(id("desktop_test"),107),.value=&sv,.step=.1f});
+        slider({.id=id_index(id("desktop_test"),107),.value=&sv,.min_value=slider_min,.max_value=slider_max,.step=slider_step,.height_px=vertical?130.f:26.f,.vertical=vertical,.change_ended=&ended});
         if(show_numeric) drag_value({.id=id_index(id("desktop_test"),108),.value=&dv,.min_value=0,.max_value=100,.speed=.5f});
         numeric2_changed=false;
         if(show_numeric2) numeric2_changed=drag_value({.id=id_index(id("desktop_test"),118),.value=&dv2,.min_value=0,.max_value=100,.speed=.5f});
@@ -73,6 +74,30 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
     click(id_index(id("desktop_test"),103));check(tab==id_index(id("desktop_test"),103),__LINE__);click(id_index(id_index(id("desktop_test"),103),0x2302));check(closed,__LINE__);
     Rect sr=element_bounds(id_index(id("desktop_test"),107));step({sr.x+sr.w*.4f,sr.y+10},true);step({sr.x+sr.w*.7f,sr.y+10},true);step({sr.x+sr.w*.7f,sr.y+10},false);
     check(std::fabs(sv-.7f)<.01f,__LINE__);request_focus(id_index(id("desktop_test"),107));step({},false,SDLK_RIGHT);check(std::fabs(sv-.8f)<.01f,__LINE__);
+    slider_max=100;slider_step=1;sv=50;
+    step({},false,SDLK_PAGEUP);check(sv==60 && ended,__LINE__);
+    step({},false,SDLK_PAGEDOWN);check(sv==50 && ended,__LINE__);
+    SDL_Event adjust{};adjust.type=SDL_EVENT_KEY_DOWN;adjust.key.down=true;adjust.key.key=SDLK_RIGHT;
+    process_event(test,adjust);step();check(sv==51 && !ended,__LINE__);
+    adjust.key.repeat=true;process_event(test,adjust);step();check(sv==52 && !ended,__LINE__);
+    adjust.type=SDL_EVENT_KEY_UP;adjust.key.down=false;adjust.key.repeat=false;
+    process_event(test,adjust);step();check(sv==52 && ended,__LINE__);
+    step();check(!ended,__LINE__);
+    vertical=true;step();sr=element_bounds(id_index(id("desktop_test"),107));
+    step({sr.x+10,sr.y+17},true);check(sv==100 && !ended,__LINE__);
+    step({sr.x+10,sr.y+sr.h-1},true);check(sv==0 && !ended,__LINE__);
+    step({sr.x+10,sr.y+sr.h-1},false);check(ended,__LINE__);
+    vertical=false;step();
+    slider_max=10;slider_step=3;sv=9;
+    step({},false,SDLK_RIGHT);check(sv==10,__LINE__);
+    step({},false,SDLK_LEFT);check(sv==9,__LINE__);
+    step({},false,SDLK_DOWN);check(sv==6,__LINE__);
+    step({},false,SDLK_UP);check(sv==9,__LINE__);
+    slider_max=3;step();check(sv==3,__LINE__);
+    slider_min=-5;slider_max=5;slider_step=3;sv=5;
+    step({},false,SDLK_LEFT);check(sv==4,__LINE__);
+    sv=-8;step();check(sv==-5,__LINE__);
+    slider_min=0;slider_max=1;slider_step=.1f;sv=.8f;
     Vec2 dp=center(id_index(id("desktop_test"),108));step(dp,true);step({dp.x+20,dp.y},true);step({dp.x+20,dp.y},false);check(dv>2,__LINE__);
     dv=12.5f;dp=center(id_index(id("desktop_test"),108));step(dp,true,0,false,2);step(dp,false);SDL_Event ev={};ev.type=SDL_EVENT_TEXT_INPUT;ev.text.text="42";process_event(test,ev);step();step({},false,SDLK_RETURN);check(std::fabs(dv-42)<.01f,__LINE__);
     dp=center(id_index(id("desktop_test"),108));step(dp,true,0,false,2);step(dp,false);ev.text.text="77";process_event(test,ev);step();step({},false,SDLK_ESCAPE);check(std::fabs(dv-42)<.01f,__LINE__);
@@ -332,8 +357,14 @@ static bool verify_desktop_checks(etch::Context* restore) noexcept {
                 tab_item({.id = t4, .label = str_lit("Four")});
                 end_tab_bar();
             }
+            button({.id=id("after_tabs"),.label=str_lit("Continue")});
             end_frame(test);
         };
+        active_t = t3;
+        request_focus(0);
+        step_tabs();step_tabs(SDLK_TAB);check(focused(t3), __LINE__);
+        step_tabs(SDLK_TAB);check(focused(id("after_tabs")), __LINE__);
+        active_t = t1;
         set_layout_direction(test, LayoutDirection::Ltr);
         request_focus(t1);
         step_tabs();

@@ -2109,9 +2109,18 @@ bool ensure_headless_resources(Context* ctx, uint32_t width, uint32_t height, ui
     return true;
 }
 
+// An unsubmitted copy command still owns references; waiting for queued GPU work
+// alone cannot retire it. Cancel before releasing any window or texture resources.
+static void cancel_pending_uploads(Context* ctx) noexcept {
+    if (!ctx->texture_upload_cmd) return;
+    SDL_CancelGPUCommandBuffer(ctx->texture_upload_cmd);
+    ctx->texture_upload_cmd = nullptr;
+}
+
 void release_gpu_device_resources(Context* ctx, bool unclaim_windows = true) noexcept {
     if (!ctx) return;
     if (ctx->device) {
+        cancel_pending_uploads(ctx);
         (void)SDL_WaitForGPUIdle(ctx->device);
         if (ctx->headless_ui) {
             release_blur_targets(ctx->device, *ctx->headless_ui);
@@ -2162,7 +2171,6 @@ void release_gpu_device_resources(Context* ctx, bool unclaim_windows = true) noe
         if (ctx->slug_band_tbuf) SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->slug_band_tbuf);
         if (ctx->atlas_transfer_buf) SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->atlas_transfer_buf);
         if (ctx->subpixel_transfer_buf) SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->subpixel_transfer_buf);
-        if (ctx->texture_upload_cmd) SDL_CancelGPUCommandBuffer(ctx->texture_upload_cmd);
         if (ctx->clip_shape_gpu) SDL_ReleaseGPUBuffer(ctx->device, ctx->clip_shape_gpu);
         if (ctx->clip_shape_transfer) SDL_ReleaseGPUTransferBuffer(ctx->device, ctx->clip_shape_transfer);
         if (ctx->grad_stop_gpu) SDL_ReleaseGPUBuffer(ctx->device, ctx->grad_stop_gpu);
@@ -3429,7 +3437,7 @@ int32_t idle_gpu_timeout(Context* ctx, uint64_t now, int32_t timeout) noexcept {
     for (uint32_t i = 0; i < ctx->claimed_window_cap; ++i) {
         if (ClaimedWindowSlot* slot = ctx->claimed_windows[i]) check(slot->ui);
     }
-    if (!ctx->async_readback_fence && (ctx->headless_tex || ctx->headless_dl_buf || ctx->async_readback_buf)) {
+    if (!ctx->readback_mapped && !ctx->async_readback_fence && (ctx->headless_tex || ctx->headless_dl_buf || ctx->async_readback_buf)) {
         uint64_t deadline = ctx->headless_ui ? ctx->headless_ui->transient_gpu_deadline : 0u;
         for (uint32_t i = 0; i < ctx->claimed_window_cap; ++i) {
             if (ClaimedWindowSlot* slot = ctx->claimed_windows[i]) {
@@ -3914,7 +3922,7 @@ void mark_gpu_device_lost(Context* ctx) noexcept {
 }
 
 bool recreate_gpu_device(Context* ctx, const char* driver) noexcept {
-    if (!ctx || ctx->in_frame || ctx->borrowed_device) return false;
+    if (!ctx || ctx->in_frame || ctx->readback_mapped || ctx->borrowed_device) return false;
     const size_t driver_len = driver ? std::strlen(driver) : 0u;
     if (driver && driver_len >= sizeof(ctx->gpu_driver)) return false;
 
@@ -3981,7 +3989,7 @@ bool retry_gpu_initialization(Context* ctx, const char* driver) noexcept {
 }
 
 void destroy_context(Context* ctx) noexcept {
-    if (!ctx) {
+    if (!ctx || ctx->readback_mapped) {
         return;
     }
     if (current_context() == ctx) {
@@ -3990,6 +3998,7 @@ void destroy_context(Context* ctx) noexcept {
 
     ctx->in_frame = false;
     detach_window_event_watch(ctx);
+    cancel_pending_uploads(ctx);
     if (ctx->device) SDL_WaitForGPUIdle(ctx->device);
     for (uint32_t i = 0; i < ctx->claimed_window_cap; ++i)
         if (ctx->claimed_windows[i]) release_window_impl(ctx, ctx->claimed_windows[i]->window, true);
@@ -4019,6 +4028,7 @@ void destroy_context(Context* ctx) noexcept {
         ctx->shape_cache.banks[bi] = {};
     }
     ctx->shape_cache.initialized = false;
+    ctx->input_lines.entries.destroy();
     shutdown_dialog_queue(ctx);
     shutdown_native_os_integration(ctx);
     std::free(ctx->clipboard_fallback);
@@ -4285,7 +4295,7 @@ static void record_headless_submit_stats(Context* ctx, uint64_t t0) noexcept {
 }
 
 bool render_headless_pixels(Context* ctx, const ReadPixelsDesc& desc) noexcept {
-    if (!ctx || ctx->in_frame || ctx->gpu_device_lost || !desc.receive || desc.frame_width > 16384u || desc.frame_height > 16384u ||
+    if (!ctx || ctx->in_frame || ctx->gpu_device_lost || ctx->readback_mapped || !desc.receive || desc.frame_width > 16384u || desc.frame_height > 16384u ||
         desc.x >= desc.frame_width || desc.y >= desc.frame_height) return false;
     const uint32_t remaining_w = desc.frame_width - desc.x, remaining_h = desc.frame_height - desc.y;
     const uint32_t width = desc.width ? desc.width : remaining_w;
@@ -4323,8 +4333,10 @@ bool render_headless_pixels(Context* ctx, const ReadPixelsDesc& desc) noexcept {
     if (!pixels) {
         return false;
     }
+    ctx->readback_mapped = true;
     const bool received = desc.receive(static_cast<const uint8_t*>(pixels), width, height, stride_bytes, desc.user_data);
     SDL_UnmapGPUTransferBuffer(ctx->device, ctx->headless_dl_buf);
+    ctx->readback_mapped = false;
 
     record_headless_submit_stats(ctx, t0);
     return received;
@@ -4357,7 +4369,7 @@ bool render_headless_png(Context* ctx, uint32_t width, uint32_t height, const ch
 bool begin_async_readback(Context* ctx, uint32_t width, uint32_t height, Color clear_color) noexcept {
     if (!ctx || ctx->in_frame || ctx->gpu_device_lost ||
         width == 0u || height == 0u || width > 16384u || height > 16384u ||
-        ctx->async_readback_fence != nullptr || !ensure_gpu_device(ctx))
+        ctx->readback_mapped || ctx->async_readback_fence != nullptr || !ensure_gpu_device(ctx))
     {
         return false;
     }
@@ -4418,7 +4430,7 @@ int32_t poll_async_readback(
     bool (*receive)(const uint8_t*, uint32_t, uint32_t, uint32_t, void*),
     void* user_data) noexcept
 {
-    if (!ctx || !ctx->device || !ctx->async_readback_fence) {
+    if (!ctx || !ctx->device || ctx->readback_mapped || !ctx->async_readback_fence) {
         return -1;
     }
     if (!SDL_QueryGPUFence(ctx->device, ctx->async_readback_fence)) {
@@ -4434,6 +4446,7 @@ int32_t poll_async_readback(
     if (!pixels) {
         return -1;
     }
+    ctx->readback_mapped = true;
     const bool ok = receive
         ? receive(
               static_cast<const uint8_t*>(pixels),
@@ -4443,6 +4456,7 @@ int32_t poll_async_readback(
               user_data)
         : true;
     SDL_UnmapGPUTransferBuffer(ctx->device, ctx->async_readback_buf);
+    ctx->readback_mapped = false;
     return ok ? 1 : -1;
 }
 

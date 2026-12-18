@@ -464,7 +464,7 @@ bool uia_has_control_semantics(const A11yNode& an) noexcept {
         return true;
     }
     constexpr uint32_t kSemanticStates =
-        A11yState_Focused | A11yState_Selected | A11yState_Checked | A11yState_Expanded |
+        A11yState_Focused | A11yState_Selected | A11yState_Checked | A11yState_Mixed | A11yState_Expanded |
         A11yState_LivePolite | A11yState_LiveAssertive | A11yState_Busy | A11yState_Invalid;
     if ((an.state_flags & kSemanticStates) != 0u) {
         return true;
@@ -496,8 +496,13 @@ bool uia_supports_invoke(const A11yNode* n) noexcept {
         return false;
     }
     return n->role != A11yRole::Checkbox && n->role != A11yRole::Switch &&
-           n->role != A11yRole::Tab && n->role != A11yRole::ListItem &&
+           n->role != A11yRole::Radio && n->role != A11yRole::Tab && n->role != A11yRole::ListItem &&
            n->role != A11yRole::TreeItem;
+}
+
+ToggleState uia_checkbox_state(uint32_t flags) noexcept {
+    if (flags & A11yState_Mixed) return ToggleState_Indeterminate;
+    return (flags & A11yState_Checked) ? ToggleState_On : ToggleState_Off;
 }
 
 bool uia_supports_toggle(const A11yNode* n) noexcept {
@@ -520,7 +525,7 @@ bool uia_supports_expand_collapse(const A11yNode* n) noexcept {
 }
 
 bool uia_supports_selection_item(const A11yNode* n) noexcept {
-    return n && (n->role == A11yRole::Tab || n->role == A11yRole::ListItem || n->role == A11yRole::TreeItem);
+    return n && (n->role == A11yRole::Radio || n->role == A11yRole::Tab || n->role == A11yRole::ListItem || n->role == A11yRole::TreeItem);
 }
 
 bool uia_supports_text(WinUiaNode* n, const A11yNode* an) noexcept {
@@ -774,7 +779,9 @@ long uia_control_type(A11yRole role) noexcept {
         case A11yRole::Window:      return UIA_WindowControlTypeId;
         case A11yRole::Dialog:      return UIA_WindowControlTypeId;
         case A11yRole::Group:
+        case A11yRole::RadioGroup:
         case A11yRole::None:        return UIA_GroupControlTypeId;
+        case A11yRole::Radio:       return UIA_RadioButtonControlTypeId;
         case A11yRole::Region:
         case A11yRole::ScrollArea:
         case A11yRole::Canvas:      return UIA_PaneControlTypeId;
@@ -1063,7 +1070,7 @@ HRESULT STDMETHODCALLTYPE uia_get_property_value(IRawElementProviderSimple* This
             case UIA_ToggleToggleStatePropertyId:
                 if (uia_supports_toggle(an)) {
                     pRetVal->vt = VT_I4;
-                    pRetVal->lVal = (an->state_flags & A11yState_Checked) ? ToggleState_On : ToggleState_Off;
+                    pRetVal->lVal = uia_checkbox_state(an->state_flags);
                 }
                 break;
             case UIA_RangeValueValuePropertyId:
@@ -1571,7 +1578,7 @@ HRESULT STDMETHODCALLTYPE uia_toggle(IToggleProvider* This) noexcept {
 
 HRESULT STDMETHODCALLTYPE uia_toggle_state(IToggleProvider* This, enum ToggleState* pRetVal) noexcept {
     return uia_get_live_prop(uia_owner(This), pRetVal, [](const A11yNode* an) noexcept {
-        return (an->state_flags & A11yState_Checked) ? ToggleState_On : ToggleState_Off;
+        return uia_checkbox_state(an->state_flags);
     });
 }
 
@@ -3470,7 +3477,7 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
             const bool label_changed = (label_h != prev->label_hash || an.label.length != prev->label_len);
             const bool val_changed = (val_h != prev->value_hash || an.value_text.length != prev->value_len);
             const uint32_t state_diff = an.state_flags ^ prev->state_flags;
-            const bool toggle_changed = uia_supports_toggle(&an) && ((state_diff & A11yState_Checked) != 0u);
+            const bool toggle_changed = uia_supports_toggle(&an) && ((state_diff & (A11yState_Checked | A11yState_Mixed)) != 0u);
             const bool expand_changed = uia_supports_expand_collapse(&an) && ((state_diff & A11yState_Expanded) != 0u);
             const bool sel_changed = uia_supports_selection_item(&an) && ((state_diff & A11yState_Selected) != 0u);
             const bool live_changed = uia_is_live_node(an) && (label_changed || val_changed);
@@ -3506,17 +3513,14 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
                     ++raised_events;
                 }
                 if (toggle_changed && raised_events < kUiaMaxPropEventsPerCommit) {
-                    auto to_ts = [](uint32_t sf) noexcept -> LONG {
-                        return ((sf & A11yState_Checked) != 0u) ? static_cast<LONG>(ToggleState_On) : static_cast<LONG>(ToggleState_Off);
-                    };
                     VARIANT ov = {};
                     VARIANT nv = {};
                     VariantInit(&ov);
                     VariantInit(&nv);
                     ov.vt = VT_I4;
-                    ov.lVal = to_ts(prev->state_flags);
+                    ov.lVal = uia_checkbox_state(prev->state_flags);
                     nv.vt = VT_I4;
-                    nv.lVal = to_ts(an.state_flags);
+                    nv.lVal = uia_checkbox_state(an.state_flags);
                     g_win_uia.raise_prop_changed(prov, UIA_ToggleToggleStatePropertyId, ov, nv);
                     ++raised_events;
                 }

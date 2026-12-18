@@ -617,6 +617,75 @@ ClipboardMimeData copy_bytes_to_arena(const void* raw, size_t sz, Arena* dst_are
 
 } // namespace
 
+#if defined(_WIN32)
+// SDL's WIN_SetClipboardData publishes only the first text/* entry as
+// CF_UNICODETEXT. Publish the HTML fragment as CF_HTML alongside it. Offsets
+// are UTF-8 bytes from the start of the header, excluding the final NUL.
+static bool is_html_mime(Str s) noexcept {
+    return s.length==9 && s.chars && !std::memcmp(s.chars,"text/html",9);
+}
+static bool publish_clipboard_html(const MimeDragEntry& html) noexcept {
+    constexpr char prefix[]="<html><body><!--StartFragment-->";
+    constexpr char suffix[]="<!--EndFragment--></body></html>";
+    constexpr char fmt[]="Version:1.0\r\nStartHTML:%010u\r\nEndHTML:%010u\r\nStartFragment:%010u\r\nEndFragment:%010u\r\n";
+    if (html.size>UINT32_MAX-256u || !html.bytes) return false;
+    char header[160];
+    const auto start=uint32_t(std::snprintf(header,sizeof(header),fmt,0u,0u,0u,0u));
+    const uint32_t frag=start+uint32_t(sizeof(prefix)-1u), end=frag+html.size;
+    const uint32_t full=end+uint32_t(sizeof(suffix)-1u);
+    std::snprintf(header,sizeof(header),fmt,start,full,frag,end);
+    const UINT format=RegisterClipboardFormatW(L"HTML Format");
+    HGLOBAL handle=GlobalAlloc(GMEM_MOVEABLE,size_t(full)+1u);
+    if (!handle) return false;
+    auto* dst=static_cast<char*>(GlobalLock(handle));
+    if(!dst){GlobalFree(handle);return false;}
+    std::memcpy(dst,header,start);
+    std::memcpy(dst+start,prefix,sizeof(prefix)-1u);
+    std::memcpy(dst+frag,html.bytes,html.size);
+    std::memcpy(dst+end,suffix,sizeof(suffix));
+    GlobalUnlock(handle);
+    bool ok=false;
+    if (format && OpenClipboard(nullptr)) {
+        DWORD pid=0;
+        const HWND owner=GetClipboardOwner();
+        if (owner && GetWindowThreadProcessId(owner,&pid) && pid==GetCurrentProcessId())
+            ok=SetClipboardData(format,handle)!=nullptr;
+        CloseClipboard();
+    }
+    if(!ok)GlobalFree(handle);
+    return ok;
+}
+static ClipboardMimeData read_clipboard_html(Arena* arena) noexcept {
+    const UINT format=RegisterClipboardFormatW(L"HTML Format");
+    if (!format || !IsClipboardFormatAvailable(format) || !OpenClipboard(nullptr)) return {};
+    ClipboardMimeData result{};
+    const auto handle=GetClipboardData(format);
+    const size_t size=handle?GlobalSize(handle):0;
+    const auto* p=size?static_cast<const char*>(GlobalLock(handle)):nullptr;
+    if(p){
+        const auto offset=[&](const char* label) noexcept {
+            const auto n=std::strlen(label);
+            for(size_t i=0;i+n<size && p[i] && p[i]!='<';++i) {
+                if(std::memcmp(p+i,label,n))continue;
+                size_t k=i+n, value=0;
+                while(k<size && p[k]==' ')++k;
+                const size_t first=k;
+                while(k<size && p[k]>='0' && p[k]<='9') {
+                    if(value>(SIZE_MAX-9u)/10u)return SIZE_MAX;
+                    value=value*10u+size_t(p[k++]-'0');
+                }
+                return k==first?SIZE_MAX:value;
+            }
+            return SIZE_MAX;
+        };
+        const auto start=offset("StartFragment:"), end=offset("EndFragment:");
+        if(start<end && end<=size)result=copy_bytes_to_arena(p+start,end-start,arena);
+        GlobalUnlock(handle);
+    }
+    CloseClipboard();
+    return result;
+}
+#endif
 void clear_local_clipboard_mime_store() noexcept {
     cleanup_global_clipboard_mime_store();
 }
@@ -720,6 +789,9 @@ bool set_clipboard_mime(std::span<const MimeDragEntry> entries) noexcept {
             free_mime_bundle_contents(sdl_bundle);
             SDL_free(sdl_bundle);
         }
+#if defined(_WIN32)
+        if (sdl_ok) for (const auto& e:entries) if (is_html_mime(e.mime_type))return publish_clipboard_html(e);
+#endif
         return sdl_ok;
     }
     return true;
@@ -735,6 +807,9 @@ bool has_clipboard_mime(Str mime_type) noexcept {
         if (!copy_mime_to_cstr(mime_type, mime_cstr, sizeof(mime_cstr))) {
             return false;
         }
+#if defined(_WIN32)
+        if(is_html_mime(mime_type)) return IsClipboardFormatAvailable(RegisterClipboardFormatW(L"HTML Format"))!=FALSE;
+#endif
         return SDL_HasClipboardData(mime_cstr);
     }
     SDL_LockSpinlock(&g_clipboard_mime_lock);
@@ -758,6 +833,9 @@ ClipboardMimeData get_clipboard_mime(Str mime_type, Arena* arena) noexcept {
             return ClipboardMimeData{};
         }
         size_t sz = 0u;
+#if defined(_WIN32)
+        if(is_html_mime(mime_type))return read_clipboard_html(dst_arena);
+#endif
         void* raw = SDL_GetClipboardData(mime_cstr, &sz);
         if (!raw) {
             return ClipboardMimeData{};

@@ -4,6 +4,14 @@ inline bool verify_motion_checks() noexcept {
     Context* c=create_context({.frame_arena_bytes=32u*1024u*1024u,.headless=true,.respect_reduced_motion=false});
     if(!c) return false;
     bool ok=true;
+    for (int f = 0; f <= 6; ++f) {
+        begin_frame(c,{.viewport_w=500,.viewport_h=200,.dt_seconds=.02f});
+        const bool on = f > 0 && f <= 3;
+        const float x = tween(id("interrupt"), on ? 1.f : 0.f, .24f, EasingSpec::linear(), on ? 0.f : .2f);
+        const float expected = float(f <= 3 ? f : 6 - f) / 12.f;
+        ok &= std::fabs(x - expected) < .001f;
+        end_frame(c);
+    }
     const uint32_t color=Color::rgba8(255,0,0).pack_rgba8();
     for(uint32_t f=0;f<100;++f) {
         begin_frame(c,{.viewport_w=500,.viewport_h=200,.dt_seconds=1.f/60});

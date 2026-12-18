@@ -89,11 +89,32 @@ Rect a11y_viewport_bounds(const WindowUiState& ui) noexcept {
     return {0.0f, 0.0f, static_cast<float>(ui.viewport_w) / dpi, static_cast<float>(ui.viewport_h) / dpi};
 }
 
+// Layout bounds precede visual layers. Publish screen-space logical bounds
+// for transformed controls and text, including translated frozen columns.
+Rect a11y_positioned_bounds(const WindowUiState& ui, const LayoutNode& ln) noexcept {
+    if (!ui.has_any_layer) return ln.bounds;
+    const VisualLayerNode* layer = nullptr;
+    if (ln.is_text && ln.text_idx < ui.layout->text_data.count) {
+        const auto& cfg = ui.layout->text_data.data[ln.text_idx].cfg;
+        if (cfg.user_data) layer = cfg.is_rich ? static_cast<const RichTextExtra*>(cfg.user_data)->layer
+                                               : static_cast<const SelectableTextExtra*>(cfg.user_data)->layer;
+    } else if (ln.has_layer && ln.emit_custom && ln.cfg.user_data && !ln.cached_subtree_hit) {
+        layer = static_cast<const BoxExtra*>(ln.cfg.user_data)->layer;
+    }
+    if (!layer || layer->resolved_frame != ui.frame_index) return ln.bounds;
+    const auto& r = ln.bounds;
+    const auto* m = layer->resolved_m;
+    const float x = r.x + .5f * r.w, y = r.y + .5f * r.h;
+    const float w = std::fabs(m[0]) * r.w + std::fabs(m[1]) * r.h;
+    const float h = std::fabs(m[3]) * r.w + std::fabs(m[4]) * r.h;
+    return {m[0] * x + m[1] * y + m[2] / ui.dpi_scale - .5f * w,
+            m[3] * x + m[4] * y + m[5] / ui.dpi_scale - .5f * h, w, h};
+}
 Rect a11y_live_bounds(WindowUiState& ui, const A11yBuild& build) noexcept {
     if (!build.has_explicit_bounds) {
         if (ui.layout && build.layout_node_idx < ui.layout->nodes.count) {
             const LayoutNode& ln = ui.layout->nodes.data[build.layout_node_idx];
-            if (ln.positioned) return ln.bounds;
+            if (ln.positioned) return a11y_positioned_bounds(ui, ln);
         }
         bool found = false;
         const Rect box = layout_engine_bounds(ui.layout, build.elem_id, &found);
@@ -1085,7 +1106,8 @@ Str last_a11y_announcement(A11yLiveMode* out_priority, uint64_t* out_seq, const 
     return (ui->a11y_announce_len > 0u) ? Str{ui->a11y_announce_buf, ui->a11y_announce_len, false} : Str{};
 }
 const char* a11y_role_name(A11yRole role) noexcept {
-    static constexpr const char* names[]={"None","Window","Group","Region","Toolbar","MenuBar","Menu","MenuItem","TabList","Tab","Dialog","ScrollArea","List","ListItem","Table","Tree","TreeItem","StaticText","Button","Checkbox","Switch","Slider","SpinButton","ProgressBar","ComboBox","TextInput","CodeEditor","Canvas","Tooltip","heading","link","document","math","figure","alert","status","grid","gridcell"};
+    static constexpr const char* names[]={"None","Window","Group","Region","Toolbar","MenuBar","Menu","MenuItem","TabList","Tab","Dialog","ScrollArea","List","ListItem","Table","Tree","TreeItem","StaticText","Button","Checkbox","Switch","Slider","SpinButton","ProgressBar","ComboBox","TextInput","CodeEditor","Canvas","Tooltip","heading","link","document","math","figure","alert","status","grid","gridcell","Radio","RadioGroup"};
+    static_assert(ETCH_COUNTOF(names) == uint32_t(A11yRole::RadioGroup) + 1u);
     const uint32_t i=static_cast<uint32_t>(role);return i<ETCH_COUNTOF(names)?names[i]:"None";
 }
 } // namespace etch

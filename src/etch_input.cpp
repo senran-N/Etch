@@ -3,6 +3,20 @@
 #include "etch_internal.h"
 
 namespace etch {
+static uint32_t adjustment_bit(SDL_Keycode key) noexcept {
+    switch (key) {
+        case SDLK_LEFT: return 1u;
+        case SDLK_RIGHT: return 2u;
+        case SDLK_UP: return 4u;
+        case SDLK_DOWN: return 8u;
+        case SDLK_HOME: return 16u;
+        case SDLK_END: return 32u;
+        case SDLK_PAGEUP: return 64u;
+        case SDLK_PAGEDOWN: return 128u;
+        default: return 0u;
+    }
+}
+
 
 bool needs_redraw(const Context* ctx) noexcept {
     if (!ctx || ctx->app_lifecycle != AppLifecycleState::Foreground) return false;
@@ -24,6 +38,7 @@ bool needs_redraw(const Context* ctx) noexcept {
 void request_redraw(Context* ctx_arg) noexcept {
     Context* ctx = ctx_arg ? ctx_arg : current_context();
     if (ctx && ctx->active_ui) {
+        if (ctx->trace_enabled) trace_cause(ctx, RedrawRequest);
         ctx->active_ui->redraw_budget = 2u;
     }
 }
@@ -784,6 +799,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             break;
         }
         case SDL_EVENT_KEY_DOWN:
+            ctx->active_ui->adjustment_keys |= adjustment_bit(event.key.key);
             ctx->active_ui->event_key_mods = sdl_mod_to_etch(event.key.mod);
             if (event.key.key == SDLK_AC_BACK || event.key.scancode == SDL_SCANCODE_AC_BACK) {
                 if (!event.key.repeat) {
@@ -864,6 +880,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             request_redraw(ctx);
             break;
         case SDL_EVENT_KEY_UP:
+            ctx->active_ui->adjustment_keys &= ~adjustment_bit(event.key.key);
             ctx->active_ui->event_key_mods = sdl_mod_to_etch(event.key.mod);
             if (event.key.key == SDLK_SPACE) {
                 ctx->active_ui->space_down = false;
@@ -912,6 +929,7 @@ void process_window_event(Context* ctx, const SDL_Event& event) noexcept {
             request_redraw(ctx);
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
+            ctx->active_ui->adjustment_keys = 0;
             ctx->active_ui->command_chord = {};
             // Keys already queued before this blur may still go to ordinary
             // input consumers, but cannot arm a new chord after focus is gone.
@@ -1035,6 +1053,7 @@ void release_os_drag_pointer(Context* ctx) noexcept {
         ctx->mouse_capture_window = nullptr;
     }
     ui.mouse_captured = false;
+    ui.adjustment_keys = 0;
     ui.event_pointer_down = ui.prev_pointer_down = false;
     ui.event_left_pressed_edge = ui.event_left_released_edge = false;
     ui.left_pressed_this_frame = ui.left_released_this_frame = false;

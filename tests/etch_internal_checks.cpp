@@ -1328,7 +1328,7 @@ bool verify_hinted_reprobe_table_property() noexcept {
     // 2. Randomized eviction + reprobe property test (200 trials).
     PropRng rng{0x6C62272E07BB0142ULL};
     for (uint32_t trial = 0u; trial < 200u && ok; ++trial) {
-        std::memset(atlas.hinted_glyphs, 0, kCap * sizeof(EmojiBitmapEntry));
+        for (uint32_t i = 0; i < kCap; ++i) atlas.hinted_glyphs[i] = EmojiBitmapEntry{};
         atlas.hinted_count = 0u;
         uint64_t kept[kCap] = {};
         uint32_t kept_count = 0u;
@@ -1428,7 +1428,7 @@ bool verify_emoji_reprobe_table_property() noexcept {
     // 2. Randomized eviction + reprobe property test (200 trials against compiled emoji_reprobe_table).
     PropRng rng{0x9E3779B97F4A7C15ULL};
     for (uint32_t trial = 0u; trial < 200u && ok; ++trial) {
-        std::memset(atlas.emoji_bitmaps, 0, kCap * sizeof(EmojiBitmapEntry));
+        for (uint32_t i = 0; i < kCap; ++i) atlas.emoji_bitmaps[i] = EmojiBitmapEntry{};
         atlas.emoji_count = 0u;
         uint64_t kept[kCap] = {};
         uint32_t kept_count = 0u;

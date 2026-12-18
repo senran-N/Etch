@@ -1565,6 +1565,79 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                 tstep({25.0f, 10.0f}, false);
             }
 
+            // Styled glyph widths must move the caret and pointer hit positions
+            // together. A preedit, history command or copy must not mutate text.
+            {
+                const uint32_t rid=id("formatted_input");
+                char text[32]="WWWW";
+                const TextInputHighlight spans[]={{.byte_length=4,.style=InputTitle|InputUnderline},
+                    {.byte_offset=4,.style=InputRemoteCaret}};
+                TextInputResult r{};
+                const auto frame=[&](bool styled,uint32_t key=0u,uint16_t mods=0u,Vec2 pt={-1,-1},bool down=false){
+                    begin_frame(test,{.viewport_w=400,.viewport_h=150,.pointer_pos=pt,.pointer_down=down,.key_mods=mods,.key_pressed_code=key});
+                    r=text_input({.id=rid,.buffer=text,.capacity=sizeof(text),.width=Sizing::fixed(320),.height=Sizing::fixed(118),
+                        .font_size_px=18,.multiline=true,.word_wrap=true,
+                        .highlights=styled?std::span<const TextInputHighlight>(spans):std::span<const TextInputHighlight>{},
+                        .delegate_edits=true,.can_undo=true});
+                    end_frame(test);
+                };
+                frame(false);request_focus(rid);set_text_selection(rid,2,2);frame(false);
+                const auto plain=r.caret_rect;frame(true);
+                const auto title=r.caret_rect;
+                check(title.x>plain.x+5.f && title.h>plain.h && !r.input_rejected,__LINE__);
+                const Vec2 point{title.x,title.y+title.h*.5f};
+                set_text_selection(rid,0,0);frame(true,0,0,point,true);
+                check(r.cursor_byte==2,__LINE__);frame(true,0,0,point,false);
+                SDL_Event composition{};composition.type=SDL_EVENT_TEXT_EDITING;
+                composition.edit.text="拼音";composition.edit.start=1;composition.edit.length=1;
+                process_event(test,composition);frame(true);
+                check(r.composing && r.caret_rect.x>title.x && r.caret_rect.x>r.ime_cursor_rect.x &&
+                      r.ime_cursor_rect.w>2.f && !r.changed,__LINE__);
+                composition.edit.text="";composition.edit.start=composition.edit.length=0;
+                process_event(test,composition);frame(true);
+                frame(true,SDLK_Z,Mod_Ctrl);check(r.command==InputCommand::Undo && !r.changed,__LINE__);
+                frame(true,SDLK_V,Mod_Ctrl|Mod_Shift);check(r.command==InputCommand::PastePlain && !r.changed,__LINE__);
+                set_text_selection(rid,1,3);frame(true,SDLK_X,Mod_Ctrl);
+                check(r.command==InputCommand::Cut && !r.changed && r.selection_anchor_byte==1 && r.cursor_byte==3,__LINE__);
+                set_text_selection(rid,2,2);frame(true,SDLK_DELETE);
+                check(r.changed && r.edit_start==2 && r.edit_end==3 && r.insert_end==2,__LINE__);
+                frame(true,SDLK_BACKSPACE);
+                check(r.changed && r.edit_start==1 && r.edit_end==2 && r.insert_end==1,__LINE__);
+            }
+            // A warm paragraph measurement must agree with an uncached input
+            // after style, font, width, spacing or equal-length text changes.
+            {
+                const uint32_t field_id=id("rich_width_reuse");
+                char manuscript[4096]={};
+                for(uint32_t i=0;i<160;++i)std::memcpy(manuscript+i*18u,"WWWWWWWWWWWWWWWWW\n",18);
+                const auto measure=[&](bool cached,float width,float size,float spacing,uint16_t style,uint32_t extent) {
+                    const TextInputHighlight glyph_style{.byte_length=extent,.style=style};
+                    begin_frame(test,{.viewport_w=640,.viewport_h=380});
+                    const auto result_text=text_input({.id=field_id,.buffer=manuscript,.capacity=sizeof(manuscript),
+                        .width=Sizing::fixed(width),.height=Sizing::fixed(350),.font_size_px=size,.letter_spacing=spacing,
+                        .multiline=true,.word_wrap=true,.highlights={&glyph_style,1},.delegate_edits=cached});
+                    end_frame(test);
+                    return result_text.caret_rect;
+                };
+                measure(true,380,16,0,0,17);request_focus(field_id);set_text_selection(field_id,18,18);
+                const auto verify=[&](float width,float size,float spacing,uint16_t style,uint32_t extent) {
+                    measure(true,width,size,spacing,style,extent);
+                    const Rect fast=measure(true,width,size,spacing,style,extent);
+                    const Rect full=measure(false,width,size,spacing,style,extent);
+                    check(fast.h>0 && std::fabs(fast.y-full.y)<.01f && std::fabs(fast.x-full.x)<.01f,__LINE__);
+                    return fast.y;
+                };
+                verify(380,16,0,0,17);
+                const auto wide=verify(175,16,0,0,17);
+                std::memset(manuscript,'i',17);
+                const auto narrow=verify(175,16,0,0,17);
+                check(wide>narrow+5.f,__LINE__);
+                verify(175,16,0,InputTitle,17);
+                verify(175,22,0,InputCode,17);
+                verify(175,16,9,0,17);
+                verify(175,16,0,InputTitle,9);
+                verify(380,16,0,0,17);
+            }
             // 8. Round 2: TextInput atomic mention chip + pasted_image + global ui_zoom
             {
                 char chip_buf[64] = "hi @main.cpp ok";

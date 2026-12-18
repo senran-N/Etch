@@ -8,7 +8,7 @@
 int main() {
     if (etch::font_metrics().ascent != 0) return 1;
 
-    if (ETCH_ABI_VERSION != 1u || ETCH_VERSION_STRING[0] == '\0') return 1;
+    if (ETCH_ABI_VERSION != 2u || ETCH_VERSION_STRING[0] == '\0') return 1;
     const auto seed=etch::Color::oklch(.6f,.15f,240.f);
     const auto seeded=etch::Theme::from_seed(seed);
     if (seeded.on_primary.a!=255 || etch::Color::lerp_oklab(seed,seed,.5f).pack_rgba8()!=seed.pack_rgba8() || etch::SpringSpec::fluid().response<=0) return 1;

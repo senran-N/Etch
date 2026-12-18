@@ -894,6 +894,9 @@ inline bool verify_hybrid_text_driver(const char* driver) noexcept {
             begin_frame(c, {.viewport_w = 160u, .viewport_h = 80u});
             begin_box({.width = Sizing::fixed(160.0f), .height = Sizing::fixed(80.0f),
                        .padding = Padding::all(8.0f), .background = Color::rgb_hex(0x141820)});
+            trace_cause(c, RedrawCallback, 23u, 71u);
+            trace_cause(c, RedrawState, 42u);
+            trace_cause(c, RedrawSignal, 93u);
             text(str_lit("Trace check"), {.color = Color::white(), .font_size_px = 14.0f, .wrap = false});
             end_box();
             end_frame(c);
@@ -913,6 +916,9 @@ inline bool verify_hybrid_text_driver(const char* driver) noexcept {
         check(s1.prim_build_us >= 0.0 && std::isfinite(s1.prim_build_us), __LINE__);
         check(s1.ui_draw_calls > 0u && s1.total_draw_calls >= s1.ui_draw_calls && s1.prim_count > 0u, __LINE__);
         check(s1.estimated_vram_bytes > 0u, __LINE__);
+        check(s1.state_slot == 42u && s1.callbacks == 1u && s1.state_writes == 1u &&
+              s1.binding == 93u && s1.state_revision >= 5u, __LINE__);
+        check((s1.reasons & RedrawState) && (s1.reasons & RedrawCallback) && s1.source == 23u && s1.handler == 71u, __LINE__);
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
         check(s1.working_set_bytes > 0u, __LINE__);
 #endif
@@ -975,10 +981,11 @@ inline bool verify_hybrid_text_driver(const char* driver) noexcept {
         check(!begin_async_readback(c, 64u, 64u, async_bg), __LINE__);
 
         struct AsyncRead {
+            Context* context = nullptr;
             uint32_t calls = 0u;
             bool center_ok = false;
             bool corner_ok = false;
-        } ar = {};
+        } ar = {c};
         int32_t status = 0;
         for (uint32_t attempt = 0u; attempt < 2000u; ++attempt) {
             status = poll_async_readback(
@@ -986,6 +993,7 @@ inline bool verify_hybrid_text_driver(const char* driver) noexcept {
                 [](const uint8_t* rgba, uint32_t w, uint32_t h, uint32_t pitch, void* ud) -> bool {
                     auto* out = static_cast<AsyncRead*>(ud);
                     ++out->calls;
+                    if (begin_async_readback(out->context, 128u, 128u) || recreate_gpu_device(out->context)) return false;
                     if (!rgba || w != 64u || h != 64u || pitch < w * 4u) return false;
                     const uint8_t* center = rgba + 32u * pitch + 32u * 4u;
                     const uint8_t* corner = rgba + 2u * pitch + 2u * 4u;

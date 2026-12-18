@@ -308,7 +308,7 @@ inline bool run() {
                                       SDL_ReleaseGPUTexture(d, p.tex);
                                   p.tex = nullptr;
                               },
-                              [](void* u) { ++static_cast<GpuProducer*>(u)->closes; }};
+                              [](void* u) { ++static_cast<GpuProducer*>(u)->closes; }, nullptr};
     vt.struct_size = offsetof(EtchVideoBackendVTable, timing);
     vt.timing = [](void*, bool* exhausted) -> uint64_t {
         *exhausted = true;

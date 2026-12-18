@@ -315,7 +315,7 @@ bool bidi_resolve_visual_runs(
         if (isolate || c == BiLRE || c == BiRLE || c == BiLRO || c == BiRLO) {
             const bool right = c == BiRLE || c == BiRLO || c == BiRLI;
             const uint8_t next = static_cast<uint8_t>(right ? ((it.level + 1u) | 1u) : ((it.level + 2u) & 254u));
-            it.cls = isolate ? current.override_cls : BiBN;
+            it.cls = isolate ? current.override_cls : static_cast<uint8_t>(BiBN);
             if (next <= max_depth && !overflow_isolates && !overflow_embeddings) {
                 stack[depth++] = {next, static_cast<uint8_t>(c == BiLRO ? BiL : c == BiRLO ? BiR : BiON), isolate ? i : n};
                 if (isolate) ++valid_isolates;
@@ -624,9 +624,105 @@ AsciiFastFont* ascii_fast_font_for_run(Context* ctx, uint16_t slot_idx, const ch
     return af;
 }
 
+// The shaping input is either a slice of the live edit buffer, its frame copy,
+// or the current line with IME text spliced in. Never style unrelated labels.
+static uint32_t input_run_start(const InputTypography& t, const char* p, uint32_t n, bool& spliced) noexcept {
+    const auto within = [p,n](Str s) {
+        return s.chars && s.length >= n && uintptr_t(p) - uintptr_t(s.chars) <= s.length - n;
+    };
+    spliced = within(t.splice);
+    if (spliced) return t.line + uint32_t(p - t.splice.chars);
+    return within(t.text) ? uint32_t(p - t.text.chars) : UINT32_MAX;
+}
+
+static std::span<const ShapedGlyph> shape_input_runs(Context* ctx, uint16_t font, const char* text,
+        uint32_t length, uint32_t start, bool spliced, bool* out_rtl) noexcept {
+    const auto& typography = ctx->input_typography;
+    BidiRun* runs = nullptr;
+    uint32_t count = 0;
+    uint8_t base = 0;
+    if (!bidi_resolve_visual_runs(ctx,text,length,&runs,&count,&base)) return {};
+    struct Piece {
+        std::span<const ShapedGlyph> glyphs;
+        Piece* next;
+        float scale;
+        uint8_t level;
+        bool object;
+    };
+    Piece* first = nullptr;
+    Piece** tail = &first;
+    uint32_t total = 0;
+    for (uint32_t i=0; i<count; ++i) {
+        const auto& r = runs[i];
+        const bool rtl = (r.level & 1u) != 0;
+        if (rtl && out_rtl) *out_rtl = true;
+        Piece* reversed = nullptr;
+        for (uint32_t at=r.first; at<r.end;) {
+            const uint32_t raw = start + at;
+            uint32_t offset = raw, end = r.end;
+            if (spliced) {
+                if (raw < typography.insertion) end = std::min(end,typography.insertion-start);
+                else if (raw < typography.insertion + typography.preedit) {
+                    // Preedit glyphs use the same base face as the IME overlay.
+                    offset = UINT32_MAX;
+                    end = std::min(end,typography.insertion+typography.preedit-start);
+                } else offset -= typography.preedit;
+            }
+            uint16_t style = 0;
+            if (const auto* run = input_style_at_or_after(typography,offset)) {
+                const bool inside = offset >= run->byte_offset;
+                if (inside) style = run->style;
+                const uint32_t boundary = run->byte_offset + (inside ? run->byte_length : 0u);
+                end = at + std::min(end-at,boundary-offset);
+                // Never split a combining cluster or emoji sequence at a style edge.
+                if (end<r.end) {
+                    const uint32_t left=utf8_grapheme_start_at(text,length,end);
+                    if (left<end) end=std::min(r.end,utf8_next_grapheme(text,length,left));
+                }
+            }
+            if (end<=at) return {};
+            const uint16_t face = style & InputCode ? kFontMono : style & InputItalic ? kFontItalic :
+                style & (InputBold|InputHeading|InputTitle) ? kFontBold : font;
+            auto* piece = ctx->frame_arena.alloc<Piece>();
+            if (!piece) return {};
+            piece->glyphs = shape_directional_run(ctx,face,text,length,nullptr,
+                rtl ? HB_DIRECTION_RTL : HB_DIRECTION_LTR,r.script,at,end);
+            piece->scale = input_style_scale(style);
+            piece->level = r.level;
+            piece->object = (style & InputObject)!=0;
+            total += uint32_t(piece->glyphs.size());
+            if (rtl) { piece->next=reversed; reversed=piece; }
+            else { *tail=piece; tail=&piece->next; }
+            at=end;
+        }
+        if (rtl) {
+            *tail=reversed;
+            while (*tail) tail=&(*tail)->next;
+        }
+    }
+    auto* out=ctx->frame_arena.alloc_uninit<ShapedGlyph>(total);
+    if (!out) return {};
+    uint32_t k=0;
+    for (auto* piece=first; piece; piece=piece->next) for (auto g:piece->glyphs) {
+        g.bidi_level=piece->level;
+        g.x_advance_1px=piece->object?1.6f*piece->scale:g.x_advance_1px*piece->scale;
+        out[k++]=g;
+    }
+    return {out,total};
+}
 std::span<const ShapedGlyph> shape_utf8_run(Context* ctx, uint16_t font_id, const char* utf8, uint32_t byte_len, bool* out_is_rtl) noexcept {
     if (out_is_rtl) *out_is_rtl = false;
     if (!byte_len || !ctx->atlas.font_valid) return {};
+    const auto& typography=ctx->input_typography;
+    if (!typography.runs.empty()) {
+        bool spliced=false;
+        const uint32_t start=input_run_start(typography,utf8,byte_len,spliced);
+        if (start!=UINT32_MAX) {
+            const auto* first=input_style_at_or_after(typography,start);
+            if (spliced || (first && first->byte_offset<start+byte_len))
+                return shape_input_runs(ctx,font_id,utf8,byte_len,start,spliced,out_is_rtl);
+        }
+    }
     const bool tracing = ctx->trace_enabled;
     const uint64_t t0 = tracing ? SDL_GetPerformanceCounter() : 0u;
     auto record_shape_time = [&]() noexcept {

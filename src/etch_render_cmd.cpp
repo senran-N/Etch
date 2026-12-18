@@ -221,7 +221,7 @@ void measure_line_segment_x(
     const float primary_scale_1px = ctx->atlas.slots[slot_idx].scale_1px;
     const float primary_bullet_adv_em = ctx->atlas.slots[slot_idx].bullet_advance_em;
     const float primary_space_adv_em = ctx->atlas.slots[slot_idx].space_advance_em;
-    if (!mask_bullets && !visit && !out_xa && !out_xb && seg_len > 0u)
+    if (ctx->input_typography.runs.empty() && !mask_bullets && !visit && !out_xa && !out_xb && seg_len > 0u)
     {
         if (AsciiFastFont* af = ascii_fast_font_for_run(ctx, slot_idx, seg, seg_len)) {
             const bool has_kern = af->has_kern_table != 0u;

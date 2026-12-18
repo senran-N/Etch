@@ -118,6 +118,8 @@ const char* etch_to_ns_a11y_role(A11yRole role) noexcept {
         case A11yRole::TreeItem:    return "AXRow";
         case A11yRole::StaticText:  return "AXStaticText";
         case A11yRole::Button:      return "AXButton";
+        case A11yRole::Radio:       return "AXRadioButton";
+        case A11yRole::RadioGroup:  return "AXRadioGroup";
         case A11yRole::Checkbox:    return "AXCheckBox";
         case A11yRole::Switch:      return "AXCheckBox";
         case A11yRole::Slider:      return "AXSlider";
@@ -194,10 +196,10 @@ signed char macos_a11y_is_focused(::id self, SEL) noexcept {
     if (an->value_text.chars && an->value_text.length > 0u) {
         return macos_nsstring(an->value_text.chars, an->value_text.length);
     }
-    if (an->role == A11yRole::Checkbox || an->role == A11yRole::Switch) {
+    if (an->role == A11yRole::Checkbox || an->role == A11yRole::Switch || an->role == A11yRole::Radio) {
         Class ns_num = objc_getClass("NSNumber");
         using NumIntFn = ::id (*)(Class, SEL, int);
-        const int v = ((an->state_flags & A11yState_Checked) != 0u) ? 1 : 0;
+        const int v = (an->state_flags & A11yState_Mixed) ? 2 : ((an->state_flags & A11yState_Checked) != 0u) ? 1 : 0;
         return ns_num ? reinterpret_cast<NumIntFn>(objc_msgSend)(ns_num, sel_registerName("numberWithInt:"), v) : nullptr;
     }
     if (an->role == A11yRole::Slider || an->role == A11yRole::SpinButton || an->role == A11yRole::ProgressBar) {
@@ -595,7 +597,7 @@ uint64_t macos_a11y_value_hash(const A11yNode& an) noexcept {
     uint32_t num_bits = 0u;
     std::memcpy(&num_bits, &an.value_num, sizeof(num_bits));
     mix_u32(num_bits);
-    mix_u32(an.state_flags & A11yState_Checked);
+    mix_u32(an.state_flags & (A11yState_Checked | A11yState_Mixed));
     mix_u32(an.value_text.length);
     if (an.value_text.chars && an.value_text.length > 0u) {
         h ^= fnv1a_64(an.value_text.chars, an.value_text.length);

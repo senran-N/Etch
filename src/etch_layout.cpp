@@ -1318,6 +1318,22 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->menu_bar_id = 0;
     ctx->active_ui->focus_scope = 0;
     ctx->layout_start_ticks = SDL_GetPerformanceCounter();
+    if (ctx->trace_enabled) {
+        auto& w = *ctx->active_ui;
+        w.trace_reasons = w.trace_pending;
+        w.trace_pending = 0;
+        w.trace_old_focus = w.focus_id;
+        w.trace_handler = 0u;
+        w.trace_state_slot = w.trace_binding = w.trace_callbacks = w.trace_state_writes = 0u;
+        w.trace_source = 0u;
+        if (!w.frame_index) w.trace_reasons |= RedrawInitial;
+        if (w.active_anim_count) w.trace_reasons |= RedrawMotion;
+        if (w.redraw_budget) w.trace_reasons |= RedrawBudget;
+        if (desc.key_pressed_code || w.pending_key_count) w.trace_reasons |= RedrawKey;
+        if (desc.scroll_delta.x || desc.scroll_delta.y) w.trace_reasons |= RedrawWheel;
+        if (std::isfinite(desc.pointer_pos.x) && (desc.pointer_pos.x != w.pointer_pos.x ||
+            desc.pointer_pos.y != w.pointer_pos.y || desc.pointer_down != w.prev_pointer_down)) w.trace_reasons |= RedrawPointer;
+    }
     ++ctx->active_ui->frame_index;
     const auto seen_states = ctx->active_ui->states.seen_words();
     if (!seen_states.empty()) std::memset(seen_states.data(), 0, seen_states.size_bytes());
@@ -1491,6 +1507,7 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     ctx->active_ui->frame_selectables.clear();
     ++ctx->arena_epoch;
     shape_cache_begin_frame(ctx);
+    ctx->input_lines.begin_frame();
     ctx->clip_shape_count = 1u;
     ctx->grad_stop_count = 1u;
     ctx->render_clip_index = 0u;

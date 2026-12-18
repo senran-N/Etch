@@ -8,15 +8,15 @@
 
 #ifndef ETCH_VERSION_MAJOR
 #define ETCH_VERSION_MAJOR 0
-#define ETCH_VERSION_MINOR 2
-#define ETCH_VERSION_PATCH 7
+#define ETCH_VERSION_MINOR 3
+#define ETCH_VERSION_PATCH 0
 #define ETCH_VERSION_STR_DETAIL(x) #x
 #define ETCH_VERSION_STR(x) ETCH_VERSION_STR_DETAIL(x)
 #define ETCH_VERSION_STRING ETCH_VERSION_STR(ETCH_VERSION_MAJOR) "." ETCH_VERSION_STR(ETCH_VERSION_MINOR) "." ETCH_VERSION_STR(ETCH_VERSION_PATCH)
 #endif
 
 #ifndef ETCH_ABI_VERSION
-#define ETCH_ABI_VERSION 1u
+#define ETCH_ABI_VERSION 2u
 #endif
 
 #ifndef ETCH_API
@@ -167,7 +167,9 @@ typedef enum EtchA11yRole {
     ETCH_A11Y_ALERT,
     ETCH_A11Y_STATUS,
     ETCH_A11Y_GRID,
-    ETCH_A11Y_GRID_CELL
+    ETCH_A11Y_GRID_CELL,
+    ETCH_A11Y_RADIO,
+    ETCH_A11Y_RADIO_GROUP
 } EtchA11yRole;
 
 typedef enum EtchA11yStateFlags {
@@ -186,7 +188,8 @@ typedef enum EtchA11yStateFlags {
     ETCH_A11Y_STATE_LIVE_POLITE    = 1u << 11,
     ETCH_A11Y_STATE_LIVE_ASSERTIVE = 1u << 12,
     ETCH_A11Y_STATE_BUSY           = 1u << 13,
-    ETCH_A11Y_STATE_INVALID        = 1u << 14
+    ETCH_A11Y_STATE_INVALID        = 1u << 14,
+    ETCH_A11Y_STATE_MIXED          = 1u << 15
 } EtchA11yStateFlags;
 
 typedef enum EtchA11yLiveMode {
@@ -1760,6 +1763,13 @@ typedef struct EtchCodeEditorResult {
     bool gutter_dragging;
 } EtchCodeEditorResult;
 
+enum {
+    ETCH_INPUT_BOLD=1, ETCH_INPUT_ITALIC=2, ETCH_INPUT_UNDERLINE=4, ETCH_INPUT_STRIKE=8,
+    ETCH_INPUT_CODE=16, ETCH_INPUT_HEADING=32, ETCH_INPUT_TITLE=64,
+    ETCH_INPUT_REMOTE_CARET=128, ETCH_INPUT_OBJECT=256
+};
+enum { ETCH_EDIT_NONE, ETCH_EDIT_COPY, ETCH_EDIT_CUT, ETCH_EDIT_PASTE,
+       ETCH_EDIT_PASTE_PLAIN, ETCH_EDIT_UNDO, ETCH_EDIT_REDO, ETCH_EDIT_TOGGLE_TASK };
 typedef struct EtchTextInputHighlight {
     uint32_t byte_offset;
     uint32_t byte_length;
@@ -1768,6 +1778,8 @@ typedef struct EtchTextInputHighlight {
     EtchColor border_color;
     float radius_px;
     bool atomic;
+    uint16_t style;
+    int32_t marker;
 } EtchTextInputHighlight;
 
 typedef enum EtchTextInputKind {
@@ -1828,6 +1840,7 @@ typedef struct EtchTextInputDesc {
     EtchTextCapitalization capitalization;
     bool disable_autocorrect;
     bool hide_touch_handles;
+    bool delegate_edits, can_undo, can_redo;
 } EtchTextInputDesc;
 
 typedef struct EtchTextInputResult {
@@ -1842,6 +1855,10 @@ typedef struct EtchTextInputResult {
     bool ghost_accepted;
     EtchRect caret_rect;
     bool pasted_image;
+    uint8_t command;
+    bool input_rejected;
+    bool selection_changed;
+    uint32_t edit_start, edit_end, insert_end;
 } EtchTextInputResult;
 
 typedef struct EtchButtonDesc {
@@ -1957,6 +1974,10 @@ typedef struct EtchSliderDesc {
     float track_height_px;
     float thumb_size_px;
     bool show_value;
+    bool vertical; /* bottom to top; always uses the track style */
+    bool* change_ended; /* optional single-frame pulse on commit */
+    float* upper_value; /* optional second endpoint; value is the lower endpoint */
+    EtchStr lower_label, upper_label;
 } EtchSliderDesc;
 
 typedef struct EtchDragValueDesc {
@@ -2170,6 +2191,7 @@ typedef struct EtchTableColumnDesc {
     EtchAlignX align_x;
     bool resizable;
     bool sortable;
+    int8_t pin; /* -1 leading, 0 scrolling, 1 trailing */
 } EtchTableColumnDesc;
 
 typedef struct EtchTableSelection {
@@ -2630,7 +2652,18 @@ typedef struct EtchFrameTraceSample {
     uint64_t working_set_bytes;
     uint64_t private_commit_bytes;
     uint64_t estimated_vram_bytes;
+    uint32_t reasons, source, handler, focus_before, focus_after, pointer_target;
+    uint32_t state_slot, binding, callbacks, state_writes;
+    uint64_t state_revision;
 } EtchFrameTraceSample;
+enum {
+    ETCH_REDRAW_INITIAL=1, ETCH_REDRAW_BUDGET=2, ETCH_REDRAW_REQUEST=4, ETCH_REDRAW_POINTER=8,
+    ETCH_REDRAW_WHEEL=16, ETCH_REDRAW_KEY=32, ETCH_REDRAW_TEXT=64, ETCH_REDRAW_WINDOW=128,
+    ETCH_REDRAW_MOTION=256, ETCH_REDRAW_FOCUS=512, ETCH_REDRAW_CALLBACK=1024, ETCH_REDRAW_STATE=2048,
+    ETCH_REDRAW_REFILL=4096, ETCH_REDRAW_TIMER=8192, ETCH_REDRAW_LAYOUT=16384, ETCH_REDRAW_MEDIA=32768,
+    ETCH_REDRAW_HOST=65536, ETCH_REDRAW_SIGNAL=131072
+};
+ETCH_API void etch_trace_cause(EtchContext* ctx, uint32_t reasons, uint32_t source, uint32_t handler);
 ETCH_API void etch_set_trace_enabled(EtchContext* ctx, bool enabled);
 ETCH_API bool etch_trace_enabled(const EtchContext* ctx);
 ETCH_API uint32_t etch_trace_sample_count(const EtchContext* ctx);
@@ -3254,6 +3287,7 @@ ETCH_API void etch_progress_bar(const EtchProgressBarDesc* desc);
 ETCH_API bool etch_begin_tab_bar(const EtchTabBarDesc* desc);
 ETCH_API EtchTabItemResult etch_tab_item(const EtchTabItemDesc* desc);
 ETCH_API void etch_end_tab_bar(void);
+/* Clamps *value to the current range. Returns true only for user edits. */
 ETCH_API bool etch_slider(const EtchSliderDesc* desc);
 ETCH_API bool etch_drag_value(const EtchDragValueDesc* desc);
 ETCH_API void etch_set_tooltip(uint32_t target_id, const EtchTooltipDesc* desc);
@@ -3557,6 +3591,9 @@ ETCH_API float etch_time_scale(const EtchContext* ctx);
 ETCH_API EtchTableResult etch_begin_table(const EtchTableDesc* desc);
 ETCH_API bool etch_table_next_row(uint32_t* out_row_index, EtchColor row_bg_override, EtchColor row_border_override);
 ETCH_API bool etch_table_next_column(void);
+/* Alternative row iterator. Includes frozen and overscan cells; outputs the source index. */
+ETCH_API bool etch_table_next_visible_column(uint32_t* source_index);
+ETCH_API void etch_table_reveal_cell(uint32_t row, uint32_t source_column);
 typedef struct EtchTableRowResult {
     uint32_t id;
     bool hovered, pressed, clicked, double_clicked, right_clicked;

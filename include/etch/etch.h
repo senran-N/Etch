@@ -13,15 +13,15 @@
 
 #ifndef ETCH_VERSION_MAJOR
 #define ETCH_VERSION_MAJOR 0
-#define ETCH_VERSION_MINOR 2
-#define ETCH_VERSION_PATCH 7
+#define ETCH_VERSION_MINOR 3
+#define ETCH_VERSION_PATCH 0
 #define ETCH_VERSION_STR_DETAIL(x) #x
 #define ETCH_VERSION_STR(x) ETCH_VERSION_STR_DETAIL(x)
 #define ETCH_VERSION_STRING ETCH_VERSION_STR(ETCH_VERSION_MAJOR) "." ETCH_VERSION_STR(ETCH_VERSION_MINOR) "." ETCH_VERSION_STR(ETCH_VERSION_PATCH)
 #endif
 
 #ifndef ETCH_ABI_VERSION
-#define ETCH_ABI_VERSION 1u
+#define ETCH_ABI_VERSION 2u
 #endif
 
 #ifndef ETCH_ASSERT
@@ -1020,8 +1020,8 @@ static_assert(std::is_trivially_copyable_v<GlobalsUniform>);
 // Declarative UI & Context Lifecycle API
 // ============================================================================
 
-enum class A11yRole : uint8_t { None, Window, Group, Region, Toolbar, MenuBar, Menu, MenuItem, TabList, Tab, Dialog, ScrollArea, List, ListItem, Table, Tree, TreeItem, StaticText, Button, Checkbox, Switch, Slider, SpinButton, ProgressBar, ComboBox, TextInput, CodeEditor, Canvas, Tooltip, Heading, Link, Document, Math, Figure, Alert, Status, Grid, GridCell };
-enum A11yStateFlags : uint32_t { A11yState_None = 0u, A11yState_Focused = 1u << 0, A11yState_Hovered = 1u << 1, A11yState_Pressed = 1u << 2, A11yState_Checked = 1u << 3, A11yState_Selected = 1u << 4, A11yState_Expanded = 1u << 5, A11yState_Disabled = 1u << 6, A11yState_ReadOnly = 1u << 7, A11yState_Modal = 1u << 8, A11yState_Multiline = 1u << 9, A11yState_Password = 1u << 10, A11yState_LivePolite = 1u << 11, A11yState_LiveAssertive = 1u << 12, A11yState_Busy = 1u << 13, A11yState_Invalid = 1u << 14 };
+enum class A11yRole : uint8_t { None, Window, Group, Region, Toolbar, MenuBar, Menu, MenuItem, TabList, Tab, Dialog, ScrollArea, List, ListItem, Table, Tree, TreeItem, StaticText, Button, Checkbox, Switch, Slider, SpinButton, ProgressBar, ComboBox, TextInput, CodeEditor, Canvas, Tooltip, Heading, Link, Document, Math, Figure, Alert, Status, Grid, GridCell, Radio, RadioGroup };
+enum A11yStateFlags : uint32_t { A11yState_None = 0u, A11yState_Focused = 1u << 0, A11yState_Hovered = 1u << 1, A11yState_Pressed = 1u << 2, A11yState_Checked = 1u << 3, A11yState_Selected = 1u << 4, A11yState_Expanded = 1u << 5, A11yState_Disabled = 1u << 6, A11yState_ReadOnly = 1u << 7, A11yState_Modal = 1u << 8, A11yState_Multiline = 1u << 9, A11yState_Password = 1u << 10, A11yState_LivePolite = 1u << 11, A11yState_LiveAssertive = 1u << 12, A11yState_Busy = 1u << 13, A11yState_Invalid = 1u << 14, A11yState_Mixed = 1u << 15 };
 enum class A11yLiveMode : uint8_t { Off = 0, Polite = 1, Assertive = 2 };
 enum class A11yAction : uint8_t { Focus, Press, Increment, Decrement, Expand, Collapse, Dismiss, SetValue, ScrollUp, ScrollDown };
 constexpr uint32_t a11y_action_bit(A11yAction a) noexcept { return 1u << static_cast<uint8_t>(a); }
@@ -1154,7 +1154,7 @@ struct Theme {
     ThemeId id = ThemeId::Dark;
     Color bg_canvas = Color::rgb_hex(0x0B0B0C);
     Color bg_surface = Color::rgb_hex(0x111113);
-    Color bg_elevated = Color::rgb_hex(0x17171A);
+    Color bg_elevated = Color::rgb_hex(0x191A20);
     Color bg_chrome = Color::rgb_hex(0x09090A);
     Color bg_popup = Color::rgb_hex(0x161619);
     Color bg_tooltip = Color::rgb_hex(0x1C1C20);
@@ -1168,12 +1168,12 @@ struct Theme {
     Color surface_subtle = Color::rgba8(32, 32, 36, 200);
     Color surface_subtle_hover = Color::rgba8(44, 44, 50, 224);
     Color surface_subtle_body = Color::rgba8(16, 16, 19, 190);
-    Color surface_selected = Color::rgb_hex(0x1C2436);
+    Color surface_selected = Color::rgb_hex(0x202D47);
     Color text_primary = Color::rgb_hex(0xEDEDEF);
     Color text_secondary = Color::rgb_hex(0xC4C4CC);
     Color text_body = Color::rgb_hex(0xDCDCE0);
     Color text_code = Color::rgb_hex(0xD4D4DC);
-    Color text_muted = Color::rgb_hex(0x8C8C96);
+    Color text_muted = Color::rgb_hex(0xA0A4B0);
     Color text_disabled = Color::rgb_hex(0x55555E);
     Color accent = Color::rgb_hex(0x6B93FF);
     Color accent_secondary = Color::rgb_hex(0x7E8CE0);
@@ -1182,7 +1182,7 @@ struct Theme {
     Color danger = Color::rgb_hex(0xDC4C46);
     Color warning = Color::rgb_hex(0xD99B38);
     Color border_subtle = Color::rgba8(255, 255, 255, 7);
-    Color border_line = Color::rgba8(255, 255, 255, 6);
+    Color border_line = Color::rgba8(255, 255, 255, 14);
     Color border_input = Color::rgba8(255, 255, 255, 18);
     Color border_node = Color::rgba8(255, 255, 255, 26);
     Color border_control = Color::rgba8(255, 255, 255, 14);
@@ -1206,7 +1206,7 @@ struct Theme {
     Color scrollbar_thumb = Color::rgba8(255, 255, 255, 44);
     Color scrollbar_thumb_hover = Color::rgba8(255, 255, 255, 96);
     Color scrollbar_thumb_drag = Color::rgba8(255, 255, 255, 155);
-    Color syntax_comment = Color::rgb_hex(0x6C6C76);
+    Color syntax_comment = Color::rgb_hex(0x959EAF);
     Color syntax_string = Color::rgb_hex(0x8DB88A);
     Color syntax_number = Color::rgb_hex(0xD4A876);
     Color syntax_keyword = Color::rgb_hex(0x7AA2F7);
@@ -2318,6 +2318,13 @@ void code_editor_clear_inline_highlights(uint32_t editor_id) noexcept;
 bool code_editor_set_overview_markers(uint32_t editor_id, std::span<const CodeOverviewMarker> markers) noexcept;
 void code_editor_clear_overview_markers(uint32_t editor_id) noexcept;
 
+// Applied to UTF-8 ranges in logical order. Typography ranges must not overlap;
+// selection/background and remote caret overlays may cross them.
+enum InputStyle : uint16_t {
+    InputBold=1u, InputItalic=2u, InputUnderline=4u, InputStrike=8u, InputCode=16u,
+    InputHeading=32u, InputTitle=64u, InputRemoteCaret=128u, InputObject=256u
+};
+enum class InputCommand : uint8_t { None, Copy, Cut, Paste, PastePlain, Undo, Redo, ToggleTask };
 struct TextInputHighlight {
     uint32_t byte_offset = 0;
     uint32_t byte_length = 0;
@@ -2326,6 +2333,8 @@ struct TextInputHighlight {
     Color border_color = {};
     float radius_px = 4.0f;
     bool atomic = false; // Treat range as an indivisible mention/chip for navigation and Backspace/Delete
+    uint16_t style = 0;
+    int32_t marker = 0; // First line only: positive ordinal, -1 bullet, -2 quote, -3/-4 unchecked/checked.
 };
 
 enum class TextInputKind : uint8_t { Text, Email, Number, Phone, Url, Search, Password };
@@ -2402,6 +2411,8 @@ struct TextInputDesc {
     TextCapitalization capitalization = TextCapitalization::None;
     bool disable_autocorrect = false;
     bool hide_touch_handles = false;
+    bool delegate_edits = false; // Host handles command with the returned selection; leave native text intact.
+    bool can_undo = false, can_redo = false;
 };
 
 struct TextInputResult {
@@ -2416,6 +2427,11 @@ struct TextInputResult {
     bool ghost_accepted = false;
     Rect caret_rect = {};
     bool pasted_image = false;
+    InputCommand command = InputCommand::None;
+    bool input_rejected = false;
+    bool selection_changed = false;
+    // With delegate_edits && changed: replace old [start,end) with new [start,insert_end).
+    uint32_t edit_start = 0, edit_end = 0, insert_end = 0;
 };
 
 // Standard desktop controls. Mutable values remain caller-owned.
@@ -2475,6 +2491,10 @@ struct SliderDesc {
     float track_height_px = 4.0f;
     float thumb_size_px = 14.0f;
     bool show_value = true;
+    bool vertical = false; // bottom to top; always uses the track style
+    bool* change_ended = nullptr; // optional single-frame pulse on commit
+    float* upper_value = nullptr; // two independent stops on one rail; value is the lower endpoint
+    Str lower_label = {}, upper_label = {};
 };
 struct DragValueDesc {
     uint32_t id = 0; Str label = {}; float* value = nullptr; float min_value = -1e9f; float max_value = 1e9f;
@@ -2523,6 +2543,7 @@ void progress_bar(const ProgressBarDesc& desc) noexcept;
 bool begin_tab_bar(const TabBarDesc& desc) noexcept;
 TabItemResult tab_item(const TabItemDesc& desc) noexcept;
 void end_tab_bar() noexcept;
+// Clamps *value to the current range. Returns true only for user edits.
 bool slider(const SliderDesc& desc) noexcept;
 bool drag_value(const DragValueDesc& desc) noexcept;
 void set_tooltip(uint32_t target_id, const TooltipDesc& desc) noexcept;
@@ -2670,6 +2691,7 @@ struct TableColumnDesc {
     uint32_t id = 0; Str title = {}; TableColumnSizing sizing = TableColumnSizing::Fixed;
     float width = 120.0f; float min_width = 48.0f; float max_width = 800.0f;
     AlignX align_x = AlignX::Left; bool resizable = true; bool sortable = true;
+    int8_t pin = 0; // -1 leading, 0 scrolling, +1 trailing; stable within each group.
 };
 // Optional caller-owned multi-selection bitmap; one bit per row. Storage remains valid through end_table.
 struct TableSelection {
@@ -2703,6 +2725,10 @@ struct TableResult {
 TableResult begin_table(const TableDesc& desc) noexcept;
 bool table_next_row(uint32_t* out_row_index = nullptr, Color row_bg_override = {}, Color row_border_override = {}) noexcept;
 bool table_next_column() noexcept;
+// Use instead of table_next_column throughout a row. Returns source indices,
+// including pinned columns and a guard band around the horizontal viewport.
+bool table_next_visible_column(uint32_t* source_index) noexcept;
+void table_reveal_cell(uint32_t row, uint32_t source_column) noexcept;
 struct TableRowResult {
     uint32_t id = 0;
     bool hovered = false, pressed = false, clicked = false, double_clicked = false, right_clicked = false;
@@ -2845,9 +2871,20 @@ uint64_t gpu_device_generation(const Context* ctx) noexcept;
 void set_gpu_device_reset_callback(Context* ctx, GpuDeviceResetFn fn, void* user_data = nullptr) noexcept;
 bool begin_async_readback(Context* ctx, uint32_t width, uint32_t height, Color clear_color = Color::theme_auto()) noexcept;
 // Returns 1 when completed & delivered, 0 when still pending, -1 on error or no active request.
+// Receive borrows mapped rows. Do not reenter or destroy the context from this callback.
 int32_t poll_async_readback(Context* ctx, bool (*receive)(const uint8_t*, uint32_t, uint32_t, uint32_t, void*), void* user_data = nullptr) noexcept;
 
 // Structured frame timing, draw-call, cache, and OS/VRAM memory trace.
+enum RedrawReason : uint32_t {
+    RedrawInitial=1u, RedrawBudget=2u, RedrawRequest=4u, RedrawPointer=8u, RedrawWheel=16u,
+    RedrawKey=32u, RedrawText=64u, RedrawWindow=128u, RedrawMotion=256u, RedrawFocus=512u,
+    RedrawCallback=1024u, RedrawState=2048u, RedrawRefill=4096u, RedrawTimer=8192u,
+    RedrawLayout=16384u, RedrawMedia=32768u, RedrawHost=65536u, RedrawSignal=131072u
+};
+// Optional synchronous diagnostic observer. Do not re-enter the context from the sink.
+using TraceCauseSink = void (*)(uint32_t reasons, uint32_t source, uint32_t handler, void* user);
+void set_trace_cause_sink(Context* ctx, TraceCauseSink sink, void* user) noexcept;
+void trace_cause(Context* ctx, uint32_t reasons, uint32_t source = 0, uint32_t handler = 0) noexcept;
 struct FrameTraceSample {
     uint64_t frame_index = 0u;
     double layout_us = 0.0;
@@ -2866,6 +2903,9 @@ struct FrameTraceSample {
     uint64_t working_set_bytes = 0u;
     uint64_t private_commit_bytes = 0u;
     uint64_t estimated_vram_bytes = 0u;
+    uint32_t reasons = 0, source = 0, handler = 0, focus_before = 0, focus_after = 0, pointer_target = 0;
+    uint32_t state_slot = 0, binding = 0, callbacks = 0, state_writes = 0;
+    uint64_t state_revision = 0;
 };
 void set_trace_enabled(Context* ctx, bool enabled) noexcept;
 bool trace_enabled(const Context* ctx) noexcept;

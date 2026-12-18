@@ -11,6 +11,26 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-18
+
+Developer preview (`ETCH_ABI_VERSION = 2`). Rebuild all native consumers because public descriptors, input results and trace records have changed layout.
+
+- Reuse measured widths for unchanged paragraphs in large rich inputs. Bound storage per context, release it after inactivity and bypass reuse for mixed styles, passwords and IME preedit.
+
+- Shape styled TextInput spans for wrapping, pointer hits, selection, carets and rendering. Add list and task markers, remote carets, delegated edit commands, UTF-8 replacement ranges and Windows HTML clipboard fragments. Report the actual composing caret separately from the IME range. Rebuild C and C++ consumers of TextInputHighlight, TextInputDesc and TextInputResult.
+
+- Pin arbitrary table columns to either edge, reveal source cells and retain horizontal windowing between pinned bands. Add per-frame cause flags, source and handler IDs, state slot, write counts, revision, signal binding and focus transitions to native and C99 traces. Provide a synchronous C++ cause observer. Rebuild consumers of TableColumnDesc and FrameTraceSample.
+
+- Guard mapped readback buffers against nested captures and device recreation. Cancel unsubmitted texture copies before teardown.
+- Improve muted and code ink separation in both default palettes. Interrupted tweens returning to their origin skip the delay and scale duration by distance.
+- Add C and C++ visible-column iteration for horizontally scrolling fixed-track tables, preserving source indices.
+
+- Extend the C and C++ slider descriptors with a vertical track, an optional second endpoint, per-thumb names and a release notification. Add Page Up/Down. Recompile consumers together with Etch.
+- Keep accessibility bounds aligned with transformed controls and text, including frozen table cells. Exclude paint overscan from the editor's visible line range and report excess view zones.
+
+- Keep slider output in range across limit changes. Arrow up/down, left/right and accessibility steps reach adjacent values even at a partial final interval. Range normalization alone does not report an edit.
+- Give tab bars one keyboard stop and expose Radio, RadioGroup and mixed checkbox semantics. Correct AT-SPI role and state wire values and report the last completed GPU test stage on failure.
+
 ## [0.2.7] - 2026-12-17
 
 Patch release (`ETCH_ABI_VERSION = 1`).

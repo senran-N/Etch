@@ -371,8 +371,12 @@ static bool input_focus_ime_regression() noexcept {
     const Rect header = element_bounds(header_id);
     ok &= header.y == element_bounds(scroll_id).y && geo.bounds.y >= header.y + header.h;
     for (const auto type : {SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_BUTTON_UP}) {
-        process_event(c, {.button = {.type = type, .button = SDL_BUTTON_LEFT,
-                                     .x = geo.bounds.x + geo.bounds.w * 0.5f, .y = geo.bounds.y + geo.bounds.h * 0.5f}});
+        SDL_Event mouse{};
+        mouse.button.type = type;
+        mouse.button.button = SDL_BUTTON_LEFT;
+        mouse.button.x = geo.bounds.x + geo.bounds.w * 0.5f;
+        mouse.button.y = geo.bounds.y + geo.bounds.h * 0.5f;
+        process_event(c, mouse);
     }
     step_ui();
     ok &= clicked(next_id);
@@ -1035,7 +1039,9 @@ static bool os_drag_source_without_window() noexcept {
 static bool gpu_suite() noexcept {
     ensure_test_video();
     const auto checked = [](bool ok, const char* name) noexcept {
-        if (!ok) std::fprintf(stderr, "GPU suite failed in %s\n", name);
+        // Preserve the last completed stage in CTest logs if a driver aborts the process.
+        std::fprintf(stderr, "GPU check %s: %s\n", name, ok ? "passed" : "failed");
+        std::fflush(stderr);
         return ok;
     };
     const bool media_ok =

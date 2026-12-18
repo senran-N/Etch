@@ -41,6 +41,20 @@ float desktop_snap(float value, float lo, float hi, float step) noexcept {
     if (step > 0) value = lo + std::round((value-lo)/step)*step;
     return clamp_range(value,lo,hi);
 }
+// A non-grid upper bound is a separate stop. For an off-grid starting
+// value, take the adjacent tick in the requested direction.
+float slider_nudge(float value, float lo, float hi, float step, float delta) noexcept {
+    if (!(step > 0.f)) return clamp_range(value + delta, lo, hi);
+    const double tick = std::round((double(value) - lo) / step);
+    const float nearest = lo + float(tick) * step;
+    const bool above = delta > 0.f;
+    if (above ? nearest > value : nearest < value) {
+        // Decimal input and the corresponding float grid point can differ by one ULP.
+        if (std::nextafter(value, nearest) != nearest) return clamp_range(nearest, lo, hi);
+    }
+    const float next = lo + float(tick + (above ? 1.0 : -1.0)) * step;
+    return clamp_range(next, lo, hi);
+}
 const char* desktop_format(const char* fmt) noexcept {
     if (!fmt || *fmt++ != '%') return "%.2f";
     if (*fmt == '.') { ++fmt; unsigned digits = 0; while (*fmt >= '0' && *fmt <= '9' && digits < 2) { ++fmt; ++digits; } }
@@ -52,7 +66,11 @@ struct SliderTrackOpts {
     float track_height_px = 4.0f;
     float thumb_size_px = 14.0f;
     bool show_value = true;
+    bool vertical = false;
+    float* upper = nullptr;
+    Str lower_label{}, upper_label{};
 };
+uint32_t thumb_id(uint32_t id, bool upper) noexcept { return id_index(id, upper ? 0x5172u : 0x5171u); }
 struct SliderRail { float start, travel; };
 SliderRail slider_rail(float width, float thumb, bool rtl) noexcept {
     const float half = thumb * .5f;
@@ -64,14 +82,39 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
     const SliderTrackOpts* track_opts = nullptr) noexcept {
     auto& ui = *current_context()->active_ui;
     if (disabled && focused(id)) request_focus(0);
-    const float before = *value;
+    // Normalizing external state isn't an edit; only user input reports a change.
+    if (is_slider) *value = clamp_range(*value, lo, hi);
+    float* const lower = value;
+    float* const upper = track_opts ? track_opts->upper : nullptr;
+    const auto lower_id = upper ? thumb_id(id, false) : id;
+    const auto upper_id = upper ? thumb_id(id, true) : 0u;
+    if (upper) {
+        *upper = clamp_range(*upper, *lower, hi);
+        if (disabled && (focused(lower_id) || focused(upper_id))) request_focus(0);
+        if (focused(upper_id)) value = upper;
+    }
+    const float before = *lower, before_upper = upper ? *upper : 0.f;
+    const auto nudge = [&](float delta) noexcept {
+        *value = is_slider ? slider_nudge(*value, lo, hi, step, delta)
+                           : desktop_snap(*value + delta, lo, hi, step);
+    };
     PendingA11yAction command={};
     if(!disabled) {
         const float delta=step>0?step:(hi-lo)*.05f;
-        while(a11y_take_any(id,140u,&command)) {
-            if(command.action==A11yAction::Increment)*value=desktop_snap(*value+delta,lo,hi,step);
-            else if(command.action==A11yAction::Decrement)*value=desktop_snap(*value-delta,lo,hi,step);
-            else *value=desktop_snap(command.number,lo,hi,step);
+        const auto adjust = [&](uint32_t target, float* scalar) {
+          value = scalar;
+          while (a11y_take_any(target,140u,&command)) {
+            if(command.action==A11yAction::Increment) nudge(delta);
+            else if(command.action==A11yAction::Decrement) nudge(-delta);
+            else *value = is_slider && command.number >= hi ? hi : desktop_snap(command.number,lo,hi,step);
+          }
+        };
+        adjust(lower_id, lower);
+        if (upper) {
+            *lower = std::fmin(*lower, *upper);
+            adjust(upper_id, upper);
+            *upper = std::fmax(*upper, *lower);
+            value = focused(upper_id) ? upper : lower;
         }
     }
     if (ui.drag_edit_pending_id == id) {
@@ -82,7 +125,7 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
         ui.drag_edit_pending_id = 0;
     }
     bool started = false;
-    if (!disabled && (!ui.drag_edit_id || !focused(ui.drag_edit_id)) && (double_clicked(id) ||
+    if (!upper && !disabled && (!ui.drag_edit_id || !focused(ui.drag_edit_id)) && (double_clicked(id) ||
         (focused(id) && ui.ime_preedit.count == 0u && !ui.frame_escape_consumed_by_ime && (key_pressed(SDLK_RETURN) || key_pressed(SDLK_KP_ENTER))))) {
         if (ui.drag_edit_id != 0u && ui.drag_edit_id != id) {
             ui.drag_edit_pending_id = ui.drag_edit_id;
@@ -122,6 +165,9 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
     }
     Context* ctx = current_context();
     const bool rtl = (ctx && ctx->effective_layout_direction == LayoutDirection::Rtl);
+    const bool vertical = track_opts && track_opts->vertical;
+    const bool header = track_opts && ((label.chars && label.length) || track_opts->show_value);
+    constexpr float header_px = 16.f; // 14px label + 2px gap, outside the rail
     const float thumb_sz = track_opts && std::isfinite(track_opts->thumb_size_px) && track_opts->thumb_size_px > 0.f
         ? track_opts->thumb_size_px : 14.f;
     const auto feedback = track_opts && !disabled ? interaction_feedback(id) : InteractionFeedback{};
@@ -135,27 +181,37 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
             }
             if (track_opts) {
                 const Rect r = element_bounds(id);
-                const auto rail = slider_rail(r.w, thumb_sz, rtl);
-                bool seek = pointer_delta().x != 0.f;
+                const float top = header ? header_px : 0.f;
+                const auto rail = slider_rail(vertical ? r.h - top : r.w, thumb_sz, vertical || rtl);
+                const auto position = [&](Vec2 pos) { return vertical ? pos.y - r.y - top : pos.x - r.x; };
+                bool seek = (vertical ? pointer_delta().y : pointer_delta().x) != 0.f;
+                if (upper) {
+                    if (begin_scrub) {
+                        const float mid = (*lower - lo + (*upper - *lower) * .5f) / (hi - lo);
+                        const bool high = (position(ui.left_press_origin) - rail.start - mid * rail.travel) * rail.travel > 0.f;
+                        request_focus(high ? upper_id : lower_id);
+                    }
+                    value = focused(upper_id) ? upper : lower;
+                }
                 if (begin_scrub) {
                     const float fraction = clamp_range((*value - lo) / (hi - lo), 0.f, 1.f);
                     const float center = rail.start + fraction * rail.travel;
-                    const float offset = ui.left_press_origin.x - r.x - center;
+                    const float offset = position(ui.left_press_origin) - center;
                     const bool grabbed = std::fabs(offset) <= thumb_sz * hover_scale * .5f;
                     ui.slider_grab_offset_px = grabbed ? offset : 0.f;
-                    seek = !grabbed || pointer_pos().x != ui.left_press_origin.x;
+                    seek = !grabbed || position(pointer_pos()) != position(ui.left_press_origin);
                 }
                 if (seek && rail.travel != 0.f) {
-                    const float x = pointer_pos().x - r.x - ui.slider_grab_offset_px;
+                    const float x = position(pointer_pos()) - ui.slider_grab_offset_px;
                     const float t = clamp_range((x - rail.start) / rail.travel, 0.f, 1.f);
-                    *value = desktop_snap(lo + (hi - lo) * t, lo, hi, step);
+                    *value = t >= 1.f ? hi : desktop_snap(lo + (hi - lo) * t, lo, hi, step);
                 }
             } else if (is_slider) {
                 const Rect r = element_bounds(id);
                 if (r.w > 0) {
                     const float norm = clamp_range((pointer_pos().x - r.x) / r.w, 0.0f, 1.0f);
                     const float t = rtl ? (1.0f - norm) : norm;
-                    *value = desktop_snap(lo + (hi - lo) * t, lo, hi, step);
+                    *value = t >= 1.f ? hi : desktop_snap(lo + (hi - lo) * t, lo, hi, step);
                 }
             } else if (dragging(id)) {
                 float multiplier = (key_mods() & Mod_Shift) ? .1f : (key_mods() & Mod_Ctrl) ? 10.f : 1.f;
@@ -163,21 +219,35 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
                 *value = desktop_snap(ui.scrub_value,lo,hi,step);
             }
         }
-        if (focused(id)) {
+        if (focused(lower_id) || (upper && focused(upper_id))) {
             const float increment = step > 0 ? step : (is_slider ? (hi-lo)*.01f : speed);
             const float dir = (is_slider && rtl) ? -1.0f : 1.0f;
-            if (key_pressed(SDLK_LEFT,true)) *value = desktop_snap(*value - increment * dir, lo, hi, step);
-            if (key_pressed(SDLK_RIGHT,true)) *value = desktop_snap(*value + increment * dir, lo, hi, step);
+            if (key_pressed(SDLK_LEFT,true)) nudge(-increment * dir);
+            if (key_pressed(SDLK_RIGHT,true)) nudge(increment * dir);
+            if (is_slider && key_pressed(SDLK_UP,true)) nudge(increment);
+            if (is_slider && key_pressed(SDLK_DOWN,true)) nudge(-increment);
+            if (is_slider) {
+                // One tenth of the range, rounded to a whole number of stops.
+                const auto page = [&](int direction) noexcept {
+                    const double span = double(hi) - lo;
+                    const double distance = step > 0.f ? step * std::max(1., std::round(span / (10. * step))) : span * .1;
+                    const double target = *value + direction * distance;
+                    *value = target >= hi ? hi : target <= lo ? lo : desktop_snap(float(target), lo, hi, step);
+                };
+                if (key_pressed(SDLK_PAGEUP,true)) page(1);
+                if (key_pressed(SDLK_PAGEDOWN,true)) page(-1);
+            }
             if (key_pressed(SDLK_HOME)) *value = lo;
             if (key_pressed(SDLK_END)) *value = hi;
         }
     }
+    if (upper && *lower > *upper) *value = value == upper ? *lower : *upper;
     const Theme& thm = active_theme(ctx);
     bg = resolve_theme_color(bg, thm.surface_control);
     fill = resolve_theme_color(fill, thm.accent);
     fg = resolve_theme_color(fg, disabled ? thm.text_disabled : thm.text_primary);
     char number[64]; const char* fallback = desktop_format(format);
-    std::snprintf(number,sizeof(number),fallback ? fallback : format,double(*value));
+    std::snprintf(number,sizeof(number),fallback ? fallback : format,double(*lower));
 
     if (is_slider && track_opts) {
         const float track_h = (std::isfinite(track_opts->track_height_px) && track_opts->track_height_px > 0.0f) ? track_opts->track_height_px : 4.0f;
@@ -186,27 +256,57 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
         const Color thumb_col = disabled ? Color::lerp_oklab(thumb_base, thm.surface_disabled, 0.4f) : thumb_base;
         const Color val_col = disabled ? thm.text_disabled : thm.text_muted;
         const bool has_label = (label.chars != nullptr && label.length > 0u);
-        const bool has_header = has_label || track_opts->show_value;
+        const bool has_header = header;
         const bool hov = ui.pointer_state.kind != PointerKind::Touch && !disabled && hovered(id);
         const bool prs = !disabled && (pressed(id) || active(id));
         if (hov || prs) set_cursor(Cursor::Hand);
 
         const float thumb_scale = hover_scale - .16f * feedback.press;
         const float track_area_h = std::fmax(thumb_sz + 6.0f, 18.0f);
-        const float total_h = has_header ? std::fmax(height, track_area_h + 16.0f) : std::fmax(height, track_area_h);
+        const float total_h = has_header ? std::fmax(height, track_area_h + header_px) : std::fmax(height, track_area_h);
 
-        begin_box({.id=id,.axis=Axis::Col,.width=width,.height=Sizing::fixed(total_h),.gap=2.0f,.focusable=!disabled});
-        a11y_semantic(id,A11yRole::Slider,label,disabled?A11yState_Disabled:0u,disabled?0u:141u,*value,lo,hi);
+        begin_box({.id=id,.axis=Axis::Col,.width=width,.height=Sizing::fixed(total_h),.gap=2.0f,.focusable=!upper && !disabled});
+        if (!upper) a11y_semantic(id,A11yRole::Slider,label,disabled?A11yState_Disabled:0u,disabled?0u:141u,*value,lo,hi);
+        else a11y_semantic(id, A11yRole::Group, label, disabled ? A11yState_Disabled : 0u);
         if (has_header) {
             begin_box({.axis=Axis::Row,.width=Sizing::grow(),.height=Sizing::fixed(14.0f),.align_y=AlignY::Center});
             if (has_label) desktop_label(label,12,kFontSans,fg);
             begin_box({.width=Sizing::grow()}); end_box();
-            if (track_opts->show_value) desktop_label(str_cstr(number),11.5f,kFontMono,val_col);
+            if (track_opts->show_value) {
+                desktop_label(str_cstr(number),11.5f,kFontMono,val_col);
+                if (upper) {
+                    char high[64];
+                    std::snprintf(high,sizeof(high),fallback ? fallback : format,double(*upper));
+                    desktop_label(str_lit(" – "),11.5f,kFontMono,val_col);
+                    desktop_label(str_cstr(high),11.5f,kFontMono,val_col);
+                }
+            }
             end_box();
         }
         begin_box({.width=Sizing::grow(),.height=Sizing::grow()});
+        const auto fraction = [&](float v) { return clamp_range((v-lo)/(hi-lo), 0.f, 1.f); };
+        if (upper) {
+            // Independent semantic stops share pointer capture on the rail.
+            const auto r = element_bounds(id);
+            const float h = total_h - (header ? header_px : 0.f);
+            const float w = r.w > 0.f ? r.w : width.value;
+            const auto rail = slider_rail(vertical ? h : w, thumb_sz, vertical || rtl);
+            const auto thumb = [&](uint32_t key, Str name, float v, float min, float max) {
+                const float pos = rail.start + fraction(v) * rail.travel;
+                const float size = std::fmax(24.f, thumb_sz);
+                const float x = (vertical ? w * .5f : pos) - size * .5f;
+                const float y = (vertical ? pos : h * .5f) - size * .5f;
+                begin_box({.id=key, .width=Sizing::fixed(size), .height=Sizing::fixed(size),
+                    .focusable=!disabled, .pointer_passthrough=true, .position_mode=PositionMode::Absolute,
+                    .insets=Insets::trbl(y,0,0,x,InsetFlag_Top | InsetFlag_Left)});
+                a11y_semantic(key, A11yRole::Slider, name, disabled?A11yState_Disabled:0u, disabled?0u:141u, v, min, max);
+                end_box();
+            };
+            thumb(lower_id, track_opts->lower_label.length ? track_opts->lower_label : str_lit("Minimum"), *lower, lo, *upper);
+            thumb(upper_id, track_opts->upper_label.length ? track_opts->upper_label : str_lit("Maximum"), *upper, *lower, hi);
+        }
         struct TrackPaint {
-            float fraction;
+            float fraction, upper_fraction;
             float track_h;
             float thumb_sz;
             float thumb_scale;
@@ -216,7 +316,8 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
             Color thumb_border;
             Color shadow_col;
             Color focus_col;
-            bool show_focus;
+            bool show_focus, upper_focus;
+            bool vertical;
             bool rtl;
         };
         if (auto* paint = ctx->frame_arena.alloc<TrackPaint>()) {
@@ -225,7 +326,7 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
             Color fc = thm.focus_ring;
             fc.a = 90u;
             *paint = TrackPaint{
-                .fraction = clamp_range((*value - lo) / (hi - lo), 0.0f, 1.0f),
+                .fraction = fraction(*lower), .upper_fraction = upper ? fraction(*upper) : -1.f,
                 .track_h = track_h,
                 .thumb_sz = thumb_sz,
                 .thumb_scale = thumb_scale,
@@ -235,19 +336,31 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
                 .thumb_border = thm.border_control,
                 .shadow_col = sh,
                 .focus_col = fc,
-                .show_focus = !disabled && focused(id),
+                .show_focus = !disabled && focused(lower_id), .upper_focus = upper && !disabled && focused(upper_id),
+                .vertical = vertical,
                 .rtl = rtl,
             };
             draw_after_layout([](Rect tr, void* data) noexcept {
                 const auto& p = *static_cast<const TrackPaint*>(data);
                 if (tr.w <= 0.0f || tr.h <= 0.0f) return;
-                const float cy = tr.h * 0.5f;
                 const float eff_thumb = p.thumb_sz * p.thumb_scale;
-                const auto rail = slider_rail(tr.w, p.thumb_sz, p.rtl);
-                const float cx = rail.start + p.fraction * rail.travel;
+                const auto rail = slider_rail(p.vertical ? tr.h : tr.w, p.thumb_sz, p.vertical || p.rtl);
+                const float pos = rail.start + p.fraction * rail.travel;
+                const float cx = p.vertical ? tr.w * .5f : pos;
+                const float cy = p.vertical ? pos : tr.h * .5f;
                 const Corners tr_rad = Corners::all(p.track_h * 0.5f);
-                draw_rect({.rect={0.0f, cy - p.track_h * 0.5f, tr.w, p.track_h}, .fill=p.track_col, .radius=tr_rad});
-                if (p.rtl) {
+                const Rect track = p.vertical ? Rect{cx - p.track_h * .5f, 0.f, p.track_h, tr.h}
+                                              : Rect{0.f, cy - p.track_h * .5f, tr.w, p.track_h};
+                draw_rect({.rect=track, .fill=p.track_col, .radius=tr_rad});
+                const float other = rail.start + p.upper_fraction * rail.travel;
+                if (p.upper_fraction >= 0.f) {
+                    const float start = std::fmin(pos, other), length = std::fabs(pos - other);
+                    const auto selected = p.vertical ? Rect{track.x, start, p.track_h, length}
+                                                     : Rect{start, track.y, length, p.track_h};
+                    if (length > 0.f) draw_rect({.rect=selected, .fill=p.fill_col, .radius=tr_rad});
+                } else if (p.vertical) {
+                    draw_rect({.rect={track.x, cy, p.track_h, tr.h - cy}, .fill=p.fill_col, .radius=tr_rad});
+                } else if (p.rtl) {
                     const float fill_w = tr.w - cx;
                     if (fill_w > 0.5f) {
                         draw_rect({.rect={cx, cy - p.track_h * 0.5f, fill_w, p.track_h}, .fill=p.fill_col, .radius=tr_rad});
@@ -255,29 +368,34 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
                 } else if (cx > 0.5f) {
                     draw_rect({.rect={0.0f, cy - p.track_h * 0.5f, cx, p.track_h}, .fill=p.fill_col, .radius=tr_rad});
                 }
-                if (p.show_focus) {
-                    const float ring_d = eff_thumb + 6.0f;
+                const auto draw_thumb = [&](float tx, float ty, bool focus) {
+                    if (focus) {
+                        const float ring_d = eff_thumb + 6.0f;
+                        draw_rect({
+                            .rect = {tx - ring_d * 0.5f, ty - ring_d * 0.5f, ring_d, ring_d},
+                            .fill = p.focus_col,
+                            .radius = Corners::all(ring_d * 0.5f),
+                        });
+                    }
+                    const Rect thumb_rect = {tx - eff_thumb * 0.5f, ty - eff_thumb * 0.5f, eff_thumb, eff_thumb};
+                    const Corners thumb_rad = Corners::all(eff_thumb * 0.5f);
+                    draw_shadow_internal(thumb_rect, thumb_rad, p.shadow_col, 6.0f, Vec2{0.0f, 1.5f});
                     draw_rect({
-                        .rect = {cx - ring_d * 0.5f, cy - ring_d * 0.5f, ring_d, ring_d},
-                        .fill = p.focus_col,
-                        .radius = Corners::all(ring_d * 0.5f),
+                        .rect = thumb_rect,
+                        .fill = p.thumb_col,
+                        .radius = thumb_rad,
+                        .border_color = p.thumb_border,
+                        .border_width = 1.0f,
                     });
-                }
-                const Rect thumb_rect = {cx - eff_thumb * 0.5f, cy - eff_thumb * 0.5f, eff_thumb, eff_thumb};
-                const Corners thumb_rad = Corners::all(eff_thumb * 0.5f);
-                draw_shadow_internal(thumb_rect, thumb_rad, p.shadow_col, 6.0f, Vec2{0.0f, 1.5f});
-                draw_rect({
-                    .rect = thumb_rect,
-                    .fill = p.thumb_col,
-                    .radius = thumb_rad,
-                    .border_color = p.thumb_border,
-                    .border_width = 1.0f,
-                });
+                };
+                if (!p.show_focus) draw_thumb(cx, cy, false);
+                if (p.upper_fraction >= 0.f) draw_thumb(p.vertical ? cx : other, p.vertical ? other : cy, p.upper_focus);
+                if (p.show_focus) draw_thumb(cx, cy, true);
             }, paint);
         }
         end_box();
         end_box();
-        return *value != before;
+        return *lower != before || (upper && *upper != before_upper);
     }
 
     begin_box({.id=id,.width=width,.height=Sizing::fixed(height),.padding=Padding::xy(8,0),.gap=8,.align_y=AlignY::Center,
@@ -363,7 +481,7 @@ bool checkbox(const CheckboxDesc& d) noexcept {
     const auto& thm = active_theme(current_context());
     const auto accent = resolve_theme_color(d.accent, thm.accent);
     const bool change = desktop_activate(d.id, d.disabled);
-    if (change) *d.checked = !*d.checked;
+    if (change) *d.checked = d.indeterminate || !*d.checked;
     const float b = d.box_size_px;
     const float t = choice_progress(d.id, *d.checked || d.indeterminate);
     const auto feedback = d.disabled ? InteractionFeedback{} : interaction_feedback(d.id);
@@ -377,7 +495,7 @@ bool checkbox(const CheckboxDesc& d) noexcept {
     const float h = d.row.min_height > 0.f ? b : b + 8.f;
     begin_choice_row(d.id, d.label, d.disabled, h, d.row);
     a11y_semantic(d.id, A11yRole::Checkbox, d.label,
-                  (d.disabled ? A11yState_Disabled : 0u) | (*d.checked ? A11yState_Checked : 0u), d.disabled ? 0u : 3u);
+                  (d.disabled ? A11yState_Disabled : 0u) | (d.indeterminate ? A11yState_Mixed : *d.checked ? A11yState_Checked : 0u), d.disabled ? 0u : 3u);
     begin_box({.width = Sizing::fixed(b), .height = Sizing::fixed(b), .background = fill,
                .border_color = border, .border_width = 1.f, .radius = Corners::all(thm.radius_small_px * .75f),
                .continuous_corners = true});
@@ -472,6 +590,7 @@ bool begin_tab_bar(const TabBarDesc& raw) noexcept {
     d.active_text_color = resolve_theme_color(d.active_text_color, thm.text_primary);
     auto& ui=*current_context()->active_ui;
     ui.tab_bar_item_starts[ui.tab_bar_depth] = ui.tab_bar_items.count;
+    ui.tab_bar_focus_starts[ui.tab_bar_depth] = ui.focus_count;
     ui.tab_bars[ui.tab_bar_depth++]=d;
     begin_box({.id=d.id,.width=d.width,.height=Sizing::fixed(d.height_px),.background=d.background});a11y_semantic(d.id,A11yRole::TabList);return true;
 }
@@ -548,22 +667,63 @@ void end_tab_bar() noexcept {
             }
         }
     }
+    // Tab crosses the whole bar in one step. Keep individual members
+    // pointer- and accessibility-focusable, including inactive tabs.
+    const uint32_t first_stop = ui.tab_bar_focus_starts[depth];
+    if (count && ui.focus_count > first_stop) {
+        uint32_t stop = ui.tab_bar_items.data[start];
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t member = ui.tab_bar_items.data[start + i];
+            if (member == ui.focus_id) { stop = member; break; }
+            if (member == *bar.active_tab) stop = member;
+        }
+        uint32_t write = first_stop, member = 0u;
+        for (uint32_t i = first_stop; i < ui.focus_count; ++i) {
+            const uint32_t current = ui.focus_order[i];
+            if (member < count && current == ui.tab_bar_items.data[start + member]) {
+                if (member++ == 0u) ui.focus_order[write++] = stop;
+            } else {
+                ui.focus_order[write++] = current;
+            }
+        }
+        ui.focus_count = write;
+    }
     ui.tab_bar_items.count = start;
     end_box();
 }
-bool slider(const SliderDesc& d) noexcept {
+static bool draw_slider(const SliderDesc& d) noexcept {
     if(!desktop_frame(d.id) || !d.value || !std::isfinite(*d.value) || !std::isfinite(d.min_value) || !std::isfinite(d.max_value) || d.max_value<=d.min_value || !std::isfinite(d.step) || d.step<0) return false;
-    if (d.style == SliderStyle::Track) {
+    if (d.upper_value && (d.upper_value == d.value || !std::isfinite(*d.upper_value))) return false;
+    if (d.style == SliderStyle::Track || d.vertical || d.upper_value) {
         const SliderTrackOpts opts = {
             .track_color = d.track_color,
             .thumb_color = d.thumb_color,
             .track_height_px = d.track_height_px,
             .thumb_size_px = d.thumb_size_px,
             .show_value = d.show_value,
+            .vertical = d.vertical, .upper = d.upper_value, .lower_label = d.lower_label, .upper_label = d.upper_label,
         };
         return desktop_number(d.id,d.label,d.value,d.min_value,d.max_value,d.step,0,d.format,d.width,d.height_px,d.disabled,true,d.background,d.fill_color,d.text_color,&opts);
     }
     return desktop_number(d.id,d.label,d.value,d.min_value,d.max_value,d.step,0,d.format,d.width,d.height_px,d.disabled,true,d.background,d.fill_color,d.text_color);
+}
+bool slider(const SliderDesc& d) noexcept {
+    if (d.change_ended) *d.change_ended = false;
+    const bool changed = draw_slider(d);
+    if (!d.change_ended || !desktop_frame(d.id) || !d.value) return changed;
+    auto& ui = *current_context()->active_ui;
+    auto* ws = state_map_find(&ui.states, d.id);
+    if (!ws) return changed;
+    // A synthetic key press (or down/up in one frame) completes immediately.
+    // Auto-repeat and dragging share a single commit, including a focus loss.
+    if (d.disabled) ws->slider_editing = false;
+    if (changed) ws->slider_editing = true;
+    const bool has_focus = d.upper_value ? focused(thumb_id(d.id, false)) || focused(thumb_id(d.id, true)) : focused(d.id);
+    if (ws->slider_editing && !(active(d.id) && ui.prev_pointer_down) && !(has_focus && ui.adjustment_keys)) {
+        ws->slider_editing = false;
+        *d.change_ended = true;
+    }
+    return changed;
 }
 bool drag_value(const DragValueDesc& d) noexcept {
     if(!desktop_frame(d.id) || !d.value || !std::isfinite(*d.value) || !std::isfinite(d.min_value) || !std::isfinite(d.max_value) || d.max_value<d.min_value || !std::isfinite(d.speed) || !std::isfinite(d.step) || d.step<0) return false;

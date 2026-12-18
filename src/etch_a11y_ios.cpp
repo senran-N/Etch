@@ -99,6 +99,7 @@ const A11yNode* ios_a11y_live_node(IosA11yElement item) noexcept {
         return value;
     }
     if (node->value_text.length) return ios_a11y_string(node->value_text);
+    if (node->state_flags & A11yState_Mixed) return ios_a11y_string(str_lit("Mixed"));
     if (node->role == A11yRole::Checkbox || node->role == A11yRole::Switch) {
         const Context* ctx = item.window ? item.window->ctx : nullptr;
         const Str on_lbl = ctx ? resolve_ui_string(ctx->ui_strings.on, str_lit("On")) : str_lit("On");

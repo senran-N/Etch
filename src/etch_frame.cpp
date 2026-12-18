@@ -2482,7 +2482,10 @@ bool needs_window_redraw(const Context* ctx, SDL_Window* window) noexcept {
 }
 void request_window_redraw(Context* ctx, SDL_Window* window) noexcept {
     WindowUiState* ui = ctx ? window_ui(ctx, window) : nullptr;
-    if (ui) ui->redraw_budget = 2;
+    if (ui) {
+        ui->redraw_budget = 2;
+        if (ctx->trace_enabled) ui->trace_pending |= RedrawRequest;
+    }
 }
 void process_event(Context* ctx, const SDL_Event& event) noexcept {
     if (!ctx || handle_app_lifecycle_event(ctx, event, false)) return;
@@ -2548,6 +2551,13 @@ void process_event(Context* ctx, const SDL_Event& event) noexcept {
     }
     if (event.type == SDL_EVENT_KEY_DOWN && (event.key.key == SDLK_TAB || event.key.key == SDLK_LEFT ||
         event.key.key == SDLK_RIGHT || event.key.key == SDLK_UP || event.key.key == SDLK_DOWN)) ui->keyboard_focus_active = true;
+    if (ctx->trace_enabled) {
+        const auto type = event.type;
+        ui->trace_pending |= type == SDL_EVENT_MOUSE_WHEEL ? RedrawWheel :
+            type == SDL_EVENT_KEY_DOWN || type == SDL_EVENT_KEY_UP ? RedrawKey :
+            type == SDL_EVENT_TEXT_INPUT || type == SDL_EVENT_TEXT_EDITING ? RedrawText :
+            type >= SDL_EVENT_WINDOW_FIRST && type <= SDL_EVENT_WINDOW_LAST ? RedrawWindow : RedrawPointer;
+    }
     process_window_event(ctx, event);
     ctx->active_ui = saved; ctx->active_window = saved_window;
 }

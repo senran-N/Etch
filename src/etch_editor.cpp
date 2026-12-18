@@ -3440,7 +3440,8 @@ bool code_editor_set_view_zones(uint32_t editor_id, std::span<const CodeViewZone
     }
     EditorExtEntry* ext = ensure_editor_ext(ctx->active_ui, editor_id);
     if (!ext) return false;
-    const uint32_t n = static_cast<uint32_t>(zones.size() <= 4096u ? zones.size() : 4096u);
+    if (zones.size() > 4096u) return SDL_SetError("code_editor_set_view_zones: too many zones");
+    const uint32_t n = static_cast<uint32_t>(zones.size());
     if (n > ext->view_zone_cap) {
         uint32_t next_cap = ext->view_zone_cap ? ext->view_zone_cap : 8u;
         while (next_cap < n) next_cap *= 2u;
@@ -4590,9 +4591,9 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                         const uint32_t total_n = 1u + ext->extra_cursor_count;
                         auto* recs = arena.alloc_uninit<EdCursorRec>(total_n);
                         if (recs) {
-                            recs[0] = { c, a, true };
+                            recs[0] = { c, a, true, CaretAffinity::Automatic };
                             for (uint32_t ek = 0u; ek < ext->extra_cursor_count; ++ek) {
-                                recs[ek + 1u] = { ext->extra_cursors[ek].byte, ext->extra_cursors[ek].anchor, false };
+                                recs[ek + 1u] = { ext->extra_cursors[ek].byte, ext->extra_cursors[ek].anchor, false, ext->extra_cursors[ek].affinity };
                             }
                             std::sort(recs, recs + total_n, [](const EdCursorRec& lhs, const EdCursorRec& rhs) noexcept {
                                 return std::min(lhs.byte, lhs.anchor) < std::min(rhs.byte, rhs.anchor);
@@ -4765,9 +4766,9 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
                                 auto* edits = arena.alloc_uninit<TextEdit>(total_n);
                                 auto* after_ex = arena.alloc_uninit<EditorCursor>(ext->extra_cursor_count);
                                 if (recs && edits && after_ex) {
-                                    recs[0] = { c, a, true };
+                                    recs[0] = { c, a, true, CaretAffinity::Automatic };
                                     for (uint32_t ek = 0u; ek < ext->extra_cursor_count; ++ek) {
-                                        recs[ek + 1u] = { ext->extra_cursors[ek].byte, ext->extra_cursors[ek].anchor, false };
+                                        recs[ek + 1u] = { ext->extra_cursors[ek].byte, ext->extra_cursors[ek].anchor, false, ext->extra_cursors[ek].affinity };
                                     }
                                     std::sort(recs, recs + total_n, [](const EdCursorRec& lhs, const EdCursorRec& rhs) noexcept {
                                         return std::min(lhs.byte, lhs.anchor) < std::min(rhs.byte, rhs.anchor);
@@ -5518,10 +5519,15 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     const uint32_t first = ed_document_line(ext, first_row);
     double cur_top = text_top(first_row, first) - ed_zones_above_line(ext, first);
     double y_cur = cur_top;
-    const double y_limit = cold->vscroll_pos_y + double(render_view_h) + double(stride) * 2.0;
+    // Overscan feeds painting and tokenization only. Expose the actual
+    // viewport to consumers that synchronize editors or review annotations.
+    const double viewport_bottom = cold->vscroll_pos_y + double(render_view_h);
+    const double y_limit = viewport_bottom + double(stride) * 2.0;
+    uint32_t visible_end = first;
     uint32_t end_row = first_row;
     do {
         const uint32_t line = ed_document_line(ext, end_row);
+        if (y_cur < viewport_bottom) visible_end = line + 1u;
         y_cur += ed_zones_above_line(ext, line) + double(text_height(end_row)) + ed_zones_after_line(ext, line);
         ++end_row;
     } while (end_row < visible_line_count && y_cur < y_limit);
@@ -5998,7 +6004,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         semantic->node.max_value = float(post_lines);
         semantic->node.value_num = float(lc.line + 1u);
     }
-    return { changed, focus, composing, c, a, lc.line, lc.col_byte, first, end, post_lines, focus ? ui.ime_cursor_logical : Rect{},
+    return { changed, focus, composing, c, a, lc.line, lc.col_byte, first, visible_end, post_lines, focus ? ui.ime_cursor_logical : Rect{},
              hovered_line, clicked_gutter_line, gutter_drag_start_line, gutter_drag_end_line, gutter_dragging_now };
 }
 

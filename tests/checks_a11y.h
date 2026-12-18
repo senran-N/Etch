@@ -122,6 +122,18 @@ static bool verify_a11y_checks(etch::Context* restore) noexcept {
     using namespace etch;
     Context* ctx=create_context({.headless=true});if(!ctx)return false;set_current_context(ctx);
     bool ok=verify_first_frame_a11y() && verify_repriced_cached_a11y();const auto check=[&](bool pass,int line) noexcept {if(!pass){ok=false;std::fprintf(stderr,"a11y check line %d failed\n",line);}};
+    // Accessibility and rendered bounds must agree on both fresh and reused snapshots.
+    for (float dx : {36.f, 84.f}) {
+        begin_frame(ctx, {.viewport_w=500, .viewport_h=300, .dpi_scale=1.5f});
+        push_layer({.translate={dx, 12.f}});
+        begin_box({.id=id("moved_cell"), .width=Sizing::fixed(150), .height=Sizing::fixed(32)});
+        text(str_lit("Pinned"), {.id=id("moved_label")});
+        end_box(); pop_layer(); end_frame(ctx);
+        const auto* cell=find_a11y_node(id("moved_cell"),ctx);
+        const auto* label=find_a11y_node(id("moved_label"),ctx);
+        check(cell && label && std::fabs(cell->bounds.x-dx)<.01f && std::fabs(label->bounds.x-dx)<.01f &&
+              std::fabs(label->bounds.y-12.f)<.01f,__LINE__);
+    }
     const uint32_t group=id("a11y_group"),bid=id("a11y_button"),bid_after=id("a11y_btn_after"),sid=id("a11y_slider"),tid=id("a11y_text"),tid2=id("a11y_text2"),pid=id("a11y_password"),cid=id("a11y_combo"),mid=id("a11y_modal"),scrid=id("a11y_scroll"),tblid=id("a11y_table");
     float value=5;bool checked=false,modal=false;int hits=0,index=0;TextBuffer document={};check(init_text_buffer(&document,str_lit("first\nsecond")),__LINE__);char input[32]="initial",input2[32]="second",password[32]="a\xE4\xB8\xAD";
     const Str items[]={str_lit("one"),str_lit("two")};
@@ -312,6 +324,17 @@ static bool verify_a11y_checks(etch::Context* restore) noexcept {
         check(heading && heading->role == A11yRole::Heading && heading->bounds.w == 40.0f &&
               heading->label.length == 4u && std::memcmp(heading->label.chars, "late", 4u) == 0, __LINE__);
         check(pending && (pending->state_flags & A11yState_Busy) != 0u, __LINE__);
+    }
+
+    {
+        check(std::strcmp(a11y_role_name(A11yRole::Radio), "Radio") == 0, __LINE__);
+        check(std::strcmp(a11y_role_name(A11yRole::RadioGroup), "RadioGroup") == 0, __LINE__);
+        bool all_checked = true;
+        begin_frame(ctx, {.viewport_w=320,.viewport_h=120});
+        checkbox({.id=id("mixed"),.label=str_lit("All"),.checked=&all_checked,.indeterminate=true});
+        end_frame(ctx);
+        const auto* mixed = find_a11y_node(id("mixed"), ctx);
+        check(mixed && (mixed->state_flags & A11yState_Mixed) && !(mixed->state_flags & A11yState_Checked), __LINE__);
     }
 
     // Extended semantic roles, emit_a11y_node, live announcements, and coalescing.

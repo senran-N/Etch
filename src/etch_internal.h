@@ -988,6 +988,7 @@ struct WidgetCold {
     uint32_t reveal_revision = 0;
     float    tween_start = 0.0f, tween_target = 0.0f, tween_elapsed = 0.0f;
     float    tween_duration = 0.0f, tween_delay = 0.0f, tween_value = 0.0f;
+    float tween_origin = 0.f, tween_span = 0.f;
     uint32_t tween_frame = 0u;
     bool     presence_initialized = false;
     bool     tween_initialized = false;
@@ -1110,6 +1111,7 @@ struct WidgetState {
     bool     is_user_element : 1 = false;
     bool     is_focusable : 1 = false;
     bool     window_drag_passthrough : 1 = false;
+    bool     slider_editing : 1 = false;
     bool     pressed_down : 1 = false;
     bool     pressed_this_frame : 1 = false;
     bool     clicked_this_frame : 1 = false;
@@ -1458,7 +1460,52 @@ struct PendingTextOp {
     uint32_t       text_len = 0;
 };
 
+// The line cache stores only complete, unwrapped paragraphs. Longer or mixed
+// style lines use the full layout path. A miss never changes the bytes drawn.
+struct InputLineEntry {
+    static constexpr uint32_t max_bytes=192;
+    uint64_t epoch, hash;
+    uint32_t revision, locale, tabs;
+    uint16_t font, style;
+    float size, spacing, wrap, width;
+    uint8_t length;
+    bool rtl;
+    char text[max_bytes];
+};
+struct InputLineCache {
+    PodBuf<InputLineEntry> entries{};
+    uint32_t requested=0, idle=0;
+    void begin_frame() noexcept;
+};
+// Valid only while measuring or painting one input.
+struct InputLineWidth {uint32_t start,length;float wrap,width;};
+struct InputTypography {
+    InputLineWidth* widths = nullptr;
+    uint32_t width_count = 0;
+    Str text{};
+    std::span<const TextInputHighlight> runs{}, colors{};
+    Str splice{};
+    uint32_t line = 0, insertion = 0, preedit = 0;
+    float scale = 1.f;
+    bool gutter = false, failed = false;
+};
+inline const TextInputHighlight* input_run_at_or_after(std::span<const TextInputHighlight> runs,uint32_t offset) noexcept {
+    size_t lo=0,hi=runs.size();
+    while (lo<hi) {
+        const size_t mid=lo+(hi-lo)/2;
+        if (uint64_t(runs[mid].byte_offset)+runs[mid].byte_length<=offset) lo=mid+1;
+        else hi=mid;
+    }
+    return lo<runs.size()?&runs[lo]:nullptr;
+}
+inline const TextInputHighlight* input_style_at_or_after(const InputTypography& t,uint32_t offset) noexcept {
+    return input_run_at_or_after(t.runs,offset);
+}
+inline float input_style_scale(uint16_t style) noexcept {
+    return style & InputTitle ? 1.55f : style & InputHeading ? 1.27f : 1.f;
+}
 struct TextInputExtra {
+    InputTypography typography = {};
     TextInputDesc desc = {};
     Str           committed_text = {};
     uint32_t      cursor_byte = 0;
@@ -1987,6 +2034,9 @@ struct TableStackEntry {
     uint32_t* vis_order = nullptr;
     uint32_t count = 0;
     uint32_t cursor_row = 0; uint32_t end_row = 0; uint32_t col_cursor = 0;
+    uint32_t pinned = 0, body_first = 0, body_end = 0, trailing = 0;
+    float pin_left = 0.f, pin_right = 0.f;
+    bool cell_layer = false;
     Color row_bg = {};
     bool row_open = false; bool cell_open = false;
 };
@@ -2166,6 +2216,7 @@ struct WindowUiState {
 
     uint32_t scrub_id = 0; float scrub_value = 0;
     float slider_grab_offset_px = 0;
+    uint32_t adjustment_keys = 0;
     uint32_t drag_edit_id = 0; uint32_t drag_edit_seen_frame = 0;
     char drag_edit_buf[64] = {}; uint32_t drag_edit_len = 0;
     uint32_t drag_edit_pending_id = 0;
@@ -2183,6 +2234,7 @@ struct WindowUiState {
     PodBuf<uint32_t> popup_menu_items = {}; uint32_t popup_menu_item_starts[16] = {};
     TabBarDesc tab_bars[8] = {}; uint32_t tab_bar_depth = 0;
     PodBuf<uint32_t> tab_bar_items = {}; uint32_t tab_bar_item_starts[8] = {};
+    uint32_t tab_bar_focus_starts[8] = {};
     uint32_t title_bar_depth = 0;
     uint32_t menu_bar_id = 0; uint32_t menu_owner = 0; uint32_t menu_open_id = 0;
     uint32_t tooltip_target = 0; float tooltip_start = 0;
@@ -2347,6 +2399,9 @@ struct WindowUiState {
     uint32_t    prev_focus_count = 0;
     int32_t     pending_tab_delta = 0;
     Cursor      desired_cursor = Cursor::Arrow;
+    uint32_t    trace_pending = 0, trace_reasons = 0, trace_old_focus = 0, trace_handler = 0, trace_source = 0;
+    uint32_t    trace_state_slot = 0, trace_binding = 0, trace_callbacks = 0, trace_state_writes = 0;
+    uint64_t    trace_revision = 0;
     uint32_t    redraw_budget = 2u;
     uint32_t    active_anim_count = 0u;
     float       sim_dt = 0.0f;
@@ -2722,6 +2777,8 @@ struct Context {
         bool           initialized = false;
     };
     ShapeCache    shape_cache = {};
+    InputTypography input_typography{};
+    InputLineCache input_lines{};
     uint32_t      active_ot_flags = 0u;
     const FontFeature* active_ot_features = nullptr;
     uint32_t      active_ot_feature_count = 0u;
@@ -2974,6 +3031,7 @@ struct Context {
     void* gpu_reset_user_data = nullptr;
     EtchCGpuResetFn c_gpu_reset_fn = nullptr;
     void* c_gpu_reset_user_data = nullptr;
+    bool readback_mapped = false;
     SDL_GPUFence* async_readback_fence = nullptr;
     SDL_GPUTransferBuffer* async_readback_buf = nullptr;
     uint32_t async_readback_w = 0u;
@@ -2984,6 +3042,8 @@ struct Context {
     // Structured frame timing & memory trace
     bool trace_enabled = false;
     FrameTraceRing* trace_ring = nullptr;
+    TraceCauseSink trace_sink = nullptr;
+    void* trace_sink_data = nullptr;
     double trace_text_shape_us = 0.0;
     double trace_prim_build_us = 0.0;
     double trace_gpu_upload_us = 0.0;
