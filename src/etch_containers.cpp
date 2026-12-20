@@ -3232,7 +3232,6 @@ bool table_metadata_ensure_cap(TableMetadata* m, uint32_t needed) noexcept {
         std::memcpy(maxw, m->max_widths, size_t(m->cap) * sizeof(float));
         std::memcpy(ord,  m->column_order, size_t(m->cap) * sizeof(uint32_t));
     }
-    for (uint32_t i = m->cap; i < next; ++i) ord[i] = i;
     std::free(m->column_ids); std::free(m->widths); std::free(m->min_widths);
     std::free(m->max_widths); std::free(m->column_order);
     m->column_ids = cids; m->widths = w; m->min_widths = minw; m->max_widths = maxw; m->column_order = ord;
@@ -3240,22 +3239,12 @@ bool table_metadata_ensure_cap(TableMetadata* m, uint32_t needed) noexcept {
     return true;
 }
 
-void table_build_visual_order(const TableMetadata* meta, uint32_t count, uint32_t* out_order) noexcept {
-    if (meta && meta->has_custom_order && count > 0u && count <= meta->cap && count <= kMaxTableColumns) {
-        uint64_t seen[(kMaxTableColumns + 63u) / 64u] = {};
-        bool valid = true;
-        for (uint32_t i = 0u; i < count; ++i) {
-            const uint32_t orig = meta->column_order[i];
-            if (orig >= count || (seen[orig >> 6] & (1ULL << (orig & 63u))) != 0ULL) {
-                valid = false;
-                break;
-            }
-            seen[orig >> 6] |= (1ULL << (orig & 63u));
-            out_order[i] = orig;
-        }
-        if (valid) return;
+void table_build_visual_order(const TableMetadata& meta, uint32_t count, uint32_t* out) noexcept {
+    if (meta.has_custom_order) {
+        std::copy_n(meta.column_order, count, out);
+    } else {
+        for (uint32_t i = 0; i < count; ++i) out[i] = i;
     }
-    for (uint32_t i = 0u; i < count; ++i) out_order[i] = i;
 }
 float table_hscroll_x(Context* ctx, const TableDesc& d) noexcept {
     if (!d.horizontal_scroll) return 0.0f;
@@ -3268,18 +3257,17 @@ uint32_t table_effective_frozen(Context* ctx, const TableStackEntry& t) noexcept
     if (!meta || meta->frozen_columns == 0u) return 0u;
     return meta->frozen_columns < t.count ? meta->frozen_columns : t.count;
 }
-uint32_t table_col_id(const TableDesc& d, uint32_t c) noexcept {
-    return d.columns[c].id ? d.columns[c].id : id_index(d.id, kTableColTagBase + c);
+uint32_t table_col_id(const TableColumnDesc& column, uint32_t table, uint32_t source) noexcept {
+    return column.id ? column.id : id_index(table, kTableColTagBase + source);
 }
-void table_close_cell(Context* ctx, TableStackEntry& t) noexcept {
+void table_close_cell(TableStackEntry& t) noexcept {
     if (!t.cell_open) return;
     end_box();
     t.cell_open = false;
-    (void)ctx;
     if (t.cell_layer) { pop_layer(); t.cell_layer = false; }
 }
-void table_close_row(Context* ctx, TableStackEntry& t) noexcept {
-    table_close_cell(ctx, t);
+void table_close_row(TableStackEntry& t) noexcept {
+    table_close_cell(t);
     if (t.row_open) { end_box(); t.row_open = false; }
 }
 }
@@ -3353,6 +3341,67 @@ void paint_table_span_grip(Rect bounds, void* data) noexcept {
 }
 }
 
+static bool table_prepare_columns(Context* ctx, TableStackEntry& t, TableMetadata& meta,
+                                  bool& resizing) noexcept {
+    auto& ui = *ctx->active_ui;
+    const bool changed_count = meta.count && meta.count != t.count;
+    for (uint32_t vis = 0; vis < t.count; ++vis) {
+        const uint32_t source = t.vis_order ? t.vis_order[vis] : vis;
+        const auto& col = t.columns[vis];
+        const uint32_t cid = table_col_id(col, t.desc.id, source);
+        const uint32_t rid = id_index(cid, 0x7600u);
+        bool grabbed = false;
+        if (col.resizable) {
+            const auto* grip = state_map_get_or_insert(ui, rid);
+            if (!grip) return false;
+            grabbed = grip->pressed_this_frame;
+        }
+        auto* state = ensure_widget_cold(state_map_get_or_insert(ui, cid));
+        if (!state) return false;
+        if (changed_count && !col.id) state->column_override = false;
+        const bool active = col.resizable && ui.active_id == rid;
+        resizing |= active || state->column_resizing;
+        state->column_resizing = active;
+        if (col.resizable) {
+            const float base = state->column_width > 0 ? state->column_width : col.width;
+            const auto set_width = [&](float width) {
+                state->column_width = clamp_range(width, col.min_width, col.max_width);
+                state->column_override = true;
+                request_redraw(ctx);
+            };
+            if (double_clicked(rid)) {
+                state->column_override = false;
+                request_redraw(ctx);
+            } else if (grabbed) {
+                state->column_grab = ui.pointer_pos.x - base;
+            } else if (active && ui.prev_pointer_down) {
+                set_width(ui.pointer_pos.x - state->column_grab);
+            }
+            if (active || hovered(rid)) ui.desired_cursor = Cursor::ResizeEW;
+            if (!t.desc.spans.empty() && focused(rid)) {
+                if (key_pressed(SDLK_LEFT, true)) set_width(base - 12.0f);
+                else if (key_pressed(SDLK_RIGHT, true)) set_width(base + 12.0f);
+            }
+        }
+        if (state->column_override || col.sizing == TableColumnSizing::Fixed) {
+            const float width = state->column_override ? state->column_width : col.width;
+            t.col_widths[vis] = clamp_range(width, col.min_width, col.max_width);
+            t.tracks[vis] = GridTrack::px(t.col_widths[vis]);
+        } else {
+            t.tracks[vis] = GridTrack::fr(col.width > 0 ? col.width : 1, col.min_width, col.max_width);
+            t.col_widths[vis] = state->column_width > 0 ? state->column_width : col.min_width;
+        }
+        state->column_width = t.col_widths[vis];
+        meta.widths[source] = t.col_widths[vis];
+        meta.column_ids[source] = cid;
+        meta.min_widths[source] = col.min_width;
+        meta.max_widths[source] = col.max_width;
+    }
+    if (changed_count) meta.has_custom_order = false;
+    meta.count = t.count;
+    return true;
+}
+
 static TableResult begin_table_span(const TableDesc& desc_in) noexcept {
     Context* ctx = current_context();
     const uint32_t col_count = static_cast<uint32_t>(desc_in.columns.size());
@@ -3397,51 +3446,10 @@ static TableResult begin_table_span(const TableDesc& desc_in) noexcept {
     t.desc.spans = {arena_spans, span_count};
     for (uint32_t c = 0; c < col_count; ++c) t.columns[c] = desc_in.columns[c];
     t.desc.columns = {t.columns, t.count};
-    for (uint32_t c = 0; c < col_count; ++c) {
-        const auto& col = t.columns[c];
-        const uint32_t cid = table_col_id(t.desc, c), rid = id_index(cid, 0x7600u);
-        state_map_get_or_insert(*ctx->active_ui, rid);
-        auto* cw = state_map_get_or_insert(*ctx->active_ui, cid);
-        WidgetCold* cwc = cw ? ensure_widget_cold(cw) : nullptr;
-        if (!cwc) { --ctx->active_ui->table_depth; return {}; }
-        if (metadata->count != 0u && metadata->count != t.count && col.id == 0u) cwc->column_override = false;
-        const bool active = ctx->active_ui->active_id == rid;
-        cwc->column_resizing = active;
-        if (col.resizable) {
-            const WidgetState* resize_state = state_map_find(&ctx->active_ui->states, rid);
-            if (double_clicked(rid)) { cwc->column_override = false; request_redraw(ctx); }
-            else if (resize_state && resize_state->pressed_this_frame) { cwc->column_grab = ctx->active_ui->pointer_pos.x - (cwc->column_width > 0 ? cwc->column_width : col.width); }
-            else if (active && ctx->active_ui->prev_pointer_down) {
-                cwc->column_width = clamp_range(ctx->active_ui->pointer_pos.x - cwc->column_grab, col.min_width, col.max_width);
-                cwc->column_override = true; request_redraw(ctx);
-            }
-            if (active || hovered(rid)) ctx->active_ui->desired_cursor = Cursor::ResizeEW;
-            if (focused(rid)) {
-                float delta = 0.0f;
-                if (key_pressed(SDLK_LEFT, true)) delta = -12.0f;
-                else if (key_pressed(SDLK_RIGHT, true)) delta = 12.0f;
-                if (delta != 0.0f) {
-                    const float base = cwc->column_width > 0 ? cwc->column_width : col.width;
-                    cwc->column_width = clamp_range(base + delta, col.min_width, col.max_width);
-                    cwc->column_override = true;
-                    request_redraw(ctx);
-                }
-            }
-        }
-        if (cwc->column_override || col.sizing == TableColumnSizing::Fixed) {
-            t.col_widths[c] = clamp_range(cwc->column_override ? cwc->column_width : col.width, col.min_width, col.max_width);
-            t.tracks[c] = GridTrack::px(t.col_widths[c]);
-        } else {
-            t.tracks[c] = GridTrack::fr(col.width > 0 ? col.width : 1, col.min_width, col.max_width);
-            t.col_widths[c] = cwc->column_width > 0 ? cwc->column_width : col.min_width;
-        }
-    }
-    metadata->count = t.count;
-    for (uint32_t c = 0; c < col_count; ++c) {
-        metadata->widths[c] = t.col_widths[c];
-        metadata->column_ids[c] = table_col_id(t.desc, c);
-        metadata->min_widths[c] = t.columns[c].min_width;
-        metadata->max_widths[c] = t.columns[c].max_width;
+    bool resizing = false;
+    if (!table_prepare_columns(ctx, t, *metadata, resizing)) {
+        --ctx->active_ui->table_depth;
+        return {};
     }
     begin_box({ .id = desc.id, .axis = Axis::Col, .width = desc.width, .height = desc.height,
         .padding = desc.padding, .background = desc.background, .border_color = desc.border_color,
@@ -3454,7 +3462,7 @@ static TableResult begin_table_span(const TableDesc& desc_in) noexcept {
 
 TableResult begin_table(const TableDesc& desc_in) noexcept {
     Context* ctx = current_context();
-    if (!ctx || !ctx->in_frame || !desc_in.id || desc_in.columns.empty() || desc_in.columns.size() > kMaxTableColumns || ctx->active_ui->table_depth == 8 ||
+    if (!ctx || !ctx->in_frame || !desc_in.id || desc_in.columns.empty() || desc_in.columns.size() > kMaxTableColumns || ctx->active_ui->table_depth == WindowUiState::kMaxTableDepth ||
         !std::isfinite(desc_in.header_font_size_px) || desc_in.header_font_size_px <= 0 || !std::isfinite(desc_in.row_height_px) || desc_in.row_height_px <= 0) return {};
     if(desc_in.selection.selected_words && desc_in.selection.word_count < (uint64_t(desc_in.item_count)+63)/64) return {};
     for (const auto& col : desc_in.columns) if (!std::isfinite(col.width) || !std::isfinite(col.min_width) || !std::isfinite(col.max_width) || col.min_width < 0 || col.max_width < col.min_width) return {};
@@ -3489,10 +3497,8 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
     t.col_widths = arena_widths;
     t.vis_order = arena_order;
     t.count = col_count;
-    if (metadata->count != 0u && metadata->count != t.count && metadata->column_ids && metadata->column_ids[0] != 0u) {
-        metadata->has_custom_order = false;
-    }
-    table_build_visual_order(metadata, t.count, t.vis_order);
+    if (metadata->count != t.count) metadata->has_custom_order = false;
+    table_build_visual_order(*metadata, t.count, t.vis_order);
     t.pinned = table_effective_frozen(ctx, t);
     if (desc.horizontal_scroll) {
         uint32_t left = 0, right = 0;
@@ -3546,35 +3552,9 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
     const bool table_rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl);
     const float gutter = desc.show_scrollbar ? (table_rtl ? (kSbHitWidth + kSbMargin) : 10.0f) : 0.0f;
     bool resizing = false;
-    for (uint32_t vis = 0u; vis < t.count; ++vis) {
-        const uint32_t orig = vis_order[vis];
-        const auto& col = t.columns[vis]; const uint32_t cid = table_col_id(desc_in, orig), rid = id_index(cid, 0x7600u);
-        state_map_get_or_insert(*ctx->active_ui, rid);
-        auto* cw = state_map_get_or_insert(*ctx->active_ui, cid);
-        WidgetCold* cwc = ensure_widget_cold(cw);
-        if (!cwc) continue;
-        if (metadata->count != 0 && metadata->count != t.count && col.id == 0) cwc->column_override = false;
-        const bool active = ctx->active_ui->active_id == rid;
-        const bool ended = cwc->column_resizing && !active;
-        cwc->column_resizing = active;
-        if (col.resizable) {
-            const WidgetState* resize_state = state_map_find(&ctx->active_ui->states, rid);
-            if (double_clicked(rid)) { cwc->column_override = false; request_redraw(ctx); }
-            else if (resize_state && resize_state->pressed_this_frame) { cwc->column_grab = ctx->active_ui->pointer_pos.x - (cwc->column_width > 0 ? cwc->column_width : col.width); }
-            else if (active && ctx->active_ui->prev_pointer_down) {
-                cwc->column_width = clamp_range(ctx->active_ui->pointer_pos.x - cwc->column_grab, col.min_width, col.max_width);
-                cwc->column_override = true; request_redraw(ctx);
-            }
-            if (active || hovered(rid)) ctx->active_ui->desired_cursor = Cursor::ResizeEW;
-        }
-        resizing = resizing || active || ended;
-        if (cwc->column_override || col.sizing == TableColumnSizing::Fixed) {
-            t.col_widths[vis] = clamp_range(cwc->column_override ? cwc->column_width : col.width, col.min_width, col.max_width);
-            t.tracks[vis] = GridTrack::px(t.col_widths[vis]);
-        } else {
-            t.tracks[vis] = GridTrack::fr(col.width > 0 ? col.width : 1,col.min_width,col.max_width);
-            t.col_widths[vis] = cwc->column_width > 0 ? cwc->column_width : col.min_width;
-        }
+    if (!table_prepare_columns(ctx, t, *metadata, resizing)) {
+        --ctx->active_ui->table_depth;
+        return {};
     }
     float content_min=desc.padding.left+desc.padding.right+gutter;
     for(uint32_t vis=0u;vis<t.count;++vis) content_min+=t.tracks[vis].kind==SizingKind::Fixed ? t.col_widths[vis] : t.columns[vis].min_width;
@@ -3598,9 +3578,7 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
         .grid_row_tracks = {&header_track,1} });
     for (uint32_t vis = 0u; vis < t.count; ++vis) {
         const uint32_t orig = vis_order[vis];
-        const auto& col = t.columns[vis]; const uint32_t cid = table_col_id(desc_in, orig), hid = id_index(cid, 0x7601u), rid = id_index(cid, 0x7600u);
-        auto* cw = state_map_find(&ctx->active_ui->states, cid);
-        if (WidgetCold* cwc = ensure_widget_cold(cw)) cwc->column_width = t.col_widths[vis];
+        const auto& col = t.columns[vis]; const uint32_t cid = metadata->column_ids[orig], hid = id_index(cid, 0x7601u), rid = id_index(cid, 0x7600u);
         const bool focusable_header = desc.keyboard_navigation && col.sortable;
         if (!focusable_header && focused(hid)) request_focus(0u);
         const bool header_kbd = focusable_header && focused(hid) && ctx->active_ui->ime_preedit.count == 0u &&
@@ -3643,14 +3621,6 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
     if (WidgetCold* tcold = ensure_widget_cold(ws)) {
         tcold->table_sort_column = result.sort_column; tcold->table_sort_descending = result.sort_descending;
     }
-    metadata->count = t.count;
-    for (uint32_t vis = 0u; vis < t.count; ++vis) {
-        const uint32_t orig = vis_order[vis];
-        metadata->widths[orig] = t.col_widths[vis];
-        metadata->column_ids[orig] = table_col_id(desc_in, orig);
-        metadata->min_widths[orig] = t.columns[vis].min_width;
-        metadata->max_widths[orig] = t.columns[vis].max_width;
-    }
     begin_box({ .axis = Axis::Col, .width = Sizing::grow(content_min), .height = Sizing::grow(), .shrink_width = true, .shrink_height=true });
     result.slice = begin_virtual_list({ .id = desc.id, .item_count = desc.item_count, .item_height_px = desc.row_height_px,
         .row_gap_px = desc.row_gap_px, .overscan_rows = desc.overscan_rows, .width = Sizing::grow(), .height = Sizing::grow(),
@@ -3686,7 +3656,7 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
     // by layout later; use the complete row when positions are uncertain.
     t.body_first = frozen_count;
     t.body_end = t.count;
-    if (desc.horizontal_scroll && !table_rtl && t.count <= 32767u) {
+    if (desc.horizontal_scroll && !table_rtl) {
         const float view = desc.width.kind == SizingKind::Fixed ? desc.width.value : float(ctx->active_ui->viewport_w);
         float x = desc.padding.left;
         uint32_t first = t.count, end = t.count;
@@ -3708,7 +3678,7 @@ TableResult begin_table(const TableDesc& desc_in) noexcept {
 }
 bool table_next_row(uint32_t* out, Color bg, Color border) noexcept {
     Context* ctx = current_context(); if (!ctx || !ctx->in_frame || !ctx->active_ui->table_depth) return false;
-    auto& t = ctx->active_ui->table_stack[ctx->active_ui->table_depth - 1]; if (!t.desc.spans.empty()) return false; table_close_row(ctx, t);
+    auto& t = ctx->active_ui->table_stack[ctx->active_ui->table_depth - 1]; if (!t.desc.spans.empty()) return false; table_close_row(t);
     if (t.cursor_row >= t.end_row) return false;
     const auto& d = t.desc; const uint32_t row = t.cursor_row++, rid = id_index(d.id, 0x100000u + row);
     if (out) *out = row;
@@ -3742,7 +3712,7 @@ TableRowResult table_row_result(uint32_t table_id, uint32_t row_index) noexcept 
 static bool table_advance_column(uint32_t* source) noexcept {
     Context* ctx = current_context(); if (!ctx || !ctx->in_frame || !ctx->active_ui->table_depth) return false;
     auto& t = ctx->active_ui->table_stack[ctx->active_ui->table_depth - 1]; if (!t.desc.spans.empty() || !t.row_open) return false;
-    table_close_cell(ctx, t);
+    table_close_cell(t);
     if (source && t.col_cursor == t.pinned) t.col_cursor = std::min(t.body_first, t.count - t.trailing);
     if (source && t.col_cursor >= t.body_end && t.col_cursor < t.count - t.trailing) t.col_cursor = t.count - t.trailing;
     if (t.col_cursor >= t.count) return false;
@@ -3786,12 +3756,12 @@ void table_reveal_cell(uint32_t row, uint32_t source_column) noexcept {
     if (!ctx || !ctx->in_frame || !ctx->active_ui->table_depth) return;
     auto& t = ctx->active_ui->table_stack[ctx->active_ui->table_depth - 1u];
     if (!t.desc.spans.empty() || row >= t.desc.item_count || source_column >= t.count) return;
-    const float stride = t.desc.row_height_px + t.desc.row_gap_px;
     if (const auto* body = state_map_find(&ctx->active_ui->states, t.desc.id)) {
         if (const auto* cold = body->cold) {
-            const double y = double(row) * stride;
-            if (y < cold->vscroll_pos_y || y + stride > cold->vscroll_pos_y + body->viewport_dim.y)
-                table_scroll_to_row(t.desc.id, row, stride, AlignY::Center);
+            const double y = double(row) * cold->vlist_stride;
+            const double height = body->viewport_dim.y - cold->vlist_pad_top - cold->vlist_pad_bottom;
+            if (y < cold->vscroll_pos_y || y + t.desc.row_height_px > cold->vscroll_pos_y + height)
+                table_scroll_to_row(t.desc.id, row, t.desc.row_height_px, AlignY::Center);
         }
     }
     const auto outer = id_index(t.desc.id, kTableOuterTag);
@@ -3824,7 +3794,7 @@ void end_table() noexcept {
             .insets = {0.0f, 0.0f, 0.0f, 0.0f, static_cast<uint8_t>(InsetFlag_Left | InsetFlag_Top | InsetFlag_Right)} });
         for (uint32_t c = 0; c < t.count; ++c) {
             const auto& col = t.columns[c];
-            const uint32_t cid = table_col_id(t.desc, c), rid = id_index(cid, 0x7600u);
+            const uint32_t cid = table_col_id(col, t.desc.id, c), rid = id_index(cid, 0x7600u);
             begin_box({ .id = id_index(t.desc.id, 0x7410u + c), .width = Sizing::grow(), .height = Sizing::grow(),
                 .z_index = 4, .pointer_passthrough = true, .grid_col_start = static_cast<int16_t>(c + 1u) });
             if (auto* sp = ctx->frame_arena.alloc<TableSpanSlotPaint>()) {
@@ -3850,7 +3820,7 @@ void end_table() noexcept {
         end_box(); // wrapper
         return;
     }
-    auto& t = ctx->active_ui->table_stack[--ctx->active_ui->table_depth]; table_close_row(ctx, t); end_virtual_list(); end_box(); end_box(); end_box();
+    auto& t = ctx->active_ui->table_stack[--ctx->active_ui->table_depth]; table_close_row(t); end_virtual_list(); end_box(); end_box(); end_box();
 }
 uint32_t table_span_cell_count() noexcept {
     Context* ctx = current_context();
@@ -3976,10 +3946,9 @@ bool table_set_column_order(uint32_t table_id, std::span<const uint32_t> order) 
     }
     TableMetadata* meta = existing ? existing : table_metadata_get_or_create(ctx, table_id);
     if (!meta || !table_metadata_ensure_cap(meta, n)) return false;
-    for (uint32_t i = 0u; i < n; ++i) meta->column_order[i] = order[i];
-    for (uint32_t i = n; i < meta->cap; ++i) meta->column_order[i] = i;
+    std::copy_n(order.data(), n, meta->column_order);
     meta->has_custom_order = true;
-    if (meta->count == 0u || !meta->column_ids || meta->column_ids[0] == 0u) meta->count = n;
+    meta->count = n;
     request_redraw(ctx);
     return true;
 }
@@ -3988,17 +3957,8 @@ uint32_t table_get_column_order(uint32_t table_id, uint32_t* out_order, uint32_t
     if (!ctx || !ctx->active_ui || table_id == 0u) return 0u;
     const TableMetadata* meta = table_metadata(ctx, table_id);
     if (!meta || meta->count == 0u) return 0u;
-    const uint32_t n = meta->count <= kMaxTableColumns ? meta->count : kMaxTableColumns;
-    if (out_order && cap > 0u) {
-        uint32_t stack_vis[32] = {};
-        uint32_t* vis = (n <= 32u) ? stack_vis : static_cast<uint32_t*>(std::malloc(size_t(n) * sizeof(uint32_t)));
-        if (vis) {
-            table_build_visual_order(meta, n, vis);
-            const uint32_t copy_n = n < cap ? n : cap;
-            for (uint32_t i = 0u; i < copy_n; ++i) out_order[i] = vis[i];
-            if (vis != stack_vis) std::free(vis);
-        }
-    }
+    const uint32_t n = meta->count;
+    if (out_order) table_build_visual_order(*meta, std::min(cap, n), out_order);
     return n;
 }
 bool is_tree_open(uint32_t id) noexcept {

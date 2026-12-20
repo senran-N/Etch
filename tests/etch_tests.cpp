@@ -525,6 +525,36 @@ static bool layout_suite() noexcept {
     const auto* l=find_a11y_node(id("left"),c);const auto* r=find_a11y_node(id("right"),c);
     const bool ok=l && r && l->bounds.w>0 && r->bounds.x>=l->bounds.x+l->bounds.w && l->parent_id==id("grid");destroy_context(c);set_current_context(nullptr);return ok;
 }
+static bool table_reveal_regression() noexcept {
+    Context* ctx = create_context({.headless = true});
+    if (!ctx) return false;
+    const uint32_t table = id("spaced_rows");
+    const TableColumnDesc columns[] = {{.title = str_lit("Name")}};
+    const TableDesc desc = {.id = table, .columns = columns, .item_count = 200,
+        .row_height_px = 20, .row_gap_px = 12, .height = Sizing::fixed(200),
+        .padding = {.top = 8, .bottom = 16}, .horizontal_scroll = false};
+    const auto draw = [&](bool reveal) {
+        begin_frame(ctx, {.viewport_w = 400, .viewport_h = 240});
+        if (begin_table(desc).opened) {
+            if (reveal) table_reveal_cell(100, 0);
+            while (table_next_row()) while (table_next_column()) text(str_lit("name"));
+            end_table();
+        }
+        end_frame(ctx);
+    };
+    draw(false);
+    draw(false);
+    table_scroll_to_row(table, 100, desc.row_height_px, AlignY::Center);
+    const double expected = virtual_list_scroll_offset(table);
+    table_scroll_to_row(table, 0, desc.row_height_px);
+    draw(true);
+    const double actual = virtual_list_scroll_offset(table);
+    const bool ok = expected > 0 && std::fabs(actual - expected) < 0.5;
+    if (!ok) std::fprintf(stderr, "reveal row 100: expected %.1f, got %.1f\n", expected, actual);
+    destroy_context(ctx);
+    set_current_context(nullptr);
+    return ok;
+}
 static bool table_viewport_regression() noexcept {
     Context* c=create_context({.headless=true});if(!c)return false;
     const uint32_t table=id("bounded_table");
@@ -789,7 +819,7 @@ static bool list_suite() noexcept {
                     frame_stats(c).arena_used_bytes < 1024 * 1024 && list_padded_jump_regression(c);
     destroy_context(c);
     set_current_context(nullptr);
-    return ok && table_viewport_regression() && list_append_regression() && list_jump_before_declaration_regression();
+    return ok && table_reveal_regression() && table_viewport_regression() && list_append_regression() && list_jump_before_declaration_regression();
 }
 static bool source_ok(const unsigned char* p,size_t size,const char* entry) noexcept {
     if(size<2 || p[size-1]!=0 || std::strlen(reinterpret_cast<const char*>(p))!=size-1)return false;

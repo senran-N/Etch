@@ -228,6 +228,8 @@ inline bool verify_elastic_restraint_cpu() noexcept {
         check(table_set_column_order(t32_id, {custom_order, 32u}), __LINE__);
         uint32_t got_order[32] = {};
         check(table_get_column_order(t32_id, got_order, 32u) == 32u && got_order[0] == 31u && got_order[31] == 0u, __LINE__);
+        uint32_t prefix[2] = {};
+        check(table_get_column_order(t32_id, prefix, 1u) == 32u && prefix[0] == 31u && prefix[1] == 0u, __LINE__);
 
         // 150-column Grid + 200-row Grid
         const uint32_t last_col_id = id("er_grid_c149");
