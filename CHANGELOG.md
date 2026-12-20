@@ -12,6 +12,7 @@ only when an explicit release is cut.
 ## [Unreleased]
 
 - Rebuild C clients with the current header. The inline `etch_box_desc_default()` calls `etch_box_desc_init`. The old by-value export is gone. A zero `struct_size` now uses the current box layout, including explicit grid positions.
+- Keep measured columns separate from preset order and frozen-column settings. Failed declarations preserve the last successful layout. Nested tables retain their source widths across metadata growth.
 - Share column sizing between regular and merged tables. Center a revealed row using its content height and leave space for list padding.
 - Preserve the selection for delegated clipboard commands and process later text events on the next frame. Password paste returns the replaced byte range and leaves the selection intact on overflow.
 - Exclude editor view zones from the visible text range. On Windows, send plain text to the system text clipboard even when HTML comes first and report checked radios as selected in UI Automation.

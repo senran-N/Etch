@@ -173,16 +173,6 @@ bool ensure_split_stack(WindowUiState* ui) noexcept {
     return true;
 }
 
-void free_table_metadata(TableMetadata* m) noexcept {
-    if (!m) return;
-    std::free(m->column_ids);
-    std::free(m->widths);
-    std::free(m->min_widths);
-    std::free(m->max_widths);
-    std::free(m->column_order);
-    *m = {};
-}
-
 void free_window_ui_cold_arrays(WindowUiState* ui) noexcept {
     if (!ui) return;
     if (ui->a11y_actions) {
@@ -205,7 +195,11 @@ void free_window_ui_cold_arrays(WindowUiState* ui) noexcept {
     std::free(ui->filter_slices); ui->filter_slices = nullptr; ui->filter_slice_cap = 0;
     ui->sel_group_members.destroy();
     ui->frame_selectables.destroy();
-    for (uint32_t i = 0u; i < ui->table_count; ++i) free_table_metadata(&ui->tables[i]);
+    for (auto& table : std::span(ui->tables.data, ui->tables.count)) {
+        table.columns.destroy();
+        table.order.destroy();
+    }
+    ui->tables.destroy();
     free_editor_ext_entries(ui);
 }
 

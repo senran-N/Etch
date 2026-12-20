@@ -409,12 +409,7 @@ void uia_table_dims(
         }
         if (max_cols == 0u && slot) {
             if (const WindowUiState* ui = uia_window_ui(slot)) {
-                for (uint32_t i = 0u; i < ui->table_count; ++i) {
-                    if (ui->tables[i].id == span[tbl_idx].id) {
-                        max_cols = ui->tables[i].count;
-                        break;
-                    }
-                }
+                if (const auto* table = table_metadata(*ui, span[tbl_idx].id)) max_cols = table->columns.count;
             }
         }
     }
@@ -446,14 +441,9 @@ uint32_t uia_table_cell_at(std::span<const A11yNode> span, uint32_t tbl_idx, uin
     return UINT32_MAX;
 }
 
-uint32_t uia_table_column_header_id(const WindowUiState* ui, uint32_t table_id, uint32_t col) noexcept {
-    if (!ui) return 0u;
-    for (uint32_t i = 0u; i < ui->table_count; ++i) {
-        if (ui->tables[i].id == table_id) {
-            return (col < ui->tables[i].count) ? id_index(ui->tables[i].column_ids[col], 0x7601u) : 0u;
-        }
-    }
-    return 0u;
+uint32_t uia_table_column_header_id(const TableMetadata* table, uint32_t col) noexcept {
+    if (!table || col >= table->columns.count) return 0u;
+    return id_index(table->columns.data[table->source_column(col)].id, 0x7601u);
 }
 
 bool uia_has_control_semantics(const A11yNode& an) noexcept {
@@ -2837,19 +2827,15 @@ HRESULT STDMETHODCALLTYPE uia_table_get_col_headers(ITableProvider* This, SAFEAR
         if (!an) return kUiaElemNotAvail;
         const WindowUiState* ui = uia_window_ui(n->slot);
         const auto span = view.nodes;
-        uint32_t col_cap = 0u;
-        if (ui) {
-            for (uint32_t ti = 0u; ti < ui->table_count; ++ti) {
-                if (ui->tables[ti].id == an->id) { col_cap = ui->tables[ti].count; break; }
-            }
-        }
+        const auto* table = ui ? table_metadata(*ui, an->id) : nullptr;
+        const uint32_t col_cap = table ? table->columns.count : 0u;
         IUnknown* stack_hdrs[32] = {};
         IUnknown** hdrs = (col_cap <= 32u) ? stack_hdrs : static_cast<IUnknown**>(std::calloc(col_cap, sizeof(IUnknown*)));
         if (!hdrs) return E_OUTOFMEMORY;
         uint32_t count = 0u;
         if (ui) {
             for (uint32_t c = 0u; c < col_cap; ++c) {
-                const uint32_t hid = uia_table_column_header_id(ui, an->id, c);
+                const uint32_t hid = uia_table_column_header_id(table, c);
                 if (hid == 0u) break;
                 if (view.find_index(hid) < span.size()) {
                     if (WinUiaNode* hn = uia_get_or_create_node(n->slot, hid, false)) {
@@ -2891,7 +2877,8 @@ HRESULT STDMETHODCALLTYPE uia_table_item_get_col_headers(ITableItemProvider* Thi
         IUnknown* hdrs[1] = {};
         uint32_t count = 0u;
         if (uia_cell_coords(view, idx, &tbl_idx, nullptr, &col) && tbl_idx < span.size()) {
-            const uint32_t hid = uia_table_column_header_id(uia_window_ui(n->slot), span[tbl_idx].id, col);
+            const auto* ui = uia_window_ui(n->slot);
+            const uint32_t hid = uia_table_column_header_id(ui ? table_metadata(*ui, span[tbl_idx].id) : nullptr, col);
             if (hid != 0u && view.find_index(hid) < span.size()) {
                 if (WinUiaNode* hn = uia_get_or_create_node(n->slot, hid, false)) {
                     hdrs[count++] = reinterpret_cast<IUnknown*>(&hn->simple);

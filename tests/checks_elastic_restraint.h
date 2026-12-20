@@ -107,6 +107,95 @@ inline bool verify_elastic_restraint_cpu() noexcept {
         check(scroll_offset(scroll_id).y == 64.0f && virtual_list_scroll_offset(list_id) == 64.0, __LINE__);
     }
 
+    // Nested tables keep their source widths and visual order across metadata and state growth.
+    {
+        const uint32_t outer = id("er_table_outer"), inner = id("er_table_inner");
+        const TableColumnDesc cols[] = {
+            {.width = 80, .max_width = 100},
+            {.id = id("er_table_named"), .width = 90, .min_width = 70},
+            {.sizing = TableColumnSizing::Stretch, .width = 1},
+        };
+        TableDesc table = {.id = outer, .columns = cols, .item_count = 1, .row_height_px = 100,
+                           .width = Sizing::fixed(480), .height = Sizing::fixed(160), .show_scrollbar = false};
+        const uint32_t order[] = {2, 0, 1};
+        check(table_set_column_order(outer, order), __LINE__);
+        begin_frame(ctx, {.viewport_w = 600, .viewport_h = 240});
+        const TableSpan span[] = {{.id = id("er_nested_cell"), .col_span = 2}};
+        const TableColumnDesc nested_cols[] = {{.width = 60}, {.width = 75}};
+        TableDesc nested = {.id = inner, .columns = nested_cols, .item_count = 1,
+                            .width = Sizing::fixed(160), .height = Sizing::fixed(80), .spans = span};
+        const bool opened = begin_table(table).opened;
+        check(opened, __LINE__);
+        if (opened) {
+            uint32_t source = UINT32_MAX;
+            check(table_next_row() && table_next_visible_column(&source) && source == 2u, __LINE__);
+            nested.columns = {nested_cols, 1};
+            check(!begin_table(nested).opened, __LINE__);
+            table_set_frozen_columns(inner, 1);
+            set_table_sort(inner, 1, true);
+            nested.columns = nested_cols;
+            const bool nested_open = begin_table(nested).opened;
+            check(nested_open, __LINE__);
+            if (nested_open) {
+                check(table_span_cell_count() == 1 && table_begin_span_cell({}).id == span[0].id, __LINE__);
+                table_end_span_cell();
+                end_table();
+            }
+            for (uint32_t i = 0; i < 40; ++i) table_set_frozen_columns(id_index(id("er_more_tables"), i), 1);
+            for (uint32_t i = 0; i < 1024; ++i) set_collapsible_open(id_index(id("er_more_states"), i), true);
+            check(table_next_visible_column(&source) && source == 0u, __LINE__);
+            check(table_next_visible_column(&source) && source == 1u, __LINE__);
+            check(!table_next_visible_column(&source), __LINE__);
+            end_table();
+        }
+        end_frame(ctx);
+        check(std::fabs(table_column_width(outer, 2) - 310.0f) < 1.0f, __LINE__);
+        check(table_column_width(inner, 1) == 75.0f, __LINE__);
+
+        set_table_column_width(outer, 0, 150);
+        set_table_column_width(outer, 1, 10);
+        check(table_set_column_order(outer, {}), __LINE__);
+        begin_frame(ctx, {.viewport_w = 600, .viewport_h = 300});
+        const bool reordered = begin_table(table).opened;
+        check(reordered, __LINE__);
+        if (reordered) {
+            uint32_t source = UINT32_MAX;
+            check(table_next_row() && table_next_visible_column(&source) && source == 0u, __LINE__);
+            end_table();
+        }
+        nested.spans = {};
+        const auto sorted = begin_table(nested);
+        check(sorted.opened && sorted.sort_column == 1 && sorted.sort_descending && sorted.sort_changed, __LINE__);
+        if (sorted.opened) end_table();
+        end_frame(ctx);
+        check(table_column_width(outer, 0) == 100 && table_column_width(outer, 1) == 70, __LINE__);
+
+        check(table_set_column_order(outer, order), __LINE__);
+        table.columns = {cols, 2};
+        begin_frame(ctx, {.viewport_w = 600, .viewport_h = 240});
+        const bool shrunk = begin_table(table).opened;
+        check(shrunk, __LINE__);
+        if (shrunk) end_table();
+        end_frame(ctx);
+        uint32_t reset[2] = {};
+        check(table_get_column_order(outer, reset, 2) == 2 && reset[0] == 0 && reset[1] == 1, __LINE__);
+        check(!table_set_column_order(outer, order), __LINE__);
+        check(table_column_width(outer, 0) == 80 && table_column_width(outer, 1) == 70, __LINE__);
+        check(table_column_width(outer, 2) == 0, __LINE__);
+
+        TableColumnDesc wider[12] = {};
+        wider[1] = cols[1];
+        table.columns = wider;
+        table_set_frozen_columns(outer, 1);
+        begin_frame(ctx, {.viewport_w = 600, .viewport_h = 240});
+        const bool grown = begin_table(table).opened;
+        check(grown, __LINE__);
+        if (grown) end_table();
+        end_frame(ctx);
+        check(table_frozen_columns(outer) == 1 && table_column_width(outer, 1) == 70, __LINE__);
+        check(table_get_column_order(outer, reset, 2) == 12 && reset[0] == 0 && reset[1] == 1, __LINE__);
+    }
+
     // 1. StateMap persistence across >600 unseen frames + stale hover reset + LRU cap.
     {
         const uint32_t sc_id = id("er_tab_scroll");

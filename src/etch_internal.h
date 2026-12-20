@@ -2011,17 +2011,19 @@ struct DockCursor {
     bool pane_open = false; uint32_t move_pane = 0; uint32_t target = 0; DockZone zone = DockZone::None; bool reorder = false; bool insert_after = false;
     uint32_t source_dock_id = 0u; SDL_Window* source_window = nullptr;
 };
+struct TableColumnMetrics {
+    uint32_t id;
+    float width, min_width, max_width;
+};
 struct TableMetadata {
     uint32_t id = 0;
-    uint32_t count = 0;
-    uint32_t cap = 0;
-    uint32_t* column_ids = nullptr;
-    float* widths = nullptr;
-    float* min_widths = nullptr;
-    float* max_widths = nullptr;
-    uint32_t frozen_columns = 0u;
-    uint32_t* column_order = nullptr;
-    bool has_custom_order = false;
+    uint32_t frozen_columns = 0;
+    PodBuf<TableColumnMetrics> columns;
+    PodBuf<uint32_t> order; // Empty means source order. May be set before the first layout.
+
+    uint32_t source_column(uint32_t visual) const noexcept {
+        return order.count ? order.data[visual] : visual;
+    }
 };
 struct TableStackEntry {
     TableDesc desc = {};
@@ -2029,6 +2031,7 @@ struct TableStackEntry {
     GridTrack* tracks = nullptr;
     float* col_widths = nullptr;
     uint32_t* vis_order = nullptr;
+    uint32_t table_index = 0;
     uint32_t count = 0;
     uint32_t cursor_row = 0; uint32_t end_row = 0; uint32_t col_cursor = 0;
     uint32_t pinned = 0, body_first = 0, body_end = 0, trailing = 0;
@@ -2406,7 +2409,7 @@ struct WindowUiState {
 
     DockSpaceSlot* dock_spaces = nullptr; uint32_t dock_space_cap = 0; uint32_t dock_space_count = 0;
     DockCursor dock_cursor = {};
-    TableMetadata* tables = nullptr; uint32_t table_cap = 0; uint32_t table_count = 0;
+    PodBuf<TableMetadata> tables;
     TableStackEntry* table_stack = nullptr;
     uint32_t table_depth = 0;
     uint32_t tree_depth = 0;
@@ -2583,6 +2586,14 @@ struct WindowUiState {
     bool input_edges_scan = false;
     bool editor_borrows_scan = false;
 };
+
+inline const TableMetadata* table_metadata(const WindowUiState& ui, uint32_t id) noexcept {
+    for (auto& m : std::span(ui.tables.data, ui.tables.count)) if (m.id == id) return &m;
+    return nullptr;
+}
+inline TableMetadata* table_metadata(WindowUiState& ui, uint32_t id) noexcept {
+    return const_cast<TableMetadata*>(table_metadata(static_cast<const WindowUiState&>(ui), id));
+}
 
 struct ClaimedWindowSlot {
     SDL_Window* window = nullptr;
@@ -3448,7 +3459,6 @@ bool ensure_a11y_actions(WindowUiState* ui) noexcept;
 bool ensure_frame_a11y_actions(WindowUiState* ui) noexcept;
 bool ensure_table_stack(WindowUiState* ui) noexcept;
 bool ensure_split_stack(WindowUiState* ui) noexcept;
-void free_table_metadata(TableMetadata* m) noexcept;
 void free_window_ui_cold_arrays(WindowUiState* ui) noexcept;
 SDL_GPUTexture* resolve_clip_mask_texture(const Context* ctx, uint32_t clip_index) noexcept;
 WindowUiState* window_ui(Context* ctx, SDL_Window* window) noexcept;

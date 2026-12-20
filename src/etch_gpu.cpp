@@ -1055,7 +1055,7 @@ void destroy_window_ui_state(Context*, WindowUiState* ui) noexcept {
     std::free(ui->pending_drop_records);std::free(ui->pending_text_drop_records);std::free(ui->pending_drop_buf);
     std::free(ui->pending_text_ops); std::free(ui->frame_text_ops);
     std::free(ui->pending_text_utf8); std::free(ui->frame_text_utf8);
-    std::free(ui->dock_spaces); std::free(ui->dock_cursor.stack); std::free(ui->tables);
+    std::free(ui->dock_spaces); std::free(ui->dock_cursor.stack);
     std::free(ui->focus_order); std::free(ui->prev_focus_order);
     layout_engine_destroy(ui->layout); ui->layout = nullptr;
     ui->hitboxes.destroy();
