@@ -1,8 +1,10 @@
 # Run a released C object against an installed Etch SDK
 
-The ordinary downstream smoke builds against the current SDK. This check instead compiles the **released C consumer and its released header together**, then links the resulting object without rebuilding it. It checks the runtime behavior exercised by that client, not every public symbol. Use mutually compatible target architectures, runtime libraries and build configurations.
+Compile `tests/consumer_smoke/main_c.c` with the header from the same source checkout. Link that object against an installed SDK and run `released_c_object`. The test covers only the calls the consumer makes. Match the target architecture, runtime library, and build configuration across both steps.
 
-Starting with an old source checkout (e.g. v0.1.3) and a candidate SDK installed to a fresh prefix:
+Choose a checkout that targets ABI 2 and uses the inline `etch_box_desc_default()` helper. It calls `etch_box_desc_init` with the caller's descriptor size. An object that references the removed by-value `etch_box_desc_default` export will fail to link. Recompile that client with the current header before using the SDK.
+
+Run these commands from the Etch repository root:
 
 ```sh
 cmake -S tests/released_c_abi -B out/old-object -DETCH_RELEASED_SOURCE_DIR=/absolute/path/to/old/Etch -DCMAKE_BUILD_TYPE=Release
@@ -12,4 +14,4 @@ cmake --build out/new-link --config Release
 ctest --test-dir out/new-link -C Release --output-on-failure
 ```
 
-Use `.obj` with MSVC. Provide dependent SDL3 and HarfBuzz package/runtime paths as for any installed Etch consumer. The object build does not find Etch; the link build does not require the old sources or a C compiler. You can retain the object and repeat just the link and test steps for another compatible SDK.
+With MSVC, replace `released_consumer.o` with `released_consumer.obj`. Supply the SDL3 and HarfBuzz package and runtime paths required by the SDK. The first build needs only the source checkout and a C compiler. To check another SDK, reuse the object and repeat the link and test steps in a fresh build directory. These steps use the C++ linker and require no old headers.

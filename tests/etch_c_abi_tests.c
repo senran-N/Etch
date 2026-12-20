@@ -1137,6 +1137,7 @@ static bool test_versioned_c_abi(EtchContext* ctx) {
         cell.width = etch_sizing_fixed(30);
         cell.height = etch_sizing_fixed(12);
         cell.id = etch_id("explicit_c_grid_cell");
+        cell.struct_size = 0u;
         cell.grid_col_start = -1;
         cell.grid_row_start = 2;
         etch_box(&cell);

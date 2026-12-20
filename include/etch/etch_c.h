@@ -2385,12 +2385,11 @@ ETCH_API EtchFrameDesc etch_frame_desc_default(void);
 ETCH_API EtchWindowFrameDesc etch_window_frame_desc_default(void);
 /* FFI callers pass their descriptor size. C and C++ callers can use etch_box_desc_default(). */
 ETCH_API void etch_box_desc_init(EtchBoxDesc* out, uint32_t size);
-static ETCH_C_INLINE EtchBoxDesc etch_box_desc_default_inline(void) {
+static ETCH_C_INLINE EtchBoxDesc etch_box_desc_default(void) {
     EtchBoxDesc d;
     etch_box_desc_init(&d, (uint32_t)sizeof(d));
     return d;
 }
-#define etch_box_desc_default etch_box_desc_default_inline
 ETCH_API EtchTextDesc etch_text_desc_default(void);
 ETCH_API EtchTextSpan etch_text_span_default(void);
 ETCH_API EtchRichTextDesc etch_rich_text_desc_default(void);

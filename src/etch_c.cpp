@@ -138,18 +138,12 @@ ETCH_ASSERT_FIELD_COMPAT(EtchFontAxisValue, etch::FontAxisValue, value);
 // Note: EtchGridTrack, EtchTableColumnDesc, EtchPathCmd, and EtchTerminalCell embed C enums (int, 4B)
 // whereas their C++ counterparts use enum class : uint8_t (1B), so they keep safe conversion/reader paths.
 
-inline bool validate_c_struct_size(uint32_t sz, size_t expected) noexcept {
-    (void)expected;
-    return sz == 0u || sz >= sizeof(uint32_t);
-}
-
 template <typename T>
-inline const T* resolve_c_desc(const T* src, T* scratch, T (*make_default)(), uint32_t implicit_size = sizeof(T)) noexcept {
+inline const T* resolve_c_desc(const T* src, T* scratch, T (*make_default)()) noexcept {
     static_assert(std::is_trivially_copyable_v<T>);
-    const uint32_t sz = src->struct_size ? src->struct_size : implicit_size;
-    if (!validate_c_struct_size(sz, sizeof(T))) {
-        return nullptr;
-    }
+    const uint32_t sz = src->struct_size;
+    if (sz == 0u) return src;
+    if (sz < sizeof(uint32_t)) return nullptr;
     if (sz >= sizeof(T)) {
         return src;
     }
@@ -619,24 +613,6 @@ static EtchBoxDesc box_from_defaults(const etch::BoxDesc& d) {
             d.animate_children,
             d.absolute_scrolls_with_parent, {}, d.grid_col_start, d.grid_row_start, d.grid_auto_dense, {},
             from_cpp(d.press_background), from_cpp(d.press_border_color)};
-}
-
-static EtchBoxDesc box_defaults(void) { return box_from_defaults({}); }
-
-// The original export returns into a caller-allocated buffer of the previous size.
-struct LegacyBoxDefaults {
-    uintptr_t words[offsetof(EtchBoxDesc, absolute_scrolls_with_parent) / sizeof(uintptr_t) + 1u];
-};
-static_assert(alignof(LegacyBoxDefaults) == alignof(EtchBoxDesc));
-static_assert(sizeof(LegacyBoxDefaults) <= offsetof(EtchBoxDesc, grid_col_start));
-
-#undef etch_box_desc_default
-extern "C" ETCH_API LegacyBoxDefaults etch_box_desc_default(void) {
-    EtchBoxDesc d = box_defaults();
-    d.struct_size = sizeof(LegacyBoxDefaults);
-    LegacyBoxDefaults legacy;
-    std::memcpy(&legacy, &d, sizeof(legacy));
-    return legacy;
 }
 
 static void init_box(EtchBoxDesc* out, uint32_t size, const etch::BoxDesc& shell) {
@@ -1763,7 +1739,7 @@ ETCH_API void etch_begin_box(const EtchBoxDesc* desc) {
     if (!desc) { etch::begin_box(etch::BoxDesc{}); return; }
     if (desc->struct_size == sizeof(EtchBoxDesc)) { etch::begin_box(to_cpp(*desc)); return; }
     EtchBoxDesc scratch{};
-    const EtchBoxDesc* d = resolve_c_desc(desc, &scratch, box_defaults, sizeof(LegacyBoxDefaults));
+    const EtchBoxDesc* d = resolve_c_desc(desc, &scratch, etch_box_desc_default);
     if (!d) return;
     etch::begin_box(to_cpp(*d));
 }
@@ -1772,7 +1748,7 @@ ETCH_API void etch_box(const EtchBoxDesc* desc) {
     if (!desc) { etch::box(etch::BoxDesc{}); return; }
     if (desc->struct_size == sizeof(EtchBoxDesc)) { etch::box(to_cpp(*desc)); return; }
     EtchBoxDesc scratch{};
-    const EtchBoxDesc* d = resolve_c_desc(desc, &scratch, box_defaults, sizeof(LegacyBoxDefaults));
+    const EtchBoxDesc* d = resolve_c_desc(desc, &scratch, etch_box_desc_default);
     if (!d) return;
     etch::box(to_cpp(*d));
 }
