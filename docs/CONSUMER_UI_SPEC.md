@@ -1,6 +1,6 @@
 # Etch UI kernel specification
 
-The public headers are [etch.h](../include/etch/etch.h) and [etch_c.h](../include/etch/etch_c.h). Both define `ETCH_ABI_VERSION` as `2`.
+The public headers are [etch.h](../include/etch/etch.h) and [etch_c.h](../include/etch/etch_c.h). Both define `ETCH_ABI_VERSION` as `3`.
 See the [Inlay authoring specification](../../Inlay/docs/CONSUMER_UI_AUTHORING_SPEC.md) for TSX bindings.
 
 ---

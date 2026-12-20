@@ -11,6 +11,10 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-20
+
+Developer preview (`ETCH_ABI_VERSION = 3`). Rebuild native clients with the matching headers and library.
+
 - Rebuild C clients with the current header. The inline `etch_box_desc_default()` calls `etch_box_desc_init`. The old by-value export is gone. A zero `struct_size` now uses the current box layout, including explicit grid positions.
 - Keep measured columns separate from preset order and frozen-column settings. Failed declarations preserve the last successful layout. Nested tables retain their source widths across metadata growth.
 - Share column sizing between regular and merged tables. Center a revealed row using its content height and leave space for list padding.
@@ -25,8 +29,6 @@ only when an explicit release is cut.
 - `FrameTraceSample` reports elapsed time through `end_frame` in `update_cpu_us` and through submission in `frame_total_us`. Both fields appear in the C API and JSON traces.
 - `SliderDesc` and `EtchSliderDesc` accept hover and active colors, thumb borders, focus ring colors, and corner radii. The default slider keeps its capsule track and round thumb.
 - `render_window` and `etch_render_window` now distinguish failed, skipped and submitted frames. Rebuild clients and check for `Submitted` before acknowledging startup. Windows Vulkan defers the swapchain until the window is shown, including explicit renders while hidden.
-
-Rebuild native clients that use the changed descriptors or trace records.
 
 ## [0.3.0] - 2026-12-18
 

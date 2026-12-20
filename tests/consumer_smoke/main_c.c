@@ -10,7 +10,7 @@
 typedef char c_chk_prim[(sizeof(EtchPrim) == 64u) ? 1 : -1];
 
 int main(void) {
-    if (etch_abi_version() != ETCH_ABI_VERSION || ETCH_ABI_VERSION != 2u) return 1;
+    if (etch_abi_version() != ETCH_ABI_VERSION || ETCH_ABI_VERSION != 3u) return 1;
     if (etch_font_metrics(ETCH_FONT_SANS,14).ascent != 0) return 1;
 
     const EtchColor seed=etch_color_oklch(.6f,.15f,240.f,1.f);

@@ -2,7 +2,7 @@
 
 Compile `tests/consumer_smoke/main_c.c` with the header from the same source checkout. Link that object against an installed SDK and run `released_c_object`. The test covers only the calls the consumer makes. Match the target architecture, runtime library, and build configuration across both steps.
 
-Choose a checkout that targets ABI 2 and uses the inline `etch_box_desc_default()` helper. It calls `etch_box_desc_init` with the caller's descriptor size. An object that references the removed by-value `etch_box_desc_default` export will fail to link. Recompile that client with the current header before using the SDK.
+Choose a checkout that targets ABI 3 and uses the inline `etch_box_desc_default()` helper. It calls `etch_box_desc_init` with the caller's descriptor size. An object that references the removed by-value `etch_box_desc_default` export will fail to link. Recompile that client with the current header before using the SDK.
 
 Run these commands from the Etch repository root:
 

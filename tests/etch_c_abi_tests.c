@@ -1150,7 +1150,7 @@ static bool test_versioned_c_abi(EtchContext* ctx) {
         const EtchRect legacy = etch_element_bounds(etch_id("legacy_c_grid_cell"));
         if (placed.x != 30 || placed.y != 12 || legacy.x != 0 || legacy.y != 0 || legacy.h != 12) return false;
     }
-    if (etch_abi_version() != ETCH_ABI_VERSION || ETCH_ABI_VERSION != 2u) {
+    if (etch_abi_version() != ETCH_ABI_VERSION || ETCH_ABI_VERSION != 3u) {
         return false;
     }
     if (etch_context_desc_default().struct_size != (uint32_t)sizeof(EtchContextDesc) ||
@@ -1728,7 +1728,7 @@ static bool test_expressive_fx_c_abi(EtchContext* ctx) {
     return true;
 }
 
-typedef char c_chk_abi_version[(ETCH_ABI_VERSION == 2u) ? 1 : -1];
+typedef char c_chk_abi_version[(ETCH_ABI_VERSION == 3u) ? 1 : -1];
 typedef char c_chk_position_mode[(ETCH_POSITION_FLOW == 0 && ETCH_POSITION_ABSOLUTE == 1) ? 1 : -1];
 typedef char c_chk_insets[(ETCH_INSET_NONE == 0u && ETCH_INSET_LEFT == 1u &&
                            ETCH_INSET_TOP == 2u && ETCH_INSET_RIGHT == 4u &&

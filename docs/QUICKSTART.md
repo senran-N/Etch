@@ -65,7 +65,7 @@ project(hello_etch LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# For an installed SDK, replace add_subdirectory with find_package(Etch 0.3 CONFIG REQUIRED).
+# For an installed SDK, replace add_subdirectory with find_package(Etch 0.3.1 CONFIG REQUIRED).
 add_subdirectory(../Etch etch_build)
 
 add_executable(hello_etch main.cpp)
@@ -164,7 +164,7 @@ int main() {
 
 Include `<etch/etch_c.h>`. Its only dependencies are `<stdbool.h>`, `<stddef.h>`, and `<stdint.h>`. Use the descriptor defaults to populate `struct_size`.
 
-In ABI 2, `etch_box_desc_default()` is an inline helper. It calls `etch_box_desc_init(&d, (uint32_t)sizeof(d))`. Recompile clients that linked the old by-value export. For Rust, Zig, Go, or other FFI bindings, call `etch_box_desc_init` with a pointer and the size of your `EtchBoxDesc`.
+In ABI 3, `etch_box_desc_default()` is an inline helper. It calls `etch_box_desc_init(&d, (uint32_t)sizeof(d))`. Recompile clients that linked the old by-value export. For Rust, Zig, Go, or other FFI bindings, call `etch_box_desc_init` with a pointer and the size of your `EtchBoxDesc`.
 
 ```c
 #include <etch/etch_c.h>
