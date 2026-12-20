@@ -902,7 +902,9 @@ inline bool verify_hybrid_text_driver(const char* driver) noexcept {
             end_frame(c);
             check(render_headless_pixels(c, {
                 .frame_width = 160u, .frame_height = 80u,
-                .receive = [](const uint8_t*, uint32_t, uint32_t, uint32_t, void*) { return true; },
+                .receive = [](const uint8_t*, uint32_t, uint32_t, uint32_t, void* user) {
+                    return trace_sample_count(static_cast<Context*>(user)) > 0u;
+                }, .user_data = c,
             }), __LINE__);
         }
 

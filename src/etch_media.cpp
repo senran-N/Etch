@@ -14,7 +14,7 @@ struct VideoAudioQueue {
     SDL_AudioStream* stream;
     uint64_t written_us, deferred_us;
     uint32_t channels, sample_rate, output;
-    bool active, ended, absent, failed, audio_init, primed;
+    bool active, ended, failed, audio_init, primed;
     float rate, gain;
 };
 struct VideoSurface {
@@ -24,10 +24,12 @@ struct VideoSurface {
     VideoBackendVTable backend;
     MediaFrame frame;
     uint64_t position;
-    bool used_device, hidden;
+    bool used_device, hidden, no_audio_track;
 };
 
 namespace {
+void close_audio_queue(VideoAudioQueue& a) noexcept;
+
 uint32_t media_le(const uint8_t* p, unsigned bytes) noexcept {
     uint32_t v = 0;
     for (unsigned i = 0; i < bytes; ++i)
@@ -326,10 +328,12 @@ MediaFrame video_surface_frame(VideoSurface* s, uint64_t pos, bool visible) noex
     if (!s)
         return {};
     s->hidden = !visible;
-    if (!visible)
-        return {};
-    if (s->ctx->reduced_motion)
+    if (s->hidden || s->ctx->reduced_motion) {
+        close_audio_queue(s->audio);
+        if (s->hidden)
+            return {};
         pos = 0;
+    }
     s->position = pos;
     if (!s->frame.texture || pos < s->frame.starts_ms ||
         (s->frame.next_ms != UINT64_MAX && pos >= s->frame.next_ms)) {
@@ -406,17 +410,13 @@ VideoAudioState video_surface_audio(VideoSurface* s, const VideoAudioControl& c)
         c.position_ms > uint64_t(INT64_MAX) / 1000)
         return VideoAudioState::Error;
     auto& a = s->audio;
-    if (!c.playing || c.muted || !c.volume || s->ctx->reduced_motion) {
-        if (a.active && a.stream)
-            SDL_ClearAudioStream(a.stream);
-        if (a.failed)
-            close_audio_queue(a);
-        a.active = a.ended = false;
+    if (!c.playing || c.muted || !c.volume || s->hidden || s->ctx->reduced_motion) {
+        close_audio_queue(a);
         return VideoAudioState::Paused;
     }
     if (!s->backend.pcm)
         return VideoAudioState::Unsupported;
-    if (a.absent)
+    if (s->no_audio_track)
         return VideoAudioState::NoTrack;
     if (a.failed && !c.discontinuity)
         return VideoAudioState::Error;
@@ -475,7 +475,7 @@ VideoAudioState video_surface_audio(VideoSurface* s, const VideoAudioControl& c)
         if (result == VideoPcmRead::Again)
             break;
         if (result == VideoPcmRead::NoTrack) {
-            a.absent = true;
+            s->no_audio_track = true;
             return VideoAudioState::NoTrack;
         }
         if (result == VideoPcmRead::End) {

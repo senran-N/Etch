@@ -284,6 +284,77 @@ inline bool benchmark(etch::Context* ctx, const etch::NativeVideoDesc& desc) {
     return ok;
 }
 
+inline bool audio_lifecycle(etch::Context* ctx) {
+    using namespace etch;
+    if (SDL_WasInit(SDL_INIT_AUDIO) || !SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE))
+        return false;
+    struct PcmSource {
+        unsigned reads;
+        int64_t seek_us;
+    } source{};
+    VideoBackendVTable backend{};
+    backend.user_data = &source;
+    backend.acquire = [](void*, SDL_GPUDevice*, uint64_t, uint64_t, uint64_t*, uint64_t*, uint32_t*,
+                         uint32_t*) -> SDL_GPUTexture* { return nullptr; };
+    backend.pcm = [](void* user, int64_t seek_us, VideoPcm* packet) {
+        auto& pcm = *static_cast<PcmSource*>(user);
+        ++pcm.reads;
+        if (seek_us < 0)
+            return VideoPcmRead::Again;
+        pcm.seek_us = seek_us;
+        static constexpr float silence[800]{};
+        *packet = {silence, uint64_t(seek_us), 800, 1, 8000};
+        return VideoPcmRead::Data;
+    };
+    auto* video = create_video_surface(ctx, backend);
+    VideoAudioControl control{0, 1.f, 1.f, true, false, false, 0};
+    bool ok = video_surface_audio(video, control) == VideoAudioState::Active && SDL_WasInit(SDL_INIT_AUDIO);
+    const unsigned reads = source.reads;
+    video_surface_frame(video, 10, false);
+    ok &= !SDL_WasInit(SDL_INIT_AUDIO);
+    control.position_ms = 500;
+    ok &= video_surface_audio(video, control) == VideoAudioState::Paused && source.reads == reads &&
+          !SDL_WasInit(SDL_INIT_AUDIO);
+    video_surface_frame(video, 510);
+    control.position_ms = 510;
+    ok &= video_surface_audio(video, control) == VideoAudioState::Active && source.seek_us == 510000;
+    control.muted = true;
+    ok &= video_surface_audio(video, control) == VideoAudioState::Paused && !SDL_WasInit(SDL_INIT_AUDIO);
+    control.muted = false;
+    control.position_ms = 520;
+    ok &= video_surface_audio(video, control) == VideoAudioState::Active && source.seek_us == 520000;
+    control.playing = false;
+    ok &= video_surface_audio(video, control) == VideoAudioState::Paused && !SDL_WasInit(SDL_INIT_AUDIO);
+    control.playing = true;
+    ok &= video_surface_audio(video, control) == VideoAudioState::Active;
+    SystemPreferences prefs{};
+    prefs.reduced_motion = true;
+    set_system_preferences_override(ctx, &prefs);
+    apply_system_preferences(ctx);
+    video_surface_frame(video, 520);
+    ok &= !SDL_WasInit(SDL_INIT_AUDIO) && video_surface_audio(video, control) == VideoAudioState::Paused;
+    prefs.reduced_motion = false;
+    set_system_preferences_override(ctx, &prefs);
+    apply_system_preferences(ctx);
+    destroy_video_surface(video);
+    SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+
+    backend.pcm = [](void* user, int64_t, VideoPcm*) {
+        ++static_cast<PcmSource*>(user)->reads;
+        return VideoPcmRead::NoTrack;
+    };
+    video = create_video_surface(ctx, backend);
+    ok &= video_surface_audio(video, control) == VideoAudioState::NoTrack;
+    const unsigned probes = source.reads;
+    video_surface_frame(video, 520, false);
+    video_surface_frame(video, 520);
+    ok &= video_surface_audio(video, control) == VideoAudioState::NoTrack && source.reads == probes;
+    destroy_video_surface(video);
+    if (!ok)
+        std::printf("video audio lifecycle failed\n");
+    return ok;
+}
+
 inline bool run() {
     using namespace etch;
     auto* ctx = create_context({.headless = true});
@@ -294,6 +365,7 @@ inline bool run() {
     apply_system_preferences(ctx);
     bool ok = animation(ctx, gif, sizeof(gif), "gif");
     ok &= animation(ctx, webp, sizeof(webp), "webp");
+    ok &= audio_lifecycle(ctx);
     auto* cc = reinterpret_cast<EtchContext*>(ctx);
     auto ad = etch_animated_image_desc_default();
     auto* ca = etch_load_animated_image_memory(cc, gif, sizeof(gif), &ad);

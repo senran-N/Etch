@@ -4336,6 +4336,7 @@ bool render_headless_pixels(Context* ctx, const ReadPixelsDesc& desc) noexcept {
     if (!fence) {
         return false;
     }
+    record_headless_submit_stats(ctx, t0);
     const bool waited = SDL_WaitForGPUFences(ctx->device, true, &fence, 1u);
     SDL_ReleaseGPUFence(ctx->device, fence);
     if (!waited) {
@@ -4352,7 +4353,6 @@ bool render_headless_pixels(Context* ctx, const ReadPixelsDesc& desc) noexcept {
     SDL_UnmapGPUTransferBuffer(ctx->device, ctx->headless_dl_buf);
     ctx->readback_mapped = false;
 
-    record_headless_submit_stats(ctx, t0);
     return received;
 }
 
