@@ -1637,6 +1637,15 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                 verify(175,16,9,0,17);
                 verify(175,16,0,InputTitle,9);
                 verify(380,16,0,0,17);
+                // Lines start at different alignments and straddle the word and cache limits.
+                for (const uint32_t bytes : {7u,8u,9u,15u,16u,23u,80u,191u,192u,193u}) {
+                    std::memset(manuscript,'i',sizeof(manuscript)-1);
+                    for (uint32_t off=bytes;off<sizeof(manuscript)-1;off+=bytes+1u) manuscript[off]='\n';
+                    set_text_selection(field_id,bytes+1u,bytes+1u);
+                    verify(380,16,0,0,0);
+                    manuscript[bytes-1]='W';
+                    verify(380,16,0,0,0);
+                }
             }
             // 8. Round 2: TextInput atomic mention chip + pasted_image + global ui_zoom
             {

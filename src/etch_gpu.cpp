@@ -1094,6 +1094,18 @@ void configure_window_swapchain(Context* ctx, SDL_Window* window, bool secondary
     SDL_SetGPUSwapchainParameters(ctx->device, window, composition, mode);
 }
 
+// A hidden window may only need UI state (layout, input or scheduling).
+// On Windows a Vulkan swapchain claim can also start a D3D driver worker.
+// Explicit presentation always claims, including a first frame before show.
+bool defer_swapchain(const Context* ctx, SDL_Window* window) noexcept {
+#if defined(_WIN32)
+    return (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) &&
+           std::strcmp(gpu_driver_name(ctx), "vulkan") == 0;
+#else
+    (void)ctx; (void)window;
+    return false;
+#endif
+}
 bool claim_gpu_window(Context* ctx, SDL_Window* window) noexcept {
     const bool secondary = !is_mobile_platform() && ctx->window && window != ctx->window;
 #if defined(_WIN32)
@@ -1187,12 +1199,12 @@ void trim_memory(Context* ctx_arg, bool aggressive) noexcept {
     apply_pending_memory_trim(ctx);
 }
 
-bool claim_window_swapchain(Context* ctx, SDL_Window* win) noexcept {
+bool ensure_window_slot(Context* ctx, SDL_Window* win, bool present) noexcept {
     if (!win || ctx->app_lifecycle != AppLifecycleState::Foreground || !ensure_gpu_device(ctx)) {
         return false;
     }
     if (ClaimedWindowSlot* slot = find_claimed_slot(ctx, win)) {
-        if (slot->swapchain_claimed) return true;
+        if (slot->swapchain_claimed || (!present && defer_swapchain(ctx, win))) return true;
         if (!claim_gpu_window(ctx, win)) return false;
         slot->swapchain_claimed = true;
         sync_window_metrics_from_os(&slot->ui, win);
@@ -1225,7 +1237,8 @@ bool claim_window_swapchain(Context* ctx, SDL_Window* win) noexcept {
         std::free(allocated);
         return false;
     }
-    if (!claim_gpu_window(ctx, win)) {
+    const bool claim = present || !defer_swapchain(ctx, win);
+    if (claim && !claim_gpu_window(ctx, win)) {
         layout_engine_destroy(ui.layout); ui.layout = nullptr;
         ui.cached_hitbox_ranges.destroy();
         ui.hitboxes.destroy(); ui.pointer_over_ids.destroy(); subtree_cache_destroy_all(ui.subtree_cache);
@@ -1237,7 +1250,7 @@ bool claim_window_swapchain(Context* ctx, SDL_Window* win) noexcept {
     ++ctx->claimed_window_count;
     if (!ctx->window) ctx->window = win;
 
-    slot.swapchain_claimed = true;
+    slot.swapchain_claimed = claim;
 #if defined(__ANDROID__)
     mobile_android_attach_window(ctx, win);
 #elif defined(__APPLE__) && TARGET_OS_IPHONE
@@ -3845,7 +3858,7 @@ Context* create_context(const ContextDesc& desc) noexcept {
     }
 
     // Only allocate headless_ui lazily when no window is attached; windowed contexts own per-window
-    // UI state via claim_window_swapchain() and keep headless_ui null unless headless rendering is invoked.
+    // UI state via ensure_window_slot() and keep headless_ui null unless headless rendering is invoked.
     if (desc.window == nullptr) {
         ctx->active_ui = ensure_headless_ui(ctx);
         if (!ctx->active_ui) {
@@ -3862,7 +3875,7 @@ Context* create_context(const ContextDesc& desc) noexcept {
         if (!ensure_gpu_device(ctx)) { destroy_context(ctx); return nullptr; }
     }
 
-    if (desc.window && !claim_window_swapchain(ctx, desc.window)) {
+    if (desc.window && !ensure_window_slot(ctx, desc.window, false)) {
         destroy_context(ctx);
         return nullptr;
     }
@@ -3942,7 +3955,8 @@ bool recreate_gpu_device(Context* ctx, const char* driver) noexcept {
     for (uint32_t i = 0u; i < ctx->claimed_window_cap; ++i) {
         ClaimedWindowSlot* slot = ctx->claimed_windows[i];
         if (!slot || !slot->window) continue;
-        if (!claim_gpu_window(ctx, slot->window)) {
+        const bool claim = !defer_swapchain(ctx, slot->window);
+        if (claim && !claim_gpu_window(ctx, slot->window)) {
             for (uint32_t j = 0u; j < i; ++j) {
                 ClaimedWindowSlot* prev = ctx->claimed_windows[j];
                 if (prev && prev->swapchain_claimed) {
@@ -3954,7 +3968,7 @@ bool recreate_gpu_device(Context* ctx, const char* driver) noexcept {
             ctx->gpu_init_failed = true;
             return false;
         }
-        slot->swapchain_claimed = true;
+        slot->swapchain_claimed = claim;
         if (slot->ui.redraw_budget < 2u) {
             slot->ui.redraw_budget = 2u;
         }
@@ -4083,7 +4097,7 @@ bool render_window(Context* ctx, Color clear_color, SDL_Window* window_override)
     }
     SDL_Window* target_win = window_override ? window_override : (ctx->draw_list_window ? ctx->draw_list_window : ctx->window);
     if (ctx->in_frame || (ctx->draw_list_window && target_win != ctx->draw_list_window)) return false;
-    if (!target_win || !claim_window_swapchain(ctx, target_win)) {
+    if (!target_win || !ensure_window_slot(ctx, target_win, true)) {
         return false;
     }
     const bool is_secondary = (target_win != ctx->window && ctx->claimed_window_count > 1u);
@@ -4655,7 +4669,7 @@ void release_window_impl(Context* ctx, SDL_Window* window, bool destroying) noex
         }
         if (ctx->window == window) {
             ctx->window = fallback ? fallback->window : nullptr;
-            if (ctx->window && ctx->device) {
+            if (fallback && fallback->swapchain_claimed && ctx->device) {
                 configure_window_swapchain(ctx, ctx->window, false);
             }
         }

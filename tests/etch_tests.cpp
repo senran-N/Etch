@@ -37,6 +37,7 @@
 #include "checks_i18n.h"
 #include "checks_property_invariants.h"
 #include "etch_quad_vs_msl.h"
+namespace etch { bool verify_hidden_window_stress() noexcept; }
 #include "etch_quad_ps_msl.h"
 #include "etch_subpixel_vs_msl.h"
 #include "etch_subpixel_ps_msl.h"
@@ -1176,6 +1177,7 @@ int main(int argc,char** argv) {
         ensure_test_video();
         return finish_tests(headless && verify_mobile_window() && etch::verify_mobile_trim_and_slug_gpu() ? 0 : 1);
     }
+    if(argc==2 && std::strcmp(argv[1],"--suite=hidden_window_stress")==0) { ensure_test_video(); return finish_tests(etch::verify_hidden_window_stress() ? 0 : 1); }
     if(argc==2 && std::strcmp(argv[1],"--suite=command_chords")==0) { ensure_test_video(); return finish_tests(verify_command_chord_ownership() ? 0 : 1); }
     if(argc==2 && std::strcmp(argv[1],"--suite=stroke_icons_spans")==0) return finish_tests(stroke_icons_spans_regression() ? 0 : 1);
     if(argc==2 && std::strcmp(argv[1],"--suite=svg_c_abi")==0) { ensure_test_video(); return finish_tests(verify_svg_c_abi_gpu() ? 0 : 1); }

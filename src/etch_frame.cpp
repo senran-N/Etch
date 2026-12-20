@@ -1982,6 +1982,7 @@ void end_frame(Context* ctx_arg) noexcept {
     ctx->stats.ime_cursor_offset_win = ctx->active_ui->ime_cursor_offset_win;
     if (a11y_ok) os_a11y_notify_commit(ctx);
     a11y_finish_actions(ctx, a11y_ok);
+    ctx->trace_update_end_ticks = SDL_GetPerformanceCounter();
 }
 
 bool frame_in_progress(const Context* ctx) noexcept { return ctx && ctx->in_frame; }
@@ -2572,7 +2573,7 @@ void begin_window_frame(Context* ctx, SDL_Window* window, float dt) noexcept {
     begin_window_frame(ctx, window, WindowFrameDesc{.dt = dt});
 }
 void begin_window_frame(Context* ctx, SDL_Window* window, const WindowFrameDesc& desc) noexcept {
-    if (!ctx || !window || ctx->in_frame || !claim_window_swapchain(ctx, window)) return;
+    if (!ctx || !window || ctx->in_frame || !ensure_window_slot(ctx, window, false)) return;
     ctx->active_window = window; ctx->active_ui = window_ui(ctx, window);
     ctx->active_ui->min_dpi_scale = (desc.min_scale > 0.0f && std::isfinite(desc.min_scale)) ? desc.min_scale : 0.0f;
     sync_desktop_window(window, ctx);

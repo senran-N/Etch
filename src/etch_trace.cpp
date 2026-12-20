@@ -236,6 +236,7 @@ void trace_record_frame(Context* ctx) noexcept {
         reset_trace_frame_counters(ctx);
         return;
     }
+    const uint64_t now = SDL_GetPerformanceCounter();
     if (!ctx->trace_ring) {
         ctx->trace_ring = static_cast<FrameTraceRing*>(std::calloc(1u, sizeof(FrameTraceRing)));
         if (!ctx->trace_ring) {
@@ -276,6 +277,14 @@ void trace_record_frame(Context* ctx) noexcept {
     sample.prim_build_us = ctx->trace_prim_build_us;
     sample.gpu_upload_us = ctx->trace_gpu_upload_us;
     sample.gpu_submit_us = ctx->stats.gpu_submit_ms * 1000.0;
+    {
+        const uint64_t freq = SDL_GetPerformanceFrequency();
+        const double to_us = freq > 0u ? 1000000.0 / static_cast<double>(freq) : 0.0;
+        const uint64_t begin = ctx->trace_update_start_ticks;
+        const uint64_t end = ctx->trace_update_end_ticks ? ctx->trace_update_end_ticks : now;
+        sample.update_cpu_us = (begin && end >= begin) ? static_cast<double>(end - begin) * to_us : 0.0;
+        sample.frame_total_us = (begin && now >= begin) ? static_cast<double>(now - begin) * to_us : 0.0;
+    }
     sample.ui_draw_calls = ui_dc;
     sample.total_draw_calls = ui_dc + blur_draws + ctx->trace_filter_passes;
     sample.blur_passes = ctx->stats.blur_pass_count;
@@ -359,7 +368,7 @@ uint32_t trace_export_json(const Context* ctx, char* out_buf, uint32_t cap) noex
             sizeof(entry),
             "{\"reasons\":%u,\"source\":%u,\"handler\":%u,\"focus_before\":%u,\"focus_after\":%u,\"pointer_target\":%u,"
             "\"state_slot\":%u,\"binding\":%u,\"callbacks\":%u,\"state_writes\":%u,\"state_revision\":%llu,"
-            "\"frame\":%llu,\"layout_us\":%.2f,\"text_shape_us\":%.2f,\"gpu_upload_us\":%.2f,\"gpu_submit_us\":%.2f,"
+            "\"frame\":%llu,\"layout_us\":%.2f,\"text_shape_us\":%.2f,\"gpu_upload_us\":%.2f,\"gpu_submit_us\":%.2f,\"update_cpu_us\":%.2f,\"frame_total_us\":%.2f,"
             "\"ui_dc\":%u,\"total_dc\":%u,\"blur_passes\":%u,\"filter_passes\":%u,"
             "\"prims\":%u,\"shape_cache_hits\":%u,\"shape_cache_misses\":%u,"
             "\"working_set\":%llu,\"private_commit\":%llu,\"est_vram\":%llu}",
@@ -370,6 +379,8 @@ uint32_t trace_export_json(const Context* ctx, char* out_buf, uint32_t cap) noex
             finite(s.text_shape_us),
             finite(s.gpu_upload_us),
             finite(s.gpu_submit_us),
+            finite(s.update_cpu_us),
+            finite(s.frame_total_us),
             s.ui_draw_calls,
             s.total_draw_calls,
             s.blur_passes,

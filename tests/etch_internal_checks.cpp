@@ -97,6 +97,12 @@ bool verify_shader_surface_schedule(const ShaderSurfaceCreateDesc& code) noexcep
         begin_window_frame(ctx,hidden,1.f/60.f);
         expect(frame_in_progress(ctx) && eval_shader_surface(ctx,id,{.width=8,.height=8}),"bind to private window");
         end_window_frame(ctx);
+#if defined(_WIN32)
+        if (std::strcmp(gpu_driver_name(ctx), "vulkan") == 0) {
+            const auto* slot = find_claimed_slot(ctx, hidden);
+            expect(slot && !slot->swapchain_claimed, "hidden layout should not allocate a Vulkan swapchain");
+        }
+#endif
         poll(40,40,1,0,"hidden owner cannot schedule global wakeups");
         poll(40,40,1,0,"other window cannot schedule this surface",nullptr,false);
         begin_frame(ctx,{.viewport_w=16,.viewport_h=16});
@@ -1766,6 +1772,70 @@ bool verify_i18n_shaping_and_fallback_internal() noexcept {
         end_frame(ctx);
     }
 
+    // Compare each line against full cluster layout. An inset beyond the last
+    // character leaves every advance and shaping boundary unchanged.
+    {
+        begin_frame(ctx, {.viewport_w = 800u, .viewport_h = 400u});
+        constexpr uint32_t length = 10001u;
+        char text[length];
+        const WrappedInlineInset outside[] = {{length, 10.0f}};
+        auto* expected = ctx->frame_arena.alloc_uninit<WrappedSubline>(length);
+        if (!expected) fail("wrap_reference_storage");
+        auto compare = [&](float wrap, float spacing) noexcept {
+            if (!expected) return;
+            uint32_t count = 0u;
+            for_each_wrapped_subline(ctx, kFontSans, text, length, 16.f, spacing, false, 4u, wrap,
+                [&](const WrappedSubline& sub) noexcept {
+                    expected[count++] = sub;
+                    return true;
+                }, outside);
+            if (count < 4u || expected[count - 1u].end != length) fail("wrap_reference_coverage", count);
+            for (const uint32_t stop : {3u, count}) {
+                uint32_t seen = 0u;
+                for_each_wrapped_subline(ctx, kFontSans, text, length, 16.f, spacing, false, 4u, wrap,
+                    [&](const WrappedSubline& sub) noexcept {
+                        if (seen >= count || sub.sub_idx != seen || sub.start != expected[seen].start ||
+                            sub.end != expected[seen].end || sub.width_px != expected[seen].width_px) {
+                            fail("wrap_line_metrics", seen);
+                        }
+                        return ++seen != stop;
+                    });
+                if (seen != stop) fail("wrap_visitor_stop", seen);
+            }
+        };
+        std::memset(text, 'x', length);
+        text[0] = 'a';
+        compare(640.f, 0.f);
+        const TextInputHighlight bold{.byte_offset = length / 2u, .byte_length = 1u, .style = InputBold};
+        ctx->input_typography = {.text = {text, length}, .runs = {&bold, 1u}};
+        compare(640.f, 0.f);
+        ctx->input_typography = {};
+        constexpr char words[] = "AV To  xx/yy-zz ";
+        for (uint32_t i = 0; i < length; ++i) text[i] = words[i % (sizeof(words) - 1u)];
+        compare(253.f, 0.125f);
+        const TextInputHighlight first_v{.byte_offset = 1u, .byte_length = 1u, .style = InputBold};
+        ctx->input_typography = {.text = {text, length}, .runs = {&first_v, 1u}};
+        compare(253.f, 0.125f);
+        ctx->input_typography = {};
+        text[0] = '\t';
+        std::memcpy(text + 512, "ffi e\xCC\x81", 7u);
+        compare(480.f, -0.1f);
+        constexpr char paragraph[] = "清晨，河水从石桥下流过。";
+        uint32_t used = 0;
+        while (length - used >= sizeof(paragraph) - 1u) {
+            std::memcpy(text + used, paragraph, sizeof(paragraph) - 1u);
+            used += sizeof(paragraph) - 1u;
+        }
+        std::memset(text + used, 'x', length - used);
+        compare(537.f, 0.125f);
+        const TextInputHighlight spans[] = {{.byte_offset = 300, .byte_length = 30, .style = InputBold},
+            {.byte_offset = 4200, .byte_length = 63, .style = InputItalic}};
+        ctx->input_typography = {.text = {text, length}, .runs = spans};
+        compare(419.25f, -0.075f);
+        ctx->input_typography = {};
+        end_frame(ctx);
+    }
+
     // 6. Tier 1A audit regressions: POSIX C.UTF-8 normalization, BCP-47 script RTL,
     //    fallback_miss_cps + LayoutEngine text_cache invalidation, AsciiFastFont RTL guard,
     //    neutral line_is_base_rtl fallback, and extended Arabic punctuation.
@@ -2694,6 +2764,44 @@ bool verify_ime_clauses() noexcept {
     free_text_buffer(&buffer);
     destroy_context(ctx); set_current_context(nullptr);
     return ok;
+}
+
+// Repeat hidden-window layout, device recreation and explicit presentation.
+// On Windows Vulkan the hidden path must not claim a physical swapchain.
+bool verify_hidden_window_stress() noexcept {
+#if defined(_WIN32)
+    if (!SDL_WasInit(SDL_INIT_VIDEO) && !SDL_InitSubSystem(SDL_INIT_VIDEO)) return false;
+    const char* env = std::getenv("SDL_GPU_DRIVER");
+    const bool vulkan = env && std::strstr(env, "vulkan");
+    const char* driver = vulkan ? "vulkan" : "direct3d12";
+    bool ok = true;
+    constexpr uint32_t kIterations = 32u;
+    for (uint32_t i = 0; i < kIterations && ok; ++i) {
+        SDL_Window* a = SDL_CreateWindow("Etch stress A", 160, 120, SDL_WINDOW_HIDDEN);
+        SDL_Window* b = SDL_CreateWindow("Etch stress B", 160, 120, SDL_WINDOW_HIDDEN);
+        Context* ctx = (a && b) ? create_context({.window = a, .gpu_driver = driver}) : nullptr;
+        const auto physical = [&](SDL_Window* w) {
+            const auto* slot = ctx ? find_claimed_slot(ctx, w) : nullptr;
+            return slot && slot->swapchain_claimed;
+        };
+        if (!ctx) { ok = false; break; }
+        const bool expect_hidden = !vulkan;
+        ok = physical(a) == expect_hidden && claimed_window_count(ctx) == 1u;
+        begin_window_frame(ctx, b, 1.0f / 60.0f); end_window_frame(ctx);
+        ok = ok && physical(b) == expect_hidden && claimed_window_count(ctx) == 2u;
+        release_window(ctx, a);
+        ok = ok && physical(b) == expect_hidden && claimed_window_count(ctx) == 1u;
+        ok = ok && recreate_gpu_device(ctx, driver) && physical(b) == expect_hidden;
+        ok = ok && render_window(ctx, Color::rgb_hex(0x101820), b) && physical(b);
+        destroy_context(ctx);
+        SDL_DestroyWindow(a); SDL_DestroyWindow(b);
+        if (!ok) std::fprintf(stderr, "hidden_window_stress failed at iteration %u driver=%s\n", i, driver);
+    }
+    set_current_context(nullptr);
+    return ok;
+#else
+    return true;
+#endif
 }
 
 } // namespace etch

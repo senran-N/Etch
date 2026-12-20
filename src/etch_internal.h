@@ -1208,7 +1208,8 @@ struct ShapedGlyph {
     uint32_t glyph_id = 0;
     uint32_t cluster = 0;
     uint16_t font_slot = 0;
-    uint8_t is_rtl = 0;
+    uint8_t is_rtl : 1 = 0;
+    uint8_t unsafe_to_break : 1 = 0;
     uint8_t bidi_level = 0;
     uint32_t cluster_end = 0;
     float    x_advance_1px = 0.0f;
@@ -2039,6 +2040,7 @@ struct TableStackEntry {
     bool cell_layer = false;
     Color row_bg = {};
     bool row_open = false; bool cell_open = false;
+    bool span_cell_open = false;
 };
 struct ModalFocusScope {
     uint32_t id = 0;
@@ -3047,6 +3049,8 @@ struct Context {
     double trace_text_shape_us = 0.0;
     double trace_prim_build_us = 0.0;
     double trace_gpu_upload_us = 0.0;
+    uint64_t trace_update_start_ticks = 0u;
+    uint64_t trace_update_end_ticks = 0u;
     uint32_t trace_atlas_evictions = 0u;
     uint32_t trace_shape_hits = 0u;
     uint32_t trace_shape_misses = 0u;
@@ -3453,7 +3457,7 @@ const WindowUiState* window_ui(const Context* ctx, SDL_Window* window) noexcept;
 bool ensure_batch_cap_array(DrawBatch** batches, uint32_t* cap, uint32_t count) noexcept;
 bool ensure_batch_cap(Context* ctx) noexcept;
 bool reserve_focus(WindowUiState* ui) noexcept;
-bool claim_window_swapchain(Context* ctx, SDL_Window* win) noexcept;
+bool ensure_window_slot(Context* ctx, SDL_Window* win, bool present) noexcept;
 bool focus_scope_contains(const WindowUiState& ui, uint32_t scope) noexcept;
 bool state_map_init(StateMap* map, uint32_t capacity) noexcept;
 void state_map_destroy(StateMap* map) noexcept;
@@ -3732,6 +3736,29 @@ uint16_t resolve_font_slot_idx(FontAtlas* atlas, uint16_t font_id) noexcept;
 AsciiFastFont* ensure_ascii_fast_font(Context* ctx, uint16_t slot_idx, bool force_tnum = false) noexcept;
 AsciiFastFont* ascii_fast_font_for_run(Context* ctx, uint16_t slot_idx, const char* utf8, uint32_t byte_len, uint32_t ot_flags_override = UINT32_MAX) noexcept;
 int16_t ascii_fast_pair_kern(Context* ctx, uint16_t slot_idx, AsciiFastFont* af, uint8_t a, uint8_t b) noexcept;
+bool validate_ascii_run(Context* ctx, uint16_t slot, AsciiFastFont& af, const char* text, uint32_t len) noexcept;
+inline float ascii_advance_1px(const AsciiFastFont& af, float scale, const char* text, uint32_t i, uint32_t end) noexcept {
+    const auto a = text[i] - AsciiFastFont::kFirst;
+    if (af.has_kern_table && i + 1u < end) {
+        const auto k = af.pair_kern_fu[a][text[i + 1u] - AsciiFastFont::kFirst];
+        if (k) return static_cast<float>(af.adv_fu[a] + k) * scale;
+    }
+    return af.adv_1px[a];
+}
+// A single style span splits the paragraph into at most three runs. Kerning
+// stops at both style edges, even when the two faces resolve to the same slot.
+struct AsciiWrapStyle {
+    uint32_t start = 0, end = 0;
+    AsciiFastFont* font = nullptr;
+    float scale_1px = 0.f, size_scale = 1.f;
+
+    float advance(const AsciiFastFont& base, float scale, const char* text, uint32_t i, uint32_t limit) const noexcept {
+        if (i < start) limit = std::min(limit, start);
+        else if (i < end) return ascii_advance_1px(*font, scale_1px, text, i, std::min(limit, end)) * size_scale;
+        return ascii_advance_1px(base, scale, text, i, limit);
+    }
+};
+bool prepare_ascii_wrap_style(Context* ctx, uint16_t slot, AsciiFastFont& base, Str text, AsciiWrapStyle& style) noexcept;
 float scaled_font_span_px(Context* ctx, uint16_t font_id, float logical_font_px) noexcept;
 SlugColrLayers slug_get_colr_layers(const FontSlot& s, uint32_t glyph) noexcept;
 void ensure_system_fallbacks_loaded(FontAtlas* atlas) noexcept;

@@ -664,7 +664,16 @@ static InputLineEntry* input_line_lookup(Context* ctx,const char* s,uint32_t len
         if (span->byte_offset>offset || span->byte_offset+span->byte_length<offset+len) return nullptr;
         style=span->style;
     }
-    const uint64_t hash=hash_u64(fnv1a_64(s,len) ^ (uint64_t(style)<<32) ^ font);
+    // Mix whole words for the bucket index. A hit still compares every byte.
+    uint64_t h=len;
+    uint32_t pos=0;
+    for (;pos+8<=len;pos+=8) {
+        uint64_t word;
+        std::memcpy(&word,s+pos,8);
+        h=(h^word)*0x9E3779B185EBCA87ULL;
+    }
+    if (pos<len) h^=fnv1a_64(s+pos,len-pos);
+    const uint64_t hash=hash_u64(h ^ (uint64_t(style)<<32) ^ font);
     auto* group=entries.data+(uint32_t(hash)&(entries.count-4u));
     auto* oldest=group;
     const bool rtl=ctx->effective_layout_direction==LayoutDirection::Rtl;
@@ -683,6 +692,25 @@ static InputLineEntry* input_line_lookup(Context* ctx,const char* s,uint32_t len
     key.locale=ctx->active_locale_hash;key.tabs=tabs;key.font=font;key.style=style;
     key.size=size;key.spacing=spacing;key.wrap=wrap;key.length=uint8_t(len);key.rtl=rtl;
     return oldest;
+}
+// When a single shaping run covers the rest of a paragraph, several visual
+// rows can use its advances. Require an independent glyph per grapheme and
+// a stable LTR script at each break. Rewind scratch before calling visitors.
+static bool independent_wrap_run(const char* text, std::span<const ShapedGlyph> glyphs,
+        const uint32_t* ends, uint32_t count) noexcept {
+    if (glyphs.size() != count) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t at = i ? ends[i - 1u] : 0u;
+        const auto& g = glyphs[i];
+        if (g.cluster != at || g.cluster_end != ends[i] || g.bidi_level || g.is_rtl || g.unsafe_to_break) return false;
+        const uint32_t cp = utf8_decode_at(text, ends[i], at);
+        if ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z')) {
+            if (ends[i] != at + 1u) return false;
+        } else if (ends[i] != at + 3u || !((cp >= 0x4e00u && cp <= 0x9fffu) ||
+                   (cp >= 0x3400u && cp <= 0x4dbfu) || cp == 0x3001u || cp == 0x3002u ||
+                   cp == 0xff0cu || cp == 0xff01u || cp == 0xff1au || cp == 0xff1bu || cp == 0xff1fu)) return false;
+    }
+    return true;
 }
 void for_each_wrapped_subline_cb(
     Context* ctx,
@@ -752,11 +780,28 @@ void for_each_wrapped_subline_cb(
         ? (static_cast<float>(tab_width) * ctx->atlas.slots[slot_idx].space_advance_em * base_px + letter_spacing)
         : (static_cast<float>(tab_width) * cp_adv + letter_spacing);
 
+    constexpr uint32_t kRunSoftLimit = 2048u;
+    constexpr uint32_t kRunHardLimit = 16384u;
+    // Keep the short-line cache and context-dependent shaping on their usual paths.
+    AsciiFastFont* ascii = nullptr;
+    AsciiWrapStyle style{};
+    if (!fallback && len > InputLineEntry::max_bytes && insets.empty() &&
+        ctx->effective_layout_direction != LayoutDirection::Rtl) {
+        ascii = ascii_fast_font_for_run(ctx, slot_idx, s, len);
+        if (ascii && !ctx->input_typography.runs.empty() && (len > kRunHardLimit ||
+            !prepare_ascii_wrap_style(ctx, slot_idx, *ascii, {s, len}, style))) ascii = nullptr;
+    }
+    const uint32_t ascii_revision = ascii ? ctx->atlas.font_revision : 0u;
+    uint32_t validated = style.font ? len : 0u;
+    uint32_t scanned = 0u, space_end = 0u, ascii_start = 0u;
+
     uint32_t sub_start = 0u;
     uint32_t sub_idx = 0u;
     uint32_t sub_ins_start = 0u;
 
     while (sub_start < len) {
+        // A visitor can change the font scale and free the previous pair table.
+        if (ascii && ctx->atlas.font_revision != ascii_revision) ascii = nullptr;
         while (sub_ins_start < inset_count && insets[sub_ins_start].byte_offset < sub_start) {
             ++sub_ins_start;
         }
@@ -774,6 +819,7 @@ void for_each_wrapped_subline_cb(
         };
 
         uint32_t pos = sub_start;
+        uint32_t ascii_end = pos;
         float pen_x = 0.0f;
         uint32_t last_break_off = sub_start;
         float last_break_w = 0.0f;
@@ -782,6 +828,7 @@ void for_each_wrapped_subline_cb(
 
         while (pos < len) {
             if (s[pos] == '\t') {
+                ascii = nullptr;
                 const uint32_t g_end = pos + 1u;
                 const float ins_adv = consume_insets(pos, g_end, tab_w_px);
                 const float step_w = ins_adv + tab_w_px;
@@ -811,12 +858,45 @@ void for_each_wrapped_subline_cb(
                 continue;
             }
 
-            if (fallback) {
-                const uint32_t g_end = password
-                    ? utf8_next_boundary(s, len, pos)
-                    : utf8_next_grapheme(s, len, pos);
-                const uint32_t g_cps = password ? 1u : std::max(1u, count_utf8_cps(s + pos, g_end - pos));
-                const float g_adv = static_cast<float>(g_cps) * cp_adv + letter_spacing;
+            if (ascii && pos == ascii_end) {
+                // Validate only new bytes, including the pair across the old frontier
+                // and one byte beyond the run to rule out a combining mark there.
+                const uint32_t hard = pos + std::min(len - pos, kRunHardLimit);
+                const uint32_t through = hard + (hard < len);
+                if (validated < through) {
+                    const uint32_t start = validated ? validated - 1u : 0u;
+                    if (!validate_ascii_run(ctx, slot_idx, *ascii, s + start, through - start)) {
+                        ascii = nullptr;
+                        continue;
+                    }
+                    validated = through;
+                }
+                // Match the shaping chunks below, including kerning at the last
+                // space before the soft limit. Carry the scan across line breaks.
+                if (pos < ascii_start) { // A wide line can break in an earlier chunk.
+                    scanned = pos;
+                    space_end = pos;
+                }
+                ascii_start = pos;
+                const uint32_t soft = pos + std::min(len - pos, kRunSoftLimit);
+                while (scanned < hard && (scanned < soft || space_end <= pos)) {
+                    if (s[scanned++] == ' ') space_end = scanned;
+                }
+                const bool whole = memo && pos == 0u && len <= kRunSoftLimit;
+                ascii_end = !whole && len - pos >= kRunSoftLimit && space_end > pos ? space_end : scanned;
+            }
+            if (fallback || ascii) {
+                uint32_t g_end;
+                float g_adv;
+                if (ascii) {
+                    g_end = pos + 1u;
+                    const float scale = ctx->atlas.slots[slot_idx].scale_1px;
+                    g_adv = style.advance(*ascii, scale, s, pos, ascii_end) * base_px + letter_spacing;
+                } else {
+                    g_end = password ? utf8_next_boundary(s, len, pos) : utf8_next_grapheme(s, len, pos);
+                    const uint32_t g_cps = password ? 1u : std::max(1u, count_utf8_cps(s + pos, g_end - pos));
+                    g_adv = static_cast<float>(g_cps) * cp_adv + letter_spacing;
+                }
                 const float ins_adv = consume_insets(pos, g_end, g_adv);
                 const float step_w = ins_adv + g_adv;
                 const uint32_t cp = utf8_decode_at(s, len, pos);
@@ -854,8 +934,6 @@ void for_each_wrapped_subline_cb(
                 continue;
             }
 
-            constexpr uint32_t kRunSoftLimit = 2048u;
-            constexpr uint32_t kRunHardLimit = 16384u;
             uint32_t run_limit = len;
             if (ins_idx < inset_count) {
                 uint32_t next_ins = ins_idx;
@@ -970,6 +1048,12 @@ void for_each_wrapped_subline_cb(
                 gi = gi_end;
             }
 
+            const bool reuse = pos == sub_start && chunk_end == len && run_len > InputLineEntry::max_bytes &&
+                insets.empty() && !is_rtl && !ctx->input_typography.splice.length &&
+                ctx->effective_layout_direction != LayoutDirection::Rtl && independent_wrap_run(s + pos, glyphs, grp_end, ng);
+            // Bounded output batch. A full batch resumes at its last break.
+            WrappedSubline rows[64];
+            uint32_t row_count = 0;
             for (uint32_t k = 0u; k < ng; ++k) {
                 const uint32_t g_start = pos + ((k > 0u) ? grp_end[k - 1u] : 0u);
                 const uint32_t g_end = pos + grp_end[k];
@@ -988,11 +1072,17 @@ void for_each_wrapped_subline_cb(
                     }
                     const uint32_t brk = (last_break_off > sub_start) ? last_break_off : g_start;
                     const float brk_w = (last_break_off > sub_start) ? last_break_w : pen_x;
-                    ctx->frame_arena.rewind(run_mark);
-                    if (!emit(user_data, WrappedSubline{ sub_start, brk, sub_idx++, brk_w })) {
-                        return;
-                    }
+                    rows[row_count++] = {sub_start, brk, sub_idx++, brk_w};
                     sub_start = brk;
+                    // Common punctuation can inherit a different script when it
+                    // starts a run. Shape again from the actual break in that case.
+                    if (reuse && row_count < std::size(rows) && !is_kinsoku_no_start(utf8_decode_at(s, len, brk))) {
+                        pen_x = last_break_w = 0.f;
+                        last_break_off = brk;
+                        prev_was_ws = false;
+                        k = byte_to_grp[brk - pos] - 1u;
+                        continue;
+                    }
                     broken = true;
                     break;
                 }
@@ -1009,9 +1099,17 @@ void for_each_wrapped_subline_cb(
                 }
             }
             ctx->frame_arena.rewind(run_mark);
-            if (broken) {
-                break;
+            const auto revision = ctx->atlas.font_revision;
+            for (uint32_t i = 0; i < row_count; ++i) {
+                if (!emit(user_data, rows[i])) return;
+                if (ctx->atlas.font_revision != revision) {
+                    sub_start = rows[i].end;
+                    sub_idx = rows[i].sub_idx + 1u;
+                    broken = true;
+                    break;
+                }
             }
+            if (broken) break;
             pos = chunk_end;
         }
 
@@ -1636,10 +1734,8 @@ void measure_text_content_and_ime(
         uint32_t line_start = 0u;
         bool first_visual = true;
         for (;;) {
-            uint32_t line_end = line_start;
-            while (line_end < len && s[line_end] != '\n') {
-                ++line_end;
-            }
+            const auto* nl=static_cast<const char*>(std::memchr(s+line_start,'\n',len-line_start));
+            const uint32_t line_end=nl?uint32_t(nl-s):len;
             const uint32_t line_len = line_end - line_start;
             if (wrap_w <= 0.0f) {
                 if (!first_visual) {

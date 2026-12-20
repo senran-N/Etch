@@ -2495,7 +2495,15 @@ struct SliderDesc {
     bool* change_ended = nullptr; // optional single-frame pulse on commit
     float* upper_value = nullptr; // two independent stops on one rail; value is the lower endpoint
     Str lower_label = {}, upper_label = {};
-};
+    float track_radius_px = -1.0f; // negative keeps the capsule rail
+    float thumb_radius_px = -1.0f; // negative keeps the circular thumb
+    Color hover_fill_color = Color::theme_auto();
+    Color active_fill_color = Color::theme_auto();
+    Color hover_thumb_color = Color::theme_auto();
+    Color active_thumb_color = Color::theme_auto();
+    Color thumb_border_color = Color::theme_auto();
+    Color focus_ring_color = Color::theme_auto();
+    float thumb_border_width_px = 1.0f;};
 struct DragValueDesc {
     uint32_t id = 0; Str label = {}; float* value = nullptr; float min_value = -1e9f; float max_value = 1e9f;
     float speed = .1f; float step = 0; const char* format = "%.2f"; Sizing width = Sizing::fixed(110); float height_px = 26; bool disabled = false;
@@ -2701,6 +2709,25 @@ struct TableSelection {
     uint32_t word_count = 0;
 };
 bool table_row_selected(const TableSelection& selection, uint32_t row) noexcept;
+struct TableSpan {
+    uint32_t id = 0;
+    uint16_t row = 0, column = 0, row_span = 1, col_span = 1;
+};
+struct TableSpanCellDesc {
+    uint32_t index = 0; // Index into TableDesc::spans.
+    Padding padding = {};
+    float min_height = 0.0f;
+    Color background = {};
+    Color border_color = {};
+    float border_width = 0.0f;
+    Color hover_background = {};
+    bool clickable = false;
+};
+struct TableSpanCellInfo {
+    uint32_t id = 0;
+    uint16_t row = 0, column = 0, row_span = 1, col_span = 1;
+    bool hovered = false, pressed = false, clicked = false, double_clicked = false, right_clicked = false;
+};
 struct TableDesc {
     uint32_t id = 0; std::span<const TableColumnDesc> columns = {};
     uint32_t item_count = 0; float header_height_px = 30.0f; float row_height_px = 26.0f;
@@ -2717,10 +2744,16 @@ struct TableDesc {
     bool horizontal_scroll = true; bool keyboard_navigation = true;
     TableSelection selection = {};
     float scroll_fade_px = 0;
+    // Non-empty spans select the span-grid path: header cells and body cells are
+    // laid out together with colSpan/rowSpan support and internal header resize
+    // handles. Columns still supply track widths and resize constraints.
+    std::span<const TableSpan> spans = {};
+    uint32_t span_row_count = 0;
 };
 struct TableResult {
     VirtualListSlice slice = {}; uint32_t sort_column = 0;
     bool sort_descending = false; bool sort_changed = false;
+    bool opened = false; // Only pair a successful begin_table with end_table.
 };
 TableResult begin_table(const TableDesc& desc) noexcept;
 bool table_next_row(uint32_t* out_row_index = nullptr, Color row_bg_override = {}, Color row_border_override = {}) noexcept;
@@ -2743,6 +2776,12 @@ void table_set_frozen_columns(uint32_t table_id, uint32_t frozen_count) noexcept
 uint32_t table_frozen_columns(uint32_t table_id) noexcept;
 bool table_set_column_order(uint32_t table_id, std::span<const uint32_t> order) noexcept;
 uint32_t table_get_column_order(uint32_t table_id, uint32_t* out_order, uint32_t cap) noexcept;
+
+uint32_t table_span_cell_count() noexcept;
+bool table_span_cell_info(uint32_t index, TableSpanCellInfo* out) noexcept;
+TableSpanCellInfo table_begin_span_cell(const TableSpanCellDesc& desc) noexcept;
+void table_end_span_cell() noexcept;
+
 
 struct TreeNodeDesc {
     uint32_t id = 0; Str label = {}; uint16_t icon_id = kInvalidIcon;
@@ -2906,6 +2945,8 @@ struct FrameTraceSample {
     uint32_t reasons = 0, source = 0, handler = 0, focus_before = 0, focus_after = 0, pointer_target = 0;
     uint32_t state_slot = 0, binding = 0, callbacks = 0, state_writes = 0;
     uint64_t state_revision = 0;
+    double update_cpu_us = 0.0;
+    double frame_total_us = 0.0;
 };
 void set_trace_enabled(Context* ctx, bool enabled) noexcept;
 bool trace_enabled(const Context* ctx) noexcept;

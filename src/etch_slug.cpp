@@ -3084,7 +3084,8 @@ std::span<const ShapedGlyph> shape_directional_run(
                 .glyph_id = infos[i].codepoint,
                 .cluster = infos[i].cluster,
                 .font_slot = primary_slot,
-                .is_rtl = static_cast<uint8_t>(is_rtl),
+                .is_rtl = is_rtl,
+                .unsafe_to_break = (hb_glyph_info_get_glyph_flags(&infos[i]) & HB_GLYPH_FLAG_UNSAFE_TO_BREAK) != 0,
                 .cluster_end = item_end,
                 .x_advance_1px = static_cast<float>(pos[i].x_advance) * primary_scale_1px,
                 .x_offset_em = static_cast<float>(pos[i].x_offset),
@@ -3121,13 +3122,16 @@ std::span<const ShapedGlyph> shape_directional_run(
         return is_rtl ? (count - 1u - step) : step;
     };
 
+    bool primary_contextual = false;
     unsigned int step = 0u;
     while (step < count) {
         const uint32_t c_start = infos[logical_idx(step)].cluster;
         bool cluster_missing = false;
         unsigned int step_end = step;
         while (step_end < count && infos[logical_idx(step_end)].cluster == c_start) {
-            if (infos[logical_idx(step_end)].codepoint == 0u) {
+            const auto& info = infos[logical_idx(step_end)];
+            primary_contextual |= (hb_glyph_info_get_glyph_flags(&info) & HB_GLYPH_FLAG_UNSAFE_TO_BREAK) != 0;
+            if (info.codepoint == 0u) {
                 cluster_missing = true;
             }
             ++step_end;
@@ -3193,7 +3197,8 @@ std::span<const ShapedGlyph> shape_directional_run(
                 .glyph_id = sub_infos[j].codepoint,
                 .cluster = sub_infos[j].cluster,
                 .font_slot = sr.slot_idx,
-                .is_rtl = static_cast<uint8_t>(is_rtl),
+                .is_rtl = is_rtl,
+                .unsafe_to_break = primary_contextual || (hb_glyph_info_get_glyph_flags(&sub_infos[j]) & HB_GLYPH_FLAG_UNSAFE_TO_BREAK) != 0,
                 .cluster_end = sr.byte_end,
                 .x_advance_1px = static_cast<float>(sub_pos[j].x_advance) * slot.scale_1px,
                 .x_offset_em = static_cast<float>(sub_pos[j].x_offset),

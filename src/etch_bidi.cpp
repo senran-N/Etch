@@ -624,6 +624,29 @@ AsciiFastFont* ascii_fast_font_for_run(Context* ctx, uint16_t slot_idx, const ch
     return af;
 }
 
+// A validated run has one glyph per byte. Only its right neighbour can
+// affect a glyph's advance, so every substring can use the same pair table.
+bool validate_ascii_run(Context* ctx, uint16_t slot, AsciiFastFont& af, const char* text, uint32_t len) noexcept {
+    AsciiCharClass prev = AsciiCharClass::Unsupported;
+    uint8_t a = 0u;
+    for (uint32_t i = 0; i < len; ++i) {
+        const uint32_t c = static_cast<uint8_t>(text[i]) - AsciiFastFont::kFirst;
+        if (c >= AsciiFastFont::kCount) return false;
+        const auto cls = af.char_class[c];
+        if (cls == AsciiCharClass::Unsupported ||
+            (prev == AsciiCharClass::LigatureMember && cls == AsciiCharClass::LigatureMember)) return false;
+        const auto b = static_cast<uint8_t>(c);
+        if (i && af.has_kern_table) {
+            int16_t k = af.pair_kern_fu[a][b];
+            if (k == AsciiFastFont::kPairUnknown) k = ascii_fast_pair_kern(ctx, slot, &af, a, b);
+            if (k == AsciiFastFont::kPairComplex) return false;
+        }
+        prev = cls;
+        a = b;
+    }
+    return true;
+}
+
 // The shaping input is either a slice of the live edit buffer, its frame copy,
 // or the current line with IME text spliced in. Never style unrelated labels.
 static uint32_t input_run_start(const InputTypography& t, const char* p, uint32_t n, bool& spliced) noexcept {
@@ -633,6 +656,49 @@ static uint32_t input_run_start(const InputTypography& t, const char* p, uint32_
     spliced = within(t.splice);
     if (spliced) return t.line + uint32_t(p - t.splice.chars);
     return within(t.text) ? uint32_t(p - t.text.chars) : UINT32_MAX;
+}
+
+static uint16_t input_style_font(uint16_t font, uint16_t style) noexcept {
+    return style & InputCode ? kFontMono : style & InputItalic ? kFontItalic :
+        style & (InputBold|InputHeading|InputTitle) ? kFontBold : font;
+}
+
+// Styled input normally goes straight to HarfBuzz. Require the actual shaped
+// paragraph to agree with both fast fonts before reusing their pair tables.
+bool prepare_ascii_wrap_style(Context* ctx, uint16_t slot, AsciiFastFont& base, Str text, AsciiWrapStyle& style) noexcept {
+    const auto& typography = ctx->input_typography;
+    bool spliced = false;
+    const uint32_t start = input_run_start(typography, text.chars, text.length, spliced);
+    if (spliced) return false;
+    if (start == UINT32_MAX) return true;
+    const auto* run = input_style_at_or_after(typography, start);
+    if (!run || run->byte_offset >= start + text.length) return true;
+    const uint32_t end = run->byte_offset + run->byte_length;
+    const auto* next = input_style_at_or_after(typography, end);
+    if ((next && next->byte_offset < start + text.length) || (run->style & InputObject)) return false;
+    if (!validate_ascii_run(ctx, slot, base, text.chars, text.length)) return false;
+
+    style.start = std::max(start, run->byte_offset) - start;
+    style.end = std::min(end - start, text.length);
+    style.size_scale = input_style_scale(run->style);
+    const uint16_t face = resolve_font_slot_idx(&ctx->atlas, input_style_font(slot, run->style));
+    style.font = ascii_fast_font_for_run(ctx, face, text.chars + style.start, style.end - style.start);
+    if (!style.font || !validate_ascii_run(ctx, face, *style.font, text.chars + style.start, style.end - style.start)) return false;
+    style.scale_1px = ctx->atlas.slots[face].scale_1px;
+    const float scale = ctx->atlas.slots[slot].scale_1px;
+    const size_t mark = ctx->frame_arena.mark();
+    const auto glyphs = shape_utf8_run(ctx, slot, text.chars, text.length);
+    bool match = glyphs.size() == text.length;
+    for (uint32_t i = 0; match && i < text.length; ++i) {
+        const auto& g = glyphs[i];
+        const bool styled = i >= style.start && i < style.end;
+        const auto& font = styled ? *style.font : base;
+        match = g.cluster == i && g.cluster_end == i + 1u && !g.bidi_level && g.x_offset_em == 0.f && g.y_offset_em == 0.f &&
+            g.font_slot == (styled ? face : slot) && g.glyph_id == font.glyph_id[text.chars[i] - AsciiFastFont::kFirst] &&
+            g.x_advance_1px == style.advance(base, scale, text.chars, i, text.length);
+    }
+    ctx->frame_arena.rewind(mark);
+    return match;
 }
 
 static std::span<const ShapedGlyph> shape_input_runs(Context* ctx, uint16_t font, const char* text,
@@ -681,8 +747,7 @@ static std::span<const ShapedGlyph> shape_input_runs(Context* ctx, uint16_t font
                 }
             }
             if (end<=at) return {};
-            const uint16_t face = style & InputCode ? kFontMono : style & InputItalic ? kFontItalic :
-                style & (InputBold|InputHeading|InputTitle) ? kFontBold : font;
+            const uint16_t face = input_style_font(font, style);
             auto* piece = ctx->frame_arena.alloc<Piece>();
             if (!piece) return {};
             piece->glyphs = shape_directional_run(ctx,face,text,length,nullptr,
@@ -736,54 +801,22 @@ std::span<const ShapedGlyph> shape_utf8_run(Context* ctx, uint16_t font_id, cons
     };
     const uint16_t slot = resolve_font_slot_idx(&ctx->atlas, font_id);
     const uint8_t base_rtl = (ctx->effective_layout_direction == LayoutDirection::Rtl) ? 1u : 0u;
-    if (AsciiFastFont* af = ascii_fast_font_for_run(ctx, slot, utf8, byte_len)) {
-        bool ok = true;
-        AsciiCharClass prev_cls = AsciiCharClass::Unsupported;
-        for (uint32_t i = 0u; i < byte_len; ++i) {
-            const uint32_t c = static_cast<uint8_t>(utf8[i]) - AsciiFastFont::kFirst;
-            if (c >= AsciiFastFont::kCount) { ok = false; break; }
-            const AsciiCharClass cls = af->char_class[c];
-            if (cls == AsciiCharClass::Unsupported ||
-                (prev_cls == AsciiCharClass::LigatureMember && cls == AsciiCharClass::LigatureMember)) {
-                ok = false;
-                break;
+    if (AsciiFastFont* af = ascii_fast_font_for_run(ctx, slot, utf8, byte_len);
+        af && validate_ascii_run(ctx, slot, *af, utf8, byte_len)) {
+        if (auto* out = ctx->frame_arena.alloc_uninit<ShapedGlyph>(byte_len)) {
+            const float scale = ctx->atlas.slots[slot].scale_1px;
+            for (uint32_t i = 0u; i < byte_len; ++i) {
+                out[i] = ShapedGlyph{
+                    .glyph_id = af->glyph_id[utf8[i] - AsciiFastFont::kFirst],
+                    .cluster = i,
+                    .font_slot = slot,
+                    .cluster_end = i + 1u,
+                    .x_advance_1px = ascii_advance_1px(*af, scale, utf8, i, byte_len),
+                };
             }
-            prev_cls = cls;
-        }
-        if (ok) {
-            const size_t mark = ctx->frame_arena.mark();
-            ShapedGlyph* out = ctx->frame_arena.alloc_uninit<ShapedGlyph>(byte_len);
-            if (out) {
-                const float scale_1px = ctx->atlas.slots[slot].scale_1px;
-                const bool has_kern = af->has_kern_table != 0u;
-                for (uint32_t i = 0u; i < byte_len; ++i) {
-                    const uint8_t a = static_cast<uint8_t>(static_cast<uint8_t>(utf8[i]) - AsciiFastFont::kFirst);
-                    float adv_1px = af->adv_1px[a];
-                    if (has_kern && i + 1u < byte_len) {
-                        const uint8_t b = static_cast<uint8_t>(static_cast<uint8_t>(utf8[i + 1u]) - AsciiFastFont::kFirst);
-                        int16_t k = af->pair_kern_fu[a][b];
-                        if (k == AsciiFastFont::kPairUnknown) k = ascii_fast_pair_kern(ctx, slot, af, a, b);
-                        if (k == AsciiFastFont::kPairComplex) { ok = false; break; }
-                        if (k != 0) adv_1px = static_cast<float>(af->adv_fu[a] + k) * scale_1px;
-                    }
-                    out[i] = ShapedGlyph{
-                        .glyph_id = af->glyph_id[a],
-                        .cluster = i,
-                        .font_slot = slot,
-                        .is_rtl = 0u,
-                        .cluster_end = i + 1u,
-                        .x_advance_1px = adv_1px,
-                        .x_offset_em = 0.0f,
-                        .y_offset_em = 0.0f,
-                    };
-                }
-                if (ok) {
-                    if (tracing) ++ctx->trace_shape_hits;
-                    record_shape_time();
-                    return {out, byte_len};
-                }
-                ctx->frame_arena.rewind(mark);
-            }
+            if (tracing) ++ctx->trace_shape_hits;
+            record_shape_time();
+            return {out, byte_len};
         }
     }
     if (byte_len <= 1024u && shape_cache_ensure(ctx)) {

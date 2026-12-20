@@ -907,7 +907,10 @@ ETCH_API EtchSliderDesc etch_slider_desc_default(void) {
             from_cpp(d.width), d.height_px, d.disabled, from_cpp(d.background),
             from_cpp(d.fill_color), from_cpp(d.text_color), static_cast<EtchSliderStyle>(d.style),
             from_cpp(d.track_color), from_cpp(d.thumb_color), d.track_height_px,
-            d.thumb_size_px, d.show_value, d.vertical, d.change_ended, d.upper_value, from_cpp(d.lower_label), from_cpp(d.upper_label)};
+            d.thumb_size_px, d.show_value, d.vertical, d.change_ended, d.upper_value, from_cpp(d.lower_label), from_cpp(d.upper_label),
+            from_cpp(d.hover_fill_color), from_cpp(d.active_fill_color), from_cpp(d.hover_thumb_color),
+            from_cpp(d.active_thumb_color), from_cpp(d.thumb_border_color), from_cpp(d.focus_ring_color),
+            d.thumb_border_width_px, d.track_radius_px, d.thumb_radius_px};
 }
 
 ETCH_API EtchDragValueDesc etch_drag_value_desc_default(void) {
@@ -1014,7 +1017,13 @@ ETCH_API EtchTableDesc etch_table_desc_default(void) {
             d.overscan_rows, d.default_sort_column, d.default_sort_descending, d.cell_padding_x,
             from_cpp(d.width), from_cpp(d.height), from_cpp(d.padding), from_cpp(d.background),
             from_cpp(d.header_background), from_cpp(d.zebra_color), from_cpp(d.hover_row_color),
-            from_cpp(d.border_color), d.border_width, from_cpp(d.radius), d.show_scrollbar, d.show_column_lines, d.header_font_size_px, from_cpp(d.selected_row_color),d.horizontal_scroll,d.keyboard_navigation,{d.selection.focused_row,d.selection.anchor_row,d.selection.selected_words,d.selection.word_count},d.scroll_fade_px};
+            from_cpp(d.border_color), d.border_width, from_cpp(d.radius), d.show_scrollbar, d.show_column_lines, d.header_font_size_px, from_cpp(d.selected_row_color),d.horizontal_scroll,d.keyboard_navigation,{d.selection.focused_row,d.selection.anchor_row,d.selection.selected_words,d.selection.word_count},d.scroll_fade_px, nullptr, 0u, 0u};
+}
+
+ETCH_API EtchTableSpanCellDesc etch_table_span_cell_desc_default(void) {
+    const etch::TableSpanCellDesc d{};
+    return {sizeof(EtchTableSpanCellDesc), d.index, from_cpp(d.padding), d.min_height,
+            from_cpp(d.background), from_cpp(d.border_color), d.border_width, from_cpp(d.hover_background), d.clickable};
 }
 
 ETCH_API EtchTreeNodeDesc etch_tree_node_desc_default(void) {
@@ -1243,7 +1252,7 @@ ETCH_API bool etch_trace_get_sample(const EtchContext* ctx, uint32_t index, Etch
                    s.atlas_evictions, s.shape_cache_hits, s.shape_cache_misses,
                    s.working_set_bytes, s.private_commit_bytes, s.estimated_vram_bytes,
                    s.reasons, s.source, s.handler, s.focus_before, s.focus_after, s.pointer_target,
-                   s.state_slot, s.binding, s.callbacks, s.state_writes, s.state_revision};
+                   s.state_slot, s.binding, s.callbacks, s.state_writes, s.state_revision, s.update_cpu_us, s.frame_total_us};
     return true;
 }
 ETCH_API void etch_trace_cause(EtchContext* ctx, uint32_t reasons, uint32_t source, uint32_t handler) {
@@ -2784,7 +2793,10 @@ ETCH_API bool etch_slider(const EtchSliderDesc* desc) {
                          desc->disabled, to_cpp(desc->background), to_cpp(desc->fill_color),
                          to_cpp(desc->text_color), static_cast<etch::SliderStyle>(desc->style),
                          to_cpp(desc->track_color), to_cpp(desc->thumb_color), desc->track_height_px,
-                         desc->thumb_size_px, desc->show_value, desc->vertical, desc->change_ended, desc->upper_value, to_cpp(desc->lower_label), to_cpp(desc->upper_label)});
+                         desc->thumb_size_px, desc->show_value, desc->vertical, desc->change_ended, desc->upper_value, to_cpp(desc->lower_label), to_cpp(desc->upper_label),
+                         desc->track_radius_px, desc->thumb_radius_px, to_cpp(desc->hover_fill_color), to_cpp(desc->active_fill_color),
+                         to_cpp(desc->hover_thumb_color), to_cpp(desc->active_thumb_color), to_cpp(desc->thumb_border_color),
+                         to_cpp(desc->focus_ring_color), desc->thumb_border_width_px});
 }
 ETCH_API bool etch_drag_value(const EtchDragValueDesc* desc) {
     if (!desc) return false;
@@ -3243,7 +3255,7 @@ ETCH_API EtchTableResult etch_begin_table(const EtchTableDesc* desc) {
     if (!desc) return {};
     EtchTableDesc scratch{};
     const EtchTableDesc* d = resolve_c_desc(desc, &scratch, etch_table_desc_default);
-    if (!d) return {};
+    if (!d || (d->span_count && !d->spans)) return {};
     const etch::TableResult r = etch::begin_table({
         d->id,
         convert_frame_span<etch::TableColumnDesc, EtchTableColumnDesc>(d->columns, d->column_count, to_cpp),
@@ -3251,8 +3263,9 @@ ETCH_API EtchTableResult etch_begin_table(const EtchTableDesc* desc) {
         d->overscan_rows, d->default_sort_column, d->default_sort_descending, d->cell_padding_x,
         to_cpp(d->width), to_cpp(d->height), to_cpp(d->padding), to_cpp(d->background),
         to_cpp(d->header_background), to_cpp(d->zebra_color), to_cpp(d->hover_row_color),
-        to_cpp(d->border_color), d->border_width, to_cpp(d->radius), d->show_scrollbar, d->show_column_lines, d->header_font_size_px, to_cpp(d->selected_row_color),d->horizontal_scroll,d->keyboard_navigation,{d->selection.focused_row,d->selection.anchor_row,d->selection.selected_words,d->selection.word_count},d->scroll_fade_px});
-    return {from_cpp(r.slice), r.sort_column, r.sort_descending, r.sort_changed};
+        to_cpp(d->border_color), d->border_width, to_cpp(d->radius), d->show_scrollbar, d->show_column_lines, d->header_font_size_px, to_cpp(d->selected_row_color),d->horizontal_scroll,d->keyboard_navigation,{d->selection.focused_row,d->selection.anchor_row,d->selection.selected_words,d->selection.word_count},d->scroll_fade_px,
+        view_compatible_span<etch::TableSpan, EtchTableSpan>(d->spans, d->span_count), d->span_row_count});
+    return {from_cpp(r.slice), r.sort_column, r.sort_descending, r.sort_changed, r.opened};
 }
 ETCH_API bool etch_table_next_row(uint32_t* out_row_index, EtchColor row_bg_override, EtchColor row_border_override) {
     return etch::table_next_row(out_row_index, to_cpp(row_bg_override), to_cpp(row_border_override));
@@ -3284,6 +3297,26 @@ ETCH_API bool etch_table_set_column_order(uint32_t table_id, const uint32_t* ord
 ETCH_API uint32_t etch_table_get_column_order(uint32_t table_id, uint32_t* out_order, uint32_t cap) {
     return etch::table_get_column_order(table_id, out_order, cap);
 }
+
+ETCH_API uint32_t etch_table_span_cell_count(void) { return etch::table_span_cell_count(); }
+ETCH_API bool etch_table_span_cell_info(uint32_t index, EtchTableSpanCellInfo* out) {
+    etch::TableSpanCellInfo info{};
+    if (!out || !etch::table_span_cell_info(index, &info)) return false;
+    *out = {info.id, info.row, info.column, info.row_span, info.col_span,
+                     info.hovered, info.pressed, info.clicked, info.double_clicked, info.right_clicked};
+    return true;
+}
+ETCH_API EtchTableSpanCellInfo etch_table_begin_span_cell(const EtchTableSpanCellDesc* desc) {
+    EtchTableSpanCellDesc scratch{};
+    if (!desc || !(desc = resolve_c_desc(desc, &scratch, etch_table_span_cell_desc_default))) return {};
+    const etch::TableSpanCellDesc d{desc->index,
+        to_cpp(desc->padding), desc->min_height, to_cpp(desc->background), to_cpp(desc->border_color),
+        desc->border_width, to_cpp(desc->hover_background), desc->clickable};
+    const etch::TableSpanCellInfo info = etch::table_begin_span_cell(d);
+    return {info.id, info.row, info.column, info.row_span, info.col_span,
+            info.hovered, info.pressed, info.clicked, info.double_clicked, info.right_clicked};
+}
+ETCH_API void etch_table_end_span_cell(void) { etch::table_end_span_cell(); }
 
 ETCH_API EtchTreeNodeResult etch_begin_tree_node(const EtchTreeNodeDesc* desc) {
     return etch_begin_tree_node_ex(desc, false);

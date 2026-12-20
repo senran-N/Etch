@@ -69,6 +69,15 @@ struct SliderTrackOpts {
     bool vertical = false;
     float* upper = nullptr;
     Str lower_label{}, upper_label{};
+    float track_radius_px = -1.0f;
+    float thumb_radius_px = -1.0f;
+    Color hover_fill_color = Color::theme_auto();
+    Color active_fill_color = Color::theme_auto();
+    Color hover_thumb_color = Color::theme_auto();
+    Color active_thumb_color = Color::theme_auto();
+    Color thumb_border_color = Color::theme_auto();
+    Color focus_ring_color = Color::theme_auto();
+    float thumb_border_width_px = 1.0f;
 };
 uint32_t thumb_id(uint32_t id, bool upper) noexcept { return id_index(id, upper ? 0x5172u : 0x5171u); }
 struct SliderRail { float start, travel; };
@@ -253,12 +262,20 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
         const float track_h = (std::isfinite(track_opts->track_height_px) && track_opts->track_height_px > 0.0f) ? track_opts->track_height_px : 4.0f;
         const Color track_col = resolve_theme_color(track_opts->track_color, thm.surface_control);
         const Color thumb_base = resolve_theme_color(track_opts->thumb_color, Color::white());
-        const Color thumb_col = disabled ? Color::lerp_oklab(thumb_base, thm.surface_disabled, 0.4f) : thumb_base;
+        const Color hover_thumb_base = resolve_theme_color(track_opts->hover_thumb_color, thumb_base);
+        const Color active_thumb_base = resolve_theme_color(track_opts->active_thumb_color, hover_thumb_base);
+        const Color fill_hover = resolve_theme_color(track_opts->hover_fill_color, fill);
+        const Color fill_active = resolve_theme_color(track_opts->active_fill_color, fill_hover);
         const Color val_col = disabled ? thm.text_disabled : thm.text_muted;
         const bool has_label = (label.chars != nullptr && label.length > 0u);
         const bool has_header = header;
         const bool hov = ui.pointer_state.kind != PointerKind::Touch && !disabled && hovered(id);
         const bool prs = !disabled && (pressed(id) || active(id));
+        const Color selected_col = disabled ? thm.surface_disabled : prs ? fill_active : hov ? fill_hover : fill;
+        const Color thumb_col = disabled ? Color::lerp_oklab(thumb_base, thm.surface_disabled, 0.4f)
+            : prs ? active_thumb_base : hov ? hover_thumb_base : thumb_base;
+        const float thumb_border_w = std::isfinite(track_opts->thumb_border_width_px)
+            ? std::fmax(0.0f, std::fmin(thumb_sz * .5f, track_opts->thumb_border_width_px)) : 1.0f;
         if (hov || prs) set_cursor(Cursor::Hand);
 
         const float thumb_scale = hover_scale - .16f * feedback.press;
@@ -310,6 +327,9 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
             float track_h;
             float thumb_sz;
             float thumb_scale;
+            float track_radius;
+            float thumb_radius;
+            float thumb_border_w;
             Color track_col;
             Color fill_col;
             Color thumb_col;
@@ -323,17 +343,26 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
         if (auto* paint = ctx->frame_arena.alloc<TrackPaint>()) {
             Color sh = thm.shadow;
             sh.a = disabled ? static_cast<uint8_t>(sh.a / 3u) : static_cast<uint8_t>(std::min<uint32_t>(105u, sh.a));
-            Color fc = thm.focus_ring;
-            fc.a = 90u;
+            Color focus_default = thm.focus_ring;
+            focus_default.a = 90u;
+            const Color fc = resolve_theme_color(track_opts->focus_ring_color, focus_default);
+            const Color border_col = resolve_theme_color(track_opts->thumb_border_color, thm.border_control);
+            const float track_radius = (std::isfinite(track_opts->track_radius_px) && track_opts->track_radius_px >= 0.f)
+                ? std::fmin(track_h * .5f, track_opts->track_radius_px) : track_h * .5f;
+            const float thumb_radius = (std::isfinite(track_opts->thumb_radius_px) && track_opts->thumb_radius_px >= 0.f)
+                ? track_opts->thumb_radius_px : -1.f;
             *paint = TrackPaint{
                 .fraction = fraction(*lower), .upper_fraction = upper ? fraction(*upper) : -1.f,
                 .track_h = track_h,
                 .thumb_sz = thumb_sz,
                 .thumb_scale = thumb_scale,
+                .track_radius = track_radius,
+                .thumb_radius = thumb_radius,
+                .thumb_border_w = thumb_border_w,
                 .track_col = track_col,
-                .fill_col = disabled ? thm.surface_disabled : fill,
+                .fill_col = selected_col,
                 .thumb_col = thumb_col,
-                .thumb_border = thm.border_control,
+                .thumb_border = border_col,
                 .shadow_col = sh,
                 .focus_col = fc,
                 .show_focus = !disabled && focused(lower_id), .upper_focus = upper && !disabled && focused(upper_id),
@@ -348,7 +377,7 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
                 const float pos = rail.start + p.fraction * rail.travel;
                 const float cx = p.vertical ? tr.w * .5f : pos;
                 const float cy = p.vertical ? pos : tr.h * .5f;
-                const Corners tr_rad = Corners::all(p.track_h * 0.5f);
+                const Corners tr_rad = Corners::all(p.track_radius);
                 const Rect track = p.vertical ? Rect{cx - p.track_h * .5f, 0.f, p.track_h, tr.h}
                                               : Rect{0.f, cy - p.track_h * .5f, tr.w, p.track_h};
                 draw_rect({.rect=track, .fill=p.track_col, .radius=tr_rad});
@@ -374,18 +403,18 @@ bool desktop_number(uint32_t id, Str label, float* value, float lo, float hi, fl
                         draw_rect({
                             .rect = {tx - ring_d * 0.5f, ty - ring_d * 0.5f, ring_d, ring_d},
                             .fill = p.focus_col,
-                            .radius = Corners::all(ring_d * 0.5f),
+                            .radius = Corners::all(p.thumb_radius >= 0.f ? std::fmin(ring_d * .5f, p.thumb_radius + 3.f) : ring_d * 0.5f),
                         });
                     }
                     const Rect thumb_rect = {tx - eff_thumb * 0.5f, ty - eff_thumb * 0.5f, eff_thumb, eff_thumb};
-                    const Corners thumb_rad = Corners::all(eff_thumb * 0.5f);
+                    const Corners thumb_rad = Corners::all(p.thumb_radius >= 0.f ? std::fmin(eff_thumb * 0.5f, p.thumb_radius) : eff_thumb * 0.5f);
                     draw_shadow_internal(thumb_rect, thumb_rad, p.shadow_col, 6.0f, Vec2{0.0f, 1.5f});
                     draw_rect({
                         .rect = thumb_rect,
                         .fill = p.thumb_col,
                         .radius = thumb_rad,
                         .border_color = p.thumb_border,
-                        .border_width = 1.0f,
+                        .border_width = p.thumb_border_w,
                     });
                 };
                 if (!p.show_focus) draw_thumb(cx, cy, false);
@@ -702,6 +731,11 @@ static bool draw_slider(const SliderDesc& d) noexcept {
             .thumb_size_px = d.thumb_size_px,
             .show_value = d.show_value,
             .vertical = d.vertical, .upper = d.upper_value, .lower_label = d.lower_label, .upper_label = d.upper_label,
+            .track_radius_px = d.track_radius_px, .thumb_radius_px = d.thumb_radius_px,
+            .hover_fill_color = d.hover_fill_color, .active_fill_color = d.active_fill_color,
+            .hover_thumb_color = d.hover_thumb_color, .active_thumb_color = d.active_thumb_color,
+            .thumb_border_color = d.thumb_border_color, .focus_ring_color = d.focus_ring_color,
+            .thumb_border_width_px = d.thumb_border_width_px,
         };
         return desktop_number(d.id,d.label,d.value,d.min_value,d.max_value,d.step,0,d.format,d.width,d.height_px,d.disabled,true,d.background,d.fill_color,d.text_color,&opts);
     }

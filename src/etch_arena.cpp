@@ -253,7 +253,6 @@ bool reserve_focus(WindowUiState* ui) noexcept {
     if (!p) return false;
     ui->prev_focus_order = static_cast<uint32_t*>(p); ui->focus_cap = cap; return true;
 }
-bool claim_window_swapchain(Context* ctx, SDL_Window* win) noexcept;
 
 bool focus_scope_contains(const WindowUiState& ui, uint32_t scope) noexcept {
     if (ui.focus_scope == scope) return true;

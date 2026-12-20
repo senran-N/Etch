@@ -672,6 +672,41 @@ static bool test_containers_and_canvas(EtchContext* ctx) {
         }
         etch_end_table();
 
+        EtchTableSpan spans[] = {
+            {etch_id("span_right"), 0, 1, 2, 1},
+            {etch_id("span_left"), 0, 0, 1, 1},
+        };
+        tbd.id = etch_id("c_span_table");
+        tbd.spans = spans;
+        tbd.span_count = 2u;
+        tbd.span_row_count = 2u;
+        if (!etch_begin_table(&tbd).opened) return false;
+        etch_table_reveal_cell(0u, 0u);
+        EtchTableDesc invalid = tbd;
+        invalid.span_row_count = 1u;
+        if (etch_begin_table(&invalid).opened) return false;
+        EtchTableSpanCellInfo info = {0};
+        bool spans_ok = etch_table_span_cell_count() == 2u &&
+            etch_table_span_cell_info(0u, &info) && info.id == spans[0].id && info.row_span == 2u &&
+            !etch_table_span_cell_info(0u, NULL) && !etch_table_span_cell_info(2u, &info);
+        EtchTableSpanCellDesc cell = etch_table_span_cell_desc_default();
+        cell.index = 1u;
+        if (etch_table_begin_span_cell(&cell).id == spans[1].id) etch_table_end_span_cell();
+        else spans_ok = false;
+        etch_end_table();
+        spans[1].column = 1u;
+        if (etch_begin_table(&tbd).opened) { spans_ok = false; etch_end_table(); }
+        spans[1].column = 0u;
+        spans[1].row = 32767u;
+        tbd.span_row_count = 32768u;
+        if (etch_begin_table(&tbd).opened) { spans_ok = false; etch_end_table(); }
+        if (!spans_ok) {
+            fprintf(stderr, "invalid span table accepted or valid cell rejected\n");
+            etch_end_box();
+            etch_end_frame(ctx);
+            return false;
+        }
+
         EtchTreeNodeDesc tnd = etch_tree_node_desc_default();
         tnd.id = etch_id("c_tree_root");
         tnd.label = ETCH_STR_LIT("Root");
@@ -1419,7 +1454,11 @@ static bool test_versioned_c_abi(EtchContext* ctx) {
         float sval = 0.4f;
         EtchSliderDesc sld = etch_slider_desc_default();
         if (sld.style != ETCH_SLIDER_TRACK || sld.track_height_px != 4.0f || sld.thumb_size_px != 14.0f || !sld.show_value ||
-            sld.vertical || sld.change_ended || sld.upper_value || sld.lower_label.length || sld.upper_label.length) {
+            sld.vertical || sld.change_ended || sld.upper_value || sld.lower_label.length || sld.upper_label.length ||
+            !etch_color_is_theme_auto(sld.hover_fill_color) || !etch_color_is_theme_auto(sld.active_fill_color) ||
+            !etch_color_is_theme_auto(sld.hover_thumb_color) || !etch_color_is_theme_auto(sld.active_thumb_color) ||
+            !etch_color_is_theme_auto(sld.thumb_border_color) || !etch_color_is_theme_auto(sld.focus_ring_color) ||
+            sld.thumb_border_width_px != 1.0f || sld.track_radius_px != -1.0f || sld.thumb_radius_px != -1.0f) {
             etch_end_frame(ctx);
             return false;
         }

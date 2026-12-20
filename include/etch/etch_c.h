@@ -1978,7 +1978,16 @@ typedef struct EtchSliderDesc {
     bool* change_ended; /* optional single-frame pulse on commit */
     float* upper_value; /* optional second endpoint; value is the lower endpoint */
     EtchStr lower_label, upper_label;
-} EtchSliderDesc;
+    /* Optional interaction colors; theme_auto keeps the default palette. */
+    EtchColor hover_fill_color;
+    EtchColor active_fill_color;
+    EtchColor hover_thumb_color;
+    EtchColor active_thumb_color;
+    EtchColor thumb_border_color;
+    EtchColor focus_ring_color;
+    float thumb_border_width_px;
+    float track_radius_px;
+    float thumb_radius_px;} EtchSliderDesc;
 
 typedef struct EtchDragValueDesc {
     uint32_t id;
@@ -2201,6 +2210,26 @@ typedef struct EtchTableSelection {
     uint32_t word_count;
 } EtchTableSelection;
 ETCH_API bool etch_table_row_selected(const EtchTableSelection* selection, uint32_t row);
+typedef struct EtchTableSpan {
+    uint32_t id;
+    uint16_t row, column, row_span, col_span;
+} EtchTableSpan;
+typedef struct EtchTableSpanCellDesc {
+    uint32_t struct_size;
+    uint32_t index;
+    EtchPadding padding;
+    float min_height;
+    EtchColor background;
+    EtchColor border_color;
+    float border_width;
+    EtchColor hover_background;
+    bool clickable;
+} EtchTableSpanCellDesc;
+typedef struct EtchTableSpanCellInfo {
+    uint32_t id;
+    uint16_t row, column, row_span, col_span;
+    bool hovered, pressed, clicked, double_clicked, right_clicked;
+} EtchTableSpanCellInfo;
 typedef struct EtchTableDesc {
     uint32_t struct_size;
     uint32_t id;
@@ -2230,6 +2259,9 @@ typedef struct EtchTableDesc {
     bool horizontal_scroll, keyboard_navigation;
     EtchTableSelection selection;
     float scroll_fade_px;
+    const EtchTableSpan* spans;
+    uint32_t span_count;
+    uint32_t span_row_count;
 } EtchTableDesc;
 
 typedef struct EtchTableResult {
@@ -2237,6 +2269,7 @@ typedef struct EtchTableResult {
     uint32_t sort_column;
     bool sort_descending;
     bool sort_changed;
+    bool opened; /* Call etch_end_table only if true. */
 } EtchTableResult;
 
 typedef struct EtchTreeNodeDesc {
@@ -2655,6 +2688,8 @@ typedef struct EtchFrameTraceSample {
     uint32_t reasons, source, handler, focus_before, focus_after, pointer_target;
     uint32_t state_slot, binding, callbacks, state_writes;
     uint64_t state_revision;
+    double update_cpu_us;
+    double frame_total_us;
 } EtchFrameTraceSample;
 enum {
     ETCH_REDRAW_INITIAL=1, ETCH_REDRAW_BUDGET=2, ETCH_REDRAW_REQUEST=4, ETCH_REDRAW_POINTER=8,
@@ -3608,6 +3643,12 @@ ETCH_API void etch_table_set_frozen_columns(uint32_t table_id, uint32_t frozen_c
 ETCH_API uint32_t etch_table_frozen_columns(uint32_t table_id);
 ETCH_API bool etch_table_set_column_order(uint32_t table_id, const uint32_t* order, uint32_t count);
 ETCH_API uint32_t etch_table_get_column_order(uint32_t table_id, uint32_t* out_order, uint32_t cap);
+
+ETCH_API EtchTableSpanCellDesc etch_table_span_cell_desc_default(void);
+ETCH_API uint32_t etch_table_span_cell_count(void);
+ETCH_API bool etch_table_span_cell_info(uint32_t index, EtchTableSpanCellInfo* out);
+ETCH_API EtchTableSpanCellInfo etch_table_begin_span_cell(const EtchTableSpanCellDesc* desc);
+ETCH_API void etch_table_end_span_cell(void);
 
 ETCH_API EtchTreeNodeResult etch_begin_tree_node(const EtchTreeNodeDesc* desc);
 /* A disabled row keeps its open state but accepts neither input nor accessibility actions. */

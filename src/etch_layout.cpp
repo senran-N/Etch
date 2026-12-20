@@ -1283,6 +1283,8 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
     if (!ctx || ctx->in_frame || !ctx->active_ui) {
         return;
     }
+    ctx->trace_update_start_ticks = SDL_GetPerformanceCounter();
+    ctx->trace_update_end_ticks = 0u;
     if (!ctx->active_ui->layout) {
         const float raw_dpi = (desc.dpi_scale > 0.0f) ? desc.dpi_scale : 1.0f;
         const float dpi = raw_dpi * (ctx->ui_zoom > 0.0f ? ctx->ui_zoom : 1.0f);
