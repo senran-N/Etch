@@ -528,6 +528,10 @@ bool uia_supports_selection_item(const A11yNode* n) noexcept {
     return n && (n->role == A11yRole::Radio || n->role == A11yRole::Tab || n->role == A11yRole::ListItem || n->role == A11yRole::TreeItem);
 }
 
+bool uia_selected(A11yRole role, uint32_t flags) noexcept {
+    return (flags & A11yState_Selected) || (role == A11yRole::Radio && (flags & A11yState_Checked));
+}
+
 bool uia_supports_text(WinUiaNode* n, const A11yNode* an) noexcept {
     if (!an) return false;
     if (an->role == A11yRole::TextInput || an->role == A11yRole::CodeEditor) return true;
@@ -1130,7 +1134,7 @@ HRESULT STDMETHODCALLTYPE uia_get_property_value(IRawElementProviderSimple* This
             case UIA_SelectionItemIsSelectedPropertyId:
                 if (uia_supports_selection_item(an)) {
                     pRetVal->vt = VT_BOOL;
-                    pRetVal->boolVal = (an->state_flags & A11yState_Selected) ? VARIANT_TRUE : VARIANT_FALSE;
+                    pRetVal->boolVal = uia_selected(an->role, an->state_flags) ? VARIANT_TRUE : VARIANT_FALSE;
                 }
                 break;
             case UIA_ScrollHorizontalScrollPercentPropertyId:
@@ -1611,7 +1615,7 @@ HRESULT STDMETHODCALLTYPE uia_select_remove(ISelectionItemProvider* This) noexce
 
 HRESULT STDMETHODCALLTYPE uia_select_is_selected(ISelectionItemProvider* This, BOOL* pRetVal) noexcept {
     return uia_get_live_prop(uia_owner(This), pRetVal, [](const A11yNode* an) noexcept {
-        return (an->state_flags & A11yState_Selected) ? TRUE : FALSE;
+        return uia_selected(an->role, an->state_flags) ? TRUE : FALSE;
     });
 }
 
@@ -3479,7 +3483,9 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
             const uint32_t state_diff = an.state_flags ^ prev->state_flags;
             const bool toggle_changed = uia_supports_toggle(&an) && ((state_diff & (A11yState_Checked | A11yState_Mixed)) != 0u);
             const bool expand_changed = uia_supports_expand_collapse(&an) && ((state_diff & A11yState_Expanded) != 0u);
-            const bool sel_changed = uia_supports_selection_item(&an) && ((state_diff & A11yState_Selected) != 0u);
+            const bool was_selected = uia_selected(an.role, prev->state_flags);
+            const bool selected = uia_selected(an.role, an.state_flags);
+            const bool sel_changed = uia_supports_selection_item(&an) && was_selected != selected;
             const bool live_changed = uia_is_live_node(an) && (label_changed || val_changed);
 
             if (!label_changed && !val_changed && !toggle_changed && !expand_changed && !sel_changed && !live_changed) {
@@ -3546,9 +3552,9 @@ void win32_a11y_notify_commit(Context* ctx) noexcept {
                     VariantInit(&ov);
                     VariantInit(&nv);
                     ov.vt = VT_BOOL;
-                    ov.boolVal = ((prev->state_flags & A11yState_Selected) != 0u) ? VARIANT_TRUE : VARIANT_FALSE;
+                    ov.boolVal = was_selected ? VARIANT_TRUE : VARIANT_FALSE;
                     nv.vt = VT_BOOL;
-                    nv.boolVal = ((an.state_flags & A11yState_Selected) != 0u) ? VARIANT_TRUE : VARIANT_FALSE;
+                    nv.boolVal = selected ? VARIANT_TRUE : VARIANT_FALSE;
                     g_win_uia.raise_prop_changed(prov, UIA_SelectionItemIsSelectedPropertyId, ov, nv);
                     ++raised_events;
                 }

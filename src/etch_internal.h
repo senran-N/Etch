@@ -706,10 +706,6 @@ inline HitboxBehavior layout_hitbox_behavior(const LayoutEngine* le, const Layou
     return n.cold_idx != kLayoutInvalidNode ? le->cold_nodes.data[n.cold_idx].hitbox_behavior : HitboxBehavior::Normal;
 }
 
-inline AlignSelf layout_align_self(const LayoutEngine* le, const LayoutNode& n) noexcept {
-    return n.cold_idx != kLayoutInvalidNode ? le->cold_nodes.data[n.cold_idx].align_self : AlignSelf::Auto;
-}
-
 inline float layout_flex_grow(const LayoutEngine* le, const LayoutNode& n) noexcept {
     return n.cold_idx != kLayoutInvalidNode ? le->cold_nodes.data[n.cold_idx].flex_grow : 0.0f;
 }
@@ -2452,6 +2448,9 @@ struct WindowUiState {
 
     PendingTextOp* pending_text_ops = nullptr;
     uint32_t       pending_text_op_capacity = 0;
+    struct {
+        uint32_t owner, count, bytes;
+    } deferred_text = {};
     uint32_t      pending_text_op_count = 0;
     char*         pending_text_utf8 = nullptr;
     uint32_t      pending_text_utf8_capacity = 0;
@@ -2462,7 +2461,7 @@ struct WindowUiState {
     uint32_t      frame_text_op_count = 0;
     char*         frame_text_utf8 = nullptr;
     uint32_t      frame_text_utf8_capacity = 0;
-    uint32_t      frame_text_utf8_len = 0;
+    Str           frame_typed_text = {};
 
     PodBuf<char>  ime_preedit = {}; // count is UTF-8 bytes, excluding the terminator.
     PodBuf<ImeClause> ime_runs = {};

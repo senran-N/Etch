@@ -1377,7 +1377,10 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         std::swap(input_ui.frame_text_utf8_capacity, input_ui.pending_text_utf8_capacity);
     }
     input_ui.frame_text_op_count = input_ui.pending_text_op_count;
-    input_ui.frame_text_utf8_len = input_ui.pending_text_utf8_len;
+    // Deferred operations replay in the editor. Raw input subscribers already saw those bytes.
+    const uint32_t prefix = input_ui.deferred_text.bytes;
+    input_ui.frame_typed_text = input_ui.pending_text_utf8_len > prefix
+        ? Str{input_ui.frame_text_utf8 + prefix, input_ui.pending_text_utf8_len - prefix} : Str{};
     input_ui.pending_text_op_count = 0u;
     input_ui.pending_text_utf8_len = 0u;
 
@@ -2336,6 +2339,13 @@ void begin_bound_frame(Context* ctx, const FrameDesc& desc) noexcept {
         ctx->active_ui->applied_layout_direction = ctx->effective_layout_direction;
     }
 
+    const auto deferred = input_ui.deferred_text;
+    if (deferred.count && input_ui.focus_id != deferred.owner) {
+        input_ui.frame_text_op_count -= deferred.count;
+        std::memmove(input_ui.frame_text_ops, input_ui.frame_text_ops + deferred.count,
+                     size_t(input_ui.frame_text_op_count) * sizeof(PendingTextOp));
+    }
+    input_ui.deferred_text = {};
     layout_begin(ctx->active_ui->layout, logical_w, logical_h);
 }
 

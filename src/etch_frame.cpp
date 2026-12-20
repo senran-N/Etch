@@ -1342,7 +1342,7 @@ void end_frame(Context* ctx_arg) noexcept {
     }
     subtree_cache_gc(subtree_cache, ctx->active_ui->frame_index);
     ctx->active_ui->frame_text_op_count = 0u;
-    ctx->active_ui->frame_text_utf8_len = 0u;
+    ctx->active_ui->frame_typed_text = {};
     ctx->active_ui->frame_key_count = 0u;
     ctx->active_ui->frame_scroll_delta = {};
     ctx->active_ui->frame_back_pressed = false;

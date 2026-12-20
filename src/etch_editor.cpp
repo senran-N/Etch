@@ -5523,12 +5523,17 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
     // viewport to consumers that synchronize editors or review annotations.
     const double viewport_bottom = cold->vscroll_pos_y + double(render_view_h);
     const double y_limit = viewport_bottom + double(stride) * 2.0;
-    uint32_t visible_end = first;
+    uint32_t visible_first = first, visible_end = first;
     uint32_t end_row = first_row;
     do {
         const uint32_t line = ed_document_line(ext, end_row);
-        if (y_cur < viewport_bottom) visible_end = line + 1u;
-        y_cur += ed_zones_above_line(ext, line) + double(text_height(end_row)) + ed_zones_after_line(ext, line);
+        y_cur += ed_zones_above_line(ext, line);
+        const double text_bottom = y_cur + text_height(end_row);
+        if (y_cur < viewport_bottom && text_bottom > cold->vscroll_pos_y) {
+            if (visible_first == visible_end) visible_first = line;
+            visible_end = line + 1u;
+        }
+        y_cur = text_bottom + ed_zones_after_line(ext, line);
         ++end_row;
     } while (end_row < visible_line_count && y_cur < y_limit);
     const uint32_t end = ed_document_line(ext, end_row - 1u) + 1u;
@@ -6004,7 +6009,7 @@ CodeEditorResult code_editor(const CodeEditorDesc& input) noexcept {
         semantic->node.max_value = float(post_lines);
         semantic->node.value_num = float(lc.line + 1u);
     }
-    return { changed, focus, composing, c, a, lc.line, lc.col_byte, first, visible_end, post_lines, focus ? ui.ime_cursor_logical : Rect{},
+    return { changed, focus, composing, c, a, lc.line, lc.col_byte, visible_first, visible_end, post_lines, focus ? ui.ime_cursor_logical : Rect{},
              hovered_line, clicked_gutter_line, gutter_drag_start_line, gutter_drag_end_line, gutter_dragging_now };
 }
 

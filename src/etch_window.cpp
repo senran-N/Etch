@@ -721,16 +721,17 @@ bool set_clipboard_mime(std::span<const MimeDragEntry> entries) noexcept {
         std::atexit(cleanup_global_clipboard_mime_store);
     }
     free_mime_bundle_contents(&old);
-    if (ctx) {
-        const MimeDragEntry* plain_entry = nullptr;
-        for (const auto& e : entries) {
-            if (!e.mime_type.chars) continue;
-            if ((e.mime_type.length == 24u && std::memcmp(e.mime_type.chars, "text/plain;charset=utf-8", 24u) == 0) ||
-                (!plain_entry && e.mime_type.length == 10u && std::memcmp(e.mime_type.chars, "text/plain", 10u) == 0))
-            {
-                plain_entry = &e;
-            }
+    const MimeDragEntry* plain_entry = nullptr;
+    for (const auto& entry : entries) {
+        const Str mime = entry.mime_type;
+        if (mime.length == 24u && std::memcmp(mime.chars, "text/plain;charset=utf-8", 24u) == 0) {
+            plain_entry = &entry;
+            break;
         }
+        if (!plain_entry && mime.length == 10u && std::memcmp(mime.chars, "text/plain", 10u) == 0)
+            plain_entry = &entry;
+    }
+    if (ctx) {
         if (plain_entry && plain_entry->bytes && plain_entry->size > 0u) {
             const void* nul = std::memchr(plain_entry->bytes, '\0', plain_entry->size);
             const size_t text_len = nul ? static_cast<size_t>(static_cast<const uint8_t*>(nul) - plain_entry->bytes) : size_t(plain_entry->size);
@@ -773,6 +774,10 @@ bool set_clipboard_mime(std::span<const MimeDragEntry> entries) noexcept {
             SDL_free(sdl_bundle);
             return false;
         }
+#if defined(_WIN32)
+        // SDL publishes the first text MIME entry as CF_UNICODETEXT.
+        if (plain_entry) std::swap(sdl_bundle->mime_ptrs[0], sdl_bundle->mime_ptrs[plain_entry - entries.data()]);
+#endif
         bool cleaned_in_call = false;
         sdl_bundle->sync_cleaned = &cleaned_in_call;
         const bool sdl_ok = SDL_SetClipboardData(

@@ -522,9 +522,7 @@ TerminalGridResult terminal_grid_run(const TerminalGridDesc& d,const void* cells
                 break;
             }
         }
-        if (!handled_paste && ui.frame_text_utf8_len > 0u) {
-            res.typed_text = ctx->frame_arena.push_str(ui.frame_text_utf8, ui.frame_text_utf8_len);
-        }
+        if (!handled_paste) res.typed_text = typed_text();
     }
     for(uint32_t row=0;row<d.rows;++row) {
         const size_t offset=((size_t(d.first_row)+row)%ring_rows)*d.columns;

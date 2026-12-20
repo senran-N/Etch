@@ -774,6 +774,16 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                 end_frame(test);
                 return result;
             };
+            const CodeViewZone cover[] = {{.zone_id=10, .after_line=0, .height_px=240, .above_line=true}};
+            check(code_editor_set_view_zones(editor, cover), __LINE__);
+            const auto covered = view(false);
+            check(covered.first_visible_line == covered.end_visible_line, __LINE__);
+            const CodeViewZone after[] = {{.zone_id=11, .after_line=0, .height_px=240}};
+            check(code_editor_set_view_zones(editor, after), __LINE__);
+            code_editor_set_scroll_offset(editor, {0, 40});
+            const auto gap = view(false);
+            check(gap.first_visible_line == gap.end_visible_line, __LINE__);
+            code_editor_set_scroll_offset(editor, {});
             check(code_editor_set_view_zones(editor, zones), __LINE__);
             view(false);
             view(false);
@@ -1565,6 +1575,27 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                 tstep({25.0f, 10.0f}, false);
             }
 
+            {
+                const uint32_t field = id("password_replacement");
+                char value[8] = "abcd";
+                const auto frame = [&](uint32_t key) {
+                    begin_frame(test, {.viewport_w=320, .viewport_h=100, .key_mods=Mod_Ctrl, .key_pressed_code=key});
+                    const auto result = text_input({.id=field, .buffer=value, .capacity=sizeof(value),
+                        .password=true, .delegate_edits=true});
+                    end_frame(test);
+                    return result;
+                };
+                frame(0);
+                request_focus(field);
+                set_text_selection(field, 0, 4);
+                check(set_clipboard_text("x"), __LINE__);
+                const auto pasted = frame(SDLK_V);
+                check(pasted.changed && std::strcmp(value, "x") == 0 && pasted.edit_start == 0 &&
+                      pasted.edit_end == 4 && pasted.insert_end == 1, __LINE__);
+                check(set_clipboard_text("12345678"), __LINE__);
+                const auto rejected = frame(SDLK_V);
+                check(!rejected.changed && rejected.input_rejected && std::strcmp(value, "x") == 0, __LINE__);
+            }
             // Styled glyph widths must move the caret and pointer hit positions
             // together. A preedit, history command or copy must not mutate text.
             {
@@ -1599,10 +1630,61 @@ static bool verify_editor_checks(etch::Context* restore) noexcept {
                 frame(true,SDLK_V,Mod_Ctrl|Mod_Shift);check(r.command==InputCommand::PastePlain && !r.changed,__LINE__);
                 set_text_selection(rid,1,3);frame(true,SDLK_X,Mod_Ctrl);
                 check(r.command==InputCommand::Cut && !r.changed && r.selection_anchor_byte==1 && r.cursor_byte==3,__LINE__);
+                SDL_Event cut{};
+                cut.type = SDL_EVENT_KEY_DOWN;
+                cut.key.key = SDLK_X;
+                cut.key.mod = SDL_KMOD_CTRL;
+                process_event(test, cut);
+                SDL_Event move{};
+                move.type = SDL_EVENT_KEY_DOWN;
+                move.key.key = SDLK_RIGHT;
+                process_event(test, move);
+                frame(true);
+                check(r.command == InputCommand::Cut && r.selection_anchor_byte == 1 && r.cursor_byte == 3, __LINE__);
+                frame(true);
+                check(r.command == InputCommand::None && r.selection_anchor_byte == 3 && r.cursor_byte == 3, __LINE__);
                 set_text_selection(rid,2,2);frame(true,SDLK_DELETE);
                 check(r.changed && r.edit_start==2 && r.edit_end==3 && r.insert_end==2,__LINE__);
                 frame(true,SDLK_BACKSPACE);
                 check(r.changed && r.edit_start==1 && r.edit_end==2 && r.insert_end==1,__LINE__);
+                SDL_Event paste = cut;
+                paste.key.key = SDLK_V;
+                SDL_Event typed{};
+                typed.type = SDL_EVENT_TEXT_INPUT;
+                typed.text.text = "字";
+                const auto paste_then_type = [&] {
+                    process_event(test, paste);
+                    SDL_Event release{};
+                    release.type = SDL_EVENT_KEY_UP;
+                    release.key.key = SDLK_LCTRL;
+                    process_event(test, release);
+                    process_event(test, typed);
+                };
+                paste_then_type();
+                frame(false);
+                check(r.command == InputCommand::Paste && !r.changed, __LINE__);
+                set_text_selection(rid, 0, 0);
+                begin_frame(test, {.viewport_w=400, .viewport_h=150});
+                check(typed_text().length == 0, __LINE__);
+                r = text_input({.id=rid, .buffer=text, .capacity=sizeof(text), .delegate_edits=true});
+                end_frame(test);
+                check(r.changed && r.edit_start == 0 && r.insert_end == 3 && std::strcmp(text, "字WW") == 0, __LINE__);
+                paste_then_type();
+                frame(false);
+                const auto other = id("new_text_owner");
+                request_focus(other);
+                typed.text.text = "new";
+                process_event(test, typed);
+                begin_frame(test, {.viewport_w=400, .viewport_h=150});
+                const Str raw = typed_text(other);
+                check(raw.length == 3 && std::memcmp(raw.chars, "new", 3) == 0, __LINE__);
+                char fresh[16] = {};
+                const auto next = text_input({.id=other, .buffer=fresh, .capacity=sizeof(fresh)});
+                check(next.changed && std::strcmp(fresh, "new") == 0, __LINE__);
+                end_frame(test);
+                request_focus(rid);
+                frame(false);
+                check(!r.changed && std::strcmp(text, "字WW") == 0, __LINE__);
             }
             // A warm paragraph measurement must agree with an uncached input
             // after style, font, width, spacing or equal-length text changes.

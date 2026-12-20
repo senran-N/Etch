@@ -3310,13 +3310,11 @@ void request_text_input(uint32_t element_id, Rect ime_cursor_rect) noexcept {
 
 Str typed_text(uint32_t element_id) noexcept {
     Context* ctx = current_context();
-    if (!ctx || !ctx->in_frame || ctx->active_ui->frame_text_utf8_len == 0u) {
-        return {};
-    }
-    if (element_id != 0u && ctx->active_ui->focus_id != element_id) {
-        return {};
-    }
-    return ctx->frame_arena.push_str(ctx->active_ui->frame_text_utf8, ctx->active_ui->frame_text_utf8_len);
+    if (!ctx || !ctx->in_frame) return {};
+    const auto& ui = *ctx->active_ui;
+    if (element_id && ui.focus_id != element_id) return {};
+    const Str text = ui.frame_typed_text;
+    return text.length ? ctx->frame_arena.push_str(text.chars, text.length) : Str{};
 }
 
 TextInputMenuResult text_input_menu(const TextInputDesc& d, uint32_t length, bool selection, bool can_undo, bool can_redo) noexcept {
@@ -3366,10 +3364,7 @@ TextInputMenuResult text_input_menu(const TextInputDesc& d, uint32_t length, boo
     return result;
 }
 
-using ReadInputHighlight = TextInputHighlight (*)(const void*, size_t) noexcept;
-
-static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void* highlights,
-    size_t highlight_count, ReadInputHighlight read_highlight) noexcept {
+TextInputResult text_input(const TextInputDesc& desc_in) noexcept {
     Context* ctx = current_context();
     if (!ctx || !ctx->in_frame) {
         return TextInputResult{};
@@ -3550,9 +3545,8 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
     }
 
     const auto find_atomic_range = [&](uint32_t pos, bool include_start, bool include_end, uint32_t* out_s, uint32_t* out_e) noexcept -> bool {
-        if (!highlights || highlight_count == 0u || len == 0u) return false;
-        for (size_t hi = 0u; hi < highlight_count; ++hi) {
-            const TextInputHighlight hr = read_highlight(highlights, hi);
+        if (!len) return false;
+        for (const auto& hr : desc.highlights) {
             if (!hr.atomic || hr.byte_length == 0u || hr.byte_offset >= len) continue;
             const uint32_t s = utf8_clamp_boundary(buf, len, hr.byte_offset);
             uint32_t e = hr.byte_offset + std::min(hr.byte_length, len - hr.byte_offset);
@@ -3796,28 +3790,26 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
             const uint32_t sel_max = (cursor < anchor) ? anchor : cursor;
             const bool has_sel = (sel_max > sel_min);
 
-            if (op.kind == TextEditOpKind::InsertText) {
-                if (writable && op.text_len > 0u) {
-                    const Str ins = { ctx->active_ui->frame_text_utf8 + op.text_offset, op.text_len };
-                    if (desc.delegate_edits && ins.length>cap-1u-(len-(sel_max-sel_min))) {
-                        input_rejected=true; continue;
-                    }
-                    const uint32_t prev_len = len;
-                    track_replacement(sel_min,sel_max);
-                    const uint32_t new_pos = insert_utf8_filtered(buf, cap, &len, anchor, cursor, ins, desc.multiline);
-                    cursor = new_pos;
-                    anchor = new_pos;
-                    if (has_sel || len != prev_len) {
-                        const uint8_t grp = (!has_sel && is_single_nonbreak_utf8_codepoint(ins)) ? 1u : 0u;
-                        record_edit(grp);
-                        if (cold) cold->edit_affinity = CaretAffinity::Upstream;
-                        affinity_byte = cursor;
-                    }
-                    if (cold) {
-                        cold->edit_preferred_x = -1.0f;
-                        cold->edit_wrap_affinity = false;
-                    }
+            const auto insert = [&](Str text, bool typing) {
+                if (desc.delegate_edits && text.length > cap - 1u - (len - (sel_max - sel_min))) {
+                    input_rejected = true;
+                    return;
                 }
+                const uint32_t prev_len = len;
+                track_replacement(sel_min, sel_max);
+                cursor = anchor = insert_utf8_filtered(buf, cap, &len, anchor, cursor, text, desc.multiline);
+                if (has_sel || len != prev_len) {
+                    record_edit(typing && !has_sel && is_single_nonbreak_utf8_codepoint(text) ? 1u : 0u);
+                    if (typing && cold) cold->edit_affinity = CaretAffinity::Upstream;
+                    affinity_byte = cursor;
+                }
+                if (cold) {
+                    cold->edit_preferred_x = -1.0f;
+                    cold->edit_wrap_affinity = false;
+                }
+            };
+            if (op.kind == TextEditOpKind::InsertText) {
+                if (writable && op.text_len) insert({ctx->active_ui->frame_text_utf8 + op.text_offset, op.text_len}, true);
                 continue;
             }
 
@@ -3841,9 +3833,23 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                         if (op.key==SDLK_Y) action=InputCommand::Redo;
                     }
                     if (action!=InputCommand::None) {
-                        if (edit_command!=InputCommand::None) input_rejected=true;
-                        else edit_command=action;
-                        continue;
+                        if (edit_command == InputCommand::None) {
+                            edit_command = action;
+                            ++oi;
+                        }
+                        // The host applies the command to the selection returned by this frame.
+                        for (; oi < ui.frame_text_op_count + (menu_key ? 1u : 0u); ++oi) {
+                            const auto& next = oi < ui.frame_text_op_count ? ui.frame_text_ops[oi] : menu_op;
+                            const Str bytes = next.text_len ? Str{ui.frame_text_utf8 + next.text_offset, next.text_len} : Str{};
+                            const uint32_t before = ui.pending_text_op_count;
+                            push_pending_text_op(ctx, next, bytes);
+                            if (ui.pending_text_op_count == before) { input_rejected = true; break; }
+                        }
+                        if (ui.pending_text_op_count) {
+                            ui.deferred_text = {desc.id, ui.pending_text_op_count, ui.pending_text_utf8_len};
+                            request_redraw(ctx);
+                        }
+                        break;
                     }
                 }
                 if (op.key == SDLK_A) {
@@ -3917,18 +3923,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                     if (writable) {
                         const Str clip = get_clipboard_text(&ctx->frame_arena);
                         if (clip.chars && clip.length > 0u) {
-                            const uint32_t prev_len = len;
-                            const uint32_t new_pos = insert_utf8_filtered(
-                                buf, cap, &len, anchor, cursor, clip, desc.multiline);
-                            cursor = new_pos;
-                            anchor = new_pos;
-                            if (has_sel || len != prev_len) {
-                                record_edit(0u);
-                            }
-                            if (cold) {
-                                cold->edit_preferred_x = -1.0f;
-                                cold->edit_wrap_affinity = false;
-                            }
+                            insert(clip, false);
                         } else if (has_clipboard_mime(str_lit("image/png")) ||
                                    has_clipboard_mime(str_lit("image/bmp")) ||
                                    has_clipboard_mime(str_lit("image/jpeg")) ||
@@ -4125,22 +4120,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                         break;
                     }
                     if (desc.multiline && (desc.submit_on_enter ? (shift || alt) : !primary)) {
-                        if (writable) {
-                            const uint32_t prev_len = len;
-                            if (desc.delegate_edits && !has_sel && len>=cap-1u) {input_rejected=true;break;}
-                            track_replacement(sel_min,sel_max);
-                            const uint32_t new_pos = insert_utf8_filtered(
-                                buf, cap, &len, anchor, cursor, str_lit("\n"), true);
-                            cursor = new_pos;
-                            anchor = new_pos;
-                            if (has_sel || len != prev_len) {
-                                record_edit(0u);
-                            }
-                            if (cold) {
-                                cold->edit_preferred_x = -1.0f;
-                                cold->edit_wrap_affinity = false;
-                            }
-                        }
+                        if (writable) insert(str_lit("\n"), false);
                     } else {
                         submitted = true;
                     }
@@ -4260,6 +4240,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         extra->kind = CustomCmdKind::TextInput;
         ti_extra->desc = desc;
         ti_extra->desc.highlights = {};
+        const size_t highlight_count = desc.highlights.size();
         if (highlight_count &&
             highlight_count <= SIZE_MAX / sizeof(TextInputHighlight) &&
             reserve_arena_space(ctx->frame_arena, highlight_count * sizeof(TextInputHighlight))) {
@@ -4268,8 +4249,7 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
                 uint32_t count = 0;
                 const char* text = committed_slice.chars;
                 const uint32_t bytes = committed_slice.length;
-                for (size_t i = 0; i < highlight_count; ++i) {
-                    TextInputHighlight range = read_highlight(highlights, i);
+                for (auto range : desc.highlights) {
                     if (range.byte_offset>bytes) continue;
                     if (range.marker || (range.style & InputRemoteCaret)) {
                         range.byte_offset=utf8_clamp_boundary(text,bytes,range.byte_offset);
@@ -4454,11 +4434,6 @@ static TextInputResult text_input_impl(const TextInputDesc& desc_in, const void*
         .edit_end = changed && desc.delegate_edits ? original_length-untouched_right : 0u,
         .insert_end = changed && desc.delegate_edits ? len-untouched_right : 0u,
     };
-}
-
-TextInputResult text_input(const TextInputDesc& desc) noexcept {
-    return text_input_impl(desc, desc.highlights.data(), desc.highlights.size(),
-        [](const void* ranges, size_t i) noexcept { return static_cast<const TextInputHighlight*>(ranges)[i]; });
 }
 
 } // namespace etch
