@@ -24,7 +24,7 @@ only when an explicit release is cut.
 - `TableDesc::spans` and `span_row_count` define merged cells. `table_begin_span_cell` takes an index into the validated spans. Check `TableResult::opened` before calling `end_table`. Header dividers support dragging, keyboard resizing, and double-click reset.
 - `FrameTraceSample` reports elapsed time through `end_frame` in `update_cpu_us` and through submission in `frame_total_us`. Both fields appear in the C API and JSON traces.
 - `SliderDesc` and `EtchSliderDesc` accept hover and active colors, thumb borders, focus ring colors, and corner radii. The default slider keeps its capsule track and round thumb.
-- On Windows, Vulkan defers the swapchain claim for hidden layouts until a visible layout or an explicit `render_window()` call. The `hidden_window_stress` suite exercises device recreation and presentation.
+- `render_window` and `etch_render_window` now distinguish failed, skipped and submitted frames. Rebuild clients and check for `Submitted` before acknowledging startup. Windows Vulkan defers the swapchain until the window is shown, including explicit renders while hidden.
 
 Rebuild native clients that use the changed descriptors or trace records.
 

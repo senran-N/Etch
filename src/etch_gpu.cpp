@@ -1094,9 +1094,8 @@ void configure_window_swapchain(Context* ctx, SDL_Window* window, bool secondary
     SDL_SetGPUSwapchainParameters(ctx->device, window, composition, mode);
 }
 
-// A hidden window may only need UI state (layout, input or scheduling).
-// On Windows a Vulkan swapchain claim can also start a D3D driver worker.
-// Explicit presentation always claims, including a first frame before show.
+// SDL Vulkan cannot acquire a texture while hidden. On Windows a claim alone
+// can start D3D driver workers, even when no frame could be submitted.
 bool defer_swapchain(const Context* ctx, SDL_Window* window) noexcept {
 #if defined(_WIN32)
     return (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) &&
@@ -1199,21 +1198,21 @@ void trim_memory(Context* ctx_arg, bool aggressive) noexcept {
     apply_pending_memory_trim(ctx);
 }
 
-bool ensure_window_slot(Context* ctx, SDL_Window* win, bool present) noexcept {
+ClaimedWindowSlot* ensure_window_slot(Context* ctx, SDL_Window* win) noexcept {
     if (!win || ctx->app_lifecycle != AppLifecycleState::Foreground || !ensure_gpu_device(ctx)) {
-        return false;
+        return nullptr;
     }
     if (ClaimedWindowSlot* slot = find_claimed_slot(ctx, win)) {
-        if (slot->swapchain_claimed || (!present && defer_swapchain(ctx, win))) return true;
-        if (!claim_gpu_window(ctx, win)) return false;
+        if (slot->swapchain_claimed || defer_swapchain(ctx, win)) return slot;
+        if (!claim_gpu_window(ctx, win)) return nullptr;
         slot->swapchain_claimed = true;
         sync_window_metrics_from_os(&slot->ui, win);
-        return true;
+        return slot;
     }
     if (ctx->claimed_window_count == ctx->claimed_window_cap) {
         const uint32_t cap = ctx->claimed_window_cap ? ctx->claimed_window_cap * 2u : 8u;
         void* p = std::realloc(ctx->claimed_windows, size_t(cap) * sizeof(ClaimedWindowSlot*));
-        if (!p) return false;
+        if (!p) return nullptr;
         ctx->claimed_windows = static_cast<ClaimedWindowSlot**>(p);
         for (uint32_t i = ctx->claimed_window_cap; i < cap; ++i) ctx->claimed_windows[i] = nullptr;
         ctx->claimed_window_cap = cap;
@@ -1221,7 +1220,7 @@ bool ensure_window_slot(Context* ctx, SDL_Window* win, bool present) noexcept {
     uint32_t index = 0;
     while (ctx->claimed_windows[index]) ++index;
     auto* allocated = static_cast<ClaimedWindowSlot*>(std::calloc(1, sizeof(ClaimedWindowSlot)));
-    if (!allocated) return false;
+    if (!allocated) return nullptr;
     ClaimedWindowSlot& slot = *allocated;
     WindowUiState& ui = slot.ui;
     ui = WindowUiState{};
@@ -1235,14 +1234,14 @@ bool ensure_window_slot(Context* ctx, SDL_Window* win, bool present) noexcept {
         state_map_destroy(&ui.states);
         ui = WindowUiState{};
         std::free(allocated);
-        return false;
+        return nullptr;
     }
-    const bool claim = present || !defer_swapchain(ctx, win);
+    const bool claim = !defer_swapchain(ctx, win);
     if (claim && !claim_gpu_window(ctx, win)) {
         layout_engine_destroy(ui.layout); ui.layout = nullptr;
         ui.cached_hitbox_ranges.destroy();
         ui.hitboxes.destroy(); ui.pointer_over_ids.destroy(); subtree_cache_destroy_all(ui.subtree_cache);
-        state_map_destroy(&ui.states); ui = WindowUiState{}; std::free(allocated); return false;
+        state_map_destroy(&ui.states); ui = WindowUiState{}; std::free(allocated); return nullptr;
     }
     ctx->claimed_windows[index] = allocated;
     slot.window = win;
@@ -1262,7 +1261,7 @@ bool ensure_window_slot(Context* ctx, SDL_Window* win, bool present) noexcept {
     apply_platform_window_chrome(ctx, &slot);
     os_a11y_attach_window(ctx, &slot);
     sync_window_event_watch(ctx);
-    return true;
+    return &slot;
 }
 
 namespace {
@@ -3875,7 +3874,7 @@ Context* create_context(const ContextDesc& desc) noexcept {
         if (!ensure_gpu_device(ctx)) { destroy_context(ctx); return nullptr; }
     }
 
-    if (desc.window && !ensure_window_slot(ctx, desc.window, false)) {
+    if (desc.window && !ensure_window_slot(ctx, desc.window)) {
         destroy_context(ctx);
         return nullptr;
     }
@@ -4089,25 +4088,25 @@ void destroy_context(Context* ctx) noexcept {
     std::free(ctx);
 }
 
-bool render_window(Context* ctx, Color clear_color, SDL_Window* window_override) noexcept {
-    if (!ctx) return false;
-    if (ctx->app_lifecycle != AppLifecycleState::Foreground) return true;
-    if (ctx->gpu_device_lost || !ensure_gpu_device(ctx)) {
-        return false;
-    }
+WindowRenderResult render_window(Context* ctx, Color clear_color, SDL_Window* window_override) noexcept {
+    if (!ctx) return WindowRenderResult::Failed;
+    if (ctx->app_lifecycle != AppLifecycleState::Foreground) return WindowRenderResult::Skipped;
+    if (ctx->gpu_device_lost) return WindowRenderResult::Failed;
     SDL_Window* target_win = window_override ? window_override : (ctx->draw_list_window ? ctx->draw_list_window : ctx->window);
-    if (ctx->in_frame || (ctx->draw_list_window && target_win != ctx->draw_list_window)) return false;
-    if (!target_win || !ensure_window_slot(ctx, target_win, true)) {
-        return false;
-    }
-    const bool is_secondary = (target_win != ctx->window && ctx->claimed_window_count > 1u);
-    if (is_secondary && (SDL_GetWindowFlags(target_win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) return true;
+    if (ctx->in_frame || (ctx->draw_list_window && target_win != ctx->draw_list_window)) return WindowRenderResult::Failed;
+    ClaimedWindowSlot* slot = ensure_window_slot(ctx, target_win);
+    if (!slot) return WindowRenderResult::Failed;
+    const bool is_secondary = target_win != ctx->window;
+    if (!slot->swapchain_claimed ||
+        (is_secondary && (SDL_GetWindowFlags(target_win) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))))
+        return WindowRenderResult::Skipped;
 
+    WindowUiState& ui = slot->ui;
     const uint64_t t0 = SDL_GetPerformanceCounter();
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(ctx->device);
     if (!cmd) {
         ctx->gpu_device_lost = true;
-        return false;
+        return WindowRenderResult::Failed;
     }
 
     SDL_GPUTexture* swap_tex = nullptr;
@@ -4121,62 +4120,45 @@ bool render_window(Context* ctx, Color clear_color, SDL_Window* window_override)
             ctx->gpu_device_lost = true;
         }
         SDL_CancelGPUCommandBuffer(cmd);
-        return false;
+        return WindowRenderResult::Failed;
     }
 
     if (!swap_tex || swap_w == 0u || swap_h == 0u) {
-        if (is_secondary) {
-            if (WindowUiState* tui = window_ui(ctx, target_win)) {
-                if (tui->redraw_budget == 0u) tui->redraw_budget = 1u;
-            }
-        }
+        if (is_secondary && !ui.redraw_budget) ui.redraw_budget = 1u;
         // Primary submissions also let SDL retire GPU resources while the window is hidden.
         const bool released = is_secondary && !swap_tex
             ? SDL_CancelGPUCommandBuffer(cmd) : SDL_SubmitGPUCommandBuffer(cmd);
         if (!released) ctx->gpu_device_lost = true;
-        return released;
+        return released ? WindowRenderResult::Skipped : WindowRenderResult::Failed;
     }
 
-    WindowUiState* target_ui = window_ui(ctx, target_win);
-    if (target_ui && (swap_w != target_ui->viewport_w || swap_h != target_ui->viewport_h)) {
-        target_ui->viewport_w = swap_w;
-        target_ui->viewport_h = swap_h;
-        if (target_ui->redraw_budget < 2u) {
-            target_ui->redraw_budget = 2u;
-        }
+    if (swap_w != ui.viewport_w || swap_h != ui.viewport_h) {
+        ui.viewport_w = swap_w;
+        ui.viewport_h = swap_h;
+        if (ui.redraw_budget < 2u) ui.redraw_budget = 2u;
     }
     WindowUiState* saved_ui = ctx->active_ui;
     SDL_Window* saved_win = ctx->active_window;
-    if (target_ui) ctx->active_ui = target_ui;
+    ctx->active_ui = &ui;
     ctx->active_window = target_win;
     const SDL_GPUTextureFormat swap_fmt = SDL_GetGPUSwapchainTextureFormat(ctx->device, target_win);
     const bool recorded = record_frame_commands(ctx, cmd, swap_tex, swap_fmt, swap_w, swap_h, clear_color);
     ctx->active_ui = saved_ui;
     ctx->active_window = saved_win;
-    if (!recorded) {
-        const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
-        if (!submitted) {
-            ctx->gpu_device_lost = true;
-        }
-        complete_shader_surfaces(ctx, target_win, submitted);
-        return false;
-    }
-
     const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
     if (!submitted) {
         ctx->gpu_device_lost = true;
     }
     complete_shader_surfaces(ctx, target_win, submitted);
+    if (!recorded || !submitted) return WindowRenderResult::Failed;
     const uint64_t t1 = SDL_GetPerformanceCounter();
     const uint64_t freq = SDL_GetPerformanceFrequency();
     ctx->stats.draw_call_count = ctx->gpu_batch_count;
     ctx->stats.gpu_submit_ms = (freq > 0u)
         ? (static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(freq))
         : 0.0;
-    if (submitted) {
-        trace_record_frame(ctx);
-    }
-    return submitted;
+    trace_record_frame(ctx);
+    return WindowRenderResult::Submitted;
 }
 
 bool render_to_texture(Context* ctx, const RenderTargetDesc& desc) noexcept {

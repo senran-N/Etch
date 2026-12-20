@@ -138,12 +138,11 @@ int main() {
             }
         }
         etch::end_window_frame(ctx);
-        if (!etch::render_window(ctx, surface)) break;
-        if (first) {
-            if (!SDL_ShowWindow(win)) break;
-            first = false;
-            etch::request_redraw(ctx);
-        }
+        if (first && !SDL_ShowWindow(win)) break;
+        first = false;
+        const auto result = etch::render_window(ctx, surface);
+        if (result == etch::WindowRenderResult::Failed) break;
+        if (result == etch::WindowRenderResult::Skipped) etch::request_redraw(ctx);
     }
     etch::destroy_context(ctx);
     SDL_DestroyWindow(win);
@@ -157,6 +156,7 @@ int main() {
 1. Emit UI with `if` and `for` each frame. Etch runs two layout passes for Flexbox and Grid and caches unchanged subtrees. Use stable `etch::id(...)` values to preserve scroll, focus, selection, and spring state.
 2. Use `etch::str_lit("...")` for static literals. Etch borrows the literal. Use `etch::str_cstr(buf)` for dynamic or stack buffers. Etch copies the text into the frame arena for deferred drawing.
 3. Call `etch::wait_events(ctx, &ev)` before polling. It can return `false` when a tooltip or animation is due. Check `needs_redraw` even if no event arrived. This lets the loop sleep while idle.
+4. Show the window before submitting its first frame. A hidden Vulkan window can have a layout without a drawable swapchain. Only `WindowRenderResult::Submitted` (C: `ETCH_WINDOW_RENDER_SUBMITTED`) means Etch queued a frame. The display may present it later.
 
 ---
 

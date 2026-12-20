@@ -2832,7 +2832,11 @@ ETCH_API uint32_t etch_frame_prim_count(const EtchContext* ctx);
 ETCH_API bool etch_get_frame_prim(const EtchContext* ctx, uint32_t index, EtchPrim* out_prim);
 ETCH_API EtchFrameStats etch_frame_stats(const EtchContext* ctx);
 
-ETCH_API bool etch_render_window(EtchContext* ctx, EtchColor clear_color, struct SDL_Window* window_override);
+/* Only SUBMITTED queues a drawable frame. SKIPPED is nonfatal. */
+typedef enum EtchWindowRenderResult {
+    ETCH_WINDOW_RENDER_FAILED, ETCH_WINDOW_RENDER_SKIPPED, ETCH_WINDOW_RENDER_SUBMITTED
+} EtchWindowRenderResult;
+ETCH_API EtchWindowRenderResult etch_render_window(EtchContext* ctx, EtchColor clear_color, struct SDL_Window* window_override);
 typedef struct EtchRenderTargetDesc {
     uint32_t struct_size;
     struct SDL_GPUTexture* texture;

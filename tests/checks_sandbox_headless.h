@@ -989,15 +989,25 @@ int run_headless(const char* out_png_path, const char* renderer) noexcept {
             const bool tex_ok = dyn_tex && upd_ok && file_tex && file_tex.width == 4u && mem_tex && mem_tex.height == 4u;
 
             // 13b. Multi-window swapchains + release_window lifecycle
-            SDL_Window* win_a = SDL_CreateWindow("Etch Win A", 320, 240, SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
-            SDL_Window* win_b = SDL_CreateWindow("Etch Win B", 320, 240, SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
+            constexpr SDL_WindowFlags flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE |
+                SDL_WINDOW_NOT_FOCUSABLE | SDL_WINDOW_UTILITY;
+            SDL_Window* win_a = SDL_CreateWindow("Etch Win A", 320, 240, flags);
+            SDL_Window* win_b = SDL_CreateWindow("Etch Win B", 320, 240, flags);
             bool multi_win_ok = false;
             if (win_a && win_b) {
+#if defined(_WIN32)
+                if (std::strcmp(etch::gpu_driver_name(v13ctx), "vulkan") == 0) {
+                    for (auto* win : {win_a, win_b}) {
+                        SDL_SetWindowPosition(win, -32000, -32000);
+                        SDL_ShowWindow(win);
+                    }
+                }
+#endif
                 etch::begin_frame(v13ctx, etch::FrameDesc{ .viewport_w = 320u, .viewport_h = 240u, .dpi_scale = 1.0f, .dt_seconds = kStepDt });
                 etch::box({ .width = etch::Sizing::grow(), .height = etch::Sizing::grow(), .background = etch::Color::rgb_hex(0x0F172A) });
                 etch::end_frame(v13ctx);
-                const bool ra = etch::render_window(v13ctx, etch::Color::rgb_hex(0x0E1014), win_a);
-                const bool rb = etch::render_window(v13ctx, etch::Color::rgb_hex(0x0E1014), win_b);
+                const auto ra = etch::render_window(v13ctx, etch::Color::rgb_hex(0x0E1014), win_a);
+                const auto rb = etch::render_window(v13ctx, etch::Color::rgb_hex(0x0E1014), win_b);
                 SDL_GPUDevice* device = etch::gpu_device(v13ctx);
                 const auto composition_ok = [device](SDL_Window* window) noexcept {
                     const auto fmt = SDL_GetGPUSwapchainTextureFormat(device, window);
@@ -1008,7 +1018,8 @@ int run_headless(const char* out_png_path, const char* renderer) noexcept {
                     return fmt != SDL_GPU_TEXTUREFORMAT_INVALID && srgb == linear &&
                            !SDL_HasProperty(SDL_GetWindowProperties(window), "Etch.gpu.linearPresentMode");
                 };
-                multi_win_ok = ra && rb && etch::claimed_window_count(v13ctx) == 2u &&
+                multi_win_ok = ra != etch::WindowRenderResult::Failed && rb != etch::WindowRenderResult::Failed &&
+                               etch::claimed_window_count(v13ctx) == 2u &&
                                composition_ok(win_a) && composition_ok(win_b);
                 // Promote the secondary. Its rendering format must survive the switch to VSYNC.
                 etch::release_window(v13ctx, win_a);

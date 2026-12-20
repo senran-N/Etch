@@ -2766,8 +2766,7 @@ bool verify_ime_clauses() noexcept {
     return ok;
 }
 
-// Repeat hidden-window layout, device recreation and explicit presentation.
-// On Windows Vulkan the hidden path must not claim a physical swapchain.
+// Exercise both sides of the hidden-to-visible transition after device recreation.
 bool verify_hidden_window_stress() noexcept {
 #if defined(_WIN32)
     if (!SDL_WasInit(SDL_INIT_VIDEO) && !SDL_InitSubSystem(SDL_INIT_VIDEO)) return false;
@@ -2778,13 +2777,18 @@ bool verify_hidden_window_stress() noexcept {
     constexpr uint32_t kIterations = 32u;
     for (uint32_t i = 0; i < kIterations && ok; ++i) {
         SDL_Window* a = SDL_CreateWindow("Etch stress A", 160, 120, SDL_WINDOW_HIDDEN);
-        SDL_Window* b = SDL_CreateWindow("Etch stress B", 160, 120, SDL_WINDOW_HIDDEN);
+        SDL_Window* b = SDL_CreateWindow("Etch stress B", 160, 120,
+            SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE | SDL_WINDOW_UTILITY);
         Context* ctx = (a && b) ? create_context({.window = a, .gpu_driver = driver}) : nullptr;
         const auto physical = [&](SDL_Window* w) {
             const auto* slot = ctx ? find_claimed_slot(ctx, w) : nullptr;
             return slot && slot->swapchain_claimed;
         };
-        if (!ctx) { ok = false; break; }
+        if (!ctx) {
+            if (a) SDL_DestroyWindow(a);
+            if (b) SDL_DestroyWindow(b);
+            return false;
+        }
         const bool expect_hidden = !vulkan;
         ok = physical(a) == expect_hidden && claimed_window_count(ctx) == 1u;
         begin_window_frame(ctx, b, 1.0f / 60.0f); end_window_frame(ctx);
@@ -2792,7 +2796,16 @@ bool verify_hidden_window_stress() noexcept {
         release_window(ctx, a);
         ok = ok && physical(b) == expect_hidden && claimed_window_count(ctx) == 1u;
         ok = ok && recreate_gpu_device(ctx, driver) && physical(b) == expect_hidden;
-        ok = ok && render_window(ctx, Color::rgb_hex(0x101820), b) && physical(b);
+        const auto clear = Color::rgb_hex(0x101820);
+        const auto hidden = render_window(ctx, clear, b);
+        ok = ok && hidden != WindowRenderResult::Failed && physical(b) == expect_hidden;
+        if (vulkan) ok = ok && hidden == WindowRenderResult::Skipped;
+        // Keep the test off the desktop, but acquire and submit a real swapchain image.
+        ok = ok && SDL_SetWindowPosition(b, -32000, -32000) && SDL_ShowWindow(b);
+        begin_window_frame(ctx, b, 1.0f / 60.0f); end_window_frame(ctx);
+        ok = ok && render_window(ctx, clear, b) == WindowRenderResult::Submitted && physical(b);
+        ok = ok && SDL_HideWindow(b) && physical(b);
+        if (vulkan) ok = ok && render_window(ctx, clear, b) == WindowRenderResult::Skipped;
         destroy_context(ctx);
         SDL_DestroyWindow(a); SDL_DestroyWindow(b);
         if (!ok) std::fprintf(stderr, "hidden_window_stress failed at iteration %u driver=%s\n", i, driver);

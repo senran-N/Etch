@@ -41,7 +41,7 @@ inline bool verify_mobile_headless() noexcept {
     event(SDL_EVENT_TERMINATING);
     event(SDL_EVENT_WILL_ENTER_FOREGROUND);
     ok &= app_lifecycle_state(ctx) == AppLifecycleState::Terminating;
-    ok &= render_window(ctx, Color::black()) && gpu_status(ctx) == GpuStatus::Uninitialized;
+    ok &= render_window(ctx, Color::black()) == WindowRenderResult::Skipped && gpu_status(ctx) == GpuStatus::Uninitialized;
     destroy_context(ctx);
     if (!ok) std::fprintf(stderr, "mobile_core headless checks failed\n");
     return ok;
@@ -93,7 +93,7 @@ inline bool verify_mobile_window() noexcept {
     push(SDL_EVENT_DID_ENTER_BACKGROUND);
     ok &= callbacks.transitions == 1 && callbacks.state == AppLifecycleState::Background;
     const FrameStats before = frame_stats(ctx);
-    ok &= render_window(ctx, Color::black(), window) && frame_stats(ctx).gpu_submit_ms == before.gpu_submit_ms;
+    ok &= render_window(ctx, Color::black(), window) == WindowRenderResult::Skipped && frame_stats(ctx).gpu_submit_ms == before.gpu_submit_ms;
     push(SDL_EVENT_LOW_MEMORY);
     push(SDL_EVENT_WILL_ENTER_FOREGROUND);
     push(SDL_EVENT_DID_ENTER_FOREGROUND);
@@ -104,7 +104,7 @@ inline bool verify_mobile_window() noexcept {
     ok &= window_safe_area_insets(ctx, window).bottom == original.bottom;
     begin_window_frame(ctx, window, 0.016f);
     end_window_frame(ctx);
-    ok &= render_window(ctx, Color::black(), window);
+    ok &= render_window(ctx, Color::black(), window) != WindowRenderResult::Failed;
     destroy_context(ctx);
     SDL_DestroyWindow(window);
     if (!ok) std::fprintf(stderr, "mobile_core window checks failed\n");

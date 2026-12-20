@@ -1515,8 +1515,8 @@ ETCH_API EtchFrameStats etch_frame_stats(const EtchContext* ctx) {
             s.sprite_count, s.sprite_atlas_size, s.cached_subtree_hits};
 }
 
-ETCH_API bool etch_render_window(EtchContext* ctx, EtchColor clear_color, struct SDL_Window* window_override) {
-    return etch::render_window(to_ctx(ctx), to_cpp(clear_color), window_override);
+ETCH_API EtchWindowRenderResult etch_render_window(EtchContext* ctx, EtchColor clear_color, struct SDL_Window* window_override) {
+    return static_cast<EtchWindowRenderResult>(etch::render_window(to_ctx(ctx), to_cpp(clear_color), window_override));
 }
 ETCH_API EtchRenderTargetDesc etch_render_target_desc_default(void) {
     EtchRenderTargetDesc desc = {};

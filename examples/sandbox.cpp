@@ -237,7 +237,7 @@ bool check_v15_window_ui() noexcept {
             const uint32_t probe = etch::id("cross_context_probe");
             etch::begin_frame(ctx, {.viewport_w = 400, .viewport_h = 300});
             etch::begin_box({.width = etch::Sizing::fixed(80), .height = etch::Sizing::fixed(60)});
-            ok &= etch::render_window(other, {}, a);
+            ok &= etch::render_window(other, {}, a) != etch::WindowRenderResult::Failed;
             ok &= etch::current_context() == ctx;
             etch::release_window(other, a);
             ok &= etch::claimed_window_count(other) == 1;

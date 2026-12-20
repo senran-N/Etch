@@ -30,7 +30,7 @@ int main(void) {
     etch_box(&tile);
     etch_end_box();
     etch_end_window_frame(ctx);
-    if (!etch_render_window(ctx, etch_rgba8(12, 12, 12, 255), window)) return 4;
+    if (etch_render_window(ctx, etch_rgba8(12, 12, 12, 255), window) != ETCH_WINDOW_RENDER_SUBMITTED) return 4;
     report_submitted();
     /* Keep the SDL canvas/device alive while the browser presents this frame. */
     return 0;

@@ -2573,8 +2573,10 @@ void begin_window_frame(Context* ctx, SDL_Window* window, float dt) noexcept {
     begin_window_frame(ctx, window, WindowFrameDesc{.dt = dt});
 }
 void begin_window_frame(Context* ctx, SDL_Window* window, const WindowFrameDesc& desc) noexcept {
-    if (!ctx || !window || ctx->in_frame || !ensure_window_slot(ctx, window, false)) return;
-    ctx->active_window = window; ctx->active_ui = window_ui(ctx, window);
+    if (!ctx || ctx->in_frame) return;
+    ClaimedWindowSlot* slot = ensure_window_slot(ctx, window);
+    if (!slot) return;
+    ctx->active_window = window; ctx->active_ui = &slot->ui;
     ctx->active_ui->min_dpi_scale = (desc.min_scale > 0.0f && std::isfinite(desc.min_scale)) ? desc.min_scale : 0.0f;
     sync_desktop_window(window, ctx);
     sync_window_metrics_from_os(ctx->active_ui, window);

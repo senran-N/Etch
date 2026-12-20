@@ -2247,7 +2247,7 @@ static bool test_mobile_abi(EtchContext* ctx) {
     event.type = SDL_EVENT_DID_ENTER_BACKGROUND;
     etch_process_event(ctx, &event);
     ok = ok && events.state == ETCH_APP_LIFECYCLE_BACKGROUND && events.transitions == 1u &&
-        etch_render_window(ctx, etch_rgb_hex(0u, 255u), NULL) && etch_gpu_status(ctx) == ETCH_GPU_UNINITIALIZED;
+        etch_render_window(ctx, etch_rgb_hex(0u, 255u), NULL) == ETCH_WINDOW_RENDER_SKIPPED && etch_gpu_status(ctx) == ETCH_GPU_UNINITIALIZED;
     event.type = SDL_EVENT_LOW_MEMORY;
     etch_process_event(ctx, &event);
     event.type = SDL_EVENT_WILL_ENTER_FOREGROUND;

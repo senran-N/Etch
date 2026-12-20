@@ -3132,7 +3132,9 @@ void request_window_redraw(Context* ctx, SDL_Window* window) noexcept;
 std::span<const Prim> frame_prims(const Context* ctx) noexcept;
 FrameStats frame_stats(const Context* ctx) noexcept;
 
-bool render_window(
+// Submitted means a drawable frame was queued. Skipped is nonfatal (e.g. hidden Vulkan window).
+enum class WindowRenderResult : uint8_t { Failed, Skipped, Submitted };
+WindowRenderResult render_window(
     Context* ctx,
     Color clear_color = Color::theme_auto(),
     SDL_Window* window_override = nullptr) noexcept;

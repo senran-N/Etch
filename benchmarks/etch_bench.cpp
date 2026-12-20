@@ -168,7 +168,7 @@ struct BenchHost {
         if (windowed) {
             SDL_Event ev;
             while (SDL_PollEvent(&ev)) process_event(ctx, ev);
-            return render_window(ctx, theme(ctx).bg_canvas, window);
+            return render_window(ctx, theme(ctx).bg_canvas, window) == WindowRenderResult::Submitted;
         }
         return render_headless_pixels(ctx, {
             .frame_width = w,

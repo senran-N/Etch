@@ -898,7 +898,7 @@ int main(int argc, char** argv) {
             begin_window_frame(ctx, window, dt);
             build_ui(ctx, &app);
             end_window_frame(ctx);
-            ok &= render_window(ctx);
+            ok &= render_window(ctx) != etch::WindowRenderResult::Failed;
         }
     }
 

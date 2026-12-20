@@ -3466,7 +3466,7 @@ const WindowUiState* window_ui(const Context* ctx, SDL_Window* window) noexcept;
 bool ensure_batch_cap_array(DrawBatch** batches, uint32_t* cap, uint32_t count) noexcept;
 bool ensure_batch_cap(Context* ctx) noexcept;
 bool reserve_focus(WindowUiState* ui) noexcept;
-bool ensure_window_slot(Context* ctx, SDL_Window* win, bool present) noexcept;
+ClaimedWindowSlot* ensure_window_slot(Context* ctx, SDL_Window* win) noexcept;
 bool focus_scope_contains(const WindowUiState& ui, uint32_t scope) noexcept;
 bool state_map_init(StateMap* map, uint32_t capacity) noexcept;
 void state_map_destroy(StateMap* map) noexcept;

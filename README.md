@@ -63,12 +63,11 @@ int main() {
             }
         }
         etch::end_window_frame(ctx);
-        if (!etch::render_window(ctx, surface)) break;
-        if (first) {
-            if (!SDL_ShowWindow(win)) break;
-            first = false;
-            etch::request_redraw(ctx);
-        }
+        if (first && !SDL_ShowWindow(win)) break;
+        first = false;
+        const auto result = etch::render_window(ctx, surface);
+        if (result == etch::WindowRenderResult::Failed) break;
+        if (result == etch::WindowRenderResult::Skipped) etch::request_redraw(ctx);
     }
     etch::destroy_context(ctx);
     SDL_DestroyWindow(win);
