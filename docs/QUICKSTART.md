@@ -1,47 +1,60 @@
-# Etch in 5 Minutes
+# Etch quickstart
 
-This guide gets a native GPU desktop window, a pure C99 host, or an offscreen PNG test running with **Etch** in a few minutes.
+Run an example, build a C++20 desktop window, or draw a frame from C99.
 
 ---
 
-## 1. Run the Built-In Showcases
+## 1. Run the examples
 
-On Windows, use the same `SDL3_DIR` for Etch, embedded consumers and packaged applications. The [Windows build](../README.md#windows-vs-2022-x64-native-tools-command-prompt) shows how to build the shared SDK.
+On Windows, use the same `SDL3_DIR` for Etch, embedded consumers, and packaged applications.
 
-After configuring and building Etch (see [README.md](../README.md#build--verify)), launch any of the three reference binaries:
+Follow the [build instructions](../README.md), then run one of these examples:
 
 ```sh
-# Consumer materials, Kawase vibrancy glass, Bezier curves & snap sheet
+# BlurGlass, Bezier curves, and a sheet with snap points
 ./build/etch_showcase
 
-# Docking IDE workbench, node graph, 3D GPU viewport, HLSL editor & 1M-row trace table
+# Docking, a node graph, a 3D viewport, an HLSL editor, and a virtualized trace table
 ./build/etch_studio
 
-# Interactive widget, IME, BiDi, animation & GPU invariant specimen
+# Widgets, text input, bidirectional text, and animation
 ./build/sandbox
 ```
 
-Use the display's actual pixel size and scale in `FrameDesc`. Leave pixel snapping on for UI. At rest, small horizontal text uses a phase-aware grayscale atlas. Windows requests DirectWrite grayscale coverage directly when available. Scaled, rotated and moving runs use vector outlines. Keep a stable font and ID during hover. For a host-specific fallback, `set_font_fallback` wins over automatic sibling-weight selection.
+Pass `--headless` to render offscreen. Press **F12** in an interactive window to inspect frame timings, draw calls, and arena usage.
 
-Resolve `type_metrics(TypeRole::Detail)` for a face, size and line height. Use both colors from `tone_colors(theme(), Tone::Success)` together, and choose a fill, border, radius, rim and elevation from `surface_style(theme(), Material::Floating)`. `Color::contrast(foreground, opaque_background)` models linear-light compositing. Use `motion_recipe(MotionRole::Overlay)` with `presence`; `reveal_progress(slot_id, revision)` animates replacement content in a stable slot. The C99 entry points are `etch_type_metrics`, `etch_tone_colors`, `etch_surface_style`, `etch_color_contrast`, `etch_motion_recipe` and `etch_reveal_progress`.
+### Text and controls
 
-For custom actions, start from the native shell rather than rebuilding focus and keyboard behavior. Resolve `button_base(desc, box)` to get the label color and a themed BoxDesc, apply local layout overrides, call `begin_box(box)`, then `button_behavior(desc.id, desc.label, desc.disabled)` once, draw your content and `end_box()`. The C99 equivalents are `etch_button_base_init` and `etch_button_behavior`. Use `control_metrics(size, is_touch_density())` to size a row of fields and actions together, preserving explicit sizes where needed.
+Use the display's pixel size and scale in `FrameDesc`. Leave pixel snapping on for UI. At rest, small horizontal text uses a phase-aware grayscale atlas. Windows requests DirectWrite grayscale coverage when available. Scaled, rotated, and moving runs use vector outlines. Keep the font and ID stable during hover. `set_font_fallback` takes priority over automatic sibling-weight selection.
 
-Pass `--headless` to any example to render offscreen and verify invariants without opening a desktop window. Press **`F12`** inside an interactive window to inspect live frame timings, draw calls, and arena usage.
+- Use `type_metrics(TypeRole::Detail)` for a face, size, and line height.
+- Use both colors from `tone_colors(theme(), Tone::Success)` together. `Color::contrast(foreground, opaque_background)` models linear-light compositing.
+- Use `surface_style(theme(), Material::Floating)` for a fill, border, radius, rim, and elevation.
+- Use `motion_recipe(MotionRole::Overlay)` with `presence`. Call `reveal_progress(slot_id, revision)` to animate replacement content in a stable slot.
 
----
+C99 exposes `etch_type_metrics`, `etch_tone_colors`, `etch_color_contrast`, `etch_surface_style`, `etch_motion_recipe`, and `etch_reveal_progress`.
 
-Set `TableColumnDesc::pin` to -1 on the left, 1 on the right or 0 for the scrolling body. Column definitions retain their source indices within each band. After `begin_table`, call `table_reveal_cell(row, source_column)` when the current cell changes. The C99 equivalents are `EtchTableColumnDesc.pin` and `etch_table_reveal_cell`. Recompile clients after updating the column and trace structures.
+For a custom action, call `button_base(desc, box)` to get the label color and a themed `BoxDesc`. Apply layout overrides, then call `begin_box(box)`. Call `button_behavior(desc.id, desc.label, desc.disabled)` once for focus and activation. Draw the content and call `end_box()`. The C99 equivalents are `etch_button_base_init` and `etch_button_behavior`. Use `control_metrics(size, is_touch_density())` to size adjacent controls. Keep explicit sizes where needed.
 
-Enable `set_trace_enabled(ctx,true)` to record per-frame reasons, focus transitions and state revision in `trace_export_json`. Call `trace_cause` while processing an application callback, state write or binding patch. The optional C++ `set_trace_cause_sink` observes ordered in-frame calls synchronously. Avoid reentry and detach the sink before freeing its user data. The frame sample summarizes counts and the most recent identifiers. Pending reasons outside the frame are aggregated as flags.
+### Tables
 
-For wide tables use `while (table_next_visible_column(&source))` inside each row to submit only visible body content, frozen cells and a small guard band. Index your data by the returned source column. Use this iterator consistently throughout a row; keep the header and all track definitions. Stretch tracks and RTL use full iteration. C99 exposes `etch_table_next_visible_column`. The existing full iterator is available for applications that need every offscreen cell.
+Set `TableColumnDesc::pin` to `-1` for the left edge, `1` for the right edge, or `0` for the scrolling body. Each band preserves source indices. After `begin_table`, call `table_reveal_cell(row, source_column)` when the current cell changes. C99 exposes `EtchTableColumnDesc.pin` and `etch_table_reveal_cell`. Rebuild clients after changes to column or trace layouts.
 
-An interrupted `tween` returning to its previous target skips its entrance delay and shortens the duration to match remaining distance. Use a spring for continuous velocity. Pixel callbacks borrow mapped memory. Finish the callback before starting another capture, replacing the device or destroying the context.
+For wide tables, use `while (table_next_visible_column(&source))` throughout each row. Submit visible cells, frozen cells, and a small guard band. Index data by the returned source column. Keep the header and all track definitions. Stretch tracks and right-to-left tables use full iteration. Use the full iterator when you need every offscreen cell. The C99 function is `etch_table_next_visible_column`.
 
-## 2. Create a C++20 Desktop App
+### Tracing and capture
 
-Create a new folder with `CMakeLists.txt` and `main.cpp`:
+Call `set_trace_enabled(ctx, true)` to include frame reasons, focus transitions, and state revisions in `trace_export_json`. Call `trace_cause` during an application callback, state write, or binding update. Each frame sample records counts and the latest identifiers. Etch combines pending reasons outside the frame as flags.
+
+The C++ `set_trace_cause_sink` callback receives in-frame calls synchronously and in order. Avoid reentry. Detach the callback before freeing its user data. Pixel capture callbacks borrow mapped memory. Finish the callback before starting another capture, replacing the device, or destroying the context.
+
+### Motion
+
+When an interrupted `tween` returns to its previous target, it skips the entrance delay and shortens the duration to match the remaining distance. Use a spring to preserve velocity.
+
+## 2. Create a C++20 desktop app
+
+Create a folder next to the Etch checkout. Add `CMakeLists.txt` and `main.cpp` to it.
 
 ### `CMakeLists.txt`
 
@@ -52,7 +65,7 @@ project(hello_etch LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# Either point to a sibling checkout via add_subdirectory, or use find_package(Etch 0.3 CONFIG REQUIRED)
+# For an installed SDK, replace add_subdirectory with find_package(Etch 0.3 CONFIG REQUIRED).
 add_subdirectory(../Etch etch_build)
 
 add_executable(hello_etch main.cpp)
@@ -64,9 +77,9 @@ endif ()
 
 ### `main.cpp`
 
-The desktop example uses a draggable, resizable title bar with platform caption controls. Keep it outside the padded content. On macOS Etch retains native traffic lights. Other desktops use `SDL_WINDOW_BORDERLESS` with `set_window_chrome`. The close action posts the usual window-close event.
+The example opens a resizable notebook window. Click **Add** to increment the note count. The draggable title bar sits outside the padded content. On macOS, Etch keeps the native caption controls. Other desktops use `SDL_WINDOW_BORDERLESS` with `set_window_chrome`. Closing the window posts a window-close event.
 
-For hover feedback leave elevation, border width, padding and ID constant. Set `hover_background`, `hover_border_color`, `press_background` and `press_border_color` on the box. Use `interaction_feedback(id)` for custom content: it shares the same hover and press progress, including when the pointer reverses direction. Call `set_tooltip` every frame after the trigger. Use nonempty text. Its foreground is selected against the tooltip surface, independently of the page.
+Keep elevation, border width, padding, and ID constant during hover. Set `hover_background`, `hover_border_color`, `press_background`, and `press_border_color` on the box. Use `interaction_feedback(id)` to share hover and press progress with custom content. Call `set_tooltip` with nonempty text after the trigger each frame. Etch chooses the foreground against the tooltip background.
 
 ```cpp
 #include <etch/etch.h>
@@ -139,16 +152,19 @@ int main() {
 }
 ```
 
-### Key Mental Model (3 Rules)
-1. **Immediate ergonomics, retained layout & state**: You emit UI in plain `if`/`for` control flow each frame; Etch solves 2-pass Flexbox/Grid layout, caches clean subtrees, and persists scroll/focus/selection/spring state by `etch::id(...)`.
-2. **Lifetime of strings**: Static string literals (`etch::str_lit("...")`) are borrowed zero-copy. Dynamic or stack-formatted buffers (`etch::str_cstr(buf)`) are automatically copied onto the frame arena for deferred GPU drawing.
-3. **Event-driven idle loop**: A false result from `wait_events` may mean animation or tooltip work is due. Check `needs_redraw` independently of event delivery. Always drive desktop loops with `etch::wait_events(ctx, &ev)` rather than an unthrottled `SDL_PollEvent` spin loop. Etch automatically switches between blocking sleep at rest and smooth vsync ticks while springs, carets, or shader surfaces are active.
+### Frame loop and lifetimes
+
+1. Emit UI with `if` and `for` each frame. Etch runs two layout passes for Flexbox and Grid and caches unchanged subtrees. Use stable `etch::id(...)` values to preserve scroll, focus, selection, and spring state.
+2. Use `etch::str_lit("...")` for static literals. Etch borrows the literal. Use `etch::str_cstr(buf)` for dynamic or stack buffers. Etch copies the text into the frame arena for deferred drawing.
+3. Call `etch::wait_events(ctx, &ev)` before polling. It can return `false` when a tooltip or animation is due. Check `needs_redraw` even if no event arrived. This lets the loop sleep while idle.
 
 ---
 
-## 3. Embed from Pure C99 (or Rust / Zig / Go FFI)
+## 3. Draw a frame from C99
 
-`<etch/etch_c.h>` exposes the complete engine using only `<stdbool.h>`, `<stddef.h>`, and `<stdint.h>`. Always initialize descriptors via their `*_default()` constructor so `struct_size` is populated for ABI compatibility:
+Include `<etch/etch_c.h>`. Its only dependencies are `<stdbool.h>`, `<stddef.h>`, and `<stdint.h>`. Use the descriptor defaults to populate `struct_size`.
+
+In ABI 2, `etch_box_desc_default()` is an inline helper. It calls `etch_box_desc_init(&d, (uint32_t)sizeof(d))`. Recompile clients that linked the old by-value export. For Rust, Zig, Go, or other FFI bindings, call `etch_box_desc_init` with a pointer and the size of your `EtchBoxDesc`.
 
 ```c
 #include <etch/etch_c.h>
@@ -172,7 +188,7 @@ int main(void) {
 
     EtchButtonDesc btn = etch_button_desc_default();
     btn.id = etch_id("hello-c99");
-    btn.label = etch_str_cstr("Hello from Pure C99");
+    btn.label = etch_str_cstr("Hello from C99");
     btn.variant = ETCH_BUTTON_PRIMARY;
     (void)etch_button(&btn);
     etch_set_tooltip_text(btn.id, ETCH_STR_LIT("Run the action"));
@@ -180,7 +196,7 @@ int main(void) {
     etch_end_box();
     etch_end_frame(ctx);
 
-    /* Optional: export offscreen frame when a GPU driver is available */
+    /* Export the frame if a GPU driver is available. */
     (void)etch_render_headless_png(ctx, 640, 360, "quickstart_c99.png", etch_theme_dark().bg_canvas);
 
     etch_destroy_context(ctx);
@@ -198,7 +214,7 @@ still waits for submitted GPU work when it is destroyed.
 
 ---
 
-## 4. Reuse an Unchanged Layout
+## 4. Reuse an unchanged layout
 
 Use `begin_cached_layout` inside a scroll box for a section
 whose content changes infrequently. Etch keeps geometry, hitboxes, and
@@ -233,14 +249,13 @@ Hover colors update during painting. Editable controls and effects inside
 a scope use ordinary layout. C99 callers can use `etch_begin_cached_layout`
 and `etch_end_cached_subtree`.
 
-### Editing numeric ranges
+## 5. Edit numeric ranges
 
 Use `SliderDesc.vertical` for a bottom-to-top track. Page Up and Page Down move by roughly one tenth of the interval. Supply `upper_value` alongside `value` for a two-thumb track, with distinct `lower_label` and `upper_label`. The endpoints cannot cross. Provide a pointer to a bool in `change_ended` to observe a one-frame commit after release or focus loss. The C99 descriptor exposes the same fields. Rebuild native consumers when updating the descriptor layout.
 
-## 5. Where to Go Next
+## 6. Examples and API references
 
-- **Want declarative TypeScript/TSX with `< 2 ms` hot reload?** Use `inlay-dev init my-app && inlay-dev my-app` from the sibling [**Inlay**](../../Inlay/docs/QUICKSTART.md) repository.
-- **Browse real production patterns**:
-  - [examples/etch_showcase.cpp](../examples/etch_showcase.cpp) — custom titlebar, Kawase `BlurGlass`, `ShaderSurface`, Bezier plots, and flick-to-dismiss `Sheet`.
-  - [examples/etch_studio.cpp](../examples/etch_studio.cpp) — 5-zone `DockSpace`, interactive node graph, `code_editor`, and virtualized million-row `Table`.
-- **Read the API headers**: [include/etch/etch.h](../include/etch/etch.h) and [include/etch/etch_c.h](../include/etch/etch_c.h).
+- To use TypeScript and TSX, follow the [Inlay quickstart](../../Inlay/docs/QUICKSTART.md). Run `inlay-dev init my-app`, then `inlay-dev run my-app`.
+- [etch_showcase.cpp](../examples/etch_showcase.cpp) uses a custom title bar, `BlurGlass`, `ShaderSurface`, Bezier plots, and a dismissible `Sheet`.
+- [etch_studio.cpp](../examples/etch_studio.cpp) combines `DockSpace`, a node graph, `code_editor`, and a virtualized `Table`.
+- See the [C++20 header](../include/etch/etch.h) and [C99 header](../include/etch/etch_c.h) for declarations.

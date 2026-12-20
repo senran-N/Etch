@@ -1206,9 +1206,6 @@ bool font_atlas_init(FontAtlas* atlas, const char* preferred_font_path) noexcept
         atlas->builtin_icon_slots[i] = kInvalidIcon;
     }
     atlas->dirty = true;
-    // Enable Hybrid Hinted Small Text by default on all platforms (<=24px axis-aligned text uses
-    // single-channel R8_UNORM 4x X-phase grayscale atlas for 1-DC batching & 1/4 VRAM; 3-channel
-    // ClearType RGB LCD is opt-in via set_lcd_subpixel_text; large/scaled/rotated text uses Slug).
     atlas->hinted_small_text = true;
     atlas->lcd_subpixel_text = false;
     atlas->subpixel_is_r8 = true;
@@ -1898,7 +1895,7 @@ void maybe_gc_slug_cache(Context* ctx) noexcept {
         }
     }
 
-    // 2. Keep only recently used glyphs (< 120 cold frames, tightening to < 8 if still > 24 MiB).
+    // 2. Shorten the retention window when the atlas exceeds its budget.
     uint32_t kept = 0u;
     if (a.slug_glyph_cap > 0u && a.slug_glyphs) {
         const uint32_t mask = a.slug_glyph_cap - 1u;

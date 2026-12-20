@@ -79,7 +79,6 @@ bool automation_assert_node(
     return false;
 }
 
-// Note: set_time_scale(Context*, float) is currently defined in src/etch_motion.cpp.
 float time_scale(const Context* ctx) noexcept {
     const Context* c = ctx ? ctx : current_context();
     return c ? c->time_scale : 1.0f;

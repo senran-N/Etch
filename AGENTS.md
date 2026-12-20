@@ -1,57 +1,75 @@
-# AGENTS.md — Etch Engineering Contract
+# Etch engineering rules
 
-Read `CLAUDE.md` first. Every code change, review, or optimization in this repository MUST obey the invariants below. Concrete capacity numbers, cache sizes, and pixel thresholds belong in source constants (`src/etch_internal.h`) and regression suites (`tests/`), not hardcoded in prose where they rot.
+Read `CLAUDE.md` first. Apply these rules to code changes, reviews, and optimizations. Keep capacities, cache sizes, and pixel thresholds in `src/etch_internal.h` and `tests/`.
 
-## 1. Orthodox C++20 & GPU Architecture Invariants
-- **Core and hot-path C++20 subset**: designated initializers, `std::span`, `constexpr`, basic operator overloads on `Vec2`/`Vec4`, and plain POD/aggregate structs.
-- **Forbidden**: exceptions (`try`/`catch`/`throw`), RTTI (`dynamic_cast`/`typeid`), virtual widget inheritance trees, heavy template metaprogramming, and per-frame STL heap containers (`std::vector`, `std::string`, `std::function`, `std::shared_ptr`).
-- **GPU Struct Alignment**: Every GPU uniform/storage struct (`etch::Prim`, `GlobalsUniform`, auxiliary clip/gradient/style records) MUST carry `alignas(16)` and `static_assert(sizeof(T) % 16 == 0)`. Never use 12-byte `float3`/`Vec3`.
-- **Lean Multi-Pipeline GPU + Frame-Aux Buffers**:
-  - Keep `etch::Prim` compact and fixed-size (`sizeof(etch::Prim) == 64`) for common primitives, paired with indexed frame-arena GPU auxiliary buffers (`ClipShapeGpu`, `GradientStopGpu`), multi-layer/inset analytic shadows, and CPU-resolved 2D subtree affine transforms.
-  - Keep shaders split across focused micro-shaders (`etch_quad`, `etch_subpixel`, `etch_slug`, `etch_image`, `etch_fx`, `etch_kawase`) to bound PSO compilation cost and register pressure. Never edit `shaders/*.hlsl` without regenerating matching DXIL, SPIR-V, and MSL headers.
-- **Adaptive Hybrid Text & Vector Geometry**:
-  - Unscaled, unrotated small UI/code text uses the single-channel `R8_UNORM` subpixel-phased hinted glyph atlas with polarity-calibrated stem darkening so multi-color UI text batches into a single draw call (with explicit opt-in LCD subpixel mode for low-DPI RGB panels). Scaled or animated layers lock to continuous `Slug` curves so zoom animations never snap glyph weights.
-  - Large, scaled, or rotated text, SVG icons, lazy built-in icons (`builtin_icon` / `etch_builtin_icon`), and `EvenOdd`/stroked/dashed filled paths (normalized and expanded in C++) evaluate via Slug GPU quadratic Beziers, paired with optical variable system font probing across Windows, macOS, and Linux.
-  - Glyph atlases, color-emoji sprites, `ShapeCache`, and static curve caches MUST remain memory-bounded via LRU eviction and hysteresis (enforced in `tests/`), growing `std::span`-backing buffers strictly at frame boundaries (`*_begin_frame()`).
-- **Elastic Restraint != Hardcoded Deadlock (Memory, VRAM & Power Discipline)**:
-  - Keep idle footprints lean via **small-start geometric growth, frame-arena temporaries, and high-water LRU eviction** — NEVER impose tiny fixed stack/struct array caps that silently truncate tables, grids, fonts, icons, blur slices, IME text, or accessibility trees.
-  - Prefer low-power integrated GPUs by default (`ContextDesc::prefer_high_performance_gpu = false`), keep secondary windows non-blocking on swapchain acquire/present, upload GPU data via ring/slice sub-allocations rather than cycling full-capacity buffers, and release idle transient offscreen render targets automatically.
-  - Separate transient interaction state (hover/press GC) from persistent widget state (`scroll`, `open`/collapse, editor/text selections retained via LRU across hidden tabs).
-- **2-Pass Layout, Selection, Media & Native Bridges**:
-  - Maintain immediate-mode ergonomics backed by `src/etch_layout_engine.cpp` (Flexbox with baseline alignment and proportional `flex_grow`, 2D Grid with explicit `col_start`/`row_start`, dense placement, and `z_index`-ordered overlapping cells, `Absolute` / `Fixed` / `Sticky` positioning, and floating anchors), scroll-isolated subtree caching, cross-block selection groups, BiDi visual caret movement, UTF-8 IME clauses/surrounding text, Unicode 17 GB9c grapheme boundaries, and a **single** 2×3 inverse-affine occlusion hitbox tree serving pointer hit-testing, OS drop targets, custom titlebar drag exclusion, `element_geometry()`, and `screen_to_element_local()`.
-  - Keep animated GIF/WebP playback and `VideoSurface` / opt-in native decoders (`ETCH_ENABLE_NATIVE_VIDEO=ON`) + synchronized native PCM audio (`video_surface_audio` / `etch_video_surface_audio`, zero audio devices/streams when muted or idle) free of idle polling on hidden or reduced-motion surfaces; keep cross-platform accessibility bridges (Windows UIA, macOS NSAccessibility, Linux AT-SPI2, Android `AccessibilityNodeProvider`, iOS `UIAccessibility`, AccessKit C 0.24) backed by the O(1) snapshot node-ID index; keep outbound OS drags (`start_os_drag_*`) and `FileDialogInbox` channels strictly scoped to their owners.
+## 1. C++20 and rendering
 
-Standalone CLI, generator and packaging code may use scoped resources and standard containers outside the frame loop. Keep exceptions and RTTI off. Review cold-path size, startup cost and error cleanup separately. Resource budgets must reject oversized requests with actionable diagnostics or provide a complete fallback; never silently drop data.
+- Use designated initializers, `std::span`, `constexpr`, basic operators on `Vec2` and `Vec4`, and plain aggregates in the core and frame loop.
+- Disable exceptions and RTTI. Do not use virtual widget hierarchies, heavy template metaprogramming, or per-frame heap storage such as `std::vector`, `std::string`, `std::function`, and `std::shared_ptr`.
+- Apply `alignas(16)` and `static_assert(sizeof(T) % 16 == 0)` to every GPU uniform and storage record, including `etch::Prim`, `GlobalsUniform`, clips, gradients, and styles. Never use a 12-byte `float3` or `Vec3`.
 
-## 2. Anti-Over-Defensive Programming Mandate
-1. **Validate untrusted caller inputs ONCE at public `etch::` / `etch_` API boundaries**.
-2. **Inside internal helpers (`src/etch_*.cpp`), trust established caller invariants** — do not litter hot paths with redundant null checks, `uint64_t` overflow ceremonies on GPU-bounded dimensions, RAII wrapper classes, `std::optional`/`std::variant`/`std::expected`, or defensive heap copies.
-3. **Focus strictly on real systems defects**: C++ UB, dangling pointers across `StateMap` rehashes or `Arena` rewinds, UTF-8 codepoint splits, SDL3/IME state desyncs, and `SDL_GPU` synchronization/lifetime bugs.
+### GPU buffers and shaders
 
-## 3. Verification Discipline (Functional + Memory + Visual Craft)
-- During development run the affected checks first. Rebuild the affected targets; for interaction and rendering changes exercise both GPU backends and inspect the changed views. Keep the first failure and any repeat results separately.
-- Full CI and release gate: compile cleanly under `/W4 /permissive- /GR- /EHs-c- /utf-8` (0 warnings) in both Unity (`-DETCH_UNITY_BUILD=ON`) and true Modular (`-DETCH_UNITY_BUILD=OFF`) modes.
+- Keep `sizeof(etch::Prim) == 64`. Index auxiliary clip and gradient data in frame buffers through `ClipShapeGpu` and `GradientStopGpu`. Keep analytic layered and inset shadows. Resolve 2D subtree transforms on the CPU.
+- Keep `etch_quad`, `etch_subpixel`, `etch_slug`, `etch_image`, `etch_fx`, and `etch_kawase` separate to limit pipeline compilation cost and register pressure. Regenerate the DXIL, SPIR-V, and MSL headers whenever you edit `shaders/*.hlsl`.
+
+### Text and vector graphics
+
+- For small, unscaled, unrotated UI and code text, batch colors with the hinted `R8_UNORM` glyph atlas. Preserve subpixel phases and adjust stem darkening for text polarity. Keep LCD subpixel rendering opt-in for low-DPI RGB panels.
+- Use Slug quadratic Beziers for large, scaled, rotated, or animated text, SVG icons, and lazy `builtin_icon` and `etch_builtin_icon` lookups. Keep variable system font detection on Windows, macOS, and Linux. Normalize `EvenOdd` paths and expand strokes and dashes in C++ before GPU rendering.
+- Bound glyph atlases, emoji sprites, `ShapeCache`, and static curve caches with LRU eviction and hysteresis. Grow storage behind `std::span` only at frame boundaries in `*_begin_frame()`.
+
+### Memory and power
+
+- Start pools small, grow geometrically, and evict least recently used entries at the high-water mark. Use the frame arena for temporary data. Never truncate tables, grids, fonts, icons, blur slices, IME text, or accessibility trees to fit a fixed array.
+- Prefer integrated GPUs by default with `ContextDesc::prefer_high_performance_gpu = false`. Keep swapchain acquisition and presentation nonblocking for secondary windows. Upload slices through ring buffers and release idle transient render targets.
+- Recycle stale hover and press state separately. Retain scroll positions, expansion state, and editor and text selections across hidden tabs under the LRU budget.
+
+### Layout, input, and platform integration
+
+- Keep immediate-mode declarations and two-pass layout in `src/etch_layout_engine.cpp`. Preserve Flexbox baselines and proportional `flex_grow`. Grid supports `col_start`, `row_start`, dense placement, and `z_index` ordering for overlapping cells. Preserve `Absolute`, `Fixed`, `Sticky`, floating anchors, and scroll-isolated subtree caching.
+- Preserve cross-block selection, bidirectional visual caret movement, UTF-8 IME clauses and surrounding text, and Unicode 17 GB9c grapheme boundaries.
+- Use one hitbox tree with 2×3 inverse affine transforms for pointer hits, OS drops, title bar drag exclusions, `element_geometry()`, and `screen_to_element_local()`.
+- Suspend GIF, WebP, and `VideoSurface` polling on hidden or reduced-motion views. Keep native decoders opt-in with `ETCH_ENABLE_NATIVE_VIDEO=ON`. Synchronize PCM audio through `video_surface_audio` and `etch_video_surface_audio`. Keep devices and streams closed when muted or idle.
+- Use the snapshot node-ID index for constant-time accessibility lookup on Windows UIA, macOS NSAccessibility, Linux AT-SPI2, Android `AccessibilityNodeProvider`, iOS `UIAccessibility`, and AccessKit C 0.24.
+- Scope `start_os_drag_*` and `FileDialogInbox` to their owners.
+
+Outside the frame loop, standalone CLI tools, generators, and packagers may use scoped resources and standard containers. Keep exceptions and RTTI off. Review binary size, startup cost, and error cleanup. If a request exceeds a resource budget, provide a complete fallback or reject it with a diagnostic that explains the remedy.
+
+## 2. Input validation and lifetimes
+
+1. Validate untrusted inputs once at public `etch::` and `etch_` entry points.
+2. Trust those checks in `src/etch_*.cpp` helpers. Keep redundant null checks, overflow checks on GPU-bounded dimensions, RAII wrappers, `std::optional`, `std::variant`, `std::expected`, and defensive heap copies out of hot paths.
+3. Check for undefined behavior, pointers invalidated by `StateMap` rehashes or `Arena` rewinds, split UTF-8 code points, SDL3 and IME state mismatches, and `SDL_GPU` synchronization and lifetime errors.
+
+## 3. Verification
+
+- Rebuild affected targets and run focused checks first. For interaction and rendering changes, exercise both GPU backends and inspect the changed views. Record the first failure separately from reruns.
+- For CI and release, compile without warnings under `/W4 /permissive- /GR- /EHs-c- /utf-8` with both `-DETCH_UNITY_BUILD=ON` and `-DETCH_UNITY_BUILD=OFF`.
 - Before release, run `ctest --test-dir build --output-on-failure` and headless examples (`sandbox`, `etch_studio`, `etch_showcase`) on both `direct3d12` and `vulkan`.
-- Visually inspect rendered PNGs under ignored `.ci/` for typography contrast, alignment, shadows, vibrancy blur, and absence of clipping/aliasing defects, and verify draw-call/memory telemetry stays within test-enforced budgets.
-- Leave `git status --porcelain` completely empty after commits; keep transient renders and scratch caches strictly inside ignored `.ci/`.
+- Inspect PNGs in `.ci/` for text contrast, alignment, shadows, blur, clipping, and aliasing. Compare draw calls and memory use with the budgets in the tests.
+- Keep temporary renders and caches in the ignored `.ci/` directory. After commits, `git status --porcelain` must be empty.
 
-## 4. Packaging, Modularity & Release Discipline
-- Keep modules cohesive behind `src/etch_internal.h`; forbid nested `#include "*.cpp"` outside `src/etch_unity.cpp`, forbid compiling `src/etch_unity.cpp` when `ETCH_UNITY_BUILD=OFF`, and keep internal white-box test helpers in `tests/etch_internal_checks.cpp` (out of production `etch.lib`).
-- Keep zero `.h`/`.hpp` files in `examples/`. Public headers must expose no test/injection hooks or private dependencies; `<etch/etch_c.h>` must remain strict C99 (`<stdbool.h>`, `<stddef.h>`, `<stdint.h>` only) with `ETCH_API` and versioned `struct_size` descriptors.
-- **Single Source of Truth & No Auto-Version-Bumping**: Sync `project(etch VERSION ...)` with `ETCH_VERSION_*` / `ETCH_ABI_VERSION` in `etch.h` and `etch_c.h` and `CHANGELOG.md`. Compose runtime version labels from `ETCH_VERSION_STRING`. Record routine features, fixes, and refactors under `## [Unreleased]` in `CHANGELOG.md` — **never bump version or ABI numbers unless the user explicitly asks to cut a release**. Keep test files semantically named (never `checks_v*.h` or `checks_phase*.h`).
-- **Agent Execution Protocol (`pstack`)**: When `pstack` is installed, run non-trivial engineering tasks in `poteto-mode` by default — read `poteto-mode/SKILL.md` and the matching `playbooks/<name>.md` before coding, and re-read the active playbook after context compaction instead of relying on summary memory.
-- **0.x Developer Preview Architecture Policy**: While major version is `0`, optimize for clean end-state architecture over backward compatibility: subtract non-core modules first, migrate callers and delete legacy APIs in the same wave, and keep demo-grade / "exists-in-name-only" features out of the core library.
-- Keep `LICENSE`, `THIRD_PARTY_NOTICES.md` (covering every `third_party/*` library), `README.md`, `docs/QUICKSTART.md`, `CHANGELOG.md`, `CLAUDE.md`, and `AGENTS.md` accurate.
+## 4. Packaging and releases
 
-## 5. `/correct` Rule-to-Gate Mapping
+- Share internal declarations through `src/etch_internal.h`. Only `src/etch_unity.cpp` may include `.cpp` files. Exclude it when `ETCH_UNITY_BUILD=OFF`. Keep internal test helpers in `tests/etch_internal_checks.cpp` and out of `etch.lib`.
+- Keep `.h` and `.hpp` files out of `examples/`. Exclude test hooks and private dependencies from public headers. Keep `<etch/etch_c.h>` C99-compatible with only `<stdbool.h>`, `<stddef.h>`, and `<stdint.h>`. Use `ETCH_API` and version descriptors with `struct_size`.
+- Keep `project(etch VERSION ...)`, `ETCH_VERSION_*`, and `CHANGELOG.md` in sync. Match `ETCH_ABI_VERSION` across `etch.h` and `etch_c.h`. Build runtime labels from `ETCH_VERSION_STRING`. Record routine changes under `## [Unreleased]`. Never bump the version or ABI unless the user explicitly requests a release.
+- Name tests by behavior. Do not use `checks_v*.h` or `checks_phase*.h`.
+- When `pstack` is installed, use `poteto-mode` by default for nontrivial engineering tasks. Read `poteto-mode/SKILL.md` and the matching `playbooks/<name>.md` before coding. Reread the active playbook after context compaction.
+- During 0.x, prioritize the target architecture over backward compatibility. Remove non-core modules first. Migrate callers and delete obsolete APIs in the same change. Keep demos and incomplete implementations out of the core library.
+- Maintain `LICENSE`, `THIRD_PARTY_NOTICES.md`, `README.md`, `docs/QUICKSTART.md`, `CHANGELOG.md`, `CLAUDE.md`, and `AGENTS.md`. Cover every library in `third_party/` in the notices.
 
-| Rule / Failure Class | Architectural Invariant | Mechanical Gate |
+## 5. Checks by rule (`/correct`)
+
+| Rule | Requirement | Checks |
 |---|---|---|
-| Orthodox C++20 & pure C99 ABI purity | Zero exceptions/RTTI/forbidden STL headers; `<etch/etch_c.h>` includes only `<stdbool.h>`, `<stddef.h>`, `<stdint.h>` with `struct_size` versioning | Compiler flags, `repo_guardrails`, `c99_abi_smoke`, `downstream_consumers` |
-| GPU struct alignment & shader parity | All GPU structs `alignas(16)` (`sizeof(T) % 16 == 0`); precompiled DXIL/SPIR-V/MSL headers match `shaders/*.hlsl` | `static_assert`, `etch_tests` (`headless_gpu_invariants`), D3D12 + Vulkan runs |
-| Elastic restraint vs hardcoded deadlocks | Dynamic pools and frame-arena buffers instead of small fixed arrays across tables, grids, titlebars, fonts, icons, IME, UIA, and blur slices | `etch_tests --suite=elastic_restraint` (`tests/checks_elastic_restraint.h`) |
-| Dynamic pool bounds & span lifetimes | Iterate dynamic pools up to live `*_cap` (never `kMax*`); grow `std::span`-backing storage (`ShapeCache`) only at frame boundaries | `etch_tests` (`layout_clay_flex_grid`, `widgets_and_dockspace`, `elastic_restraint`) |
-| Cache stability & state retention | Transient vs persistent `StateMap` retention, atlas burst hysteresis & LRU eviction, scroll-isolated `SubtreeCache` | `etch_tests` (`widgets_and_dockspace`, `elastic_restraint`) |
-| Vector geometry & unified occlusion | C++ `EvenOdd` winding & stroke/dash expansion; single 2×3 inverse-affine hitbox tree for hit-test, drop, titlebar, and local coords | `etch_tests --suite=elastic_restraint` GPU pixel readback & occlusion checks |
-| Media, explicit Grid, IME/GB9c, OS drag-out & 5-platform A11y | Animated GIF/WebP, `VideoSurface` & synchronized native PCM audio (`ETCH_ENABLE_NATIVE_VIDEO=ON`) idle/reduced-motion discipline; explicit Grid `col_start`/`row_start`/dense; UTF-8 IME clauses & GB9c; `start_os_drag_*`; O(1) A11y snapshot ID index & `FileDialogInbox` isolation | `etch_tests` (`layout_clay_flex_grid`, `input_and_clipboard`, `text_and_editor`, `accessibility`, `media_and_video`, `headless_gpu_invariants`), D3D12 + Vulkan runs |
-| SemVer, `[Unreleased]` policy & true dual build modes | Version sync + `## [Unreleased]`, semantic test names, no nested `.cpp` includes, `etch.lib` free of test symbols, clean worktree | `repo_guardrails`, Unity + Modular Release builds, `git status --porcelain` |
+| C++20 and C99 | Disable exceptions and RTTI. Enforce header and descriptor rules. | Compiler flags, `repo_guardrails`, `c99_abi_smoke`, `downstream_consumers` |
+| GPU layout and shaders | Check 16-byte alignment and regenerate shader headers. | `static_assert`, `headless_gpu_invariants`, D3D12 and Vulkan runs |
+| Pool growth | Exercise large tables, grids, title bars, font and icon sets, IME data, UIA trees, and blur groups. | `etch_tests --suite=elastic_restraint` in `tests/checks_elastic_restraint.h` |
+| Pool bounds and span lifetimes | Iterate to the live `*_cap`, never `kMax*`. Grow `ShapeCache` storage at frame boundaries. | `layout_clay_flex_grid`, `widgets_and_dockspace`, `arena_and_elasticity` |
+| Cache and state retention | Check `StateMap` retention, atlas hysteresis, LRU eviction, and scroll isolation in `SubtreeCache`. | `widgets_and_dockspace`, `etch_tests --suite=elastic_restraint` |
+| Vector geometry and hit testing | Check `EvenOdd` winding, stroke expansion, and transformed hitboxes. | `headless_gpu_invariants`, `etch_tests --suite=elastic_restraint` |
+| Grid, input, and accessibility | Check explicit placement, IME, GB9c, OS drags, and semantic nodes. | `layout_clay_flex_grid`, `ime_clauses`, `unicode_bidi_grapheme`, `text_buffer_and_code_editor`, `os_drag_source`, `a11y_semantic_tree` |
+| Media | Check animation deadlines and video playback. Enable `ETCH_ENABLE_NATIVE_VIDEO` for native decoding and PCM audio. | `media`, `headless_gpu_invariants`, D3D12 and Vulkan runs |
+| Releases | Check version sync, `## [Unreleased]`, test names, `.cpp` includes, test symbols, and the worktree. | `repo_guardrails`, unity and modular Release builds, `git status --porcelain` |

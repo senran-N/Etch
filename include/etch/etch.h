@@ -519,7 +519,6 @@ enum PrimFlags : uint8_t {
 #endif
 
 // Matches HLSL StructuredBuffer<Prim> layout in shaders/etch_common.hlsli (strictly 64 bytes = 4 x 16B).
-// Uses alignas(16) so Prim[] can share a single SDL_GPUTransferBuffer right after GlobalsUniform (32B).
 //
 //   struct Prim {
 //       float4 bounds;   // xy = top-left px, zw = width, height px

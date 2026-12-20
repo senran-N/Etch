@@ -11,6 +11,12 @@ only when an explicit release is cut.
 
 ## [Unreleased]
 
+- Rebuild C clients with the current header. The inline `etch_box_desc_default()` calls `etch_box_desc_init`. The old by-value export is gone. A zero `struct_size` now uses the current box layout, including explicit grid positions.
+- Share column sizing between regular and merged tables. Center a revealed row using its content height and leave space for list padding.
+- Preserve the selection for delegated clipboard commands and process later text events on the next frame. Password paste returns the replaced byte range and leaves the selection intact on overflow.
+- Exclude editor view zones from the visible text range. On Windows, send plain text to the system text clipboard even when HTML comes first and report checked radios as selected in UI Automation.
+- Stop PCM reads while video is hidden. Release audio resources on hide, pause, mute, zero volume or reduced motion. Synchronous readback traces now end at GPU submission, before waiting for pixels or encoding PNGs.
+
 - Reuse HarfBuzz advances for successive visual rows in eligible long Han and Latin text. Preserve punctuation rules, font fallback and cluster boundaries. Context-dependent breaks still reshape the remaining text.
 - Long ASCII paragraphs reuse validated glyph advances across wrapped lines. For a single styled span, Etch checks the advances against HarfBuzz and stops kerning at both style edges. Complex glyph pairs keep the full shaping path.
 - Large wrapped inputs scan for line endings with `memchr` and compute cache indices eight bytes at a time. Cached widths still require the full text and typography to match.

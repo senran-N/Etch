@@ -1,14 +1,8 @@
 # Etch
 
-**Etch** is a native GPU UI engine for Windows, macOS, Linux, Android, and iOS. It pairs ergonomic immediate-mode UI construction with an owned two-pass layout engine, adaptive HarfBuzz + GPU Bezier typography, physical motion, cross-platform accessibility, and a strict pure C99 ABI — without shipping a browser engine or a retained OOP widget tree.
+Etch is an immediate-mode GPU UI engine for Windows, macOS, Linux, Android, and iOS. Build interfaces in C++20 or C99. For declarative TSX, hot reload and rich documents, use [Inlay](https://github.com/senran-N/Inlay).
 
-For declarative TypeScript/TSX authoring with instant hot reload, streaming Markdown, native LaTeX math, and Mermaid diagrams on top of Etch's public C99 ABI, see the companion [**Inlay**](../Inlay) library.
-
-- **New here?** Start with the [**5-Minute Quickstart**](docs/QUICKSTART.md).
-- **Browser renderer:** [experimental WebGPU host requirements and boundaries](docs/WEB_RENDERER.md).
-- **Explore built-in apps**: `etch_showcase` (materials, vibrancy blur, audio console), `etch_studio` (docking, node graph, code editor, million-row trace table), and `sandbox` (controls & regression harness).
-
----
+Start with the [quickstart](docs/QUICKSTART.md). The examples include a control gallery in `sandbox`, a dockable editor in `etch_studio`, and a material preview in `etch_showcase`. The [WebGPU renderer](docs/WEB_RENDERER.md) is experimental.
 
 ## Hello Etch (C++20)
 
@@ -89,7 +83,7 @@ See [**docs/QUICKSTART.md**](docs/QUICKSTART.md) for pure C99 embedding (`<etch/
 
 ## Architecture Overview
 
-Every frame flows through a zero-per-frame-heap pipeline backed by an $O(1)$-reset frame arena:
+A context owns GPU resources and shared caches. Each window has its own focus, input queue and widget state indexed by element ID. Frame allocations expire at the frame boundary. Keep application data in the host and use stable IDs for controls whose state should survive a redraw.
 
 ```mermaid
 flowchart LR
@@ -104,17 +98,12 @@ flowchart LR
     Hitbox --> OS["Native Platform Bridges<br/>(UIA / NSAccessibility / AT-SPI2 / Android / iOS / AccessKit)"]
 ```
 
-### Core Capabilities
+### Rendering and interaction
 
-- **Composable controls**: Use `button()` directly or compose content over `button_base()` and `button_behavior()`. Fields and actions share `control_metrics()`; custom opaque button fills receive a contrast-aware foreground. See the [control example](docs/QUICKSTART.md).
-
-- **Layout & True Occlusion**: Two-pass Flexbox (wrapping, proportional `flex_grow`, typographic baseline alignment), 2D CSS-style Grid tracks (explicit `col_start`/`row_start`, `z_index`-ordered overlapping cells, dense auto-placement), out-of-flow `Absolute` / `Fixed` / `Sticky` inset positioning, floating anchors, dirty-subtree replay caching, and a single 2×3 inverse-affine hitbox tree governing pointer events, OS drop targets, and custom window chrome.
-- **Adaptive Hybrid Typography, Vectors & Native Media**: HarfBuzz OpenType shaping, variable-font axes, UAX #9 BiDi with visual caret movement, Unicode 17 GB9c grapheme clusters, CJK/Kinsoku line breaking, color emoji, animated GIF/WebP image playback (frame deadlines, reduced-motion freeze, hidden-surface suspension), and `VideoSurface` / opt-in native video decoders (`ETCH_ENABLE_NATIVE_VIDEO=ON`: Media Foundation, AVFoundation, GStreamer) with synchronized native PCM audio output (`video_surface_audio` / `etch_video_surface_audio`). Small axis-aligned UI text batches across colors in a single draw call via a hinted grayscale atlas (with opt-in LCD subpixel rendering); large, scaled, or rotated text, SVG icons, built-in Lucide icons, and stroked/even-odd paths evaluate directly on the GPU via Slug quadratic Beziers.
-- **Materials & Physical Motion**: Perceptual Oklch/Oklab themes, multi-layer and inset analytic shadows, multi-stop Oklab gradients, optical Kawase backdrop blur (`BlurGlass`), custom `ShaderSurface` passes, and analytic damped springs with pointer-velocity handoff, shared-element `hero_id` glides, `<Presence>` exit motion, and container-level FLIP (`animate_children`).
-- **Desktop Controls & Native OS Integration**: Virtualized lists, multi-selection tables, five-zone dockspaces with tear-off windows, syntax-highlighted multi-cursor code editors, UTF-8 IME clauses and surrounding text, terminal grids, custom borderless titlebars with OS snap-layout support, multi-MIME clipboard, inbound and outbound OS drag-and-drop (`start_os_drag_*`), isolated `FileDialogInbox` channels, and native OS accessibility trees across Windows UIA, macOS NSAccessibility, Linux AT-SPI2, Android `AccessibilityNodeProvider`, iOS `UIAccessibility`, and AccessKit C 0.24.
-- **Orthodox C++20 & Pure C99 ABI**: Written in exception-free, RTTI-free C++20 across modular translation units (`-DETCH_UNITY_BUILD=OFF` or single-TU unity `-DETCH_UNITY_BUILD=ON`), paired 1:1 with a versioned pure C99 header (`<etch/etch_c.h>`). Elastic pools start small for a tiny idle footprint and grow geometrically on demand.
-
----
+- Flex and grid layout share a hit-test tree with drag targets and custom window chrome. Tables use the same column sizing and resize logic for virtual rows and merged cells.
+- HarfBuzz shapes text. Small axis-aligned glyphs use the hinted atlas. Scaled and rotated text, icons and paths use GPU curves. The editor handles bidirectional carets, grapheme boundaries and IME composition.
+- A host can supply a video backend through `VideoBackendVTable`. Enable `ETCH_ENABLE_NATIVE_VIDEO` for Media Foundation, AVFoundation or GStreamer. Hiding a surface stops PCM reads and releases its audio queue.
+- The accessibility tree feeds Windows UI Automation, macOS NSAccessibility, Linux AT-SPI2, Android, iOS and AccessKit.
 
 ## Build & Verify
 
